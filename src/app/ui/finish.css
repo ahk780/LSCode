@@ -1,0 +1,182 @@
+/* The finish. Loaded after every other look and before the light one. Nothing here adds a part to
+   the window; it makes the parts agree with each other: one scale of corners, one way an edge is
+   drawn, one way a thing that can be pressed answers the pointer, and one way anything opens.
+   The rule for corners: a thing inside another is rounder by less. Rows 8, controls 10, boxes 14,
+   the surfaces that hold everything 18. */
+:root {
+  --r-1: 6px; --r-2: 8px; --r-3: 10px; --r-4: 14px; --r-5: 18px;
+  /* The small lift of a thing that can be pressed. */
+  --e1: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 1px 2px rgba(0, 0, 0, 0.38);
+  --btn-bg: var(--bg-3); --btn-bg-hover: var(--bg-4);
+  /* Rows in a list: under the pointer, and the one that is open. */
+  --row-hover: var(--bg-2); --row-on: var(--bg-3);
+  /* The edge of what can be typed in: quiet all round, firmer underneath. */
+  --well-edge: #6a5e84;
+  --scroll: rgba(255, 255, 255, 0.16); --scroll-hover: rgba(255, 255, 255, 0.3);
+  --i-x: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round'%3E%3Cpath d='M4 4l8 8M12 4l-8 8'/%3E%3C/svg%3E");
+  --i-plus: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round'%3E%3Cpath d='M8 3.5v9M3.500 8h9'/%3E%3C/svg%3E");
+  --i-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.500 8.500l3 3 6-7'/%3E%3C/svg%3E");
+  --i-down: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23bbb3c9' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  --i-find: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23958ca8' stroke-width='1.5' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.500'/%3E%3Cpath d='M10.500 10.500L14 14'/%3E%3C/svg%3E");
+}
+:root[data-theme="light"] {
+  --e1: 0 1px 1.5px rgba(40, 30, 60, 0.09);
+  --btn-bg: #ffffff; --btn-bg-hover: var(--bg-3);
+  --row-hover: rgba(96, 70, 34, 0.07); --row-on: rgba(96, 70, 34, 0.12);
+  --well-edge: #948a7b;
+  --scroll: rgba(40, 30, 60, 0.24); --scroll-hover: rgba(40, 30, 60, 0.42);
+  --i-down: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%234a4260' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  --i-find: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%236d6482' stroke-width='1.5' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.500'/%3E%3Cpath d='M10.500 10.500L14 14'/%3E%3C/svg%3E");
+}
+
+/* ---------- Buttons: a surface with a small lift, that gives when pressed ---------- */
+.btn { min-height: 34px; padding: 0 13px; font-size: 13.5px; border-radius: var(--r-3); background: var(--btn-bg); box-shadow: var(--e1); transition: background 0.15s var(--ease), border-color 0.15s var(--ease), color 0.15s var(--ease), box-shadow 0.15s var(--ease), transform 0.1s var(--ease); }
+.btn:hover:not(:disabled) { background: var(--btn-bg-hover); }
+.btn:active:not(:disabled) { transform: translateY(1px); box-shadow: none; }
+.btn.primary { background: var(--accent); border-color: color-mix(in srgb, var(--accent) 82%, #000); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 1px 2px rgba(0, 0, 0, 0.22); }
+.btn.primary:hover:not(:disabled) { background: var(--accent-strong); }
+.btn.danger { background: var(--bad-soft); }
+.btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--bad) 22%, transparent); }
+.btn.small { min-height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: var(--r-2); }
+.btn.icon { width: 34px; padding: 0; }
+.btn.ghost, .btn.quiet, .btn.only { box-shadow: none; background: transparent; }
+.icon-btn { border-radius: var(--r-2); transition: background 0.15s var(--ease), color 0.15s var(--ease); }
+/* The key that does the same, named on the button. */
+.sheet-actions kbd { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; margin-left: 4px; border-radius: 5px; font: 600 10.5px/1 var(--mono); background: color-mix(in srgb, currentColor 11%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 20%, transparent), inset 0 -1px 0 color-mix(in srgb, currentColor 24%, transparent); }
+.palette-foot kbd, .meter kbd { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; border-radius: 5px; font: 600 10.5px/1 var(--mono); box-shadow: inset 0 -1px 0 var(--line-strong); }
+.palette-foot span { display: inline-flex; align-items: center; gap: 4px; }
+.palette-foot kbd { margin: 0; }
+
+/* ---------- What can be typed in: a shallow well, lit when it is the one in use ---------- */
+.field, .own input, .title-edit, .goal-bar input { border-radius: var(--r-3); border-color: var(--line-strong); border-bottom-color: var(--well-edge); transition: border-color 0.15s var(--ease), box-shadow 0.18s var(--ease), background 0.15s var(--ease); }
+.goal-bar input, .title-edit { border-radius: var(--r-2); }
+.field:hover, .own input:hover { border-color: var(--well-edge); }
+.field:focus, .own input:focus, .title-edit:focus, .goal-bar input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+/* A list to choose from is drawn like the rest, with one arrow of our own. */
+select.field { -webkit-appearance: none; appearance: none; padding-right: 30px; cursor: pointer; background-image: var(--i-down); background-repeat: no-repeat; background-position: right 9px center; background-size: 14px 14px; text-overflow: ellipsis; }
+/* Searching the conversations: a glass says what the box is for. */
+.find { height: 34px; padding: 0 8px 0 32px; border-radius: var(--r-3); border-color: var(--line); background-color: var(--bg-1); background-image: var(--i-find); background-repeat: no-repeat; background-position: 10px 50%; background-size: 15px 15px; transition: border-color 0.15s var(--ease), box-shadow 0.18s var(--ease), background-color 0.15s var(--ease); }
+.find:hover { border-color: var(--line-strong); }
+.find:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.find::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; width: 16px; height: 16px; margin: 0 0 0 6px; cursor: pointer; background: var(--ink-3); -webkit-mask: var(--i-x) center / 11px 11px no-repeat; mask: var(--i-x) center / 11px 11px no-repeat; }
+.find::-webkit-search-cancel-button:hover { background: var(--ink); }
+
+/* A switch says which way it is by more than colour: off is an outline with a small knob, on is
+   filled with a large one. */
+.switch { width: 38px; height: 22px; border-radius: 22px; background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-3); transition: background 0.2s var(--ease), box-shadow 0.2s var(--ease); }
+.switch::after { top: 50%; left: 5px; width: 12px; height: 12px; margin-top: -6px; background: var(--ink-3); transform: none; transition: left 0.22s var(--ease), width 0.22s var(--ease), height 0.22s var(--ease), margin 0.22s var(--ease), background 0.2s; }
+.switch:hover { box-shadow: inset 0 0 0 1.5px var(--ink-2); }
+.switch:hover::after { background: var(--ink-2); }
+.switch[aria-checked="true"] { background: var(--ok); box-shadow: none; }
+.switch[aria-checked="true"]::after { left: 19px; width: 16px; height: 16px; margin-top: -8px; transform: none; }
+.switch[aria-checked="true"]:hover { box-shadow: none; filter: brightness(1.06); }
+
+/* ---------- A cross, a plus and a tick drawn as lines, not typed as letters ---------- */
+#close-settings, #attention-close, #goal-off, .x-btn, .session.row .del:not(.sure), .attached span > button { font-size: 0 !important; display: grid; place-items: center; }
+#close-settings::before, #attention-close::before, #goal-off::before, .x-btn::before, .session.row .del:not(.sure)::before, .attached span > button::before { content: ""; width: 12px; height: 12px; background: currentColor; -webkit-mask: var(--i-x) center / contain no-repeat; mask: var(--i-x) center / contain no-repeat; }
+.attached span > button::before, .order .x-btn::before { width: 10px; height: 10px; }
+#close-settings { width: 30px; height: 30px; }
+#close-settings::before { width: 13px; height: 13px; }
+.session.row .del { width: 22px; min-width: 22px; padding: 0; border-radius: var(--r-1); }
+.session.row .del.sure { width: auto; padding: 0 6px; font-size: 12px !important; }
+.x-btn { border-radius: var(--r-2); }
+
+/* ---------- The side: one action that stands out, rows that answer the pointer the same way ---------- */
+#new-session { height: 36px; min-height: 36px; background: var(--btn-bg); border-color: var(--line-strong); box-shadow: var(--e1); }
+#new-session:hover { background: var(--btn-bg-hover); border-color: var(--line-strong); }
+#new-session .keys { margin-left: auto; font: 500 11px/1 var(--sans); color: var(--ink-3); letter-spacing: 0.01em; }
+.crew-btn { min-height: 34px; padding: 0 11px; background: transparent; border-color: transparent; box-shadow: none; font-weight: 550; }
+.crew-btn:hover:not(:disabled) { background: var(--row-hover); }
+.crew-btn[aria-pressed="true"] { background: var(--row-on); border-color: transparent; }
+.side-title.with-button button:hover { background: var(--row-hover); }
+/* The arrow that folds a project is a thin angle, pointing where the list will go. */
+.session { border-radius: var(--r-2); padding-left: 12px; transition: background 0.12s var(--ease), color 0.12s var(--ease); }
+.session:hover { background: var(--row-hover); }
+.session.row { padding-left: 0; }
+.session.row .open { padding-left: 12px; border-radius: var(--r-2); }
+/* The open conversation: a filled row, and a short mark at its edge. */
+.session.current { position: relative; background: var(--row-on); box-shadow: none; }
+.session.current::before { content: ""; position: absolute; left: 0; top: 50%; width: 3px; height: 16px; margin-top: -8px; border-radius: 3px; background: var(--accent); }
+.session.row .del:hover { background: var(--row-on); }
+.foot-btn, .side-foot .foot-row .foot-btn { border-radius: var(--r-2); }
+.theme-switch { border-radius: var(--r-3); }
+.theme-switch::before, .theme-switch button { border-radius: 7px; }
+.side-foot .account { border-radius: var(--r-3); }
+
+/* ---------- Anything that opens over the window: the same card, arriving the same way ---------- */
+.menu, .slash { border-radius: var(--r-4); padding: 5px; transform-origin: 85% 0; --from: -5px; border-color: color-mix(in srgb, var(--line-strong) 82%, var(--line)); }
+.select.up .menu, .slash { transform-origin: 20% 100%; --from: 5px; }
+.menu:not([hidden]), .slash:not([hidden]) { animation: open-in 0.15s var(--ease) both; }
+@keyframes open-in { from { opacity: 0; transform: translateY(var(--from, 0)) scale(0.975); } to { opacity: 1; transform: none; } }
+.menu button, .slash-item { border-radius: var(--r-2); transition: background 0.1s var(--ease); }
+.menu-head { padding: 7px 10px 4px; }
+/* The one that is on has a tick at the end of its line. */
+.menu button.on .n::after, #mode button[aria-checked="true"] .n::after { content: none; }
+.menu button.on, #mode button[aria-checked="true"] { position: relative; padding-right: 36px; }
+.menu button.on::after, #mode button[aria-checked="true"]::after { content: ""; position: absolute; right: 12px; top: 50%; width: 14px; height: 14px; margin-top: -7px; background: var(--accent); -webkit-mask: var(--i-check) center / contain no-repeat; mask: var(--i-check) center / contain no-repeat; }
+/* In the long menu, what a line does is read in full, on two lines if it needs them. */
+.menu.wide { min-width: 360px; max-width: min(400px, 92vw); }
+.menu.wide .d { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.4; }
+#mode .d { white-space: normal; line-height: 1.4; }
+
+.modal, .settings, .palette { -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
+.modal:not([hidden]), .settings:not([hidden]), .palette:not([hidden]) { animation: veil-in 0.16s ease both; }
+.modal:not([hidden]) .modal-card, .settings:not([hidden]) .settings-card, .palette:not([hidden]) .palette-card { animation: card-in 0.22s var(--ease) both; }
+@keyframes veil-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes card-in { from { opacity: 0; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: none; } }
+.modal-card, .settings-card, .palette-card, .signin-card { border-radius: var(--r-5); }
+/* A dialog's choices sit at its lower right, the one that goes ahead last. */
+.modal-card .sheet-actions { justify-content: flex-end; }
+#palette-list button, #settings-nav button { border-radius: var(--r-2); }
+#settings-nav .ico { border-radius: 7px; }
+.toast { border-radius: var(--r-3); box-shadow: var(--shadow); }
+.toast:not([hidden]) { animation: toast-in 0.24s var(--ease) both; }
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, -8px); } to { opacity: 1; transform: translate(-50%, 0); } }
+
+/* ---------- The conversation and the message box ---------- */
+.title, .title-edit { border-radius: var(--r-2); }
+.title:hover { background: var(--row-hover); }
+.select-btn { border-radius: var(--r-3); transition: background 0.15s var(--ease), border-color 0.15s var(--ease), color 0.15s var(--ease); }
+.input-tools .select-btn, .input-tools .icon-btn.clip, #goal-toggle, #goal-toggle[aria-pressed="true"] { border-radius: var(--r-2); }
+.input-box { border-radius: var(--r-5); transition: border-color 0.15s var(--ease), box-shadow 0.2s var(--ease); }
+.sheet { border-radius: var(--r-5); }
+.plan { margin: 0 0 8px; border-radius: var(--r-4); }
+.tool, .worklog.few > .worklog-list > .tool, .msg-ai pre, .msg-ai table, .listing { border-radius: var(--r-4); }
+.worklog .tool, .worklog .tool-head { border-radius: var(--r-2); }
+.worklog .tool-body { border-radius: var(--r-3); }
+.attention, .goal-bar, .err, .judge, .careful, .sheet pre, .options button, .choice button { border-radius: var(--r-3); }
+.copy, .copy-all { border-radius: var(--r-1); }
+.shot { border-radius: var(--r-3); }
+.to-bottom { transition: background 0.15s var(--ease), border-color 0.15s var(--ease), transform 0.15s var(--ease); }
+.to-bottom:hover { background: var(--bg-4); border-color: var(--accent); transform: translateY(1px); }
+#send { transition: background 0.15s var(--ease), border-color 0.15s var(--ease), transform 0.12s var(--ease), box-shadow 0.15s var(--ease); }
+#send:active:not(:disabled) { transform: scale(0.94); }
+.idea { transition: background 0.15s var(--ease), border-color 0.15s var(--ease), color 0.15s var(--ease), transform 0.15s var(--ease); }
+.idea:active { transform: translateY(1px); }
+
+/* ---------- The light look: code sits on paper a shade darker than the page, its name on a strip darker again ---------- */
+:root[data-theme="light"] .msg-ai pre[data-lang]::before { background: #ece6dc; }
+:root[data-theme="light"] .msg-ai pre code { background: none; }
+/* On a light page what is typed in is white paper, not a tinted hollow. */
+:root[data-theme="light"] .field, :root[data-theme="light"] .own input, :root[data-theme="light"] .title-edit, :root[data-theme="light"] .goal-bar input { background-color: #ffffff; }
+
+/* ---------- One box, not a box in a box: where a card is itself the place to type, the text has no frame of its own ---------- */
+:root .order-add input.field, :root .order-add input.field:hover, :root .order-add input.field:focus { background-color: transparent; border: 0; box-shadow: none; }
+:root .crew-ask textarea.field, :root .crew-ask textarea.field:hover, :root .crew-ask textarea.field:focus { background-color: transparent; border: 0; box-shadow: none; padding: 2px 0; resize: none; }
+
+/* ---------- A question from the AI: each choice a button with the key that picks it ---------- */
+.options button { align-items: center; gap: 10px; padding: 8px 11px; background: var(--btn-bg); box-shadow: var(--e1); transition: background 0.15s var(--ease), border-color 0.15s var(--ease), transform 0.1s var(--ease); }
+.options button:hover { background: var(--btn-bg-hover); border-color: var(--tone, var(--accent)); }
+.options button:active { transform: translateY(1px); box-shadow: none; }
+.options button b { display: inline-grid; place-items: center; flex: none; min-width: 20px; height: 20px; padding: 0 4px; border-radius: var(--r-1); font: 600 11px/1 var(--mono); color: var(--ink-2); background: color-mix(in srgb, currentColor 9%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 18%, transparent), inset 0 -1px 0 color-mix(in srgb, currentColor 22%, transparent); }
+.own input { height: 34px; }
+
+/* ---------- A program, not a page ---------- */
+/* Dragging across the frame of the window does not select its labels; what the conversation says can still be selected and copied. */
+#side, #top, .input-tools, .meter, .status, .menu, .settings-side, .drawer-head, .crew-head, .palette-foot, .sheet-actions, button { -webkit-user-select: none; user-select: none; }
+/* Numbers that change keep their width, so nothing beside them shifts as they tick. */
+#status-time, #usage, .tool-meta, .worklog-meta, .plan-count, .version, .session .m { font-variant-numeric: tabular-nums; }
+/* Signing in: one clear thing to press, the width of the card. */
+.signin-card { padding: 30px 28px 26px; }
+.signin-card .btn { width: 100%; min-height: 40px; font-size: 14.5px; }
+.code-box { border-radius: var(--r-4); background: var(--bg-1); }

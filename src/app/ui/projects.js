@@ -1,0 +1,329 @@
+// The conversations on the left, and the folder a conversation works in. A conversation belongs
+// to the folder it was started in, so any number of projects can be worked on side by side:
+// opening another conversation leaves a running task at work in the background. The list is one
+// list, the conversation used last on top; each row says when it was used and which project it
+// is in. The folder is chosen where a conversation is started, under the message box. It builds
+// on app.js.
+"use strict";
+
+S.pinned = [];
+S.hiddenProjects = [];
+const keyOf = (path) => String(path || "").replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
+// The last part of a folder's path is the project's name: C:\Users\you\users is "users".
+const nameOf = (path) => String(path || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+const stored = (k, fallback) => { try { return JSON.parse(localStorage.getItem(k)) ?? fallback; } catch { return fallback; } };
+const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+// The folder of the conversation being opened is shown at once, before the program has answered.
+const nowCwd = () => (S.opening && S.opening.cwd) || (S.state && S.state.cwd) || S.cwd || "";
+const isNew = () => !S.busy && !S.loading && $("feed").childElementCount === 0;
+
+// The list is newest first: the conversation used last is on top. "Used last" is when a task was
+// last started in it (or, for one changed elsewhere, when it was last saved). It is not every
+// save: a conversation at work is saved every few seconds, and an order by that would shuffle the
+// rows under the mouse while two of them work. So a row moves to the top once, when its task
+// starts, and then holds still until something new happens.
+S.rank = new Map();
+function rankOf(id, updated, busy) {
+  const now = Date.now() / 1000;
+  let r = S.rank.get(id);
+  if (!r) { r = { rank: updated || now, upd: updated || 0, busy, idleAt: 0 }; S.rank.set(id, r); return r.rank; }
+  if (busy) {
+    // A task has started. (Opening a conversation that is at work shows it as idle for a moment
+    // before its state arrives; that is not a start, so one right after being busy is not counted.)
+    if (!r.busy && now - r.idleAt > 15) r.rank = now;
+    r.upd = Math.max(r.upd, updated || 0);
+  } else {
+    if (r.busy) r.idleAt = now;
+    // The save that ends a task is part of that task, not something new.
+    if ((updated || 0) > r.upd) { if (now - r.idleAt > 45) r.rank = updated; r.upd = updated; }
+  }
+  r.busy = busy;
+  return r.rank;
+}
+const busyNow = (id) => (S.state && S.state.session === id && S.busy) || !!liveOf(id);
+function newestFirst(list) {
+  const rank = new Map(list.map((x) => [x.id, rankOf(x.id, x.updated, busyNow(x.id))]));
+  return [...list].sort((a, b) => rank.get(b.id) - rank.get(a.id) || b.updated - a.updated);
+}
+// When each project was last opened in this window: opening one is using it.
+S.openedAt = new Map();
+S.lastHere = null;
+// A conversation at work in the background, found by the saved conversation it is (O(1) map index).
+let liveMap = new Map(), liveSrc = null;
+const liveOf = (savedId) => {
+  if (liveSrc !== S.running) {
+    liveSrc = S.running;
+    liveMap = new Map();
+    for (const r of S.running) if (r.saved) liveMap.set(r.saved, r);
+  }
+  return liveMap.get(savedId) || null;
+};
+
+// Every folder that has a conversation, is at work, was added by hand, or is open now: the one
+// used last on top. This is what the folder menu under the message box offers.
+function projectList() {
+  const here = keyOf(nowCwd());
+  const hidden = new Set(S.hiddenProjects.map(keyOf));
+  const projects = new Map();
+  const project = (cwd) => {
+    const k = keyOf(cwd);
+    if (!projects.has(k)) projects.set(k, { key: k, cwd, running: [], sessions: [], latest: 0 });
+    return projects.get(k);
+  };
+  if (here) project(nowCwd());
+  for (const p of S.pinned) project(p);
+  for (const r of S.running) project(r.cwd).running.push(r);
+  if (here && here !== S.lastHere) { S.lastHere = here; S.openedAt.set(here, Date.now() / 1000); }
+  for (const s of S.sessions) { const p = project(s.cwd); p.sessions.push(s); p.latest = Math.max(p.latest, rankOf(s.id, s.updated, busyNow(s.id))); }
+  for (const p of projects.values()) p.latest = Math.max(p.latest, S.openedAt.get(p.key) || 0);
+  return [...projects.values()]
+    .filter((p) => p.key === here || p.running.length || !hidden.has(p.key))
+    .sort((a, b) => b.latest - a.latest || nameOf(a.cwd).localeCompare(nameOf(b.cwd)));
+}
+
+// ---------- The list ----------
+// What each row is: its words, how it stands, and what a click on it opens. `key` names the row
+// for as long as it is on the list, so a row is drawn once and then only changed: it keeps its
+// place under the pointer, and the sign that it is working keeps moving.
+function listItems() {
+  const find = $("find").value.trim().toLowerCase();
+  const current = S.state ? S.state.session : "";
+  const fits = (title, cwd) => !find || (title || "").toLowerCase().includes(find) || nameOf(cwd).toLowerCase().includes(find);
+  const known = new Set(S.sessions.map((s) => s.id));
+  const items = [];
+  // The conversation on screen, while it is new and so not saved yet. One that is being left for
+  // another is not shown as open any more.
+  if (!find && !known.has(current) && !(S.opening && S.opening.key)) {
+    items.push({ key: "cur", title: (S.state && S.state.title) || S.asked || "New conversation", cwd: nowCwd(), current: true, state: S.busy ? (S.question || S.permission ? "waiting" : "working") : "idle", when: "Now" });
+  }
+  // A conversation at work that is saved is shown once, as its saved row (which then opens the one
+  // at work); only one that has nothing saved yet gets a row of its own.
+  for (const r of S.running) {
+    if (known.has(r.saved) || (r.saved && r.saved === current) || !fits(r.title, r.cwd)) continue;
+    items.push({ key: `run:${r.id}`, title: r.title, cwd: r.cwd, live: r, state: r.waiting ? "waiting" : "working" });
+  }
+  for (const s of newestFirst(S.sessions)) {
+    if (!fits(s.title, s.cwd)) continue;
+    const isCurrent = s.id === current;
+    const live = isCurrent ? null : liveOf(s.id);
+    const state = isCurrent ? (S.busy ? (S.question || S.permission ? "waiting" : "working") : "idle") : live ? (live.waiting ? "waiting" : "working") : "idle";
+    items.push({ key: s.id, saved: s, title: s.title, cwd: s.cwd, current: isCurrent, live, state, when: ago(s.updated), canDelete: !isCurrent && !live });
+  }
+  // The row the user has just chosen is the open one from the click on, before the program answers.
+  if (S.opening && S.opening.key) for (const it of items) { it.current = it.key === S.opening.key; if (it.current) it.canDelete = false; }
+  return items.slice(0, 160);
+}
+const WHEN = { working: "Working", waiting: "Needs you" };
+
+// Opens the conversation of a row: the one at work as it is (a second copy is never started
+// beside it), a saved one from its file.
+function openItem(it) {
+  if (it.current) return;
+  // Another conversation's task list must not stay in the panel while this one loads.
+  forgetPlan();
+  beginLoad({ key: it.key, id: it.saved ? it.saved.id : it.live.saved || "", attach: !!it.live, title: it.title || "", cwd: it.cwd });
+  // The row, the title and the folder follow the click at once.
+  drawTop();
+  drawList();
+  post(it.live ? { t: "attach", id: it.live.id } : { t: "resume", id: it.saved.id });
+}
+
+const Rows = new Map(); // key → the row on the page
+const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
+const calmMotion = () => REDUCED_MOTION.matches;
+function makeRow(key) {
+  const row = el("div", "session row");
+  row.dataset.key = key;
+  const open = el("button", "open");
+  const t = el("span", "t");
+  const m = el("span", "m");
+  const when = el("span", "when");
+  const proj = el("span", "proj");
+  proj.append(el("i", "pbadge"), el("span", "pname"));
+  m.append(when, proj);
+  open.append(t, m);
+  open.addEventListener("click", () => { if (row.item) openItem(row.item); });
+  // At the end of the first line: the sign that it is working, or the cross that deletes it.
+  const sign = el("i", "sign");
+  sign.setAttribute("aria-hidden", "true");
+  const del = el("button", "del", "×");
+  del.title = "Delete this conversation";
+  del.addEventListener("click", () => {
+    const it = row.item;
+    if (!it || !it.canDelete) return;
+    // Asked twice: the first press arms it for a moment.
+    if (!del.classList.contains("sure")) {
+      del.classList.add("sure");
+      del.textContent = "Delete?";
+      clearTimeout(del.timer);
+      del.timer = setTimeout(() => { del.classList.remove("sure"); del.textContent = "×"; }, 3500);
+      return;
+    }
+    post({ t: "delete_session", id: it.saved.id });
+    S.sessions = S.sessions.filter((x) => x.id !== it.saved.id);
+    drawSessions();
+  });
+  row.append(open, sign, del);
+  row.parts = { open, t, when, proj, badge: proj.firstChild, pname: proj.lastChild, del };
+  return row;
+}
+// Writes only what changed, so nothing that is in motion starts again.
+const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+function fillRow(row, it) {
+  row.item = it;
+  const p = row.parts;
+  const title = it.title || "(no title)";
+  setText(p.t, title);
+  setText(p.when, WHEN[it.state] || it.when || "");
+  const project = nameOf(it.cwd) || "";
+  setText(p.pname, project);
+  const letter = project.slice(0, 1).toUpperCase();
+  if (p.badge.dataset.l !== letter) p.badge.dataset.l = letter;
+  // The project's own colour (look.js), so its rows are found at a glance.
+  const hue = String(typeof hueOf === "function" ? hueOf(project) : 40);
+  if (row.dataset.hue !== hue) { row.dataset.hue = hue; row.style.setProperty("--h", hue); }
+  row.classList.toggle("current", !!it.current);
+  row.classList.toggle("live", it.state !== "idle");
+  row.classList.toggle("waiting", it.state === "waiting");
+  row.dataset.id = it.saved ? it.saved.id : "";
+  const about = `${title}\n${it.cwd}`;
+  if (p.open.title !== about) p.open.title = about;
+  p.open.setAttribute("aria-current", it.current ? "true" : "false");
+  const said = it.state === "working" ? `${title}, working, in ${project}` : it.state === "waiting" ? `${title}, waiting for you, in ${project}` : `${title}, ${it.when || ""}, in ${project}`;
+  if (p.open.getAttribute("aria-label") !== said) p.open.setAttribute("aria-label", said);
+  p.del.hidden = !it.canDelete;
+  if (it.canDelete) p.del.setAttribute("aria-label", `Delete the conversation ${title}`);
+}
+
+// While a conversation is being put on screen the list waits: everything that conversation ever
+// did passes by in a moment, and the list is drawn once when it is all here (see endLoad).
+// Coalesce back-to-back calls (e.g. drawTop + setBusy + drawSheet in one batch) into one frame.
+let sessionsRaf = 0;
+drawSessions = function () {
+  if (S.loading || sessionsRaf) return;
+  sessionsRaf = requestAnimationFrame(() => { sessionsRaf = 0; if (!S.loading) drawList(); });
+};
+let drawnFind = null;
+let prevKeys = [];
+function drawList() {
+  const box = $("sessions");
+  const find = $("find").value.trim().toLowerCase();
+  const items = listItems();
+  const first = Rows.size === 0;
+  const nextKeys = items.map((it) => it.key);
+  const orderChanged = nextKeys.length !== prevKeys.length || nextKeys.some((k, i) => k !== prevKeys[i]);
+  // Rows that move are slid to their new place, not jumped there: where each one was is noted
+  // first. Skip FLIP layout reads completely when the row keys and order have not changed.
+  const moving = orderChanged && !first && !calmMotion() && find === drawnFind && !document.hidden;
+  const was = new Map();
+  if (moving) for (const [k, n] of Rows) was.set(k, n.offsetTop);
+  const keys = new Set(nextKeys);
+  const leaving = [];
+  for (const [k, n] of Rows) {
+    if (keys.has(k)) continue;
+    Rows.delete(k);
+    if (moving && n.isConnected) leaving.push([n, n.offsetHeight]);
+    else n.remove();
+  }
+  // Batch offsetHeight reads above before mutating classes/animations to avoid layout thrashing.
+  for (const [n, h] of leaving) {
+    n.classList.add("going");
+    const a = n.animate([{ height: `${h}px`, opacity: 1 }, { height: "0px", opacity: 0 }], { duration: 170, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+    a.onfinish = a.oncancel = () => n.remove();
+  }
+  let before = box.firstElementChild;
+  // Rows on their way out keep their place until they are gone.
+  const skipGoing = () => { while (before && (before.classList.contains("going") || before.classList.contains("none"))) before = before.nextElementSibling; };
+  for (const it of items) {
+    let row = Rows.get(it.key);
+    const fresh = !row;
+    if (fresh) { row = makeRow(it.key); Rows.set(it.key, row); }
+    fillRow(row, it);
+    skipGoing();
+    if (before === row) before = row.nextElementSibling;
+    else box.insertBefore(row, before);
+    if (fresh && moving) row.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+  }
+  let none = box.querySelector(":scope > .none");
+  if (!items.length) {
+    if (!none) { none = el("div", "none"); box.appendChild(none); }
+    setText(none, find ? "No conversation matches." : "Your conversations appear here.");
+  } else if (none) none.remove();
+  if (moving) {
+    const deltas = [];
+    for (const [k, n] of Rows) {
+      const from = was.get(k);
+      if (from === undefined) continue;
+      const by = from - n.offsetTop;
+      if (by) deltas.push([n, by]);
+    }
+    for (const [n, by] of deltas) n.animate([{ transform: `translateY(${by}px)` }, { transform: "none" }], { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+  }
+  prevKeys = nextKeys;
+  drawnFind = find;
+  drawWhere();
+}
+
+// ---------- Where a conversation works: chosen under the message box ----------
+// On a new conversation the folder is changed right there, before the first message. A
+// conversation that has begun stays in its folder; the same menu then starts a new one elsewhere.
+function drawWhere(list) {
+  const here = keyOf(nowCwd());
+  const fresh = isNew();
+  $("where-name").textContent = nameOf(nowCwd()) || "Choose a folder";
+  $("where").querySelector(".select-btn").title = `${nowCwd()}\n${fresh ? "Choose the folder this conversation works in" : "This conversation works in this folder. Choose another to start a new conversation there."}`;
+  const menu = $("where").querySelector(".menu");
+  const projects = (list || projectList()).slice(0, 12);
+  const whereSig = JSON.stringify([here, fresh, projects.map((p) => [p.key, p.cwd])]);
+  if (menu.dataset.sig !== whereSig) {
+    menu.dataset.sig = whereSig;
+    const wasOpen = !menu.hidden;
+    menu.textContent = "";
+    menu.appendChild(el("div", "menu-head", fresh ? "Work in" : "Start a new conversation in"));
+    for (const p of projects) {
+      const b = el("button", p.key === here ? "on" : "");
+      b.setAttribute("role", "option");
+      b.append(el("span", "n", nameOf(p.cwd)), el("span", "d", short(p.cwd)));
+      b.title = p.cwd;
+      b.addEventListener("click", () => {
+        closeMenus();
+        if (p.key === here && fresh) return;
+        // What is on screen fades out first; an empty conversation has nothing to fade.
+        if ($("feed").childElementCount) beginLoad();
+        post({ t: "new_in", cwd: p.cwd });
+        $("input").focus();
+      });
+      menu.appendChild(b);
+    }
+    const open = el("button", "open-folder");
+    open.append(el("span", "n", "Open folder…"), el("span", "d", "Choose any folder on this computer"));
+    open.addEventListener("click", () => { closeMenus(); post({ t: "new_in" }); });
+    menu.appendChild(open);
+    menu.hidden = !wasOpen;
+  }
+
+  // The same project, named before the title.
+  let chip = $("project-chip");
+  if (!chip) {
+    chip = el("button", "project-chip");
+    chip.id = "project-chip";
+    chip.addEventListener("click", (e) => { e.stopPropagation(); $("where").querySelector(".select-btn").click(); });
+    $("top").insertBefore(chip, $("title"));
+  }
+  chip.textContent = nameOf(nowCwd());
+  chip.title = nowCwd();
+  $("welcome-folder").textContent = short(nowCwd());
+}
+
+$("add-project").addEventListener("click", () => post({ t: "new_in" }));
+$("find").addEventListener("input", () => drawSessions());
+// The list and the folder control follow what happens on screen: a new title, a task starting or
+// ending, a question that waits for an answer.
+const drawTopBase = drawTop;
+drawTop = function () { drawTopBase(); drawSessions(); };
+const setBusyBase = setBusy;
+setBusy = function (on) { setBusyBase(on); drawSessions(); };
+const drawSheetBase = drawSheet;
+drawSheet = function () { drawSheetBase(); drawSessions(); };
+// "5 min ago" goes on counting while the window is open.
+setInterval(() => { if (S.boot && S.boot.signedIn && !document.hidden && !S.loading) drawSessions(); }, 30000);

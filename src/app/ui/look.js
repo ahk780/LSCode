@@ -1,0 +1,352 @@
+// How LS Code's window looks and is arranged, on top of what app.js, more.js and projects.js do:
+// the colour a project, a kind of step and a permission mode each have; and Settings laid out as
+// sections with a list to move between them. Loaded last.
+"use strict";
+
+// ---------- A colour for each project, from its name, so it is recognised at a glance ----------
+function hueOf(text) {
+  let h = 7;
+  for (const c of String(text).toLowerCase()) h = (h * 31 + c.charCodeAt(0)) % 360;
+  // Kept away from the reds, which mean "full access" and errors here.
+  return 30 + (h % 300);
+}
+function badge(path) {
+  const name = nameOf(path) || "?";
+  // The letter is drawn by the stylesheet, so the text of what the badge sits in stays the plain name.
+  const b = el("i", "pbadge");
+  b.dataset.l = name.slice(0, 1).toUpperCase();
+  b.style.setProperty("--h", hueOf(name));
+  b.setAttribute("aria-hidden", "true");
+  return b;
+}
+// The project's badge goes wherever the project is named: before the title and in the message box.
+// Those names are written again whenever a task starts or ends, so the badge is put back each time
+// (it used to go missing from the top for as long as a task ran).
+const drawWhereLook = drawWhere;
+drawWhere = function (list) {
+  const cwd = nowCwd();
+  drawWhereLook(list);
+  const chip = $("project-chip");
+  if (chip && chip.dataset.badged !== cwd) {
+    chip.dataset.badged = cwd;
+    const t = nameOf(cwd);
+    chip.textContent = "";
+    chip.append(badge(cwd || t), el("span", "", t));
+  }
+  const where = $("where").querySelector(".select-btn");
+  if (where && where.dataset.badged !== cwd) {
+    where.dataset.badged = cwd;
+    const old = where.querySelector(".pbadge");
+    if (old) old.remove();
+    where.insertBefore(badge(cwd), where.firstChild);
+  }
+};
+
+// ---------- The permission mode colours the message box, so what may happen is always in view ----------
+const drawTopLook = drawTop;
+drawTop = function () {
+  drawTopLook();
+  if (S.state) {
+    $("composer").dataset.mode = S.state.mode;
+    const on = document.querySelector(`#mode button[data-mode="${S.state.mode}"] .n`);
+    if (on) $("mode-name").textContent = on.textContent;
+  }
+  syncEmpty();
+};
+// An empty conversation has its message box in the middle of the window. While another
+// conversation is being put on screen the page is empty for a moment without being an empty
+// conversation: the box stays where it is, and takes its place when that one is all here.
+function syncEmpty() { if (!S.loading) $("main").classList.toggle("empty", $("feed").childElementCount === 0); }
+function foldAllUsers() {
+  // Batch scrollHeight reads before writing .long + button to avoid layout thrashing on replay.
+  const tall = [];
+  for (const n of $("feed").querySelectorAll(".msg-user")) {
+    if (!n.dataset.folded && n.scrollHeight >= 260) tall.push(n);
+  }
+  for (const n of tall) applyFold(n);
+}
+window.onFeedChange = syncEmpty;
+window.afterLoad = () => { syncEmpty(); foldAllUsers(); };
+
+// ---------- Settings: sections, and a list to move between them ----------
+S.settingsPage = "Work";
+// The sections in the order a person looks for them, under the short names the list shows.
+const PAGE_ORDER = ["Work", "models", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "channels", "schedules", "hooks", "remote", "proxy", "About"];
+const PAGE_NAMES = { Work: "General", models: "Models and limits", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", channels: "Telegram and alerts", schedules: "Scheduled tasks", remote: "Remote control" };
+const PAGE_ICONS = {
+  Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13"/>',
+  Sounds: '<path d="M3 6.5v3h2.5L9 12.5v-9L5.5 6.5zM11.5 6a3 3 0 0 1 0 4"/>',
+  Work: '<path d="M8 2l5 2.5v3.5c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4.5z"/>',
+  models: '<circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/>',
+  skills: '<path d="M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z"/>',
+  custom: '<path d="M3 4.5L6.5 8 3 11.5M8 11.5h5"/>',
+  providers: '<circle cx="5.2" cy="10.8" r="2.7"/><path d="M7.2 8.8 13 3M10.6 5.4l1.9 1.9M12 4l1.5 1.5"/>',
+  local: '<rect x="2" y="2.5" width="12" height="8" rx="1.5"/><path d="M5.5 13.5h5M8 10.5v3"/>',
+  mcp: '<path d="M6 2v4M10 2v4M4 6h8v2a4 4 0 0 1-8 0zM8 12v2"/>',
+  memory: '<path d="M4 2.5h8v11l-4-2.5-4 2.5z"/>',
+  servers: '<rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/>',
+  dbs: '<ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4"/>',
+  channels: '<path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/>',
+  schedules: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>',
+  hooks: '<path d="M6 2.5v6a3 3 0 0 0 6 0M6 2.5h0M4 4.5l2-2 2 2"/>',
+  remote: '<rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7.5 12h1"/>',
+  proxy: '<circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 2 2 10 0 12M8 2c-2 2-2 10 0 12"/>',
+  About: '<circle cx="8" cy="8" r="6"/><path d="M8 7.2v4M8 4.8h.01"/>',
+};
+function layoutSettings() {
+  const body = $("settings-body"), nav = $("settings-nav");
+  if (!nav) return;
+  const pages = [];
+  for (const node of body.children) {
+    if (node.matches("section.group")) pages.push({ key: node.querySelector("h3").textContent, title: node.querySelector("h3").textContent, node });
+    else if (node.matches("details.part")) pages.push({ key: node.dataset.part, title: node.querySelector("summary").textContent, node });
+  }
+  const place = (p) => { const i = PAGE_ORDER.indexOf(p.key); return i < 0 ? PAGE_ORDER.length : i; };
+  pages.sort((a, b) => place(a) - place(b));
+  for (const p of pages) p.title = PAGE_NAMES[p.key] || p.title;
+  if (!pages.some((p) => p.key === S.settingsPage)) S.settingsPage = pages.length ? pages[0].key : "";
+  nav.textContent = "";
+  for (const p of pages) {
+    const on = p.key === S.settingsPage;
+    p.node.classList.toggle("shown", on);
+    const b = el("button", on ? "on" : "");
+    b.setAttribute("aria-current", on ? "page" : "false");
+    const ico = el("span", "ico");
+    ico.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${PAGE_ICONS[p.key] || PAGE_ICONS.About}</svg>`;
+    b.append(ico, el("span", "", p.title));
+    b.addEventListener("click", () => showSettingsPage(p.key));
+    nav.appendChild(b);
+  }
+  const cur = pages.find((p) => p.key === S.settingsPage);
+  $("settings-title").textContent = cur ? cur.title : "Settings";
+}
+function showSettingsPage(key) {
+  S.settingsPage = key;
+  const part = document.querySelector(`#settings-body details.part[data-part="${key}"]`);
+  // A section that is fetched when opened is opened here, which is what fetches it.
+  if (part && !part.open) { part.open = true; part.dispatchEvent(new Event("toggle")); }
+  layoutSettings();
+  $("settings-body").scrollTop = 0;
+}
+const moreSettingsLook = window.moreSettings;
+window.moreSettings = function (body) {
+  moreSettingsLook(body);
+  // A section opened by other means (a link, a test) becomes the one shown.
+  for (const d of body.querySelectorAll("details.part")) {
+    d.addEventListener("toggle", () => { if (d.open && S.settingsPage !== d.dataset.part) { S.settingsPage = d.dataset.part; layoutSettings(); } });
+    if (d.dataset.part === S.settingsPage && !d.open) { d.open = true; d.dispatchEvent(new Event("toggle")); }
+  }
+  layoutSettings();
+};
+// Clicking beside the settings window closes it, as with any dialog.
+$("settings").addEventListener("mousedown", (e) => { if (e.target === $("settings")) $("settings").hidden = true; });
+
+// ---------- Code blocks: the language named, the code coloured ----------
+// The colouring works on the raw text and escapes each piece itself, so nothing in a code block
+// can ever become markup.
+const KEYWORDS = new Set("const let var function return if else for while do import from export default class extends new await async try catch finally throw typeof instanceof in of switch case break continue yield static public private protected interface type enum implements def lambda pass raise except with as not and or is None True False self fn pub use mod struct impl trait match mut ref where crate super package func go defer chan select map range nil void int long float double bool char string null undefined true false this echo then fi done elif end begin".split(" "));
+const HASH_COMMENTS = new Set(["py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "rb", "ruby", "ps1", "powershell", "dockerfile", "makefile", "ini", "conf", "r"]);
+const HL_RE = new Map();
+function hlRegex(lang) {
+  const mode = HASH_COMMENTS.has(lang) ? "hash" : (lang === "html" || lang === "xml") ? "xml" : lang === "sql" ? "sql" : lang === "css" ? "css" : (lang === "rs" || lang === "rust") ? "rust" : "c";
+  let re = HL_RE.get(mode);
+  if (!re) {
+    const comment = mode === "hash" ? "#[^\\n]*" : mode === "xml" ? "<!--[\\s\\S]*?-->" : mode === "sql" ? "--[^\\n]*" : mode === "css" ? "\\/\\*[\\s\\S]*?\\*\\/" : "\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/";
+    // Rust lifetimes ('a, 'static, '_) must not swallow the line as a single-quoted string.
+    const str = mode === "rust"
+      ? `"(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\(?:x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F_]+\\}|.)|[^'\\\\\\n])'`
+      : `"(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\``;
+    re = new RegExp(`(${comment})|(${str})|\\b(\\d+(?:\\.\\d+)?)\\b|\\b([A-Za-z_][A-Za-z0-9_]*)\\b`, "g");
+    HL_RE.set(mode, re);
+  }
+  re.lastIndex = 0;
+  return re;
+}
+window.highlight = function (raw, lang) {
+  lang = String(lang || "").toLowerCase();
+  if (!lang || lang === "text" || lang === "txt" || lang === "plain") return esc(raw);
+  if (lang === "diff" || lang === "patch") {
+    return raw.split("\n").map((l) => (l.startsWith("+++") || l.startsWith("---") || l.startsWith("@@") ? `<span class="tok-k">${esc(l)}</span>` : l.startsWith("+") ? `<span class="tok-add">${esc(l)}</span>` : l.startsWith("-") ? `<span class="tok-del">${esc(l)}</span>` : esc(l))).join("\n");
+  }
+  if (lang === "json" || lang === "jsonc") {
+    return raw.replace(/(\/\/[^\n]*)|("(?:\\.|[^"\\\n])*")(\s*:)?|\b(true|false|null)\b|\b(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/g, (m, c, s, colon, kw, num) => {
+      if (c) return `<span class="tok-c">${esc(c)}</span>`;
+      if (s) return colon ? `<span class="tok-f">${esc(s)}</span>${esc(colon)}` : `<span class="tok-s">${esc(s)}</span>`;
+      if (kw) return `<span class="tok-k">${esc(kw)}</span>`;
+      if (num) return `<span class="tok-n">${esc(num)}</span>`;
+      return esc(m);
+    });
+  }
+  if (lang === "html" || lang === "xml" || lang === "svg") {
+    return raw.replace(/(<!--[\s\S]*?-->)|(<\/?[A-Za-z][A-Za-z0-9:-]*)|(\s[A-Za-z_:][A-Za-z0-9_.:-]*)(=)|("(?:\\.|[^"\\]*)")/g, (m, c, tag, attr, eq, str) => {
+      if (c) return `<span class="tok-c">${esc(c)}</span>`;
+      if (tag) return `<span class="tok-k">${esc(tag)}</span>`;
+      if (attr) return `<span class="tok-f">${esc(attr)}</span>${esc(eq)}`;
+      if (str) return `<span class="tok-s">${esc(str)}</span>`;
+      return esc(m);
+    });
+  }
+  const re = hlRegex(lang);
+  let out = "", last = 0, m;
+  while ((m = re.exec(raw))) {
+    out += esc(raw.slice(last, m.index));
+    last = m.index + m[0].length;
+    if (m[1]) out += `<span class="tok-c">${esc(m[1])}</span>`;
+    else if (m[2]) out += `<span class="tok-s">${esc(m[2])}</span>`;
+    else if (m[3]) out += `<span class="tok-n">${esc(m[3])}</span>`;
+    else if (KEYWORDS.has(m[4])) out += `<span class="tok-k">${esc(m[4])}</span>`;
+    else if (/^[A-Z][A-Za-z0-9_]*$/.test(m[4]) && m[4].length > 1) out += `<span class="tok-t">${esc(m[4])}</span>`;
+    else if (raw[last] === "(") out += `<span class="tok-f">${esc(m[4])}</span>`;
+    else out += esc(m[4]);
+  }
+  return out + esc(raw.slice(last));
+};
+
+// ---------- A long message of the user's is folded, so the answer stays in view ----------
+function applyFold(node) {
+  if (node.dataset.folded) return;
+  node.dataset.folded = "1";
+  node.classList.add("long");
+  const more = el("button", "unfold", "Show all");
+  more.addEventListener("click", () => { const open = node.classList.toggle("open"); more.textContent = open ? "Show less" : "Show all"; });
+  node.appendChild(more);
+}
+function fold(node) {
+  if (node.dataset.folded || node.scrollHeight < 260) return;
+  applyFold(node);
+}
+window.foldUserMessage = fold;
+
+// Turn-level action bars (Copy, Retry, Edit, Rewind) are handled cleanly without layout shift by studio.js.
+
+// ---------- Who is signed in ----------
+function drawAccount() {
+  const box = $("account");
+  if (!S.boot || !S.boot.email || box.dataset.for === S.boot.email + S.boot.plan) return;
+  box.dataset.for = S.boot.email + S.boot.plan;
+  box.textContent = "";
+  const who = el("i", "avatar");
+  who.dataset.l = S.boot.email.slice(0, 1).toUpperCase();
+  who.style.setProperty("--h", hueOf(S.boot.email));
+  const text = el("span", "who", S.boot.email);
+  box.append(who, text);
+  if (S.boot.plan) box.appendChild(el("span", "plan", S.boot.plan));
+  box.title = S.boot.email;
+}
+const drawTopLook2 = drawTop;
+drawTop = function () { drawTopLook2(); drawAccount(); };
+
+// ---------- The command palette: Ctrl+K, then type what you want ----------
+const palette = el("div", "palette");
+palette.hidden = true;
+palette.innerHTML = '<div class="palette-card" role="dialog" aria-modal="true" aria-label="Commands"><input id="palette-input" type="text" placeholder="Type a command, a project or a conversation" autocomplete="off" spellcheck="false"><div id="palette-list" role="listbox"></div><div class="palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd> to move</span><span><kbd>Enter</kbd> to choose</span><span><kbd>Esc</kbd> to close</span></div></div>';
+$("app").appendChild(palette);
+let paletteAt = 0, paletteItems = [], paletteCache = null;
+function paletteCommands() {
+  const mode = (m, label, about) => ({ kind: "Mode", name: label, about, run: () => document.querySelector(`#mode button[data-mode="${m}"]`).click() });
+  const list = [
+    { kind: "Do", name: "New conversation", about: "In this project", run: () => $("new-session").click() },
+    { kind: "Do", name: "Open a folder", about: "Start a conversation in another project", run: () => post({ t: "new_in" }) },
+    { kind: "Do", name: "Attach files", about: "Add files or pictures to your message", run: () => $("attach").click() },
+    { kind: "Do", name: "Work towards a goal", about: "A judge checks the work until it is done", run: () => { if (!S.goalMode) $("goal-toggle").click(); } },
+    { kind: "Do", name: "Stop the running task", about: "", run: () => { if (S.busy) stop(); else toast("Nothing is running."); } },
+    mode("ask", "Ask before changes", "Asks before every file change and command"),
+    mode("auto-edit", "Auto-edit", "Edits files freely, asks before commands"),
+    mode("full", "Full access", "Never asks"),
+    mode("plan", "Plan only", "Reads and plans, changes nothing"),
+    { kind: "Settings", name: "Settings", about: "", run: () => $("open-settings").click() },
+  ];
+  for (const [key, title] of [["Work", "General"], ["models", "Models and limits"], ["providers", "Your own models"], ["local", "Local models"], ["Browser", "Browser"], ["Sounds", "Sounds"], ["skills", "Skills"], ["custom", "Commands & agents"], ["mcp", "MCP servers"], ["memory", "Memory"], ["servers", "Servers"], ["dbs", "Databases"], ["channels", "Telegram and alerts"], ["schedules", "Scheduled tasks"], ["hooks", "Hooks"], ["remote", "Remote control"], ["proxy", "Proxy"]]) {
+    list.push({ kind: "Settings", name: title, about: "", run: () => { $("open-settings").click(); showSettingsPage(key); } });
+  }
+  for (const [name, about, fn] of MORE) if (!list.some((x) => x.name === name)) list.push({ kind: "Do", name: name.replace(/…$/, ""), about, run: fn });
+  // The user's own commands and skills: choosing one writes its name into the message box, ready for the words after it.
+  for (const k of S.skills || []) list.push({ kind: k[2] === "command" ? "Command" : "Skill", name: `/${k[0]}`, about: k[1] || "", run: () => { const i = $("input"); i.value = `/${k[0]} `; grow(); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } });
+  for (const p of projectList()) list.push({ kind: "Project", name: `New conversation in ${nameOf(p.cwd)}`, about: short(p.cwd), run: () => post({ t: "new_in", cwd: p.cwd }) });
+  for (const r of S.running) list.push({ kind: "Running", name: r.title || "(no title)", about: nameOf(r.cwd), run: () => post({ t: "attach", id: r.id }) });
+  const current = S.state ? S.state.session : "";
+  for (const s of S.sessions.slice(0, 200)) if (s.id !== current) list.push({ kind: "Conversation", name: s.title || "(no title)", about: `${nameOf(s.cwd)} · ${ago(s.updated)}`, run: () => post({ t: "resume", id: s.id }) });
+  for (const c of list) c._q = `${c.kind} ${c.name} ${c.about}`.toLowerCase();
+  return list;
+}
+function drawPalette() {
+  const words = $("palette-input").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const all = paletteCache || (paletteCache = paletteCommands());
+  paletteItems = (words.length ? all.filter((c) => words.every((w) => c._q.includes(w))) : all).slice(0, 60);
+  paletteAt = Math.min(paletteAt, Math.max(0, paletteItems.length - 1));
+  const list = $("palette-list");
+  list.textContent = "";
+  if (!paletteItems.length) { list.appendChild(el("div", "none", "Nothing matches. Press Esc and type it to the AI instead.")); return; }
+  const frag = document.createDocumentFragment();
+  paletteItems.forEach((c, i) => {
+    const b = el("button", i === paletteAt ? "on" : "");
+    b.dataset.i = String(i);
+    b.setAttribute("role", "option");
+    b.append(el("span", `kind k-${c.kind.toLowerCase()}`, c.kind), el("span", "n", c.name), el("span", "d", c.about || ""));
+    frag.appendChild(b);
+  });
+  list.appendChild(frag);
+  const on = list.children[paletteAt];
+  if (on) on.scrollIntoView({ block: "nearest" });
+}
+$("palette-list").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-i]");
+  if (b) runPalette(Number(b.dataset.i));
+});
+$("palette-list").addEventListener("mousemove", (e) => {
+  const b = e.target.closest("button[data-i]");
+  if (!b) return;
+  const i = Number(b.dataset.i);
+  if (paletteAt === i) return;
+  const list = $("palette-list");
+  if (list.children[paletteAt]) list.children[paletteAt].classList.remove("on");
+  paletteAt = i;
+  b.classList.add("on");
+});
+function movePalette(delta) {
+  const n = paletteItems.length;
+  if (!n) return;
+  const list = $("palette-list");
+  if (list.children[paletteAt]) list.children[paletteAt].classList.remove("on");
+  paletteAt = (paletteAt + delta + n) % n;
+  const on = list.children[paletteAt];
+  if (on) { on.classList.add("on"); on.scrollIntoView({ block: "nearest" }); }
+}
+function openPalette() { paletteCache = paletteCommands(); palette.hidden = false; $("palette-input").value = ""; paletteAt = 0; drawPalette(); $("palette-input").focus(); }
+function closePalette() { palette.hidden = true; paletteCache = null; $("input").focus(); }
+function runPalette(i) { const c = paletteItems[i]; closePalette(); if (c) c.run(); }
+$("palette-input").addEventListener("input", () => { paletteAt = 0; drawPalette(); });
+palette.addEventListener("mousedown", (e) => { if (e.target === palette) closePalette(); });
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); e.stopImmediatePropagation(); palette.hidden ? openPalette() : closePalette(); return; }
+  if (palette.hidden) return;
+  if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); closePalette(); }
+  else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); e.stopImmediatePropagation(); movePalette(e.key === "ArrowDown" ? 1 : -1); }
+  else if (e.key === "Enter") { e.preventDefault(); e.stopImmediatePropagation(); runPalette(paletteAt); }
+}, true);
+$("hint").textContent = "Enter to send · Shift+Enter for a new line · Ctrl+K for commands";
+
+// Choosing a mode closes its list, like any other choice.
+document.querySelectorAll("#mode button").forEach((b) => b.addEventListener("click", () => closeMenus()));
+
+// Narrow-window sidebar drawer toggle so conversations, Crew, and Settings stay reachable below 860px.
+function setSideOpen(open) {
+  const shell = $("shell"), veil = $("side-veil"), btn = $("side-toggle");
+  if (!shell || !veil || !btn) return;
+  shell.classList.toggle("side-open", !!open);
+  veil.hidden = !open;
+  btn.setAttribute("aria-expanded", String(!!open));
+}
+if ($("side-toggle")) $("side-toggle").addEventListener("click", () => setSideOpen(!$("shell").classList.contains("side-open")));
+if ($("side-veil")) $("side-veil").addEventListener("click", () => setSideOpen(false));
+$("side").addEventListener("click", (e) => {
+  if (!$("shell").classList.contains("side-open")) return;
+  if (e.target.closest("#new-session, .session .open, #open-settings, .crew-btn")) setSideOpen(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("shell").classList.contains("side-open")) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    setSideOpen(false);
+  }
+}, true);

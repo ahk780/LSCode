@@ -1,0 +1,44 @@
+// "Show" on the background-commands chip answers at once, also while the AI is busy with a task.
+import { writeFileSync } from "node:fs";
+const targets = await (await fetch(`http://127.0.0.1:9333/json`)).json();
+const ws = new WebSocket(targets.find((t) => t.type === "page").webSocketDebuggerUrl);
+await new Promise((r) => (ws.onopen = r));
+let id = 0; const pending = new Map();
+ws.onmessage = (m) => { const msg = JSON.parse(m.data); if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); } };
+const send = (method, params = {}) => new Promise((resolve, reject) => { const i = ++id; pending.set(i, (m) => (m.error ? reject(new Error(m.error.message)) : resolve(m.result))); ws.send(JSON.stringify({ id: i, method, params })); });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const js = async (expression) => { const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
+const until = async (expr, ms = 40000) => { const end = Date.now() + ms; while (Date.now() < end) { try { if (await js(expr)) return true; } catch {} await sleep(120); } return false; };
+const say = (text) => js(`(()=>{const i=document.getElementById('input');i.value=${JSON.stringify(text)};i.dispatchEvent(new Event('input'));document.getElementById('send').click()})()`);
+const idle = async () => { await until(`!document.getElementById('status').hidden`, 3000); return until(`document.getElementById('status').hidden`, 90000); };
+const modal = () => js(`document.getElementById('modal').hidden ? '' : document.getElementById('modal').innerText.replace(/\\s+/g,' ')`);
+const chipBtn = (word) => js(`(()=>{const c=[...document.querySelectorAll('#activity .chip')].find(c=>c.textContent.includes(${JSON.stringify(word)}));if(!c)return false;c.querySelector('button').click();return true})()`);
+let ok = 0, bad = 0;
+const check = (name, cond, extra = "") => { cond ? ok++ : bad++; console.log(`${cond ? "PASS" : "FAIL"} ${name}${cond || !extra ? "" : "  -> " + String(extra).replace(/\s+/g, " ").slice(0, 500)}`); };
+
+await until(`typeof S !== 'undefined' && !!S.state`);
+await js(`document.querySelector('#mode button[data-mode="full"]').click()`); await sleep(500);
+await say("BG: ping -n 90 127.0.0.1"); await idle();
+check("a command left running is shown above the message box", await until(`[...document.querySelectorAll('#activity .chip')].some(c=>c.textContent.includes('running in the background'))`, 15000), await js(`document.getElementById('activity').innerText`));
+// A long task, so the engine is busy when Show is pressed.
+await say("RUN: ping -n 25 127.0.0.1");
+await until(`!document.getElementById('status').hidden && [...document.querySelectorAll('.tool.running')].length > 0`, 30000);
+const notes = await js(`document.querySelectorAll('#feed .note').length`);
+const t0 = Date.now();
+await chipBtn("running in the background");
+const shown = await until(`!document.getElementById('modal').hidden && document.getElementById('modal-title').textContent === 'Background commands' && document.getElementById('modal-body').innerText.includes('ping -n 90')`, 6000);
+check("Show answers at once while a task is running", shown && (await js(`!document.getElementById('status').hidden`)), `${Date.now() - t0} ms | ${await modal()}`);
+console.log(`   (the list appeared after ${Date.now() - t0} ms, with the task still running)`);
+check("the answer is in the window, not added to the conversation", (await js(`document.querySelectorAll('#feed .note').length`)) === notes);
+writeFileSync("jobs-1.png", Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+await js(`[...document.querySelectorAll('#modal-body button')].find(b=>b.textContent==='Latest output').click()`);
+check("its latest output can be looked at", await until(`document.getElementById('modal-body').innerText.includes('Reply from') || document.getElementById('modal-body').innerText.includes('Pinging')`, 8000), await modal());
+await js(`[...document.querySelectorAll('#modal-actions button')].find(b=>b.textContent==='Refresh').click()`);
+await until(`[...document.querySelectorAll('#modal-body button')].some(b=>b.textContent==='Stop')`, 8000);
+await js(`[...document.querySelectorAll('#modal-body button')].find(b=>b.textContent==='Stop').click()`);
+check("and it can be stopped from there", await until(`document.getElementById('modal-body').innerText.includes('Stopped job')`, 10000), await modal());
+await js(`[...document.querySelectorAll('#modal-actions button')].pop().click()`);
+check("the chip goes when nothing is left running", await until(`![...document.querySelectorAll('#activity .chip')].some(c=>c.textContent.includes('running in the background'))`, 40000), await js(`document.getElementById('activity').innerText`));
+await js(`document.getElementById('send').click()`);
+console.log(`\n${ok}/${ok + bad} passed`);
+ws.close();

@@ -1,0 +1,132 @@
+# Reviews every pull request with LS Code and leaves the review as a comment on it.
+#
+# To use it, copy this file to .github/workflows/lscode-review.yml in your repository and add one
+# secret, LSCODE_TOKEN (Settings > Secrets and variables > Actions): the token of an LS Code
+# sign-in made for this purpose. A review changes no files, and the run has no permission to push.
+#
+# Pull requests from forks, and drafts, are skipped: GitHub gives a fork's run no secrets, so there
+# is no sign-in to review with.
+#
+# WARNING: do not change `pull_request` below to `pull_request_target` to make forks work. That
+# would run LS Code with full access and your secrets on code written by a stranger, who can then
+# take the secrets. This file is only safe for pull requests from people who can already push to
+# the repository.
+name: LS Code review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: lscode-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Check that this pull request can be reviewed
+        id: check
+        env:
+          FROM_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          LSCODE_TOKEN: ${{ secrets.LSCODE_TOKEN }}
+        run: |
+          if [ "$FROM_REPO" != "$REPO" ]; then
+            why="This pull request comes from a fork, so LS Code did not review it: a fork's run gets no secrets."
+          elif [ -z "$LSCODE_TOKEN" ]; then
+            why="There is no LSCODE_TOKEN secret for this run, so LS Code did not review it. Add it under Settings > Secrets and variables > Actions (pull requests opened by Dependabot need it under Dependabot secrets too)."
+          else
+            echo "review=yes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "review=no" >> "$GITHUB_OUTPUT"
+          echo "::notice::$why"
+          echo "$why" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.review == 'yes'
+        with:
+          fetch-depth: 0
+          # The token is not left in the checked-out folder, where a command could read it.
+          persist-credentials: false
+
+      - name: Install LS Code
+        if: steps.check.outputs.review == 'yes'
+        run: curl -fsSL https://lessstrict.com/install | sh
+
+      - name: Review the pull request
+        if: steps.check.outputs.review == 'yes'
+        env:
+          LSCODE_TOKEN: ${{ secrets.LSCODE_TOKEN }}
+          LSCODE_NO_DEFAULTS: "1"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export PATH="$HOME/.lscode/bin:$PATH"
+          # Full access lets it run the commands a review needs (git, gh) without a screen to ask on.
+          # The guard stays on, the job may not push, and this copy of the code is thrown away afterwards.
+          # How it ended is in review.json (and in the exit code: 0 done, 1 failed, 2 steps refused,
+          # 3 not signed in, 4 budget reached); the next step reads it, so this one does not fail.
+          code=0
+          lscode -p "/review $PR" --mode full --budget 2 --output json > review.json || code=$?
+          echo "LS Code ended with $code."
+          cat review.json
+
+      - name: Post the review
+        if: steps.check.outputs.review == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! jq -e . review.json > /dev/null 2>&1; then
+            echo "::error::LS Code gave no result (see the step above)."
+            exit 1
+          fi
+          status=$(jq -r '.status // "failed"' review.json)
+          # The review is the longest thing it wrote; `answer` alone can be a closing line.
+          review=$(jq -r '[(.texts // [])[], (.answer // "")] | max_by(length) // ""' review.json)
+          case "$status" in
+            done) note="" ;;
+            steps_refused) note="Some steps were not allowed in this run, so parts of the change may not have been checked." ;;
+            budget_reached) note="This review was cut short: it reached its budget before it finished. What it found until then is below." ;;
+            stopped) note="This review was cut short: the run was stopped before it finished. What it found until then is below." ;;
+            *)
+              echo "::error::LS Code did not finish the review ($status): $(jq -r '(.errors // []) | join(" ")' review.json)"
+              exit 1
+              ;;
+          esac
+          if [ -z "$review" ]; then
+            echo "::error::LS Code ended ($status) without writing a review (see the step above)."
+            exit 1
+          fi
+          # The first line marks the comment as this workflow's own, so the next run finds it again
+          # and no other comment is ever touched.
+          {
+            echo "<!-- lscode-review -->"
+            echo "### LS Code review"
+            echo
+            if [ -n "$note" ]; then
+              echo "> $note"
+              echo
+            fi
+            echo "$review"
+            echo
+            echo "<sub>$(jq -r '"\(.model) · \(.steps | length) steps · $\(.cost_usd)"' review.json)</sub>"
+          } > comment.md
+          mine=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- lscode-review -->"))) | .id' | tail -n 1)
+          if [ -n "$mine" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$mine" -F body=@comment.md > /dev/null
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file comment.md
+          fi
+          if [ "$status" != "done" ]; then
+            echo "::warning::$note"
+          fi

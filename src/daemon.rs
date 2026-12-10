@@ -1,0 +1,1198 @@
+//! The background service that keeps sessions alive when no terminal is attached.
+//!
+//! `lscode` starts it on first use and talks to it over a local connection (127.0.0.1 plus a secret
+//! token only this user can read). Each session's engine lives here, so closing the terminal does
+//! not stop a running task; `lscode attach` shows it again, replaying what happened meanwhile.
+//!
+//! Lines of JSON go both ways: the first line from a client says who it is and what it wants
+//! ([`First`]), then the client sends [`ToDaemon`] and receives [`ToClient`].
+//!
+//! The service outlives the windows that use it, so an update does not reach it by restarting
+//! LS Code. It looks for itself: when another copy of the program lies where it was started from,
+//! it starts nothing new, lets what is running come to its end, brings the new copy up and tells
+//! the windows attached to it to carry on there ([`hand_over_when_replaced`]).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+
+use crate::agent::{self, Command, EngineConfig, EngineHandle, Event};
+use crate::api::VERSION;
+use crate::settings::{Settings, ensure_home, home_dir};
+
+/// Events kept per session for replay. Streaming text is merged, so this is many screens of history.
+const MAX_LOG: usize = 6000;
+/// A session nobody is attached to and that is doing nothing is dropped after this long.
+const IDLE_SESSION: Duration = Duration::from_secs(24 * 3600);
+/// With no sessions and no clients, the service exits after this long.
+const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+/// How often the service looks whether another copy of the program has been installed.
+const LOOK_FOR_COPY: Duration = Duration::from_secs(10);
+/// How long a new copy is given to come up and answer before the old one carries on instead.
+const NEW_COPY_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Hello {
+    /// Start a session in this folder and attach to it.
+    New { cwd: PathBuf, settings: Settings },
+    /// Attach to a session; None = the one used most recently.
+    Attach { session: Option<String> },
+    List,
+    Ping,
+    Stop,
+    /// Turn remote control on or off (None just asks), and report its state.
+    Remote { enabled: Option<bool> },
+    /// Switch a crew on or off. The service keeps every crew's switch (see `crew`); `by` is who
+    /// asks, in `crew::Who`'s words. That it is the user's own hand is believed of LS Code only.
+    Crew { crew: String, on: bool, by: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct First {
+    token: String,
+    version: String,
+    /// Which copy of the program the client is (see `copy`). Empty from clients that do not say.
+    #[serde(default)]
+    build: String,
+    /// The client carries on by itself when the service hands over to a new copy ([`ToClient::Moved`]).
+    #[serde(default)]
+    follows: bool,
+    #[serde(flatten)]
+    hello: Hello,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub cwd: String,
+    /// The first thing the user asked in it.
+    pub title: String,
+    pub busy: bool,
+    /// Waiting for the user to answer a question.
+    pub waiting: bool,
+    pub attached: usize,
+    pub idle_secs: u64,
+    /// A turn of a crew's robot or a run of a scheduled task, not a conversation of the user's: it is
+    /// left out of every list of sessions a person sees, and counts only for whether the service is busy.
+    #[serde(default)]
+    pub robot: bool,
+    /// Which saved conversation the session is (empty before it has one). A list of conversations
+    /// uses it to know that a saved conversation is the one at work, whatever the two are titled.
+    #[serde(default)]
+    pub saved: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToClient {
+    Attached { session: String, cwd: String, fresh: bool },
+    Event(Event),
+    Sessions(Vec<SessionInfo>),
+    Pong {
+        version: String,
+        sessions: usize,
+        /// Which copy of the program the service is. Empty from a service that cannot say, which is
+        /// also one that cannot hand over by itself.
+        #[serde(default)]
+        build: String,
+        /// Another copy lies where the service was started from: it is waiting to hand over.
+        #[serde(default)]
+        replaced: bool,
+    },
+    Remote { enabled: bool, status: String },
+    /// The answer to [`Hello::Crew`]: done, or why not, in words for whoever asked.
+    Crew { ok: bool, text: String },
+    Error(String),
+    Done,
+    /// The service has handed over to a new copy of the program, at a moment when nothing was
+    /// running in this session. The conversation is saved; the client opens it again in the new one.
+    Moved,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToDaemon {
+    Command(Command),
+    Cancel,
+    /// Leave; the session keeps running.
+    Detach,
+    /// Leave and end the session.
+    End,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Lock {
+    port: u16,
+    token: String,
+    pid: u32,
+    version: String,
+}
+
+fn lock_path() -> PathBuf {
+    home_dir().join("daemon.json")
+}
+
+fn write_lock(lock: &Lock) -> Result<()> {
+    let path = lock_path();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(lock)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// A window or terminal with a session open.
+struct Client {
+    build: String,
+    follows: bool,
+}
+
+type Clients = Arc<Mutex<HashMap<u64, Client>>>;
+
+/// Work the service starts by itself: a robot's turn, a run of a scheduled task. While a new copy
+/// of the program waits to take over, none is started, so that what is running comes to an end.
+struct Gate {
+    shut: bool,
+    at_work: usize,
+}
+
+static GATE: Mutex<Gate> = Mutex::new(Gate { shut: false, at_work: 0 });
+
+/// Held for as long as a robot's turn or a scheduled run lasts.
+pub struct AtWork(());
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        let mut g = GATE.lock().unwrap();
+        g.at_work = g.at_work.saturating_sub(1);
+    }
+}
+
+/// Asked before a robot's turn or a scheduled run is started. None means not now: the service is
+/// about to hand over to a new copy of the program, which starts the work instead, a moment later.
+pub fn begin_work() -> Option<AtWork> {
+    let mut g = GATE.lock().unwrap();
+    if g.shut {
+        return None;
+    }
+    g.at_work += 1;
+    Some(AtWork(()))
+}
+
+fn shut_gate(shut: bool) -> usize {
+    let mut g = GATE.lock().unwrap();
+    g.shut = shut;
+    g.at_work
+}
+
+/// What a session shows of itself that would be lost by ending it now.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    robot: bool,
+    busy: bool,
+    waiting: bool,
+    /// The AI set a timer that has not gone off, or a command of its is still running.
+    pending_work: bool,
+}
+
+fn held(s: &Session) -> Held {
+    let sh = s.shared.lock().unwrap();
+    let pending_work = matches!(&sh.current.state, Some(Event::State(st)) if !st.timers.is_empty() || !st.jobs.is_empty());
+    Held { robot: s.robot, busy: sh.busy, waiting: sh.pending.is_some(), pending_work }
+}
+
+/// Whether the service may hand over to a new copy of the program right now, and if not, whether
+/// it is at least time to stop starting robots' turns and scheduled runs so that it soon may.
+///
+/// Nothing of the user's is cut off: no task of theirs is running, nothing waits for their answer,
+/// no timer or command of a conversation would be lost, and every window attached is one that
+/// carries on in the new service by itself and is the new copy already (a window that is still the
+/// old copy stays with the old service, the pair it was made with, until it is opened again).
+#[derive(Debug, PartialEq)]
+enum Readiness {
+    /// The user is in the middle of something, or a window could not follow.
+    NotNow,
+    /// Only robots and scheduled runs are still at work: they finish, and nothing new is started.
+    Winding,
+    Ready,
+}
+
+fn readiness(sessions: &[Held], clients: &[(String, bool)], mine: &str, at_work: usize) -> Readiness {
+    let user_busy = sessions.iter().any(|s| !s.robot && (s.busy || s.waiting || s.pending_work));
+    let all_follow = clients.iter().all(|(build, follows)| *follows && !build.is_empty() && build != mine);
+    if user_busy || !all_follow {
+        Readiness::NotNow
+    } else if at_work > 0 || sessions.iter().any(|s| s.busy || s.waiting) {
+        Readiness::Winding
+    } else {
+        Readiness::Ready
+    }
+}
+
+/// Whether a background service is up. Scheduled tasks are run by it and by nothing else.
+pub fn is_up() -> bool {
+    read_lock().is_some()
+}
+
+fn read_lock() -> Option<Lock> {
+    serde_json::from_str(&std::fs::read_to_string(lock_path()).ok()?).ok()
+}
+
+pub struct Shared {
+    pub log: Vec<Event>,
+    /// Everyone watching the session live. Each event carries its number in the session's history.
+    pub subs: Vec<mpsc::UnboundedSender<(u64, Event)>>,
+    /// How many events the session has produced so far.
+    pub seq: u64,
+    pub busy: bool,
+    pub pending: Option<u64>,
+    pub title: String,
+    pub last_active: Instant,
+    pub ended: bool,
+    /// The newest of each thing a screen needs to draw the session as it is now: its state (model,
+    /// mode, settings), usage, servers, skills and rewind points. The history is cut when it grows
+    /// long, so these are kept apart and sent to every screen that attaches.
+    pub current: Current,
+}
+
+#[derive(Default)]
+pub struct Current {
+    state: Option<Event>,
+    usage: Option<Event>,
+    mcp: Option<Event>,
+    skills: Option<Event>,
+    checkpoints: Option<Event>,
+}
+
+impl Current {
+    fn note(&mut self, ev: &Event) {
+        match ev {
+            Event::State(_) => self.state = Some(ev.clone()),
+            Event::Usage(_) => self.usage = Some(ev.clone()),
+            Event::Mcp(_) => self.mcp = Some(ev.clone()),
+            Event::Skills(_) => self.skills = Some(ev.clone()),
+            Event::Checkpoints(_) => self.checkpoints = Some(ev.clone()),
+            _ => {}
+        }
+    }
+
+    fn all(&self) -> Vec<Event> {
+        [&self.skills, &self.mcp, &self.checkpoints, &self.usage, &self.state].into_iter().flatten().cloned().collect()
+    }
+}
+
+pub struct Session {
+    pub id: String,
+    /// The session is a robot's turn or a scheduled task's run (see `SessionInfo::robot`).
+    pub robot: bool,
+    pub cwd: PathBuf,
+    pub handle: EngineHandle,
+    pub shared: Arc<Mutex<Shared>>,
+}
+
+pub type Sessions = Arc<Mutex<HashMap<String, Arc<Session>>>>;
+
+pub fn info(s: &Session) -> SessionInfo {
+    let sh = s.shared.lock().unwrap();
+    // A session that opened a conversation saved in another folder works there now.
+    let cwd = match &sh.current.state {
+        Some(Event::State(st)) if !st.cwd.is_empty() => st.cwd.clone(),
+        _ => s.cwd.display().to_string(),
+    };
+    let saved = match &sh.current.state {
+        Some(Event::State(st)) => st.session.clone(),
+        _ => String::new(),
+    };
+    SessionInfo { id: s.id.clone(), cwd, title: sh.title.clone(), busy: sh.busy, waiting: sh.pending.is_some(), attached: sh.subs.iter().filter(|t| !t.is_closed()).count(), idle_secs: sh.last_active.elapsed().as_secs(), robot: s.robot, saved }
+}
+
+/// Cached by `hand_over_when_replaced` so `Hello::Ping` does zero synchronous `stat` calls.
+static REPLACED_ON_DISK: AtomicBool = AtomicBool::new(false);
+
+/// Short-lived cache of `Startup` inside the daemon so new sessions, scheduled runs, and Crew robot
+/// turns reuse warm HTTP/2 pools and avoid repeating 2-4 HTTPS calls on every spawn.
+struct CachedStartup {
+    at: Instant,
+    token: Option<String>,
+    api: crate::api::Api,
+    remote: crate::api::RemoteConfig,
+    models: Vec<crate::api::ModelInfo>,
+}
+
+static STARTUP_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedStartup>>> = LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+async fn daemon_connect() -> Result<crate::Startup> {
+    let token = crate::auth::load_token();
+    let mut guard = STARTUP_CACHE.lock().await;
+    if let Some(c) = guard.as_ref() {
+        if c.token == token && c.at.elapsed() < Duration::from_secs(120) {
+            return Ok(crate::Startup { api: c.api.clone(), remote: c.remote.clone(), models: c.models.clone() });
+        }
+    }
+    let fresh = crate::connect().await?;
+    *guard = Some(CachedStartup {
+        at: Instant::now(),
+        token,
+        api: fresh.api.clone(),
+        remote: fresh.remote.clone(),
+        models: fresh.models.clone(),
+    });
+    Ok(fresh)
+}
+
+/// Adds an event to a session's history, draining in batches to avoid O(N) memmove on every event.
+fn record(log: &mut Vec<Event>, ev: &Event) {
+    agent::record(log, ev);
+    if log.len() > MAX_LOG + 512 {
+        let extra = log.len() - MAX_LOG;
+        log.drain(..extra);
+    }
+}
+
+pub async fn new_session(sessions: &Sessions, cwd: PathBuf, settings: Settings) -> Result<Arc<Session>> {
+    new_session_with(sessions, cwd, settings, agent::Extras::default()).await
+}
+
+/// Like [`new_session`], but the caller names the slot the session is saved under. A scheduled task
+/// uses this: each of its runs replaces the one before, and the slot's name marks the session as the
+/// task's own, so it is never listed as one of the user's.
+pub async fn new_session_with(sessions: &Sessions, cwd: PathBuf, settings: Settings, extras: agent::Extras) -> Result<Arc<Session>> {
+    let startup = daemon_connect().await?;
+    let robot = settings.seat.is_some() || extras.session.as_deref().is_some_and(crate::history::is_scheduled);
+    let (handle, mut events) = agent::spawn_with(EngineConfig { api: startup.api, cwd: cwd.clone(), settings, remote: startup.remote, models: startup.models }, extras).map_err(|e| anyhow!(e))?;
+    let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, current: Current::default() }));
+    let session = Arc::new(Session { id: id.clone(), robot, cwd, handle, shared: shared.clone() });
+    sessions.lock().unwrap().insert(id, session.clone());
+    tokio::spawn(async move {
+        while let Some(ev) = events.recv().await {
+            let mut sh = shared.lock().unwrap();
+            match &ev {
+                Event::TurnStarted => sh.busy = true,
+                Event::TurnFinished(_) => {
+                    sh.busy = false;
+                    sh.pending = None;
+                }
+                Event::PermissionOver { id } if sh.pending == Some(*id) => sh.pending = None,
+                Event::PermissionNeeded { id, .. } | Event::GoalReview { id, .. } | Event::Question { id, .. } => sh.pending = Some(*id),
+                Event::UserMessage(t) if sh.title.is_empty() => sh.title = t.lines().next().unwrap_or("").chars().take(80).collect(),
+                // A new conversation (/clear) or another one (/resume): what was shown before is not
+                // part of it, and neither is its name.
+                Event::Cleared => {
+                    sh.log.clear();
+                    sh.title.clear();
+                }
+                _ => {}
+            }
+            sh.last_active = Instant::now();
+            sh.current.note(&ev);
+            record(&mut sh.log, &ev);
+            sh.seq += 1;
+            let seq = sh.seq;
+            sh.subs.retain(|tx| tx.send((seq, ev.clone())).is_ok());
+        }
+        shared.lock().unwrap().ended = true;
+    });
+    Ok(session)
+}
+
+async fn send_buffered(w: &mut (impl AsyncWriteExt + Unpin), msg: &ToClient) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(msg).unwrap_or_else(|_| "{\"error\":\"could not encode\"}".to_string());
+    line.push('\n');
+    w.write_all(line.as_bytes()).await
+}
+
+async fn send(w: &mut (impl AsyncWriteExt + Unpin), msg: &ToClient) -> std::io::Result<()> {
+    send_buffered(w, msg).await?;
+    w.flush().await
+}
+
+/// A connection's two ends, and when it was taken.
+type Ends = Option<(std::net::SocketAddr, std::net::SocketAddr, std::time::SystemTime)>;
+
+/// Whether the program at the other end of a connection is LS Code itself (see `peer`).
+async fn is_lscode(ends: Ends) -> bool {
+    match ends {
+        Some((peer, local, since)) => tokio::task::spawn_blocking(move || crate::peer::is_lscode(peer, local, since)).await.unwrap_or(false),
+        None => false,
+    }
+}
+
+async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>, clients: Clients, remote: crate::remote::SharedRemote, mut moved: watch::Receiver<bool>) {
+    let _ = stream.set_nodelay(true);
+    let ends: Ends = stream.peer_addr().ok().zip(stream.local_addr().ok()).map(|(peer, local)| (peer, local, std::time::SystemTime::now()));
+    let (read, write_raw) = stream.into_split();
+    let mut write = BufWriter::with_capacity(64 * 1024, write_raw);
+    let mut lines = BufReader::new(read).lines();
+    let Ok(Ok(Some(first))) = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await else { return };
+    let Ok(first) = serde_json::from_str::<First>(&first) else { return };
+    // Anyone on this machine can reach the port; only someone who can read the user's lock file knows the token.
+    if first.token.len() != token.len() || !first.token.bytes().zip(token.bytes()).fold(true, |ok, (a, b)| ok & (a == b)) {
+        return;
+    }
+    let session = match first.hello {
+        Hello::Ping => {
+            let n = sessions.lock().unwrap().len();
+            let _ = send(&mut write, &ToClient::Pong { version: VERSION.to_string(), sessions: n, build: crate::copy::id().to_string(), replaced: REPLACED_ON_DISK.load(Ordering::Relaxed) }).await;
+            return;
+        }
+        Hello::List => {
+            let snap: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
+            let mut list: Vec<SessionInfo> = snap.iter().map(|s| info(s)).collect();
+            list.sort_by_key(|s| s.idle_secs);
+            let _ = send(&mut write, &ToClient::Sessions(list)).await;
+            return;
+        }
+        Hello::Remote { enabled } => {
+            let (enabled, status) = {
+                let mut r = remote.lock().unwrap();
+                if let Some(on) = enabled {
+                    r.enabled = on;
+                    r.status = if on { "connecting".to_string() } else { "off".to_string() };
+                }
+                (r.enabled, r.status.clone())
+            };
+            let _ = send(&mut write, &ToClient::Remote { enabled, status }).await;
+            return;
+        }
+        Hello::Crew { crew, on, by } => {
+            let who = crate::crew::Who::from_word(&by);
+            // The token is in a file that everything the user runs can read, so it does not say
+            // who is asking. That a start is the user's own hand is believed of LS Code only: of
+            // its window and its terminal, which ask when the user pressed Start or typed
+            // /crew start. A stop is taken from anyone.
+            let said = if on && who == crate::crew::Who::User && !is_lscode(ends).await {
+                Err("Not started: this is not the same copy of LS Code as the one working in the background (one of the two is older). Close LS Code, open it again, and start the crew.".to_string())
+            } else {
+                // An AI the user is talking to works inside the service; nothing outside speaks for it.
+                let who = if on && who == crate::crew::Who::WithUser { crate::crew::Who::Command } else { who };
+                tokio::task::spawn_blocking(move || crate::crew::switch_for(&crew, on, who)).await.unwrap_or_else(|_| Err("The crew could not be switched.".to_string()))
+            };
+            let _ = send(&mut write, &ToClient::Crew { ok: said.is_ok(), text: said.err().unwrap_or_default() }).await;
+            return;
+        }
+        Hello::Stop => {
+            let all: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
+            for s in &all {
+                s.handle.cancel();
+            }
+            // A task that was running writes its conversation to disk as it stops. It gets a moment to.
+            for _ in 0..40 {
+                if !all.iter().any(|s| s.shared.lock().unwrap().busy) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let _ = send(&mut write, &ToClient::Done).await;
+            let _ = write.shutdown().await;
+            crate::local::stop_managed_server();
+            let _ = std::fs::remove_file(lock_path());
+            std::process::exit(0);
+        }
+        Hello::New { cwd, settings } => match new_session(&sessions, cwd, settings).await {
+            Ok(s) => (s, true),
+            Err(e) => {
+                let _ = send(&mut write, &ToClient::Error(e.to_string())).await;
+                return;
+            }
+        },
+        Hello::Attach { session } => {
+            let found = {
+                let map = sessions.lock().unwrap();
+                match session {
+                    Some(id) => map.get(&id).cloned().or_else(|| map.values().find(|s| s.id.starts_with(&id)).cloned()),
+                    None => map.values().min_by_key(|s| s.shared.lock().unwrap().last_active.elapsed()).cloned(),
+                }
+            };
+            match found {
+                Some(s) => (s, false),
+                None => {
+                    let _ = send(&mut write, &ToClient::Error("There is no such session. See: lscode sessions".to_string())).await;
+                    return;
+                }
+            }
+        }
+    };
+    let (session, fresh) = session;
+    // What is typed into a conversation counts as the user's own word when it comes from LS Code:
+    // from its window or its terminal. Another program that speaks to the service (it only needs
+    // the token) can hold a conversation too, but is not taken for the user. Looked into once, at
+    // the first message that starts work.
+    let mut own: Option<bool> = None;
+    static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
+    let client = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
+    clients.lock().unwrap().insert(client, Client { build: first.build, follows: first.follows });
+
+    // Taking the history and subscribing happen under one lock, so no event is missed or seen twice.
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Event)>();
+    let (history, pending) = {
+        let mut sh = session.shared.lock().unwrap();
+        sh.subs.push(tx);
+        sh.last_active = Instant::now();
+        // The session as it is now follows the history, so a screen shows this session's own model
+        // and settings even when the events that set them have dropped off a long history.
+        let mut log = sh.log.clone();
+        log.extend(sh.current.all());
+        (log, sh.pending)
+    };
+    let mut ok = send_buffered(&mut write, &ToClient::Attached { session: session.id.clone(), cwd: session.cwd.display().to_string(), fresh }).await.is_ok();
+    for ev in history {
+        if !ok {
+            break;
+        }
+        ok = send_buffered(&mut write, &ToClient::Event(ev)).await.is_ok();
+    }
+    ok = ok && send(&mut write, &ToClient::Event(Event::Replayed { pending })).await.is_ok();
+
+    let mut end = false;
+    while ok {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Some((_, ev)) => {
+                    ok = send_buffered(&mut write, &ToClient::Event(ev)).await.is_ok();
+                    while ok {
+                        match rx.try_recv() {
+                            Ok((_, more)) => ok = send_buffered(&mut write, &ToClient::Event(more)).await.is_ok(),
+                            Err(_) => break,
+                        }
+                    }
+                    if ok {
+                        ok = write.flush().await.is_ok();
+                    }
+                }
+                None => break,
+            },
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => match serde_json::from_str::<ToDaemon>(&line) {
+                    Ok(ToDaemon::Command(c)) => {
+                        {
+                            let mut sh = session.shared.lock().unwrap();
+                            sh.last_active = Instant::now();
+                            // An answer settles what is open at once (the engine also says so, for answers that reach it another way).
+                            if let Command::Permission { id, .. } | Command::Answer { id, .. } = &c {
+                                if sh.pending == Some(*id) {
+                                    sh.pending = None;
+                                }
+                            }
+                        }
+                        if agent::starts_work(&c) && own.is_none() {
+                            own = Some(is_lscode(ends).await);
+                        }
+                        if matches!(c, Command::ReloadProviders | Command::Refresh) {
+                            *STARTUP_CACHE.lock().await = None;
+                        }
+                        session.handle.send(if own == Some(false) && agent::starts_work(&c) { Command::Unproven(Box::new(c)) } else { c });
+                    }
+                    Ok(ToDaemon::Cancel) => session.handle.cancel(),
+                    Ok(ToDaemon::Detach) => break,
+                    Ok(ToDaemon::End) => {
+                        end = true;
+                        break;
+                    }
+                    Err(_) => {}
+                },
+                // The terminal went away: the session stays.
+                _ => break,
+            },
+            // The service is handing over to a new copy of the program: the client carries on there.
+            gone = moved.changed() => {
+                if gone.is_err() || *moved.borrow() {
+                    let _ = send(&mut write, &ToClient::Moved).await;
+                    let _ = write.shutdown().await;
+                    break;
+                }
+            }
+        }
+    }
+    drop(rx);
+    if end {
+        session.handle.cancel();
+        sessions.lock().unwrap().remove(&session.id);
+        let _ = send(&mut write, &ToClient::Done).await;
+    }
+    clients.lock().unwrap().remove(&client);
+}
+
+/// Starts the copy of the program that now lies where this service was started from, as the next
+/// background service, and waits until it answers under its own name. False when it did not come up.
+async fn bring_up_new_copy(mine: &Lock) -> bool {
+    let Some(path) = crate::copy::path() else { return false };
+    if spawn_service(path).is_err() {
+        return false;
+    }
+    let until = Instant::now() + NEW_COPY_WAIT;
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Some(lock) = read_lock().filter(|l| l.pid != mine.pid) {
+            if matches!(ask(&lock, Hello::Ping).await, Ok(ToClient::Pong { .. })) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Runs for the life of the service: hands over to a new copy of the program once one has been
+/// installed, at the first moment that cuts nothing off (see [`readiness`]).
+async fn hand_over_when_replaced(sessions: Sessions, clients: Clients, lock: Lock, moved: watch::Sender<bool>) {
+    let mine = crate::copy::id().to_string();
+    // The file is only believed when it reads the same twice: a copy half written is not started.
+    let mut seen: Option<String> = None;
+    // A copy that did not come up is left alone; this one carries on until another is installed.
+    let mut failed: Option<String> = None;
+    let state = |at_work: usize| {
+        let snap: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
+        let all: Vec<Held> = snap.iter().map(|s| held(s)).collect();
+        let who: Vec<(String, bool)> = clients.lock().unwrap().values().map(|c| (c.build.clone(), c.follows)).collect();
+        readiness(&all, &who, &mine, at_work)
+    };
+    loop {
+        tokio::time::sleep(LOOK_FOR_COPY).await;
+        let new = tokio::task::spawn_blocking(crate::copy::replaced_by).await.ok().flatten();
+        REPLACED_ON_DISK.store(new.is_some(), Ordering::Relaxed);
+        let new = new.filter(|n| failed.as_ref() != Some(n));
+        let settled = new.is_some() && new == seen;
+        seen = new.clone();
+        let Some(new) = new.filter(|_| settled) else {
+            shut_gate(false);
+            continue;
+        };
+        let at_work = GATE.lock().unwrap().at_work;
+        match state(at_work) {
+            Readiness::NotNow => {
+                shut_gate(false);
+                continue;
+            }
+            Readiness::Winding => {
+                shut_gate(true);
+                continue;
+            }
+            Readiness::Ready => {}
+        }
+        // Shutting the gate and counting what is at work happen together, so no turn slips in between.
+        if shut_gate(true) > 0 {
+            continue;
+        }
+        if !bring_up_new_copy(&lock).await {
+            // It did not start. The file the service is found by is put back, in case the new copy
+            // got as far as writing its own.
+            failed = Some(new);
+            if read_lock().map(|l| l.pid != lock.pid).unwrap_or(true) {
+                let _ = write_lock(&lock);
+            }
+            shut_gate(false);
+            continue;
+        }
+        // The new one is up and is the service from here on. Something that began in these few
+        // seconds (a message sent in a window) is let finish; then every window is told to move.
+        loop {
+            let at_work = GATE.lock().unwrap().at_work;
+            if state(at_work) == Readiness::Ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let _ = moved.send(true);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for s in sessions.lock().unwrap().values() {
+            s.handle.cancel();
+        }
+        std::process::exit(0);
+    }
+}
+
+/// `lscode daemon`: runs until stopped or idle.
+pub async fn serve() -> Result<()> {
+    ensure_home()?;
+    // Which program this is, while its file is still the one it was started from.
+    crate::peer::note();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("could not open a local port")?;
+    let port = listener.local_addr()?.port();
+    let token = Arc::new(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
+    let lock = Lock { port, token: token.to_string(), pid: std::process::id(), version: VERSION.to_string() };
+    write_lock(&lock)?;
+
+    let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    let clients: Clients = Arc::default();
+    let (moved_tx, moved) = watch::channel(false);
+    tokio::spawn(hand_over_when_replaced(sessions.clone(), clients.clone(), lock, moved_tx));
+    let remote: crate::remote::SharedRemote = Arc::new(Mutex::new(crate::remote::RemoteState { enabled: Settings::load().remote_enabled, status: "off".to_string() }));
+    tokio::spawn(crate::remote::run(sessions.clone(), remote.clone()));
+    tokio::spawn(crate::channels::run_telegram(sessions.clone()));
+    tokio::spawn(crate::schedule::run(sessions.clone()));
+    tokio::spawn(crate::crew::run(sessions.clone()));
+    {
+        let (sessions, clients) = (sessions.clone(), clients.clone());
+        tokio::spawn(async move {
+            let mut empty_since: Option<Instant> = Some(Instant::now());
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                sessions.lock().unwrap().retain(|_, s| {
+                    let sh = s.shared.lock().unwrap();
+                    let unattended = sh.subs.iter().all(|t| t.is_closed());
+                    let drop_it = sh.ended || (unattended && !sh.busy && sh.last_active.elapsed() > IDLE_SESSION);
+                    if drop_it {
+                        s.handle.cancel();
+                    }
+                    !drop_it
+                });
+                let idle = sessions.lock().unwrap().is_empty() && clients.lock().unwrap().is_empty();
+                // Short-circuit: only touch disk to check bots/schedules/crews when the daemon is actually idle.
+                let (listening, replaced) = if idle {
+                    tokio::task::spawn_blocking(|| {
+                        let listening = crate::channels::Config::load().listening() || !crate::schedule::load().is_empty() || crate::crew::any_on();
+                        let replaced = read_lock().map(|l| l.pid != std::process::id()).unwrap_or(true);
+                        (listening, replaced)
+                    })
+                    .await
+                    .unwrap_or((true, false))
+                } else {
+                    (true, false)
+                };
+                empty_since = if idle && !listening { empty_since.or(Some(Instant::now())) } else { None };
+                if replaced && idle || empty_since.map(|t| t.elapsed() > IDLE_EXIT).unwrap_or(false) {
+                    crate::local::stop_managed_server();
+                    if !replaced {
+                        let _ = std::fs::remove_file(lock_path());
+                    }
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+    loop {
+        let (stream, _) = listener.accept().await?;
+        tokio::spawn(serve_client(stream, sessions.clone(), token.clone(), clients.clone(), remote.clone(), moved.clone()));
+    }
+}
+
+// ---------- the client side ----------
+
+async fn dial(lock: &Lock, hello: Hello) -> Result<(tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>, tokio::net::tcp::OwnedWriteHalf)> {
+    let stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(("127.0.0.1", lock.port))).await.map_err(|_| anyhow!("timed out"))??;
+    let _ = stream.set_nodelay(true);
+    let (read, mut write) = stream.into_split();
+    let mut line = serde_json::to_string(&First { token: lock.token.clone(), version: VERSION.to_string(), build: crate::copy::id().to_string(), follows: FOLLOWS.load(Ordering::Relaxed), hello })?;
+    line.push('\n');
+    write.write_all(line.as_bytes()).await?;
+    Ok((BufReader::new(read).lines(), write))
+}
+
+async fn ask(lock: &Lock, hello: Hello) -> Result<ToClient> {
+    let (mut lines, _write) = dial(lock, hello).await?;
+    let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.map_err(|_| anyhow!("timed out"))??.ok_or_else(|| anyhow!("no answer"))?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// What came of asking the service to switch a crew.
+pub enum Switched {
+    /// The service decided: done, or why not.
+    Done(Result<(), String>),
+    /// No service is running, and none could be brought up.
+    NoService,
+    /// The service that is running is an earlier copy of the program, from before it kept the switches.
+    Earlier,
+}
+
+/// Asks the running service to switch a crew on or off; for a start, a service that is not running
+/// is brought up first. `by` is who asks (`crew::Who::word`). Waits for the answer, which on this
+/// machine takes a few thousandths of a second: the places that switch a crew are not async.
+pub fn crew_switch(crew: &str, on: bool, by: &str) -> Switched {
+    use std::io::{BufRead, Write};
+    // None: nothing answers at that port.
+    let ask = |lock: &Lock| -> Option<Switched> {
+        let mut stream = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], lock.port)), Duration::from_secs(2)).ok()?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let hello = Hello::Crew { crew: crew.to_string(), on, by: by.to_string() };
+        let mut line = serde_json::to_string(&First { token: lock.token.clone(), version: VERSION.to_string(), build: crate::copy::id().to_string(), follows: false, hello }).ok()?;
+        line.push('\n');
+        stream.write_all(line.as_bytes()).ok()?;
+        let mut answer = String::new();
+        let _ = std::io::BufReader::new(stream).read_line(&mut answer);
+        Some(match serde_json::from_str::<ToClient>(&answer) {
+            Ok(ToClient::Crew { ok: true, .. }) => Switched::Done(Ok(())),
+            Ok(ToClient::Crew { ok: false, text }) => Switched::Done(Err(text)),
+            // A service that does not know the question hangs up without a word.
+            _ => Switched::Earlier,
+        })
+    };
+    if let Some(said) = read_lock().and_then(|lock| ask(&lock)) {
+        return said;
+    }
+    if !on {
+        return Switched::NoService;
+    }
+    // The robots are run by the service and by nothing else, so a start brings it up.
+    let _ = std::fs::remove_file(lock_path());
+    if spawn_detached().is_err() {
+        return Switched::NoService;
+    }
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Some(said) = read_lock().and_then(|lock| ask(&lock)) {
+            return said;
+        }
+    }
+    Switched::NoService
+}
+
+/// Set by a program whose screen opens its conversation again by itself when the service hands
+/// over to a new copy (the window does). One that does not keeps the service it is attached to
+/// from handing over until it has let go.
+static FOLLOWS: AtomicBool = AtomicBool::new(false);
+
+pub fn follows_a_move() {
+    FOLLOWS.store(true, Ordering::Relaxed);
+}
+
+/// What a running service says of itself.
+struct Answer {
+    version: String,
+    sessions: usize,
+    build: String,
+    replaced: bool,
+}
+
+/// The running service, if there is one that answers.
+async fn running() -> Option<(Lock, Answer)> {
+    let lock = read_lock()?;
+    match ask(&lock, Hello::Ping).await {
+        Ok(ToClient::Pong { version, sessions, build, replaced }) => Some((lock, Answer { version, sessions, build, replaced })),
+        _ => None,
+    }
+}
+
+fn spawn_detached() -> Result<()> {
+    spawn_service(&std::env::current_exe()?)
+}
+
+fn spawn_service(exe: &std::path::Path) -> Result<()> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console of its own, and not in the terminal's process group, so closing the terminal leaves it running.
+        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().context("could not start the background service")?;
+    Ok(())
+}
+
+/// Whether a service left over from another version still has something that would be lost by
+/// stopping it: a task running, a question waiting for an answer, or a window looking at a session.
+/// Sessions that are only sitting there are saved on disk and can be resumed, so they do not count.
+fn in_use(sessions: &[SessionInfo]) -> bool {
+    sessions.iter().any(|s| s.busy || s.waiting || s.attached > 0)
+}
+
+/// A service that is an earlier copy of the program, kept because it is in the middle of something.
+#[derive(Debug, Clone)]
+pub struct Kept {
+    /// It hands over to the new copy by itself when its work is done. A service from before they
+    /// could has to be restarted by the user.
+    pub by_itself: bool,
+    /// What to tell the user, in a terminal's words.
+    pub note: String,
+}
+
+/// Whether a running service is an earlier copy of the program than this process, to be replaced.
+/// `outdated` is this process's own state: when it is itself the old copy (the program was updated
+/// while it ran), the service is the newer of the two, or soon will be, and is left alone.
+fn is_stale(service: &Answer, mine: &str, outdated: bool) -> bool {
+    if outdated {
+        false
+    } else if service.version != VERSION {
+        // Never let an older copy (e.g. a second install) stop and downgrade a newer running service.
+        !crate::update::newer(&service.version, VERSION)
+    } else if service.build.is_empty() {
+        // From before services said which copy they are: older than a program that knows its own.
+        !mine.is_empty()
+    } else {
+        // Another copy of the same version is only stale once its own file has been replaced; a
+        // second installation in another folder is somebody else's and stays.
+        service.build != mine && service.replaced
+    }
+}
+
+fn kept_note(service: &Answer, busy: bool) -> Kept {
+    let which = if service.version == VERSION { "the copy of LS Code from before the update".to_string() } else { format!("LS Code {} (this is {VERSION})", service.version) };
+    let why = if busy { "it has work in progress" } else { "the session you opened lives in it" };
+    // Only a service that has seen another copy in its own place hands over. One from before
+    // services could, and one that was installed somewhere else (its file is still there), do not.
+    let by_itself = service.replaced;
+    let note = if by_itself {
+        format!("The background service is still {which}, kept running because {why}. It hands over to the new one by itself, as soon as nothing is running in it and no terminal has a session open in it.")
+    } else {
+        format!("The background service is still {which}, kept running because {why}. Crews, scheduled tasks and anything added since work the old way until it is restarted: when that work is done, close LS Code and run  lscode daemon stop  , then open it again.")
+    };
+    Kept { by_itself, note }
+}
+
+/// Makes sure a service of this copy of the program is running and returns how to reach it, with a
+/// note for the user when it could not be. A service that is an earlier copy is replaced, unless it
+/// is in the middle of something (or `keep` says a session inside it is about to be opened): then
+/// it is kept, and the note says what that means.
+async fn ensure(keep: bool) -> Result<(Lock, Option<Kept>)> {
+    if let Some((lock, service)) = running().await {
+        if !is_stale(&service, crate::copy::id(), crate::copy::replaced_by().is_some()) {
+            return Ok((lock, None));
+        }
+        let busy = service.sessions > 0
+            && match ask(&lock, Hello::List).await {
+                Ok(ToClient::Sessions(list)) => in_use(&list),
+                // It could not say: assume it is working rather than cut it off.
+                _ => true,
+            };
+        if keep || busy {
+            return Ok((lock, Some(kept_note(&service, busy))));
+        }
+        let _ = ask(&lock, Hello::Stop).await;
+        // Give it a moment to let go of its port and files.
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if running().await.is_none() {
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(lock_path());
+    spawn_detached()?;
+    // Fast ramp-up polling avoids a fixed 150ms dead wait on cold daemon start.
+    for attempt in 0..64 {
+        let wait_ms = match attempt {
+            0 => 20,
+            1 => 30,
+            2 => 50,
+            3 => 80,
+            _ => 150,
+        };
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        if let Some((lock, _)) = running().await {
+            return Ok((lock, None));
+        }
+    }
+    bail!("the background service did not start")
+}
+
+/// Brings the background service up if it is not running. Crews and scheduled tasks are run by it.
+pub async fn up() -> Result<()> {
+    ensure(false).await.map(|_| ())
+}
+
+pub struct Link {
+    pub handle: EngineHandle,
+    pub events: mpsc::UnboundedReceiver<Event>,
+    pub session: String,
+    pub cwd: PathBuf,
+    /// False when this is an earlier session being shown again.
+    pub fresh: bool,
+    /// The service is an earlier copy of the program that was kept; see [`Kept`].
+    pub kept: Option<Kept>,
+    /// Set when the stream of events ended because the service handed over to a new copy of the
+    /// program: the conversation is saved, and is opened again in the new service.
+    pub moved: Arc<AtomicBool>,
+}
+
+/// Starts or attaches to a session in the background service.
+pub async fn open(hello: Hello) -> Result<Link> {
+    // Opening a session that is already inside the service must not replace the service under it.
+    let (lock, kept) = ensure(matches!(hello, Hello::Attach { .. })).await?;
+    let (mut lines, mut write) = dial(&lock, hello).await?;
+    // Creating a session signs in and connects MCP servers first, which can take a while.
+    let first = tokio::time::timeout(Duration::from_secs(90), lines.next_line()).await.map_err(|_| anyhow!("the background service did not answer"))??.ok_or_else(|| anyhow!("the background service closed the connection"))?;
+    let (session, cwd, fresh) = match serde_json::from_str::<ToClient>(&first)? {
+        ToClient::Attached { session, cwd, fresh } => (session, PathBuf::from(cwd), fresh),
+        ToClient::Error(e) => bail!(e),
+        _ => bail!("unexpected answer from the background service"),
+    };
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel::<Event>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ToDaemon>();
+    let moved = Arc::new(AtomicBool::new(false));
+    let saw_move = moved.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<ToClient>(&line) {
+                Ok(ToClient::Event(ev)) => {
+                    if evt_tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+                Ok(ToClient::Done) => break,
+                // Noted before the stream ends, so whoever reads its end knows why.
+                Ok(ToClient::Moved) => {
+                    saw_move.store(true, Ordering::Relaxed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let leaving = matches!(msg, ToDaemon::Detach | ToDaemon::End);
+            let Ok(mut line) = serde_json::to_string(&msg) else { continue };
+            line.push('\n');
+            if write.write_all(line.as_bytes()).await.is_err() || leaving {
+                let _ = write.shutdown().await;
+                break;
+            }
+        }
+    });
+    Ok(Link { handle: EngineHandle::remote(out_tx), events: evt_rx, session, cwd, fresh, kept, moved })
+}
+
+pub async fn list() -> Result<Vec<SessionInfo>> {
+    // Query Hello::List directly over one connection instead of Ping + List (cuts local TCP RTTs in half).
+    let Some(lock) = read_lock() else { return Ok(Vec::new()) };
+    match ask(&lock, Hello::List).await {
+        // The user's own sessions: a robot's turn is not something to open or carry on with.
+        Ok(ToClient::Sessions(s)) => Ok(s.into_iter().filter(|s| !s.robot).collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Turns remote control on or off in the running service (None only asks). Returns (on, status),
+/// or None when the service is not running.
+pub async fn remote(enabled: Option<bool>) -> Option<(bool, String)> {
+    let (lock, _) = running().await?;
+    match ask(&lock, Hello::Remote { enabled }).await {
+        Ok(ToClient::Remote { enabled, status }) => Some((enabled, status)),
+        _ => None,
+    }
+}
+
+/// Stops the service. Returns false when none was running.
+pub async fn stop() -> Result<bool> {
+    let Some((lock, _)) = running().await else { return Ok(false) };
+    let _ = ask(&lock, Hello::Stop).await;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Totals;
+
+    #[test]
+    fn an_older_service_is_only_kept_while_it_is_in_the_middle_of_something() {
+        let s = |busy, waiting, attached| SessionInfo { id: "s".into(), cwd: ".".into(), title: String::new(), busy, waiting, attached, idle_secs: 60, robot: false, saved: String::new() };
+        assert!(!in_use(&[]), "nothing in it");
+        assert!(!in_use(&[s(false, false, 0), s(false, false, 0)]), "sessions that only sit there are saved on disk");
+        assert!(in_use(&[s(false, false, 0), s(true, false, 0)]), "a task is running");
+        assert!(in_use(&[s(false, true, 0)]), "a question is waiting");
+        assert!(in_use(&[s(false, false, 1)]), "a window is looking at it");
+    }
+
+    #[test]
+    fn a_replaced_service_hands_over_only_when_nothing_of_the_users_is_cut_off() {
+        let s = |robot, busy, waiting, pending_work| Held { robot, busy, waiting, pending_work };
+        let quiet = s(false, false, false, false);
+        let new_window = ("new".to_string(), true);
+        assert_eq!(readiness(&[], &[], "old", 0), Readiness::Ready, "nothing in it, nobody attached");
+        assert_eq!(readiness(&[quiet], &[new_window.clone()], "old", 0), Readiness::Ready, "a window that is the new copy carries on in the new service");
+
+        assert_eq!(readiness(&[s(false, true, false, false)], &[new_window.clone()], "old", 0), Readiness::NotNow, "the user's task is running");
+        assert_eq!(readiness(&[s(false, false, true, false)], &[], "old", 0), Readiness::NotNow, "a question waits for the user");
+        assert_eq!(readiness(&[s(false, false, false, true)], &[], "old", 0), Readiness::NotNow, "a timer or a command of a conversation would be lost");
+        assert_eq!(readiness(&[quiet], &[("old".to_string(), true)], "old", 0), Readiness::NotNow, "a window that is still the old copy stays with the old service");
+        assert_eq!(readiness(&[quiet], &[("new".to_string(), false)], "old", 0), Readiness::NotNow, "a terminal does not follow");
+        assert_eq!(readiness(&[quiet], &[(String::new(), false)], "old", 0), Readiness::NotNow, "a client from before any of this");
+        assert_eq!(readiness(&[quiet], &[new_window.clone(), ("old".to_string(), true)], "old", 0), Readiness::NotNow, "one window that cannot follow is enough");
+
+        // Robots and scheduled runs finish what they are at, and nothing new is started meanwhile.
+        assert_eq!(readiness(&[s(true, true, false, false)], &[], "old", 1), Readiness::Winding);
+        assert_eq!(readiness(&[], &[new_window.clone()], "old", 1), Readiness::Winding, "a turn that is starting and has no session yet");
+        assert_eq!(readiness(&[s(true, false, true, false)], &[], "old", 0), Readiness::Winding, "a robot's question is not the user's");
+        // While the user works, robots are not kept waiting for a hand-over that cannot happen yet.
+        assert_eq!(readiness(&[s(true, true, false, false), s(false, true, false, false)], &[new_window], "old", 1), Readiness::NotNow);
+    }
+
+    #[test]
+    fn an_earlier_copy_of_the_service_is_told_from_this_one() {
+        let a = |version: &str, build: &str, replaced| Answer { version: version.into(), sessions: 1, build: build.into(), replaced };
+        assert!(!is_stale(&a(VERSION, "me", false), "me", false), "the same copy");
+        assert!(is_stale(&a("0.0.1", "x", false), "me", false), "another version");
+        assert!(is_stale(&a(VERSION, "", false), "me", false), "from before a service said which copy it is");
+        assert!(!is_stale(&a(VERSION, "", false), "", false), "this program could not read its own file either");
+        assert!(is_stale(&a(VERSION, "old", true), "me", false), "the same version, and its file has been replaced");
+        assert!(!is_stale(&a(VERSION, "other", false), "me", false), "a second installation in another folder");
+        assert!(!is_stale(&a("9.9.9", "new", false), "me", true), "this process is the old copy: the service is left alone");
+        assert!(!is_stale(&a("9.9.9", "new", false), "me", false), "never downgrade a newer running service from an older copy");
+
+        // A service that can hand over by itself is not something the user has to do anything about.
+        let by_itself = kept_note(&a(VERSION, "old", true), true);
+        assert!(by_itself.by_itself && by_itself.note.contains("by itself") && !by_itself.note.contains("daemon stop"));
+        let by_hand = kept_note(&a("0.1.2", "", false), true);
+        assert!(!by_hand.by_itself && by_hand.note.contains("lscode daemon stop") && by_hand.note.contains("LS Code 0.1.2"));
+        let elsewhere = kept_note(&a("0.1.2", "its-own", false), true);
+        assert!(!elsewhere.by_itself, "a service whose own file was not replaced will not hand over, whatever version it is");
+        let same_number = kept_note(&a(VERSION, "", false), false);
+        assert!(!same_number.by_itself && same_number.note.contains("from before the update") && same_number.note.contains("the session you opened lives in it"));
+    }
+
+    #[test]
+    fn nothing_is_started_while_the_gate_is_shut() {
+        // The gate is one for the whole program, so this test is the only one that touches it.
+        let turn = begin_work().expect("open at the start");
+        assert_eq!(shut_gate(true), 1, "one turn is still at work when the gate shuts");
+        assert!(begin_work().is_none(), "no second turn is started");
+        drop(turn);
+        assert_eq!(shut_gate(true), 0, "the turn that was running has ended");
+        shut_gate(false);
+        assert!(begin_work().is_some(), "and after the gate opens again, work starts as before");
+    }
+
+    #[test]
+    fn a_service_from_before_these_fields_is_still_understood() {
+        let old: ToClient = serde_json::from_str(r#"{"pong":{"version":"0.39.0","sessions":2}}"#).unwrap();
+        assert!(matches!(old, ToClient::Pong { build, replaced: false, sessions: 2, .. } if build.is_empty()));
+        let first: First = serde_json::from_str(r#"{"token":"t","version":"0.39.0","op":"ping"}"#).unwrap();
+        assert!(first.build.is_empty() && !first.follows && matches!(first.hello, Hello::Ping));
+        assert_eq!(serde_json::to_string(&ToClient::Moved).unwrap(), r#""moved""#);
+    }
+
+    #[test]
+    fn history_merges_streamed_text_and_keeps_the_latest_usage() {
+        let mut log = Vec::new();
+        for ev in [Event::Text("Hel".into()), Event::Text("lo".into()), Event::Reasoning("hmm".into()), Event::Usage(Totals { requests: 1, ..Default::default() }), Event::Usage(Totals { requests: 2, ..Default::default() }), Event::Notice("n".into()), Event::Text("again".into())] {
+            record(&mut log, &ev);
+        }
+        assert_eq!(log.len(), 4);
+        assert!(matches!(&log[0], Event::Text(t) if t == "Hello"));
+        assert!(matches!(&log[1], Event::Usage(u) if u.requests == 2));
+        assert!(matches!(&log[3], Event::Text(t) if t == "again"));
+    }
+
+    #[test]
+    fn messages_survive_the_wire() {
+        let first = First { token: "t".into(), version: "1".into(), build: "b".into(), follows: true, hello: Hello::Attach { session: Some("abc".into()) } };
+        let back: First = serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+        assert!(matches!(back.hello, Hello::Attach { session: Some(s) } if s == "abc"));
+        let msg = ToDaemon::Command(Command::Permission { id: 7, decision: crate::agent::Decision::Always });
+        let back: ToDaemon = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert!(matches!(back, ToDaemon::Command(Command::Permission { id: 7, decision: crate::agent::Decision::Always })));
+        let ev = ToClient::Event(Event::PermissionNeeded { id: 3, summary: "Run x".into(), detail: Some("x".into()), access: crate::tools::Access::Shell, call: None, guarded: false });
+        let back: ToClient = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert!(matches!(back, ToClient::Event(Event::PermissionNeeded { id: 3, .. })));
+    }
+}

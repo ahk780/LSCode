@@ -1,0 +1,76 @@
+/* How the AI's work is shown: one block per run of steps, named in plain words, and the plan
+   as a checklist with a bar that fills. Loaded after look.css. */
+
+/* ---------- A run of steps ---------- */
+.worklog { border: 1px solid var(--line); border-radius: 14px; background: var(--bg-2); overflow: hidden; min-width: 0; box-shadow: var(--shadow-sm); transition: border-color 0.18s var(--ease); }
+.worklog.live { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.worklog-head { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 9px 12px; transition: background 0.15s var(--ease); }
+.worklog-head:hover { background: var(--row-hover, var(--bg-3)); }
+.worklog-mark { width: 22px; height: 22px; display: grid; place-items: center; flex: none; }
+.done-mark { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: var(--ok-soft); color: var(--ok); font-size: 12px; font-weight: 700; animation: pop 0.32s cubic-bezier(0.2, 1.4, 0.4, 1); }
+.worklog.problem .done-mark { background: var(--accent-soft); color: var(--accent); }
+@keyframes pop { from { transform: scale(0.4); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+@keyframes sheen { from { background-position: 100% 0; } to { background-position: -120% 0; } }
+.worklog-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 550; color: var(--ink-2); }
+.worklog.live .worklog-title { background: linear-gradient(90deg, var(--ink-2) 0%, var(--ink) 45%, var(--ink-2) 90%); background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sheen 2.2s linear infinite; }
+.worklog-meta { flex: none; font-size: 12.5px; color: var(--ink-3); }
+.chev { flex: none; color: var(--ink-3); transition: transform 0.15s; display: inline-block; }
+.worklog.open > .worklog-head .chev, .plan[data-open="1"] .chev { transform: rotate(90deg); }
+
+.worklog-list { display: grid; gap: 1px; padding: 2px 6px 6px; border-top: 1px solid var(--line); }
+/* Finished and folded: one line says what was done. */
+.worklog:not(.live):not(.open):not(.few) > .worklog-list { display: none; }
+/* At work: the last few steps are in view; the rest open with a click. */
+.worklog.live:not(.open) > .worklog-list > :nth-last-child(n + 4) { display: none; }
+/* One or two steps need no line above them. */
+.worklog.few { border: 0; background: none; border-radius: 0; }
+.worklog.few > .worklog-head { display: none; }
+.worklog.few > .worklog-list { border-top: 0; padding: 0; gap: 4px; }
+.worklog.few > .worklog-list > .tool { border: 1px solid var(--line); border-radius: 12px; }
+
+.worklog .tool { border: 0; border-radius: 9px; background: none; margin: 0; }
+.worklog .tool + .tool { margin-top: 0; }
+.worklog .tool.running { background: var(--bg-2); }
+.worklog .tool-head { padding: 5px 8px 5px 5px; gap: 9px; border-radius: 9px; }
+.worklog .tool-head:hover { background: var(--bg-2); }
+.worklog .tool-head .ico { width: 24px; height: 24px; border-radius: 7px; }
+.worklog .tool-sum { font-weight: 450; font-size: 13.5px; color: var(--ink-2); }
+.worklog .tool.running .tool-sum { color: var(--ink); font-weight: 550; }
+.worklog .tool-meta { font: 12px var(--sans); }
+.worklog .tool.failed .ico { background: var(--accent-soft); color: var(--accent); }
+.worklog .tool.failed .tool-meta { color: var(--accent); }
+.worklog .tool.failed .tool-meta::before { content: "!"; color: var(--accent); font-weight: 700; }
+.worklog .tool.failed .tool-out { color: var(--ink-2); }
+.worklog .tool-body { border-top: 0; margin: 2px 0 6px 38px; border-radius: 10px; border: 1px solid var(--line); }
+.worklog .think { padding: 3px 8px 3px 38px; font-size: 12.5px; }
+.worklog.live:not(.open) .think { display: none; }
+.tool-label { font-size: 11.5px; font-weight: 600; color: var(--ink-3); }
+.tool-delta { flex: none; display: inline-flex; gap: 6px; font: 600 12px var(--mono); }
+.tool-delta .add { color: var(--ok); }
+.tool-delta .del { color: var(--bad); }
+.shots { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* ---------- The plan ---------- */
+.plan { margin: 0 4px 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-2); overflow: hidden; box-shadow: var(--shadow-sm); }
+.plan-head { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 8px 12px; transition: background 0.15s var(--ease); }
+.plan-head:hover { background: var(--row-hover, var(--bg-3)); }
+.plan-ring { width: 18px; height: 18px; border-radius: 50%; flex: none; background: conic-gradient(var(--ok) calc(var(--p) * 1%), var(--bg-4) 0); -webkit-mask: radial-gradient(circle, transparent 5px, #000 5.5px); mask: radial-gradient(circle, transparent 5px, #000 5.5px); }
+.plan-now { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13.5px; font-weight: 550; }
+.plan-count { flex: none; font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.plan-bar { height: 3px; background: var(--bg-3); }
+.plan-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--ok), color-mix(in srgb, var(--ok) 72%, var(--teal, var(--ok)))); border-radius: 0 3px 3px 0; transition: width 0.5s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.plan.tick .plan-count { animation: pop 0.4s cubic-bezier(0.2, 1.4, 0.4, 1); color: var(--ok); }
+.plan-list { display: grid; gap: 5px; padding: 9px 12px 10px; max-height: 34vh; overflow-y: auto; }
+.plan-list > div { display: flex; gap: 9px; align-items: flex-start; font-size: 13.5px; color: var(--ink-2); }
+.plan-list .tick { width: 16px; height: 16px; margin-top: 2px; border-radius: 50%; border: 1.5px solid var(--line-strong); flex: none; display: grid; place-items: center; font-size: 10px; font-weight: 700; }
+.plan-list .done { color: var(--ink-3); }
+.plan-list .done .tick::after { content: ""; width: 7px; height: 4px; border-left: 1.6px solid var(--ok); border-bottom: 1.6px solid var(--ok); transform: translateY(-1px) rotate(-45deg); }
+.plan-list .done .tick { background: var(--ok-soft); border-color: transparent; color: var(--ok); }
+.plan-list .doing { color: var(--ink); font-weight: 550; }
+.plan-list .doing .tick { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+@media (prefers-reduced-motion: reduce) {
+  .worklog.live .worklog-title, .done-mark, .plan.tick .plan-count { animation: none; }
+  .worklog.live .worklog-title { color: var(--ink); background: none; }
+  .plan-bar i { transition: none; }
+}

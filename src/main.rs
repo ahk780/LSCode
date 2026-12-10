@@ -1,0 +1,1255 @@
+mod proc;
+mod acp;
+mod agent;
+mod api;
+#[cfg(windows)]
+mod app;
+mod browser;
+mod browser_js;
+#[cfg(test)]
+mod browser_tests;
+mod builtin_skills;
+mod compact;
+mod copy;
+mod custom;
+mod design_check;
+mod export;
+mod guard;
+mod design_render;
+mod design_skill;
+mod channels;
+mod auth;
+mod background;
+mod daemon;
+mod dbs;
+mod history;
+mod hooks;
+mod images;
+mod local;
+mod lock;
+mod mcp;
+mod mcp_auth;
+mod memory;
+mod peer;
+mod prompt;
+mod providers;
+mod remote;
+mod runbooks;
+mod schedule;
+mod crew;
+mod secrets;
+mod servers;
+mod settings;
+mod sites;
+mod store;
+mod skills;
+mod sound;
+mod tools;
+mod tui;
+mod update;
+mod wake;
+mod worktree;
+
+use std::io::Write;
+
+use anyhow::{Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+
+use agent::{Command, Decision, EngineConfig, Event, TurnEnd};
+use api::{Api, ApiError, ModelInfo, RemoteConfig, base_url};
+use settings::{PermissionMode, Settings};
+use tools::Access;
+
+#[derive(Parser)]
+#[command(name = "lscode", version, about = "LS Code: an AI coding agent in your terminal, by LessStrict")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Sub>,
+
+    /// Run one task without the full-screen interface and print the answer. "-" reads the task from standard input.
+    #[arg(short = 'p', long = "print", value_name = "TASK")]
+    print: Option<String>,
+
+    /// With -p: how the result is printed. text (the answer), json (one object at the end, for
+    /// scripts) or stream-json (one object per line as things happen, the last one being the
+    /// same result object). The result says: ok, status (done, steps_refused, stopped,
+    /// budget_reached, failed, not_signed_in), answer, texts, steps, refused, errors, model,
+    /// session_id, seconds, cost_usd and the token counts. The program ends with 0 when the task
+    /// is done, 1 when it failed, 2 when steps were refused because nobody could say yes, 3 when
+    /// not signed in, 4 when the budget was reached and 130 when it was stopped.
+    #[arg(long, value_name = "FORMAT", requires = "print")]
+    output: Option<String>,
+
+    /// Model to use for this run (see /model inside lscode).
+    #[arg(long)]
+    model: Option<String>,
+
+    /// How much may happen without asking: ask, auto-edit, full or plan.
+    #[arg(long, value_name = "MODE")]
+    mode: Option<String>,
+
+    /// Stop a task once it has cost this many dollars.
+    #[arg(long, value_name = "USD")]
+    budget: Option<f64>,
+
+    /// Switch the guard off for this run, in the modes where it asks (ask and auto-edit). Full
+    /// access asks nothing, so it does not need this.
+    #[arg(long = "no-guard")]
+    no_guard: bool,
+
+    /// With -p: keep working until an independent judge confirms the task is finished.
+    #[arg(long, requires = "print")]
+    goal: bool,
+
+    /// Carry on with the most recent session in this folder.
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["print", "resume"])]
+    carry_on: bool,
+
+    /// Choose an earlier session in this folder to carry on with.
+    #[arg(long, conflicts_with = "print")]
+    resume: bool,
+}
+
+#[derive(Subcommand)]
+enum Sub {
+    /// Sign this computer in to your LessStrict account.
+    Login,
+    /// Sign this computer out.
+    Logout,
+    /// Show which account is signed in.
+    Whoami,
+    /// Install the newest version of LS Code.
+    Update,
+    /// List the sessions that are running in the background.
+    Sessions,
+    /// Check a project's interface code against LS Code's design rules. Changes nothing.
+    DesignCheck {
+        /// A file or folder. Without one: the current folder.
+        path: Option<String>,
+        /// Also open this address (or HTML file) in a real browser at phone and desktop width.
+        #[arg(long, value_name = "ADDRESS")]
+        url: Option<String>,
+    },
+    /// Open a background session again. Without an id: the one used most recently.
+    Attach { id: Option<String> },
+    /// The background service that keeps sessions running. Started automatically.
+    #[command(hide = true)]
+    Daemon {
+        /// "stop" ends the service and every session in it.
+        action: Option<String>,
+    },
+    /// Crews: robots that keep working by themselves. Without an action: how they are doing.
+    /// Actions: start, stop, ok (approve what waits for you), remove; each followed by the crew's name.
+    /// start switches on what a command or a scheduled task switched off. A crew you stopped by hand
+    /// (the Crew page, /crew stop) is started by hand: the Crew page, or /crew start in LS Code.
+    /// tell "<crew>" "<robot or all>" "<instruction>" adds a standing instruction while the crew works.
+    /// model "<crew>" "<robot or all>" "<model or default>" gives a robot another model, also while it works.
+    /// nonstop "<crew>" on|off: no rest between turns and no limit on turns, also while it works.
+    Crew {
+        action: Option<String>,
+        name: Vec<String>,
+    },
+    /// Open LS Code in a window instead of the terminal: the same sessions and settings.
+    App,
+    /// For editors (Zed, JetBrains and others that speak the Agent Client Protocol): they start this
+    /// themselves and talk to it. `lscode acp login` signs in, for editors that offer to.
+    Acp { action: Option<String> },
+    /// Play LS Code's sounds: question, attention, done, failed. Without a name: all four.
+    Sound {
+        name: Option<String>,
+        /// Write the sound to this file instead of playing it.
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+    /// Manage MCP servers, which give the model extra tools.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
+    },
+    /// Add models from OpenAI, Anthropic, Google and others with your own API key.
+    Providers {
+        #[command(subcommand)]
+        action: Option<ProviderAction>,
+    },
+    /// Detect, search, download, and run local AI models on your computer.
+    Local {
+        #[command(subcommand)]
+        action: Option<LocalAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LocalAction {
+    /// Show detected hardware, local runtimes, and enabled models.
+    List,
+    /// Scan this computer for LM Studio, Ollama, and GGUF models.
+    Scan,
+    /// Search Hugging Face GGUF models with device-fit scores.
+    Search { query: String },
+    /// Enable a discovered local model in your model picker.
+    Enable { id: String },
+    /// Hide a local model from your model picker.
+    Disable { id: String },
+    /// Add a custom folder containing .gguf models.
+    AddFolder { path: String },
+    /// Show detected CPU, RAM, and GPU/VRAM specs.
+    Hardware,
+}
+
+#[derive(Subcommand)]
+enum ProviderAction {
+    /// Connect a provider with an API key.
+    ///
+    /// One of: openai, anthropic, google, xai, deepseek, mistral, groq, openrouter, or "other" for
+    /// any OpenAI-compatible server (with --name and --address). The key is asked for without being
+    /// shown, or read from the LSCODE_PROVIDER_KEY variable. It is never given as an argument.
+    Add {
+        /// openai, anthropic, google, xai, deepseek, mistral, groq, openrouter or other.
+        #[arg(value_name = "PROVIDER")]
+        which: String,
+        /// For "other": its name, e.g. Ollama.
+        #[arg(long)]
+        name: Option<String>,
+        /// For "other": its base URL, e.g. http://localhost:11434/v1.
+        #[arg(long, value_name = "URL")]
+        address: Option<String>,
+        /// For "other": its models' context window, if the server does not report it.
+        #[arg(long, value_name = "TOKENS")]
+        context: Option<u64>,
+    },
+    /// Sign in to OpenRouter in your browser.
+    Login,
+    /// Add one of a provider's models by its ID.
+    Model { provider: String, id: String },
+    /// Remove a model from your lists.
+    Hide { provider: String, id: String },
+    /// Get a provider's current models.
+    Refresh { provider: String },
+    /// Remove a provider and delete its key.
+    Remove { provider: String },
+    /// Show connected providers and their models.
+    List,
+}
+
+/// Reads a key typed or pasted at the terminal without showing it. From a pipe, the first line.
+fn read_secret(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(line.trim().to_string());
+    }
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let mut typed = String::new();
+    let done = loop {
+        match crossterm::event::read() {
+            Ok(crossterm::event::Event::Key(k)) if k.kind != crossterm::event::KeyEventKind::Release => match k.code {
+                crossterm::event::KeyCode::Enter => break Ok(()),
+                crossterm::event::KeyCode::Char('c') if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => break Err(anyhow::anyhow!("Stopped.")),
+                crossterm::event::KeyCode::Esc => break Err(anyhow::anyhow!("Stopped.")),
+                crossterm::event::KeyCode::Backspace => {
+                    typed.pop();
+                }
+                crossterm::event::KeyCode::Char(c) => typed.push(c),
+                _ => {}
+            },
+            Ok(crossterm::event::Event::Paste(text)) => typed.push_str(text.trim()),
+            Ok(_) => {}
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = crossterm::terminal::disable_raw_mode();
+    println!();
+    done.map(|()| typed.trim().to_string())
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Add a server: a command that starts it, or its https:// address.
+    Add {
+        name: String,
+        /// The command and its arguments (KEY=value words first for settings), or an address.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        target: Vec<String>,
+    },
+    /// Remove a server.
+    Remove { name: String },
+    /// Sign in to a server on the web that asks for it (opens your browser).
+    Login { name: String },
+    /// Forget a server's sign-in.
+    Logout { name: String },
+    /// List the saved servers.
+    List,
+}
+
+fn parse_mode(s: &str) -> Result<PermissionMode> {
+    Ok(match s.to_lowercase().as_str() {
+        "ask" => PermissionMode::Ask,
+        "auto-edit" | "autoedit" | "auto" => PermissionMode::AutoEdit,
+        "full" | "full-access" => PermissionMode::Full,
+        "plan" => PermissionMode::Plan,
+        other => bail!("Unknown mode \"{other}\". Use ask, auto-edit, full or plan."),
+    })
+}
+
+/// Everything a session needs from the server, fetched once at start.
+pub struct Startup {
+    pub api: Api,
+    pub remote: RemoteConfig,
+    pub models: Vec<ModelInfo>,
+}
+
+/// The error for "nobody is signed in on this computer", so a script can be told that apart from
+/// every other failure. It reads the same as before to everything that only prints it.
+#[derive(Debug)]
+pub struct NotSignedIn(&'static str);
+
+impl std::fmt::Display for NotSignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NotSignedIn {}
+
+/// Lightweight startup handshake that fetches only account config (used by `whoami` and `providers`).
+pub async fn connect_config() -> Result<(Api, RemoteConfig)> {
+    let token = auth::load_token().ok_or_else(|| anyhow::Error::new(NotSignedIn("You are not signed in yet. Run: lscode login")))?;
+    let api = Api::new(Some(token))?;
+    let remote = match api.config().await {
+        Ok(r) => r,
+        Err(ApiError::Server { status: 401, .. }) => return Err(anyhow::Error::new(NotSignedIn("This computer's sign-in is no longer valid (it may have been removed on the dashboard). Run: lscode login"))),
+        Err(e) => return Err(api::into_anyhow(e)),
+    };
+    Ok((api, remote))
+}
+
+pub async fn connect() -> Result<Startup> {
+    let token = auth::load_token().ok_or_else(|| anyhow::Error::new(NotSignedIn("You are not signed in yet. Run: lscode login")))?;
+    let api = Api::new(Some(token))?;
+    let (remote, models) = tokio::join!(api.config(), api.models());
+    let remote = match remote {
+        Ok(r) => r,
+        Err(ApiError::Server { status: 401, .. }) => return Err(anyhow::Error::new(NotSignedIn("This computer's sign-in is no longer valid (it may have been removed on the dashboard). Run: lscode login"))),
+        Err(e) => return Err(api::into_anyhow(e)),
+    };
+    let mut models = models.unwrap_or_default();
+    api::mark_free(&mut models, &remote);
+    providers::extend(&mut models, remote.features.own_models);
+    local::extend(&mut models, remote.local_models_allowed());
+    Ok(Startup { api, remote, models })
+}
+
+/// When ssh (started by the server vault) needs a password, it runs this same program and reads the
+/// answer from its output. Any other question, such as confirming a changed host key, gets no answer.
+fn answer_ssh_prompt() -> bool {
+    let Ok(secret) = std::env::var(servers::ASKPASS_ENV) else { return false };
+    let prompt = std::env::args().nth(1).unwrap_or_default().to_lowercase();
+    if prompt.contains("yes/no") || prompt.contains("fingerprint") {
+        std::process::exit(1);
+    }
+    println!("{secret}");
+    true
+}
+
+#[tokio::main]
+async fn main() {
+    if answer_ssh_prompt() {
+        return;
+    }
+    // One TLS provider for the whole program; set before the first connection.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    if let Err(e) = run().await {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    // Before anything can put another file where this program was started from.
+    copy::note();
+    store::leave_package_folder();
+    // A command line that cannot be understood ends with 1, like every other failure: 2 is kept
+    // for "steps were refused" in `lscode -p`. Asking for --help or --version is not a failure.
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        let _ = e.print();
+        std::process::exit(if e.use_stderr() { 1 } else { 0 });
+    });
+    update::cleanup();
+    match cli.command {
+        Some(Sub::Login) => return auth::login().await,
+        Some(Sub::Logout) => {
+            // Background sessions hold the sign-in in memory; they end with it.
+            let _ = daemon::stop().await;
+            return auth::logout().await;
+        }
+        Some(Sub::Providers { action }) => {
+            let list = || {
+                let saved = providers::load().providers;
+                if saved.is_empty() {
+                    println!("No providers connected. Add one with: lscode providers add <openai|anthropic|google|xai|deepseek|mistral|groq|openrouter|other>");
+                }
+                let view = providers::view();
+                for p in view["providers"].as_array().into_iter().flatten() {
+                    let models: Vec<&str> = p["models"].as_array().into_iter().flatten().filter(|m| m["shown"].as_bool() == Some(true)).filter_map(|m| m["id"].as_str()).collect();
+                    println!("{} ({}): {} of {} models{}", p["name"].as_str().unwrap_or(""), p["id"].as_str().unwrap_or(""), models.len(), p["models"].as_array().map(Vec::len).unwrap_or(0), if p["pick"].as_bool() == Some(true) { ", added by ID" } else { "" });
+                    for m in models {
+                        println!("  {}:{m}", p["id"].as_str().unwrap_or(""));
+                    }
+                }
+            };
+            let Some(action) = action else {
+                list();
+                return Ok(());
+            };
+            if matches!(action, ProviderAction::List) {
+                list();
+                return Ok(());
+            }
+            // Everything that changes the list needs the feature enabled on the account.
+            let (_, remote) = connect_config().await?;
+            if !remote.features.own_models {
+                bail!("Your own AI providers are switched off at LessStrict.");
+            }
+            let said = match action {
+                ProviderAction::Add { which, name, address, context } => {
+                    let other = matches!(which.as_str(), "other" | "custom");
+                    if !other && providers::preset(&which).is_none() {
+                        bail!("Unknown provider \"{which}\". Use one of: {}, or \"other\" for a custom OpenAI-compatible server.", providers::PRESETS.iter().map(|p| p.id).collect::<Vec<_>>().join(", "));
+                    }
+                    if other && (name.is_none() || address.is_none()) {
+                        bail!("A custom provider needs a name and a base URL: lscode providers add other --name Ollama --address http://localhost:11434/v1");
+                    }
+                    let key = match std::env::var("LSCODE_PROVIDER_KEY") {
+                        Ok(k) if !k.trim().is_empty() => k,
+                        _ => read_secret(if other { "API key (hidden; press enter for none): " } else { "API key (hidden): " })?,
+                    };
+                    println!("Connecting...");
+                    providers::add(providers::Adding { preset: if other { providers::CUSTOM.to_string() } else { which }, name: name.unwrap_or_default(), base: address.unwrap_or_default(), key, context, signed_in: false }).await.map(|p| {
+                        let next = if p.chosen.is_some() { format!("Add one with: lscode providers model {} <id>", p.id) } else { "Pick one with /model in LS Code.".to_string() };
+                        format!("{} {next}", providers::added_note(&p))
+                    })
+                }
+                ProviderAction::Login => {
+                    println!("Opening your browser to sign in to OpenRouter. Finish there; this waits up to five minutes.");
+                    match providers::openrouter_sign_in(|page| {
+                        println!("If no page opened, open this address yourself:\n{page}");
+                        let _ = open::that(page);
+                    })
+                    .await
+                    {
+                        Ok(key) => providers::add(providers::Adding { preset: "openrouter".to_string(), key, signed_in: true, ..Default::default() }).await.map(|p| format!("{} Add one with: lscode providers model openrouter <id>", providers::added_note(&p))),
+                        Err(e) => Err(e),
+                    }
+                }
+                ProviderAction::Model { provider, id } => providers::add_model(&provider, &id).map(|m| format!("Added {provider}:{m}.")),
+                ProviderAction::Hide { provider, id } => providers::remove_model(&provider, &id).map(|()| format!("Removed {id} from your lists.")),
+                ProviderAction::Refresh { provider } => providers::refresh(&provider).await.map(|n| format!("Models refreshed: {n} available from {provider}.")),
+                ProviderAction::Remove { provider } => match providers::remove(&provider) {
+                    Ok(true) => Ok(format!("Removed {provider}. Its key was deleted from your keychain.")),
+                    Ok(false) => Err(format!("There is no provider called {provider}.")),
+                    Err(e) => Err(e),
+                },
+                ProviderAction::List => Ok(String::new()),
+            };
+            match said {
+                Ok(text) => println!("{text}\nOpen sessions pick this up after /refresh."),
+                Err(e) => bail!("{e}"),
+            }
+            return Ok(());
+        }
+        Some(Sub::Local { action }) => {
+            if matches!(action, Some(LocalAction::Hardware)) {
+                let hw = local::detect_hardware();
+                println!("{}", hw.summary);
+                return Ok(());
+            }
+            let (_, remote) = connect_config().await?;
+            if !remote.local_models_allowed() {
+                bail!("{}", remote.local_models_reason());
+            }
+            match action.unwrap_or(LocalAction::List) {
+                LocalAction::Hardware => {}
+                LocalAction::List => {
+                    let hw = local::detect_hardware();
+                    let cfg = local::load_config();
+                    println!("Device: {}", hw.summary);
+                    if cfg.catalog.is_empty() {
+                        println!("No local models scanned yet. Run: lscode local scan");
+                    } else {
+                        for m in &cfg.catalog {
+                            let on = cfg.enabled.iter().any(|e| e == &m.id);
+                            let fit = local::fit_for_device(m.size_bytes, &hw);
+                            println!("  [{}] {}  ({} · {} · {})  id={}", if on { "ON " } else { "off" }, m.name, m.source, local::format_bytes(m.size_bytes), fit.label, m.id);
+                        }
+                    }
+                }
+                LocalAction::Scan => {
+                    println!("Scanning LM Studio, Ollama, and GGUF folders...");
+                    let res = local::scan_device().await;
+                    println!("Device: {}", res.hardware.summary);
+                    for rt in &res.runtimes {
+                        println!("  Runtime {}: {} ({})", rt.name, if rt.running { "running" } else if rt.installed { "installed" } else { "not found" }, rt.note);
+                    }
+                    println!("Found {} local model{}:", res.models.len(), if res.models.len() == 1 { "" } else { "s" });
+                    for m in &res.models {
+                        let fit = local::fit_for_device(m.size_bytes, &res.hardware);
+                        println!("  {}  [{} · {} · {}]  id={}", m.name, m.source, local::format_bytes(m.size_bytes), fit.label, m.id);
+                    }
+                }
+                LocalAction::Search { query } => {
+                    let hw = local::detect_hardware();
+                    println!("Searching Hugging Face GGUF models for \"{query}\" ({})...", hw.summary);
+                    let results = local::search_huggingface(&query, &hw).await.map_err(|e| anyhow!("{e}"))?;
+                    if results.is_empty() {
+                        println!("No matching GGUF models found.");
+                    } else {
+                        for r in results {
+                            println!("{} ({} downloads)", r.repo, r.downloads);
+                            for f in r.files {
+                                println!("  - {}  [{} · {} · {}]", f.file, f.quant, f.size_label, f.fit.label);
+                            }
+                        }
+                    }
+                }
+                LocalAction::Enable { id } => {
+                    let msg = local::set_enabled(&id, true).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
+                LocalAction::Disable { id } => {
+                    let msg = local::set_enabled(&id, false).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
+                LocalAction::AddFolder { path } => {
+                    let msg = local::add_folder(&path).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
+            }
+            return Ok(());
+        }
+        Some(Sub::Mcp { action }) => {
+            match action {
+                McpAction::Add { name, target } => {
+                    // lscode mcp add x "npx -y pkg": one quoted word that is a whole command line.
+                    let target = match target.as_slice() {
+                        [one] if one.contains(char::is_whitespace) && !std::path::Path::new(one).exists() => mcp::split_words(one),
+                        _ => target,
+                    };
+                    mcp::add_server(&name, &target)?;
+                    println!("Saved MCP server \"{name}\". It connects the next time lscode starts.");
+                    if let Some(note) = mcp::McpConfig::load().servers.get(&name).and_then(mcp::warning) {
+                        println!("{note}");
+                    }
+                }
+                McpAction::Login { name } => {
+                    let config = mcp::McpConfig::load();
+                    let Some(server) = config.servers.get(&name) else { bail!("There is no MCP server called {name}.") };
+                    println!("Opening your browser to sign in to {name}. Finish there; this waits up to five minutes.");
+                    let said = mcp::sign_in(&name, server, Settings::load().proxy_mode, |page| {
+                        println!("If no page opened, open this address yourself:\n{page}");
+                        let _ = open::that(page);
+                    })
+                    .await;
+                    match said {
+                        Ok(()) => println!("Signed in to {name}. It is used the next time lscode connects."),
+                        Err(why) => bail!("Signing in to {name} did not work: {why}."),
+                    }
+                }
+                McpAction::Logout { name } => {
+                    println!("{}", if mcp_auth::forget(&name) { format!("Forgot the sign-in to {name}.") } else { format!("There was no sign-in kept for {name}.") });
+                }
+                McpAction::Remove { name } => {
+                    if mcp::remove_server(&name)? {
+                        println!("Removed MCP server \"{name}\".");
+                    } else {
+                        bail!("There is no MCP server called {name}.");
+                    }
+                }
+                McpAction::List => {
+                    let cfg = mcp::McpConfig::load();
+                    if cfg.servers.is_empty() {
+                        println!("No MCP servers. Add one with: lscode mcp add <name> <command or address>");
+                    }
+                    for (name, s) in &cfg.servers {
+                        let target = s.url.clone().unwrap_or_else(|| std::iter::once(s.command.clone().unwrap_or_default()).chain(s.args.iter().cloned()).collect::<Vec<_>>().join(" "));
+                        println!("{name}{}  {target}", if s.disabled { " (off)" } else { "" });
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Some(Sub::Daemon { action }) => {
+            return match action.as_deref() {
+                None => daemon::serve().await,
+                Some("stop") => {
+                    println!("{}", if daemon::stop().await? { "The background service and its sessions are stopped." } else { "The background service is not running." });
+                    Ok(())
+                }
+                Some(other) => bail!("Unknown action \"{other}\". Use: lscode daemon stop"),
+            };
+        }
+        Some(Sub::Crew { action, name }) => {
+            let Some(action) = action else {
+                println!("{}", crew::describe());
+                return Ok(());
+            };
+            if action == "tell" {
+                let [which, robot, text] = name.as_slice() else { bail!("Use: lscode crew tell \"<crew>\" \"<robot or all>\" \"<instruction>\"") };
+                let Some(found) = crew::find(which) else { bail!("There is no crew called \"{which}\".") };
+                match crew::tell(&found.crew.id, if robot.eq_ignore_ascii_case("all") { "" } else { robot }, text) {
+                    Ok(said) => println!("{said}"),
+                    Err(e) => bail!(e),
+                }
+                return Ok(());
+            }
+            if action == "model" {
+                let [which, robot, model] = name.as_slice() else { bail!("Use: lscode crew model \"<crew>\" \"<robot or all>\" \"<model or default>\"") };
+                let Some(found) = crew::find(which) else { bail!("There is no crew called \"{which}\".") };
+                // The account's models, so a name is matched to one of them and a wrong one is said.
+                let models = connect().await?.models;
+                let robot = if robot.eq_ignore_ascii_case("all") { "" } else { robot.as_str() };
+                match crew::act(&serde_json::json!({ "what": "crew_robot_model", "crew": found.crew.id, "robot": robot, "model": model }), &std::env::current_dir()?, &models) {
+                    Ok(said) => println!("{said}"),
+                    Err(e) => bail!(e),
+                }
+                return Ok(());
+            }
+            if action == "nonstop" {
+                // The last word is on or off; the crew's name is what stands before it.
+                let Some((last, which)) = name.split_last().filter(|(_, which)| !which.is_empty()) else { bail!("Use: lscode crew nonstop \"<crew>\" on|off") };
+                let on = match last.to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" => true,
+                    "off" | "no" | "false" => false,
+                    _ => bail!("Use: lscode crew nonstop \"<crew>\" on|off"),
+                };
+                let which = which.join(" ");
+                let Some(found) = crew::find(&which) else { bail!("There is no crew called \"{which}\".") };
+                match crew::set_pace(&found.crew.id, Some(on), None) {
+                    Ok(said) => println!("{said}"),
+                    Err(e) => bail!(e),
+                }
+                return Ok(());
+            }
+            let what = match action.as_str() {
+                "start" => "crew_start",
+                "stop" => "crew_stop",
+                "ok" => "crew_decide",
+                "remove" => "crew_remove",
+                other => bail!("Unknown action \"{other}\". Use: lscode crew start|stop|ok|remove <name>, lscode crew nonstop \"<crew>\" on|off, lscode crew tell \"<crew>\" \"<robot or all>\" \"<instruction>\", or lscode crew model \"<crew>\" \"<robot or all>\" \"<model or default>\""),
+            };
+            let name = name.join(" ");
+            let Some(found) = crew::find(&name) else { bail!(if name.is_empty() { format!("Say which crew: lscode crew {action} <name>") } else { format!("There is no crew called \"{name}\".") }) };
+            // The command line cannot tell a person from a script or from an AI's shell, so it
+            // never counts as the user's hand: it starts what a command or an AI working alone
+            // stopped, and not a crew the user switched off. The background service decides, so
+            // for a start it is brought up first.
+            if what == "crew_start" {
+                daemon::up().await?;
+            }
+            let by = crew::Who::Command;
+            // The tests that work a crew without a window have no Start to press. In the build made
+            // for testing, and in no other, they may say that their command is the user's own hand.
+            // The background service still takes that only from the same build it is itself.
+            #[cfg(debug_assertions)]
+            let by = if std::env::var_os("LSCODE_TEST_HAND").is_some() { crew::Who::User } else { by };
+            match crew::act(&serde_json::json!({ "what": what, "crew": found.crew.id, "yes": true, "by": by.word() }), &std::env::current_dir()?, &[]) {
+                Ok(said) => println!("{said}"),
+                Err(e) => bail!(e),
+            }
+            return Ok(());
+        }
+        Some(Sub::Sessions) => {
+            let list = daemon::list().await?;
+            if list.is_empty() {
+                println!("No sessions are running in the background.");
+                return Ok(());
+            }
+            println!("{:<10} {:<18} {:<34} {}", "ID", "STATE", "FOLDER", "TASK");
+            for s in list {
+                let state = if s.waiting { "waiting for you".to_string() } else if s.busy { "working".to_string() } else { format!("idle {}m", s.idle_secs / 60) };
+                println!("{:<10} {:<18} {:<34} {}", s.id, state, tools::clip(&history::short_folder(&s.cwd, 32), 32), tools::clip(&s.title, 60));
+            }
+            println!("\nOpen one with: lscode attach <id>");
+            return Ok(());
+        }
+        Some(Sub::DesignCheck { path, url }) => {
+            let cwd = std::env::current_dir()?;
+            let mut failed = false;
+            if path.is_some() || url.is_none() {
+                let root = path.map(|p| tools::resolve(&cwd, &p)).unwrap_or_else(|| cwd.clone());
+                if !root.exists() {
+                    anyhow::bail!("There is nothing at {}.", root.display());
+                }
+                let report = design_check::check(&root, &cwd);
+                println!("{}", design_check::render(&report));
+                failed |= design_check::has_must(&report);
+            }
+            if let Some(url) = url {
+                let address = design_render::address(&cwd, &url).map_err(anyhow::Error::msg)?;
+                let seen = design_render::check(&address, &design_render::picture_dir()).await.map_err(anyhow::Error::msg)?;
+                println!("\n{}", design_render::render(&seen, false));
+                failed |= design_render::has_must(&seen);
+            }
+            if failed {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some(Sub::Attach { id }) => return tui::run(Settings::for_new_session(), std::env::current_dir()?, Some(id), tui::Open::Fresh, None).await,
+        Some(Sub::Update) => {
+            if store::packaged() {
+                println!("{}", store::UPDATE_NOTE);
+                return Ok(());
+            }
+            // The server may name a different download address; not being signed in is no obstacle.
+            let remote = match auth::load_token() {
+                Some(t) => Api::new(Some(t))?.config().await.ok(),
+                None => None,
+            };
+            println!("Checking for a newer LS Code (you have {})...", api::VERSION);
+            match update::run(remote.as_ref().and_then(|r| r.download_base.as_deref()), None).await? {
+                update::Outcome::Current => println!("You already have the newest version."),
+                update::Outcome::Updated { path } => {
+                    let version = update::version_label(&path);
+                    println!("Updated LS Code{version} at {}. Start lscode again to use it.", path.display());
+                }
+            }
+            return Ok(());
+        }
+        Some(Sub::Acp { action }) => {
+            return match action.as_deref() {
+                None => acp::serve().await,
+                Some("login") => auth::login().await,
+                Some(other) => bail!("lscode acp does not know \"{other}\". Editors start it as: lscode acp"),
+            };
+        }
+        Some(Sub::App) => {
+            #[cfg(windows)]
+            return app::run(Settings::for_new_session(), std::env::current_dir()?);
+            #[cfg(not(windows))]
+            bail!("LS Code's window is on Windows for now. Here, run lscode in a terminal: it is the same LS Code.");
+        }
+        Some(Sub::Sound { name, save }) => {
+            let wanted: Vec<sound::Cue> = match name.as_deref() {
+                None => sound::Cue::ALL.to_vec(),
+                Some(n) => vec![sound::Cue::ALL.into_iter().find(|c| c.name() == n.to_lowercase()).ok_or_else(|| anyhow!("There is no sound called \"{n}\". The sounds are: question, attention, done, failed."))?],
+            };
+            if let Some(file) = save {
+                std::fs::write(&file, sound::wav(wanted[0]))?;
+                println!("Saved the {} sound to {file}.", wanted[0].name());
+                return Ok(());
+            }
+            for cue in wanted {
+                println!("{:<10} {}", cue.name(), cue.about());
+                if !sound::play(cue) {
+                    bail!("This computer gave LS Code no way to play a sound.");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+            }
+            return Ok(());
+        }
+        Some(Sub::Whoami) => {
+            let (_, remote) = connect_config().await?;
+            println!("{} ({} plan) on {}", remote.account.email, remote.account.plan.map(|p| p.name).unwrap_or_else(|| "no".into()), base_url());
+            return Ok(());
+        }
+        None => {}
+    }
+
+    // A model named on the command line is the user's word for this run, also over what a resumed session had.
+    let asked_model = cli.model.clone();
+    let (mode, model, budget, no_guard) = (cli.mode, cli.model, cli.budget, cli.no_guard);
+    // Worked out inside each branch, so that with -p a wrong --mode is reported the way the
+    // script asked for (as a result object), not only as a line on standard error.
+    let session_settings = move || -> Result<(Settings, std::path::PathBuf)> {
+        let mut settings = Settings::for_new_session();
+        if let Some(m) = &mode {
+            settings.permission_mode = parse_mode(m)?;
+        }
+        if let Some(m) = model {
+            settings.model_main = Some(m);
+        }
+        if let Some(b) = budget {
+            settings.task_budget_usd = Some(b);
+        }
+        if no_guard {
+            settings.guard_off = true;
+        }
+        Ok((settings, std::env::current_dir()?))
+    };
+
+    match cli.print {
+        Some(task) => {
+            let format = Output::parse(cli.output.as_deref())?;
+            let began = std::time::Instant::now();
+            let goal = cli.goal;
+            let outcome = async {
+                let (settings, cwd) = session_settings()?;
+                // A task piped in: lscode -p - < task.txt
+                let task = if task.trim() == "-" { read_task()? } else { task };
+                if task.trim().is_empty() {
+                    bail!("There is no task. Give one after -p, or pipe one in with: lscode -p -");
+                }
+                let s = connect().await?;
+                // A model of the user's own that was asked for by name and cannot be used: the run
+                // stops here, instead of quietly doing the work on a model LessStrict bills.
+                if let Some(m) = asked_model.as_deref().filter(|m| m.contains(':') && !s.models.iter().any(|x| x.id == *m)) {
+                    if local::is_local_id(m) {
+                        bail!("{}", local::gone(m));
+                    }
+                    bail!("{}", providers::gone(m));
+                }
+                headless(s, settings, cwd, task, goal, format).await
+            }
+            .await;
+            let status = match outcome {
+                Ok(status) => {
+                    match status {
+                        "stopped" => eprintln!("Stopped."),
+                        "budget_reached" => eprintln!("Stopped at the budget."),
+                        "failed" => eprintln!("The task did not finish."),
+                        "steps_refused" => eprintln!("Some steps were refused, because nobody was there to say yes. See --mode and --no-guard in: lscode --help"),
+                        _ => {}
+                    }
+                    status
+                }
+                // It never got as far as the task. A script that asked for JSON still gets its result object.
+                Err(e) => {
+                    let status = if e.downcast_ref::<NotSignedIn>().is_some() { "not_signed_in" } else { "failed" };
+                    eprintln!("{e}");
+                    if format != Output::Text {
+                        let got = Gathered { errors: vec![e.to_string()], ..Default::default() };
+                        put(&format!("{}\n", got.result(status, "", began.elapsed().as_secs_f64())));
+                    }
+                    status
+                }
+            };
+            local::stop_managed_server();
+            match exit_code(status) {
+                0 => Ok(()),
+                // The engine may still be busy stopping; the result is out, so this ends here.
+                code => std::process::exit(code),
+            }
+        }
+        None => {
+            let (settings, cwd) = session_settings()?;
+            let open = if cli.carry_on { tui::Open::Latest } else if cli.resume { tui::Open::Pick } else { tui::Open::Fresh };
+            let res = tui::run(settings, cwd, None, open, asked_model).await;
+            local::stop_managed_server();
+            res
+        }
+    }
+}
+
+/// The most that `lscode -p -` reads from standard input.
+const MAX_TASK: usize = 1024 * 1024;
+
+/// The task for `lscode -p -`, read from standard input.
+fn read_task() -> Result<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    // Nothing was piped in: without a word, this would look like it had frozen.
+    if stdin.is_terminal() {
+        eprintln!("Type the task, then press {} to send it.", if cfg!(windows) { "Ctrl+Z and then Enter" } else { "Ctrl+D" });
+    }
+    let mut bytes = Vec::new();
+    stdin.lock().take(MAX_TASK as u64 + 1).read_to_end(&mut bytes)?;
+    decode_task(&bytes)
+}
+
+/// Piped text as a task, whatever wrote it: plain UTF-8, UTF-8 with the mark Windows editors put
+/// in front, or the UTF-16 that Windows PowerShell writes with `>`. Bytes that are no text at all
+/// become the replacement sign instead of stopping the run.
+fn decode_task(bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_TASK {
+        bail!("The task piped in is larger than 1 MB. Put the long material in a file and name that file in the task instead.");
+    }
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| -> String {
+        let units = rest.chunks_exact(2).map(|c| unit([c[0], c[1]]));
+        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+    };
+    let text = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        utf16(rest, u16::from_le_bytes)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        utf16(rest, u16::from_be_bytes)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    Ok(text.trim_start_matches('\u{FEFF}').to_string())
+}
+
+/// Writes to standard output and hands it on at once. False when nobody is reading any more
+/// (`lscode -p ... | head -1`): the caller then ends quietly instead of failing loudly.
+fn put(text: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
+}
+
+/// What the program ends with for each way a `-p` run can end.
+fn exit_code(status: &str) -> i32 {
+    match status {
+        "done" => 0,
+        "steps_refused" => 2,
+        "not_signed_in" => 3,
+        "budget_reached" => 4,
+        "stopped" => 130,
+        _ => 1,
+    }
+}
+
+/// How `lscode -p` prints what happened.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Output {
+    /// The answer on standard output, the steps on standard error. For people.
+    Text,
+    /// One JSON object when the task ends. For scripts.
+    Json,
+    /// One JSON object per line as things happen, the last one being the result.
+    StreamJson,
+}
+
+impl Output {
+    fn parse(word: Option<&str>) -> Result<Output> {
+        Ok(match word.map(str::to_lowercase).as_deref() {
+            None | Some("text") => Output::Text,
+            Some("json") => Output::Json,
+            Some("stream-json" | "stream" | "jsonl") => Output::StreamJson,
+            Some(other) => bail!("--output does not know \"{other}\". It takes text, json or stream-json."),
+        })
+    }
+}
+
+/// What a `-p` run gathers for its JSON result.
+#[derive(Default)]
+struct Gathered {
+    /// What is being said right now: the words since the last step.
+    answer: String,
+    /// What was said before each run of steps, in order.
+    texts: Vec<String>,
+    steps: Vec<serde_json::Value>,
+    errors: Vec<String>,
+    refused: Vec<String>,
+    usage: Option<agent::Totals>,
+    judge: Option<bool>,
+    /// The saved session this run became, as the engine reported it.
+    session: String,
+}
+
+impl Gathered {
+    /// A step is starting: what was said up to here is one finished piece of text.
+    fn end_block(&mut self) {
+        let said = self.answer.trim();
+        if !said.is_empty() {
+            self.texts.push(said.to_string());
+        }
+        self.answer.clear();
+    }
+
+    /// How the run ended, in the word the result carries. A task that ended normally but had steps
+    /// refused did not do what was asked, and a script must be able to tell.
+    fn status(&self, end: &TurnEnd) -> &'static str {
+        match end {
+            TurnEnd::Done if !self.refused.is_empty() => "steps_refused",
+            TurnEnd::Done => "done",
+            TurnEnd::Cancelled => "stopped",
+            TurnEnd::BudgetReached => "budget_reached",
+            TurnEnd::Failed => "failed",
+        }
+    }
+
+    /// The result object: the same for json and as the last line of stream-json.
+    ///
+    /// `texts` is everything the model said, one entry per stretch between steps. `answer` is the
+    /// last of them: normally what it said after its last step, and when it ran one more step
+    /// after writing its answer, the answer it wrote before that step.
+    fn result(&self, status: &str, model: &str, seconds: f64) -> serde_json::Value {
+        let mut texts = self.texts.clone();
+        if !self.answer.trim().is_empty() {
+            texts.push(self.answer.trim().to_string());
+        }
+        let u = self.usage.clone().unwrap_or_default();
+        let session = Some(self.session.as_str()).filter(|s| !s.is_empty());
+        serde_json::json!({
+            "type": "result",
+            "ok": status == "done",
+            "status": status,
+            "answer": texts.last().cloned().unwrap_or_default(),
+            "texts": texts,
+            "steps": self.steps,
+            "refused": self.refused,
+            "errors": self.errors,
+            "judge_approved": self.judge,
+            "model": model,
+            "session_id": session,
+            "seconds": (seconds * 10.0).round() / 10.0,
+            "cost_usd": (u.value_usd * 1e6).round() / 1e6,
+            "input_tokens": u.input_tokens,
+            "output_tokens": u.output_tokens,
+            "cached_tokens": u.cached_tokens,
+            "requests": u.requests,
+            "version": api::VERSION,
+        })
+    }
+}
+
+/// `lscode -p "task"`: no screen to ask on, so anything that would need a yes is refused unless the
+/// mode already allows it. Returns the word for how it ended (see `exit_code`); by then the result
+/// has been printed.
+async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, task: String, goal: bool, format: Output) -> Result<&'static str> {
+    let text = format == Output::Text;
+    // With json the steps still go to standard error, where a script's output is not; a stream has them as lines.
+    let quiet = format == Output::StreamJson;
+    macro_rules! say {
+        ($($arg:tt)*) => { if !quiet { eprintln!($($arg)*); } };
+    }
+    let began = std::time::Instant::now();
+    let mut got = Gathered::default();
+    let mut model = settings.model_main.clone().unwrap_or_default();
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let folder = cwd.display().to_string();
+    // One task and out: nothing could wake this session later.
+    settings.one_shot = true;
+    let (handle, mut events) = agent::spawn(EngineConfig { api: s.api, cwd, settings, remote: s.remote, models: s.models }).map_err(|e| anyhow!(e))?;
+    // Ctrl+C once asks the task to stop, and the result then says "stopped". A second one ends
+    // the run at once, for when stopping itself hangs (a command that will not die).
+    let force = std::sync::Arc::new(tokio::sync::Notify::new());
+    {
+        let (h, force) = (handle.clone(), force.clone());
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            h.cancel();
+            if !quiet {
+                eprintln!("Stopping. Press Ctrl+C again to end at once.");
+            }
+            if tokio::signal::ctrl_c().await.is_ok() {
+                force.notify_one();
+            }
+        });
+    }
+    handle.send(if goal { Command::Goal(task) } else { Command::Submit(task) });
+    let mut wrote_text = false;
+    let mut cost = 0.0;
+    // Whoever reads the output has gone (`| head -1`): stop the work and end without a word.
+    macro_rules! out {
+        ($text:expr) => {
+            if !put($text) {
+                handle.cancel();
+                std::process::exit(1);
+            }
+        };
+    }
+    macro_rules! line {
+        ($value:expr) => {
+            if format == Output::StreamJson {
+                out!(&format!("{}\n", $value));
+            }
+        };
+    }
+    // Prints the result and ends the run with the given word.
+    macro_rules! finish {
+        ($status:expr) => {{
+            let status: &'static str = $status;
+            if wrote_text {
+                out!("\n");
+            }
+            say!("(${cost:.4})");
+            if !text {
+                out!(&format!("{}\n", got.result(status, &model, began.elapsed().as_secs_f64())));
+            }
+            return Ok(status);
+        }};
+    }
+    // The first line of a stream: what is running, where. The engine says so before anything else.
+    let mut opened = false;
+    macro_rules! open {
+        () => {
+            if !opened {
+                // (Set also on the way out, where nothing reads it again.)
+                #[allow(unused_assignments)]
+                {
+                    opened = true;
+                }
+                let session = Some(got.session.as_str()).filter(|s| !s.is_empty());
+                line!(serde_json::json!({ "type": "start", "model": model, "session_id": session, "folder": folder, "version": api::VERSION }));
+            }
+        };
+    }
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => match ev {
+                Some(ev) => ev,
+                None => break,
+            },
+            _ = force.notified() => finish!("stopped"),
+        };
+        if !matches!(ev, Event::State(_)) {
+            open!();
+        }
+        // The answer streams to stdout without a line end; anything else starts on a fresh line.
+        if wrote_text && !matches!(ev, Event::Text(_) | Event::Reasoning(_) | Event::Usage(_) | Event::State(_) | Event::ToolProgress { .. }) {
+            out!("\n");
+            wrote_text = false;
+        }
+        match ev {
+            Event::Text(t) => {
+                got.answer.push_str(&t);
+                line!(serde_json::json!({ "type": "text", "text": t }));
+                if text {
+                    wrote_text = true;
+                    out!(&t);
+                }
+            }
+            Event::State(state) => {
+                model = state.model;
+                got.session = state.session;
+                open!();
+            }
+            Event::ToolStarted { id, summary, .. } => {
+                say!("- {summary}");
+                // What was said so far is one piece of text; the answer is the last such piece.
+                got.end_block();
+                line!(serde_json::json!({ "type": "step_started", "id": id, "step": summary }));
+                names.insert(id, summary);
+            }
+            Event::ToolFinished { id, ok, output } => {
+                // The engine's words for a refusal are written for someone at a screen. Here nobody was asked.
+                let output = if !ok && output.trim() == "You said no." { "Refused: nobody was there to say yes.".to_string() } else { output };
+                if !ok {
+                    say!("  failed: {}", tools::clip(output.lines().next().unwrap_or(""), 200));
+                }
+                let step = names.remove(&id).unwrap_or_default();
+                let mut entry = serde_json::json!({ "step": step, "ok": ok });
+                if !ok {
+                    entry["problem"] = serde_json::json!(tools::clip(&output, 2000));
+                }
+                let mut shown = entry.clone();
+                shown["type"] = serde_json::json!("step_finished");
+                shown["id"] = serde_json::json!(id);
+                line!(shown);
+                got.steps.push(entry);
+            }
+            Event::PermissionNeeded { id, summary, access, .. } => {
+                got.refused.push(summary.clone());
+                line!(serde_json::json!({ "type": "refused", "step": summary }));
+                let how = match access {
+                    Access::Shell => "allow commands with --mode full",
+                    Access::Mcp => "allow MCP tools with --mode full",
+                    Access::Server => "allow commands on servers with --mode full, or mark the server trusted with /server trust",
+                    Access::Publish => "allow publishing with --mode full",
+                    Access::Database => "allow database changes with --mode full",
+                    _ => "allow file changes with --mode auto-edit or --mode full",
+                };
+                // The guard holds in ask and auto-edit. Full access asks nothing, and --no-guard lets a guarded step through in the other modes.
+                let how = if summary.contains("  ·  Careful: ") { "the guard holds this kind of step for a yes; --mode full asks nothing at all, and --no-guard switches the guard off for a run" } else { how };
+                say!("- {summary}: refused. There is no screen to ask on; {how}.");
+                handle.send(Command::Permission { id, decision: Decision::Deny });
+            }
+            Event::Question { id, question, .. } => {
+                say!("- The AI asked: {question}\n  There is no screen to answer on, so it was told to decide itself.");
+                line!(serde_json::json!({ "type": "question", "question": question }));
+                handle.send(Command::Answer { id, text: "There is no way to answer here. Decide sensibly yourself and say what you decided.".to_string() });
+            }
+            Event::GoalReview { id, criteria } => {
+                say!("Finished means all of these, checked by the judge:");
+                for (i, c) in criteria.iter().enumerate() {
+                    say!("  {}. {c}", i + 1);
+                }
+                line!(serde_json::json!({ "type": "finish_line", "criteria": criteria }));
+                handle.send(Command::Permission { id, decision: Decision::Once });
+            }
+            Event::Judge { approved, round, text, from_report } => {
+                say!("{} (round {round})", if approved { "Judge approved" } else if from_report { "Judge read the report: not finished yet" } else { "Judge: not finished yet" });
+                for l in text.lines().filter(|l| !l.trim().is_empty()) {
+                    say!("  {}", l.trim());
+                }
+                got.judge = Some(approved);
+                line!(serde_json::json!({ "type": "judge", "approved": approved, "round": round, "text": text }));
+            }
+            Event::Notice(n) => {
+                say!("{n}");
+                line!(serde_json::json!({ "type": "notice", "text": n }));
+            }
+            Event::Error(e) => {
+                say!("Error: {e}");
+                line!(serde_json::json!({ "type": "error", "text": e }));
+                got.errors.push(e);
+            }
+            Event::Usage(t) => {
+                cost = t.value_usd;
+                got.usage = Some(t);
+            }
+            Event::TurnFinished(end) => finish!(got.status(&end)),
+            _ => {}
+        }
+    }
+    // The engine went away without saying how the task ended. That is a failure, and it is said
+    // as one: a script waiting for the result must not be left with nothing and a 0.
+    let gone = "LS Code stopped before the task finished.";
+    say!("Error: {gone}");
+    open!();
+    line!(serde_json::json!({ "type": "error", "text": gone }));
+    got.errors.push(gone.to_string());
+    finish!("failed")
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+
+    #[test]
+    fn a_piped_task_is_read_whatever_wrote_it() {
+        assert_eq!(decode_task(b"fix the tests\r\n").unwrap(), "fix the tests\r\n");
+        // The mark some Windows editors put in front must not hide a command.
+        assert_eq!(decode_task(b"\xEF\xBB\xBF/review 12").unwrap(), "/review 12");
+        assert!(decode_task(b"\xEF\xBB\xBF").unwrap().trim().is_empty());
+        // What Windows PowerShell writes with `>`: UTF-16 with its mark, and the other byte order.
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain("/review é".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain("/review é".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(decode_task(&le).unwrap(), "/review é");
+        assert_eq!(decode_task(&be).unwrap(), "/review é");
+        // Bytes that are not text do not stop the run.
+        assert_eq!(decode_task(b"caf\xE9").unwrap(), "caf\u{FFFD}");
+        assert!(decode_task(&vec![b'a'; MAX_TASK]).is_ok());
+        let said = decode_task(&vec![b'a'; MAX_TASK + 1]).unwrap_err().to_string();
+        assert!(said.contains("larger than 1 MB"), "{said}");
+    }
+
+    #[test]
+    fn the_result_says_how_it_ended_and_the_program_ends_to_match() {
+        let mut got = Gathered::default();
+        assert_eq!((got.status(&TurnEnd::Done), got.status(&TurnEnd::Cancelled), got.status(&TurnEnd::BudgetReached), got.status(&TurnEnd::Failed)), ("done", "stopped", "budget_reached", "failed"));
+        assert_eq!(["done", "failed", "steps_refused", "not_signed_in", "budget_reached", "stopped", "anything else"].map(exit_code), [0, 1, 2, 3, 4, 130, 1]);
+        // The answer is the last thing said, also when one more step came after it.
+        got.answer.push_str("Looking at the code.");
+        got.end_block();
+        got.answer.push_str("  Here is the review: two problems.  ");
+        got.end_block();
+        got.end_block();
+        let r = got.result("done", "m", 1.26);
+        assert_eq!(r["answer"], "Here is the review: two problems.");
+        assert_eq!(r["texts"], serde_json::json!(["Looking at the code.", "Here is the review: two problems."]));
+        assert_eq!((r["ok"].as_bool(), r["seconds"].as_f64(), r["session_id"].is_null(), r["type"].as_str()), (Some(true), Some(1.3), true, Some("result")));
+        got.answer.push_str("Done.");
+        got.session = "s_1".into();
+        assert_eq!(got.result("done", "m", 0.0)["answer"], "Done.");
+        assert_eq!(got.result("done", "m", 0.0)["session_id"], "s_1");
+        // A step nobody could say yes to: the task ended, but not as asked.
+        got.refused.push("Run npm install".into());
+        assert_eq!(got.status(&TurnEnd::Done), "steps_refused");
+        let r = got.result(got.status(&TurnEnd::Done), "m", 0.0);
+        assert_eq!((r["ok"].as_bool(), r["status"].as_str()), (Some(false), Some("steps_refused")));
+        // A failure before the task began still has every field a script reads.
+        let early = Gathered { errors: vec!["You are not signed in yet. Run: lscode login".into()], ..Default::default() }.result("not_signed_in", "", 0.0);
+        assert_eq!((early["ok"].as_bool(), early["status"].as_str(), early["answer"].as_str(), early["errors"][0].as_str()), (Some(false), Some("not_signed_in"), Some(""), Some("You are not signed in yet. Run: lscode login")));
+        for key in ["type", "ok", "status", "answer", "texts", "steps", "refused", "errors", "judge_approved", "model", "session_id", "seconds", "cost_usd", "input_tokens", "output_tokens", "cached_tokens", "requests", "version"] {
+            assert!(early.get(key).is_some(), "{key}");
+        }
+        assert!(anyhow::Error::new(NotSignedIn("x")).downcast_ref::<NotSignedIn>().is_some());
+    }
+}

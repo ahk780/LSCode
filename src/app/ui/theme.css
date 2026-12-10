@@ -1,0 +1,116 @@
+/* The light look. Loaded last: the other files hold the dark one, which stays the default. Every
+   colour of the interface is a token, so most of this is the tokens again in their light values;
+   the rest puts right the few places that name a dark colour directly. */
+:root[data-theme="light"] {
+  --bg-0: #f5f2ec; --bg-1: #faf8f4; --bg-2: #ffffff; --bg-3: #efe9e1; --bg-4: #e2dacf;
+  --line: #e3dcd1; --line-strong: #c9bfb0;
+  --ink: #1d1826; --ink-2: #4a4260; --ink-3: #6d6482;
+  --accent: #995400; --accent-strong: #7d4400; --accent-ink: #ffffff; --accent-soft: rgba(153, 84, 0, 0.1);
+  --plum: #6540d0; --plum-soft: rgba(101, 64, 208, 0.1);
+  --info: #2b5bc9; --info-soft: rgba(43, 91, 201, 0.1);
+  --ok: #17794b; --ok-soft: rgba(23, 121, 75, 0.1);
+  --bad: #bd342b; --bad-soft: rgba(189, 52, 43, 0.09);
+  --blue: #2a67cf; --blue-soft: rgba(42, 103, 207, 0.1);
+  --teal: #0c857b; --teal-soft: rgba(12, 133, 123, 0.1);
+  --pink: #b8377f; --pink-soft: rgba(184, 55, 127, 0.1);
+  --shadow: 0 0 0 1px rgba(40, 30, 60, 0.06), 0 18px 44px -18px rgba(40, 30, 60, 0.28);
+  --shadow-sm: 0 0 0 1px rgba(40, 30, 60, 0.05), 0 6px 16px -10px rgba(40, 30, 60, 0.22);
+  --menu-bg: #ffffff;
+  color-scheme: light;
+}
+
+:root[data-theme="light"] .mark::after { box-shadow: 0 0 14px rgba(153, 84, 0, 0.3); }
+:root[data-theme="light"] .btn.danger,
+:root[data-theme="light"] .err,
+:root[data-theme="light"] .toast.bad,
+:root[data-theme="light"] #send.stopping { border-color: rgba(189, 52, 43, 0.4); }
+:root[data-theme="light"] #send.stopping:hover { background: rgba(189, 52, 43, 0.16); }
+:root[data-theme="light"] .attention,
+:root[data-theme="light"] .goal-bar,
+:root[data-theme="light"] .chip.live,
+:root[data-theme="light"] .chip.warn,
+:root[data-theme="light"] .judge.no { border-color: rgba(153, 84, 0, 0.4); }
+:root[data-theme="light"] .chip.ok,
+:root[data-theme="light"] .judge.yes { border-color: rgba(23, 121, 75, 0.4); }
+:root[data-theme="light"] .drawer { box-shadow: -24px 0 50px -24px rgba(40, 30, 60, 0.3); }
+:root[data-theme="light"] .modal,
+:root[data-theme="light"] .settings,
+:root[data-theme="light"] .palette,
+:root[data-theme="light"] #side-veil { background: rgba(40, 32, 56, 0.34); }
+
+:root[data-theme="light"] .msg-ai code { background: rgba(153, 84, 0, 0.08); box-shadow: inset 0 0 0 1px rgba(153, 84, 0, 0.14); }
+:root[data-theme="light"] .msg-ai blockquote { background: rgba(101, 64, 208, 0.05); }
+:root[data-theme="light"] .msg-user { background: #ebe5f6; border-color: #d8cdee; box-shadow: 0 2px 8px -5px rgba(40, 30, 60, 0.18); }
+:root[data-theme="light"] .msg-user.long::after { background: linear-gradient(to bottom, transparent, #ebe5f6 62%); }
+:root[data-theme="light"] .tool-body { background: #f6f3ed; }
+:root[data-theme="light"] .diff-add { background: rgba(23, 121, 75, 0.1); }
+:root[data-theme="light"] .diff-del { background: rgba(189, 52, 43, 0.1); }
+:root[data-theme="light"] .diff-at { background: rgba(101, 64, 208, 0.08); }
+:root[data-theme="light"] .input-box { box-shadow: 0 0 0 1px rgba(40, 30, 60, 0.03), 0 14px 36px -22px rgba(40, 30, 60, 0.35); }
+:root[data-theme="light"] .input-box:focus-within { box-shadow: 0 0 0 3px var(--tone-soft), 0 14px 36px -20px rgba(40, 30, 60, 0.35); }
+:root[data-theme="light"] .menu,
+:root[data-theme="light"] .palette-card,
+:root[data-theme="light"] .sheet,
+:root[data-theme="light"] .toast { background: #ffffff; }
+:root[data-theme="light"] .switch[aria-checked="true"]::after { background: #ffffff; }
+:root[data-theme="light"] .sheet-actions .btn.primary { color: #ffffff; }
+:root[data-theme="light"] .msg-ai pre { background: #f5f1ea; border-color: #ddd5c8; box-shadow: var(--shadow-sm); }
+:root[data-theme="light"] .msg-ai tbody tr:hover td { background: rgba(40, 30, 60, 0.03); }
+:root[data-theme="light"] .tok-c { color: #6d6482; }
+:root[data-theme="light"] .tok-s { color: #17794b; }
+:root[data-theme="light"] .tok-f { color: #2b5bc9; }
+:root[data-theme="light"] #main.empty::before { opacity: 0.75; }
+
+/* Amber on a tinted ground, the edges of what can be typed in, and what shows how far something is:
+   each dark enough to be read and found on a light page. */
+:root[data-theme="light"] .mode-btn:hover { filter: brightness(0.95); }
+:root[data-theme="light"] .account .plan { color: var(--accent-strong); }
+:root[data-theme="light"] .find { background-color: #ffffff; border-color: var(--line-strong); }
+:root[data-theme="light"] .find:hover { border-color: var(--well-edge); }
+:root[data-theme="light"] .find:focus { border-color: var(--accent); }
+:root[data-theme="light"] #usage::before { background: linear-gradient(90deg, var(--ok) calc(var(--pct, 0) * 1%), var(--line-strong) calc(var(--pct, 0) * 1%)); }
+:root[data-theme="light"] #usage.high::before { background: linear-gradient(90deg, var(--accent) calc(var(--pct, 0) * 1%), var(--line-strong) calc(var(--pct, 0) * 1%)); }
+:root[data-theme="light"] .pbadge,
+:root[data-theme="light"] .avatar { background: hsl(var(--h) 60% 90%); color: hsl(var(--h) 70% 25%); box-shadow: inset 0 0 0 1px hsl(var(--h) 50% 70% / 0.6); }
+:root[data-theme="light"] .slash { background: #ffffff; }
+
+/* What the guard says about a step that asks for a yes: a line of its own, plainly a warning. */
+.careful { display: flex; gap: 9px; align-items: flex-start; color: var(--bad); background: var(--bad-soft); border: 1px solid var(--bad); border-radius: 9px; padding: 7px 11px; font-weight: 600; overflow-wrap: anywhere; }
+.sheet .why { font-size: 12px; color: var(--ink-3); margin-top: -2px; }
+.careful::before { content: "!"; flex: none; width: 18px; height: 18px; margin-top: 2px; border-radius: 50%; display: grid; place-items: center; background: var(--bad); color: var(--bg-2); font: 700 12px/1 var(--sans); }
+
+/* The slash menu, above the message box. */
+.input-box { position: relative; }
+.slash { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 30; max-height: min(44vh, 320px); overflow-y: auto; background: var(--menu-bg, #1d1826); border: 1px solid var(--line-strong); border-radius: 14px; box-shadow: var(--shadow); padding: 6px; display: grid; gap: 1px; }
+.slash-item { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; align-items: baseline; gap: 12px; padding: 7px 10px; border-radius: 9px; cursor: pointer; }
+.slash-item.on { background: var(--bg-3); }
+.slash-item .n { font: 600 13px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.slash-item .hint { font-weight: 400; color: var(--ink-3); }
+.slash-item .d { font-size: 12.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.slash-kind { font-size: 11px; font-weight: 600; color: var(--plum); white-space: nowrap; }
+#palette-list .k-command, #palette-list .k-skill { color: var(--pink); }
+@media (max-width: 620px) { .slash-item { grid-template-columns: minmax(0, 1fr) auto; } .slash-item .d { grid-column: 1 / -1; grid-row: 2; white-space: normal; } }
+
+/* The three choices in Settings. */
+.theme-pick { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-1); flex: none; }
+.theme-pick button { font: inherit; font-size: 12.5px; color: var(--ink-2); background: none; border: 0; border-radius: 7px; padding: 5px 11px; cursor: pointer; }
+.theme-pick button:hover { color: var(--ink); }
+.theme-pick button[aria-checked="true"] { background: var(--bg-4); color: var(--ink); font-weight: 600; }
+.theme-pick button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* The foot of the sidebar: settings and the light/dark switch on one line, the account under it. */
+.side-foot { padding-top: 10px; gap: 8px; }
+.side-foot .foot-row { display: flex; align-items: center; gap: 8px; }
+.side-foot .foot-row .foot-btn { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 10px; font-weight: 600; border: 1px solid transparent; transition: background 0.15s var(--ease), color 0.15s var(--ease), border-color 0.15s var(--ease); }
+.side-foot .foot-row .foot-btn:hover { background: var(--bg-2); border-color: var(--line); color: var(--ink); }
+.side-foot .foot-btn svg { width: 17px; height: 17px; stroke-width: 1.4; transition: transform 0.6s var(--ease); }
+.side-foot .foot-btn:hover svg { transform: rotate(90deg); }
+.theme-switch { position: relative; display: flex; flex: none; padding: 3px; border-radius: 11px; background: var(--bg-2); border: 1px solid var(--line); }
+.theme-switch::before { content: ""; position: absolute; top: 3px; left: 3px; width: 30px; height: 26px; border-radius: 8px; background: var(--bg-4); box-shadow: var(--shadow-sm); transition: transform 0.28s var(--ease); }
+.theme-switch[data-on="dark"]::before { transform: translateX(30px); }
+.theme-switch button { position: relative; width: 30px; height: 26px; display: grid; place-items: center; border-radius: 8px; color: var(--ink-3); transition: color 0.2s var(--ease); }
+.theme-switch button:hover { color: var(--ink); }
+.theme-switch button[aria-pressed="true"] { color: var(--accent); }
+:root[data-theme="light"] .theme-switch::before { background: #fff; }
+:root[data-theme="light"] .theme-switch button[aria-pressed="true"] { color: var(--accent-strong); }
+.side-foot .account { padding: 8px 9px; border-radius: 11px; background: var(--bg-2); border: 1px solid var(--line); }

@@ -1,0 +1,260 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="packaging/brand/wordmark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="packaging/brand/wordmark-light.svg">
+  <img alt="LS Code" src="packaging/brand/wordmark-dark.svg" width="250">
+</picture>
+
+### Open-source AI coding agent for your desktop window and terminal — built in Rust.
+
+**Run local GPU models (Ollama, LM Studio, llama.cpp), bring your own API keys, or connect LessStrict.**  
+Multi-agent Crews · Live Git & Diff Inspector · Automatic GPU/RAM Unloading · Browser Automation · MCP & Skills · Goal Mode with Judge
+
+<p>
+  <a href="https://github.com/ahk780/LSCode/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-orange.svg?style=flat-square" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/ahk780/LSCode/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ahk780/LSCode/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/ahk780/LSCode/releases"><img src="https://img.shields.io/github/v/release/ahk780/LSCode?style=flat-square&color=blue" alt="Latest Release"></a>
+  <a href="https://apps.microsoft.com/detail/9N17VM1CXMHM"><img src="https://img.shields.io/badge/Microsoft_Store-Windows_10%2F11-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Microsoft Store"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition_2024-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust Edition 2024"></a>
+  <a href="https://github.com/ahk780/LSCode/stargazers"><img src="https://img.shields.io/github/stars/ahk780/LSCode?style=flat-square&color=yellow" alt="GitHub Stars"></a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#why-ls-code">Why LS Code</a> •
+  <a href="#local-ai-models--gpu-memory-management">Local Models</a> •
+  <a href="#bring-your-own-keys-byok">BYOK</a> •
+  <a href="#autonomous-multi-agent-crews">Crews</a> •
+  <a href="#commands--shortcuts">Commands</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#license">License</a>
+</p>
+
+<br>
+
+<img src="packaging/brand/ad-hero-16x9.png" alt="LS Code — Desktop workbench and native terminal AI coding agent" width="100%">
+
+</div>
+
+---
+
+**LS Code** is a fast, native, open-source AI coding agent written in **Rust**. It runs as both a full-screen **terminal TUI** (`lscode`) and a native **Desktop Studio window** (`lscode app`), sharing the same sessions, settings, and background daemon across projects.
+
+Describe a task in plain language and LS Code reads your repository, plans steps, edits files with inspectable diffs, runs builds and tests, automates a real browser, delegates work to parallel subagents or autonomous multi-agent **Crews**, and checks its own work against acceptance criteria before calling a job done.
+
+---
+
+## Quick Start
+
+### Install
+
+**Windows (PowerShell):**
+```powershell
+irm https://lessstrict.com/install | iex
+```
+Or install the signed Windows desktop + CLI package directly from the **[Microsoft Store](https://apps.microsoft.com/detail/9N17VM1CXMHM)**.
+
+**macOS & Linux:**
+```bash
+curl -fsSL https://lessstrict.com/install | sh
+```
+
+**Build from Source (Rust stable, edition 2024):**
+```bash
+git clone https://github.com/ahk780/LSCode.git
+cd LSCode
+cargo build --release --locked
+```
+Compiled binaries land in `target/release/lscode` (and `target/release/lscode-app.exe` on Windows).
+
+### Start Coding
+
+```bash
+cd your-project
+lscode login                        # Sign in once (free LessStrict account)
+lscode                              # Launch interactive terminal TUI
+lscode app                          # Open the native Desktop Studio window
+lscode -p "fix failing tests"       # Single headless run (scripts & CI)
+lscode -p "ship auth flow" --goal   # Keep iterating until a separate judge verifies every criterion
+```
+
+---
+
+## Why LS Code?
+
+Most coding agents force a choice between a bare CLI or a heavy Electron app, or lock you into a single cloud provider. LS Code packs a complete engineering workbench into a single native Rust binary.
+
+| Capability | What LS Code Gives You |
+|---|---|
+| **Desktop Studio + Native TUI** | Switch seamlessly between the native Desktop window (`lscode app`) and Ratatui terminal UI (`lscode`) — shared sessions, shared background daemon, zero Electron bloat. |
+| **Local GPU Models + Auto-Unload** | Native **Ollama** (`/api/chat` with `num_ctx` & `<think>`), **LM Studio**, and built-in **`llama.cpp` GGUF runner** — with hardware fit badges, resumable Hugging Face downloads, live `tok/s` benchmarks, configurable **idle auto-unload**, unload-on-switch, and one-click **Unload GPU**. |
+| **Private BYOK Providers** | Connect **OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter**, or any OpenAI-compatible server. API keys stay strictly in your OS keychain; requests go directly to your provider; transcripts stay on your machine. |
+| **Autonomous Multi-Agent Crews** | Orchestrate teams of specialized agents passing items across a Kanban stage board — per-robot models, human approval gates, non-stop execution, and live animated mission control. |
+| **Goal Mode with Independent Judge** | Run `--goal` or `/goal` to keep iterating until a separate read-only **judge model** inspects the files, runs your checks, and verifies every acceptance criterion. |
+| **Workspace Diffs & Instant Rewind** | Live Git status, unified & split diff viewer, `@` fuzzy file mentions, automatic pre-turn checkpoints, and instant `/rewind` & `/redo`. |
+| **Real Browser Automation** | Drives your own Chrome (with your existing logins) or an isolated LS Code browser window in background tabs, with a live visual pointer when you watch — never hijacking your mouse or keyboard. |
+| **MCP, Skills & Editor ACP** | Built-in skills (`plan`, `debug`, `tdd`, `code-review`, `frontend-design`, `security-review`), `LSCODE.md`/`AGENTS.md`/`CLAUDE.md` instructions, full MCP stdio/HTTP/OAuth catalog, and Agent Client Protocol (`lscode acp`) for Zed, JetBrains, and Neovim. |
+| **Safety You Control** | Four explicit permission modes (`ask`, `auto-edit`, `plan`, `full`), a destructive-command **Guard**, sensitive browser-step holds, and an optional **Secret Firewall** that redacts credentials before the model ever sees them. |
+
+---
+
+## Visual Tour
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="packaging/store/screenshots/02-see-the-progress.png" alt="Live task plan and progress in LS Code Desktop Studio">
+      <p align="center"><sub><b>Desktop Studio:</b> Live step plan, inspectable diffs, and mid-turn steering</sub></p>
+    </td>
+    <td width="50%">
+      <img src="packaging/store/screenshots/05-a-crew-at-work.png" alt="Autonomous multi-agent Crews board in LS Code">
+      <p align="center"><sub><b>Crews:</b> Multi-agent robots handing items across stages with approval gates</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="packaging/store/screenshots/08-goal-mode-with-a-judge.png" alt="Goal mode verified by an independent judge model">
+      <p align="center"><sub><b>Goal Mode:</b> Independent read-only judge verifies every requirement</sub></p>
+    </td>
+    <td width="50%">
+      <img src="packaging/store/screenshots/09-works-in-your-browser.png" alt="Built-in browser automation with visual pointer">
+      <p align="center"><sub><b>Browser Control:</b> Background tabs or watched tabs with a live AI pointer</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Local AI Models & GPU Memory Management
+
+LS Code treats local open-weight models as first-class citizens — zero extra proxy setup required.
+
+- **Auto-discovery:** Detects models already installed in **LM Studio**, **Ollama**, **Jan**, **GPT4All**, `~/.lscode/models`, or any custom GGUF folder you add.
+- **Hardware fit scoring:** Measures your GPU VRAM / unified memory, system RAM, and CPU threads to badge every local or Hugging Face GGUF quantization (`Great fit · GPU`, `Good fit`, `Tight`, `Too large`).
+- **Native streaming & thinking:** Uses Ollama's native `/api/chat` with explicit `options.num_ctx`, live `<think>` reasoning streams, and reliable tool-call parsing.
+- **Built-in speed benchmarking:** Run a live 1-turn speed probe (`Test`) inside Settings to measure real **tokens/sec** and **time-to-first-token (TTFT)**.
+- **Automatic GPU & RAM unloading:** Never leave VRAM pinned after a task finishes:
+  - **Idle auto-unload TTL:** Choose `After each turn`, `After 5 min` (default), `After 10 min`, `After 30 min`, or `Never` — enforced across built-in `llama-server`, Ollama (`keep_alive`), and LM Studio (`lms unload`).
+  - **Unload on model switch:** Automatically frees VRAM when switching to another local, BYOK, or cloud model.
+  - **One-click eject everywhere:** Click **Unload GPU** directly in the Model Picker, the Context/Usage popover, Settings → Local models (**Unload all now**), Command Palette (`Ctrl+K`), or run `/unload`.
+
+```bash
+lscode local hardware               # Inspect GPU VRAM, system RAM, and CPU threads
+lscode local scan                   # Scan LM Studio, Ollama, and GGUF folders
+lscode local search "qwen3"         # Search Hugging Face GGUF releases with device-fit badges
+```
+
+---
+
+## Bring Your Own Keys (BYOK)
+
+Connect any supported provider with your own API key (or one-click OAuth for OpenRouter):
+
+| Providers | Protocol | Billing & Privacy |
+|---|---|---|
+| OpenAI, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter, Custom | OpenAI Chat Completions | Direct connection to your provider; billed by your provider |
+| Anthropic | Native Messages API (with extended thinking) | Direct connection to Anthropic; billed by Anthropic |
+
+**Privacy by design:**
+- Every API key is stored exclusively in your **operating system keychain** (Windows Credential Manager, macOS Keychain, or Linux Secret Service) and pinned to its provider base URL.
+- Model requests travel **directly from your computer to your chosen provider**.
+- **Neither your BYOK API keys nor your BYOK/local conversation transcripts are ever uploaded to LessStrict.**
+
+```bash
+lscode providers add anthropic      # Prompts securely for API key (never passed as CLI arg)
+lscode providers login              # One-click OpenRouter OAuth sign-in
+lscode providers list               # Show connected providers and active models
+```
+
+---
+
+## Autonomous Multi-Agent Crews
+
+For ongoing work that doesn't fit a single prompt — keeping tests green, triaging bugs, auditing docs, or monitoring research lists — set up a **Crew**:
+
+- **Stage board (`found → verified → fixed → merged`):** Each robot takes items from one stage, writes structured notes and fields on the item, and hands it to the next stage.
+- **Per-robot models & permissions:** Assign a fast model to a Scout (`look` mode), a flagship coder to a Fixer (`edit` mode), and a reasoning model to a Reviewer.
+- **Human-in-the-loop gates:** Mark any stage as **"Needs my OK"** so items wait for your one-click approval before moving forward.
+- **Safe concurrency:** Two file-editing robots never touch the same folder simultaneously; daily spending limits and failure brakes keep runs bounded, with an optional **Non-stop** toggle when you want continuous execution.
+
+---
+
+## MCP Servers, Skills, Editor ACP & CI Reviews
+
+- **Model Context Protocol (MCP):** Built-in catalog (`Context7`, `Playwright`, `Chrome DevTools`, `GitHub`, `sequential-thinking`, `Firecrawl`, `Semgrep`) plus any local `stdio` or remote HTTP/OAuth MCP server. Toggle individual tools on/off per server to keep token overhead minimal.
+- **Skills & Project Rules:** Automatically reads `LSCODE.md`, `AGENTS.md`, or `CLAUDE.md` in your repo, plus custom slash commands and skills in `.lscode/skills/` or `~/.lscode/skills/`. Ships with 20+ built-in skills (`plan`, `debug`, `tdd`, `code-review`, `frontend-design`, `security-review`, `refactor`, `performance`, `verify`, etc.).
+- **Editor Integration (ACP):** Connect LS Code directly to **Zed**, **JetBrains**, **Neovim**, or any Agent Client Protocol editor via `lscode acp`.
+- **Automated PR Reviews in GitHub Actions:** Copy [packaging/github/lscode-review.yml](packaging/github/lscode-review.yml) into your repository to review every pull request automatically (with built-in fork-safety guards).
+- **Infrastructure Tools:** Built-in SSH server vault (`/server`), PostgreSQL & MySQL database vault (`/db`), cron-style scheduled tasks (`/schedule`), after-edit hooks (`/hooks`), Telegram bot control, and Slack/Discord notifications.
+
+---
+
+## Commands & Shortcuts
+
+### CLI Quick Reference
+
+```bash
+lscode                              # Interactive terminal TUI in current directory
+lscode app                          # Native Desktop Studio window
+lscode -p "task"                    # Headless single-task run (--output json supported)
+lscode -p "task" --goal             # Goal mode with independent judge verification
+lscode --continue | --resume        # Continue latest or pick an earlier session
+lscode sessions | attach [id]       # List or re-attach to background daemon sessions
+lscode crew                         # Inspect and manage autonomous Crews
+lscode local hardware | scan        # Inspect GPU hardware and local models
+lscode providers add | list         # Manage local keychain BYOK providers
+lscode acp                          # Start Agent Client Protocol server for editors
+lscode design-check [path | url]    # Run 39-rule UI craft & accessibility audit
+lscode update                       # Verified Ed25519-signed self-update
+```
+
+### Key Slash Commands & Hotkeys
+
+| Command / Shortcut | Action |
+|---|---|
+| `/model`, `/effort`, `/mode` | Switch active model, reasoning effort, or permission mode (`ask`, `auto-edit`, `plan`, `full`) |
+| `/goal <criteria>` | Run Goal Mode with an independent read-only judge |
+| `/review [branch \| PR]` | Second-look code review of uncommitted edits, a branch, or a pull request |
+| `/unload` | Immediately unload local models from GPU & system RAM |
+| `/compact`, `/rewind`, `/redo` | Summarize long context or undo/redo file checkpoints |
+| `/mcp`, `/skills`, `/settings` | Manage MCP servers, skills, hooks, schedules, and local models |
+| `Ctrl+K` / `Ctrl+Shift+D` / `@` | Command Palette / Workspace Git & Diff Inspector / Fuzzy file mention |
+
+---
+
+## Architecture
+
+LS Code separates the **Agent Engine** from every UI surface via a typed `Command` / `Event` stream, allowing the Desktop Studio, Terminal TUI, background daemon, editor ACP bridge, and Telegram channels to attach to live sessions without blocking.
+
+```text
+  Desktop Studio (Wry / WebView2)   Terminal TUI (Ratatui)   CLI / ACP / Telegram
+                 \                            |                        /
+                  └───────────────▶  Background Daemon  ◀─────────────┘
+                                              │
+                                       Agent Engine (src/agent.rs)
+                          ┌───────────────────┼───────────────────┐
+                          ▼                   ▼                   ▼
+                   Model Routers          Core Tools       Orchestration
+                • Local (Ollama/LM     • Files & Search   • Multi-Agent Crews
+                  Studio/llama.cpp)    • Shell + Guard    • Goal Mode + Judge
+                • BYOK (Keychain)      • Git & Worktrees  • Subagents & Races
+                • LessStrict Cloud     • Browser & MCP    • Schedules & Hooks
+```
+
+For the full module-by-module breakdown, daemon protocol, compaction algorithm, and test harness guide, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+---
+
+## Contributing & Security
+
+- **Contributing:** PRs and issues are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for build instructions (`cargo test --locked`) and guidelines.
+- **Security:** Please report vulnerabilities responsibly via [SECURITY.md](SECURITY.md).
+
+---
+
+## License
+
+LS Code is open source under the **[Apache License 2.0](LICENSE)**.
+
+**You are free to use, modify, redistribute, and commercially sell LS Code or derivative works**, provided you retain the [LICENSE](LICENSE) and [NOTICE](NOTICE) files and give clear attribution to **LS Code** and **LessStrict** (see Section 4 of the Apache License 2.0). Trademarks (`LS Code`, `LessStrict`) remain the property of LessStrict per Section 6.

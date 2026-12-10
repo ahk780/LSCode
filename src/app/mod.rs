@@ -1,0 +1,2320 @@
+//! LS Code in a window, for people who would rather not live in a terminal.
+//!
+//! It is the same LS Code: the same engine, the same background service, the same saved sessions
+//! and settings. A session started here can be opened in the terminal with `lscode attach`, and
+//! the other way round. Only the face is different: a window drawn with the web view that comes
+//! with Windows (WebView2), showing pages that are built into this program. Nothing is loaded
+//! from the network, and the pages can only talk to this program.
+//!
+//! Two halves. `run` owns the window and must stay on the program's first thread. `bridge` runs
+//! beside it and carries messages between the pages and the session: what the session reports
+//! goes to the pages as JSON, and what the user chooses comes back the same way.
+
+mod manage;
+mod workspace;
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+use tao::dpi::LogicalSize;
+use tao::event::{Event as WinEvent, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Icon, UserAttentionType, WindowBuilder};
+use tokio::sync::mpsc;
+use wry::http::{Request, Response};
+use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
+
+use crate::agent::{self, Command, EngineConfig, EngineHandle, Event, TurnEnd};
+use crate::api::{Api, VERSION};
+use crate::settings::{PermissionMode, Settings};
+use crate::sound::Cue;
+
+const INDEX: &str = include_str!("ui/index.html");
+const FIRST: &str = include_str!("ui/first.js");
+const STYLE: &str = include_str!("ui/app.css");
+const SCRIPT: &str = include_str!("ui/app.js");
+const MORE: &str = include_str!("ui/more.js");
+const PROJECTS: &str = include_str!("ui/projects.js");
+const LOOK: &str = include_str!("ui/look.js");
+const LOOK_STYLE: &str = include_str!("ui/look.css");
+const STEPS: &str = include_str!("ui/steps.js");
+const STEPS_STYLE: &str = include_str!("ui/steps.css");
+const THEME: &str = include_str!("ui/theme.js");
+const THEME_STYLE: &str = include_str!("ui/theme.css");
+const CREW: &str = include_str!("ui/crew.js");
+const CREW_STYLE: &str = include_str!("ui/crew.css");
+const FINISH_STYLE: &str = include_str!("ui/finish.css");
+const SIDE_STYLE: &str = include_str!("ui/side.css");
+const STUDIO: &str = include_str!("ui/studio.js");
+const STUDIO_STYLE: &str = include_str!("ui/studio.css");
+
+/// What the bridge asks the window to do.
+enum Ui {
+    /// Deliver a JSON message to the page via WebView2's native `PostWebMessageAsJson`.
+    Msg(String),
+    /// Flash the taskbar button: something is waiting for the user.
+    Nudge,
+    Title(String),
+    /// The page is dark or light, and whether that follows Windows: the title bar and the
+    /// colour behind the page follow, and the look is kept so the next start opens in it.
+    Theme { dark: bool, system: bool },
+    /// Start Windows' own voice typing in the message box.
+    Dictate,
+    /// The process that draws the page ended (the browser engine runs each page in a process of
+    /// its own). `code` is what it ended with, as Windows numbers it.
+    PageFailed { code: i32 },
+}
+
+/// At most this many times within [`PAGE_FAILURE_SPAN`] is a page whose process ended started
+/// again by itself. One that fails faster than that is left with the engine's own error page.
+const PAGE_RESTARTS: usize = 3;
+const PAGE_FAILURE_SPAN: Duration = Duration::from_secs(120);
+
+/// Writes down that the page's process ended, in `window.log` in LS Code's folder: when, with what
+/// code, and whether it was started again. The code is what tells a fault in the computer from
+/// one in a program, so it is worth having later.
+fn note_page_failure(code: i32, restarted: bool) {
+    let path = crate::settings::home_dir().join("window.log");
+    // The file stays small: what is older than its last lines is of no use.
+    let mut lines: Vec<String> = std::fs::read_to_string(&path).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
+    lines.push(format!("{} the page's process ended with code 0x{:08X}; {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), code as u32, if restarted { "the window started it again" } else { "it had failed several times in a row, so it was left as it was" }));
+    let from = lines.len().saturating_sub(200);
+    let _ = std::fs::write(&path, lines[from..].join("\n") + "\n");
+}
+
+/// Voice typing. Windows has it built in (Win+H): it listens and types what is said into whatever
+/// has the cursor, in the language Windows is set to, without sending the sound anywhere LS Code
+/// chose. Pressing those keys for the user is all LS Code does.
+mod dictate {
+    #[repr(C)]
+    struct Key {
+        vk: u16,
+        scan: u16,
+        flags: u32,
+        time: u32,
+        extra: usize,
+    }
+
+    /// One keystroke as Windows takes it: a kind (1 = keyboard), the key, and room for the larger kinds.
+    #[repr(C)]
+    struct Input {
+        kind: u32,
+        key: Key,
+        room: [u8; 8],
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+    }
+
+    /// Whether this window is the one in front. The keys go to whichever window that is, so they
+    /// are only pressed when it is this one.
+    pub fn in_front(window: *mut std::ffi::c_void) -> bool {
+        // SAFETY: asks Windows which window is in front; nothing is passed in.
+        unsafe { GetForegroundWindow() == window }
+    }
+
+    const KEYBOARD: u32 = 1;
+    const KEY_UP: u32 = 2;
+    const WINDOWS_KEY: u16 = 0x5B;
+    const H: u16 = 0x48;
+
+    /// Presses Win+H. False when Windows did not take the keys.
+    pub fn start() -> bool {
+        let press = |vk: u16, up: bool| Input { kind: KEYBOARD, key: Key { vk, scan: 0, flags: if up { KEY_UP } else { 0 }, time: 0, extra: 0 }, room: [0; 8] };
+        let keys = [press(WINDOWS_KEY, false), press(H, false), press(H, true), press(WINDOWS_KEY, true)];
+        // SAFETY: four keystrokes of the documented layout, with their count and the size of one.
+        let taken = unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<Input>() as i32) };
+        if taken == keys.len() as u32 {
+            return true;
+        }
+        // Windows took only some of them: both keys are let go again, so none is left held down.
+        let up = [press(H, true), press(WINDOWS_KEY, true)];
+        // SAFETY: as above, two keystrokes.
+        unsafe { SendInput(up.len() as u32, up.as_ptr(), std::mem::size_of::<Input>() as i32) };
+        false
+    }
+}
+
+/// The bridge's way of talking to the page.
+#[derive(Clone)]
+struct Page(EventLoopProxy<Ui>);
+
+impl Page {
+    fn send(&self, msg: Value) {
+        let _ = self.0.send_event(Ui::Msg(msg.to_string()));
+    }
+    fn send_json(&self, json_text: String) {
+        let _ = self.0.send_event(Ui::Msg(json_text));
+    }
+    fn toast(&self, text: impl Into<String>) {
+        self.send(json!({ "t": "toast", "text": text.into(), "ms": 5200 }));
+    }
+}
+
+/// The window's own picture: precision geometric L-frame + signal amber cursor on a carbon tile.
+fn icon() -> Option<Icon> {
+    // The icon built into the program (see build.rs), so the window, the taskbar and the shortcut all show the same one.
+    use tao::platform::windows::IconExtWindows;
+    if let Ok(own) = Icon::from_resource(1, None) {
+        return Some(own);
+    }
+    const N: i32 = 64;
+    let mut px = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let (dx, dy) = ((x - N / 2).abs() as f32 - 20.0, (y - N / 2).abs() as f32 - 20.0);
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() - 11.0;
+            let in_l = ((13..22).contains(&x) && (13..51).contains(&y)) || ((13..36).contains(&x) && (42..51).contains(&y));
+            let in_r = ((28..51).contains(&x) && (13..22).contains(&y)) || ((42..51).contains(&x) && (13..36).contains(&y));
+            let in_dot = (42..51).contains(&x) && (42..51).contains(&y);
+            let (rgb, a) = if in_dot {
+                ([238u8, 139, 46], 255.0)
+            } else if in_l || in_r {
+                ([244u8, 242, 236], 255.0)
+            } else if outside <= 0.0 {
+                ([16u8, 17, 21], 255.0)
+            } else {
+                ([16u8, 17, 21], (1.0 - outside).clamp(0.0, 1.0) * 255.0)
+            };
+            px.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a as u8]);
+        }
+    }
+    Icon::from_rgba(px, N as u32, N as u32).ok()
+}
+
+/// One of the pages built into the program.
+fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
+    // While the pages are being worked on, they can be read from their folder instead, so a change shows on reload.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("LSCODE_APP_UI_DIR") {
+        let name = match path.trim_start_matches('/') {
+            "" => "index.html",
+            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "finish.css" | "side.css" | "studio.js" | "studio.css") => n,
+            _ => "",
+        };
+        if let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) {
+            let kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else if name.ends_with(".js") { "text/javascript; charset=utf-8" } else { "text/html; charset=utf-8" };
+            return Response::builder().status(200).header("Content-Type", kind).header("Cache-Control", "no-store").body(Cow::Owned(bytes)).unwrap();
+        }
+    }
+    let (body, kind): (&'static str, &str) = match path.trim_start_matches('/') {
+        "" | "index.html" => (INDEX, "text/html; charset=utf-8"),
+        "first.js" => (FIRST, "text/javascript; charset=utf-8"),
+        "app.css" => (STYLE, "text/css; charset=utf-8"),
+        "app.js" => (SCRIPT, "text/javascript; charset=utf-8"),
+        "more.js" => (MORE, "text/javascript; charset=utf-8"),
+        "projects.js" => (PROJECTS, "text/javascript; charset=utf-8"),
+        "look.js" => (LOOK, "text/javascript; charset=utf-8"),
+        "look.css" => (LOOK_STYLE, "text/css; charset=utf-8"),
+        "steps.js" => (STEPS, "text/javascript; charset=utf-8"),
+        "steps.css" => (STEPS_STYLE, "text/css; charset=utf-8"),
+        "theme.js" => (THEME, "text/javascript; charset=utf-8"),
+        "theme.css" => (THEME_STYLE, "text/css; charset=utf-8"),
+        "crew.js" => (CREW, "text/javascript; charset=utf-8"),
+        "crew.css" => (CREW_STYLE, "text/css; charset=utf-8"),
+        "finish.css" => (FINISH_STYLE, "text/css; charset=utf-8"),
+        "side.css" => (SIDE_STYLE, "text/css; charset=utf-8"),
+        "studio.js" => (STUDIO, "text/javascript; charset=utf-8"),
+        "studio.css" => (STUDIO_STYLE, "text/css; charset=utf-8"),
+        _ => return Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])).unwrap(),
+    };
+    Response::builder().status(200).header("Content-Type", kind).header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff").body(Cow::Borrowed(body.as_bytes())).unwrap()
+}
+
+/// Files the user attached by choosing or dropping them. A picture among them may be shown, wherever it is.
+static ATTACHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The folder the session on screen works in. Pictures may be shown from it.
+static PROJECT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// "%20" and the like, back into the characters they stand for.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A picture the conversation mentions (a screenshot the AI took, an image it made, one the user
+/// attached), for showing in the window. Only pictures, only up to 8 MB, and only from LS Code's
+/// own uploads folder or the project folder: the page cannot use this to read any other file.
+fn picture(query: &str) -> Response<Cow<'static, [u8]>> {
+    let refuse = |code: u16| Response::builder().status(code).body(Cow::Borrowed(&b""[..])).unwrap();
+    let Some(raw) = query.split('&').find_map(|kv| kv.strip_prefix("p=")) else { return refuse(400) };
+    let mut path = PathBuf::from(percent_decode(raw));
+    // A path given from the project ("generated/picture.jpg") is looked for there.
+    if path.is_relative() {
+        match PROJECT.lock().unwrap().clone() {
+            Some(project) => path = project.join(path),
+            None => return refuse(404),
+        }
+    }
+    let kind = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => return refuse(403),
+    };
+    let Ok(full) = path.canonicalize() else { return refuse(404) };
+    let inside = |dir: Option<PathBuf>| dir.and_then(|d| d.canonicalize().ok()).is_some_and(|d| full.starts_with(d));
+    if !inside(Some(crate::settings::home_dir().join("uploads"))) && !inside(PROJECT.lock().unwrap().clone()) && !ATTACHED.lock().unwrap().contains(&full) {
+        return refuse(403);
+    }
+    match std::fs::metadata(&full) {
+        Ok(m) if m.is_file() && m.len() <= 8 * 1024 * 1024 => {}
+        _ => return refuse(404),
+    }
+    match std::fs::read(&full) {
+        Ok(bytes) => Response::builder().status(200).header("Content-Type", kind).header("Cache-Control", "private, max-age=3600").header("X-Content-Type-Options", "nosniff").body(Cow::Owned(bytes)).unwrap(),
+        Err(_) => refuse(404),
+    }
+}
+
+/// Where the window is when it is an ordinary window (its edges, as Windows records them even while
+/// it fills the screen or is minimized), and whether it filled the screen. Kept so it opens the same way next time.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Debug)]
+struct Place {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    max: bool,
+}
+
+impl Place {
+    /// A place that makes no sense (a window squeezed to nothing, one far off any screen) is not used.
+    fn sound(&self) -> bool {
+        let (w, h) = (self.r - self.l, self.b - self.t);
+        (400..=12_000).contains(&w) && (300..=9_000).contains(&h) && (-20_000..=20_000).contains(&self.l) && (-20_000..=20_000).contains(&self.t)
+    }
+}
+
+mod placement {
+    use super::Place;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Placement {
+        length: u32,
+        flags: u32,
+        show: u32,
+        min: Point,
+        max: Point,
+        normal: Rect,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowPlacement(window: *mut c_void, placement: *mut Placement) -> i32;
+        fn SetWindowPlacement(window: *mut c_void, placement: *const Placement) -> i32;
+    }
+
+    const SHOW_NORMAL: u32 = 1;
+    const SHOW_MAXIMIZED: u32 = 3;
+
+    pub fn read(window: *mut c_void) -> Option<Place> {
+        let mut p = Placement { length: std::mem::size_of::<Placement>() as u32, ..Default::default() };
+        // SAFETY: a structure of the documented layout with its length set, for a window that exists.
+        if unsafe { GetWindowPlacement(window, &mut p) } == 0 {
+            return None;
+        }
+        let place = Place { l: p.normal.l, t: p.normal.t, r: p.normal.r, b: p.normal.b, max: p.show == SHOW_MAXIMIZED };
+        place.sound().then_some(place)
+    }
+
+    /// Puts the window where it was and shows it. Windows itself brings a place on a screen that is gone back into view.
+    pub fn apply(window: *mut c_void, place: Place) -> bool {
+        let p = Placement { length: std::mem::size_of::<Placement>() as u32, flags: 0, show: if place.max { SHOW_MAXIMIZED } else { SHOW_NORMAL }, min: Point { x: -1, y: -1 }, max: Point { x: -1, y: -1 }, normal: Rect { l: place.l, t: place.t, r: place.r, b: place.b } };
+        // SAFETY: as above.
+        unsafe { SetWindowPlacement(window, &p) != 0 }
+    }
+}
+
+fn place_file() -> PathBuf {
+    crate::settings::home_dir().join("window.json")
+}
+
+fn saved_place() -> Option<Place> {
+    let p: Place = serde_json::from_str(&std::fs::read_to_string(place_file()).ok()?).ok()?;
+    p.sound().then_some(p)
+}
+
+fn save_place(p: Place) {
+    if let Ok(text) = serde_json::to_string(&p) {
+        let _ = std::fs::write(place_file(), text);
+    }
+}
+
+/// How the window looked last: dark or light, and whether that was Windows' own choice. Kept so
+/// the window opens in it, instead of dark first and then right.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Debug)]
+struct Look {
+    dark: bool,
+    #[serde(default)]
+    system: bool,
+}
+
+fn look_file() -> PathBuf {
+    crate::settings::home_dir().join("look.json")
+}
+
+fn saved_look() -> Option<Look> {
+    serde_json::from_str(&std::fs::read_to_string(look_file()).ok()?).ok()
+}
+
+fn save_look(look: Look) {
+    if let Ok(text) = serde_json::to_string(&look) {
+        let _ = std::fs::write(look_file(), text);
+    }
+}
+
+/// The colour behind the page, which shows while it loads and at the edges while the window is resized.
+fn backdrop(dark: bool) -> (u8, u8, u8, u8) {
+    if dark { (18, 20, 24, 255) } else { (247, 246, 242, 255) }
+}
+
+/// Whether an address is one of the built-in pages. The window never goes anywhere else.
+fn is_own_page(url: &str) -> bool {
+    ["lscode://localhost", "http://lscode.localhost", "https://lscode.localhost"].iter().any(|own| url == *own || url.starts_with(&format!("{own}/")))
+}
+
+/// Opens the window and stays in it until it is closed. Must be called on the program's first thread.
+pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
+    let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
+    let page = Page(event_loop.create_proxy());
+    let (to_bridge, from_page) = mpsc::unbounded_channel::<Value>();
+    let (closing, closed) = std::sync::mpsc::channel::<()>();
+
+    // The look of last time. LS Code is light until the user chooses dark, or the same as Windows
+    // (then the window takes Windows' own).
+    let mut look = saved_look();
+    let fixed = match look {
+        Some(l) if l.system => None,
+        Some(l) if l.dark => Some(tao::window::Theme::Dark),
+        _ => Some(tao::window::Theme::Light),
+    };
+    let window = WindowBuilder::new().with_title("LS Code").with_min_inner_size(LogicalSize::new(560.0, 480.0)).with_window_icon(icon()).with_theme(fixed);
+    // The same icon on the taskbar and in the window's corner.
+    use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+    let before = saved_place();
+    let window = window.with_taskbar_icon(icon()).with_inner_size(LogicalSize::new(1180.0, 800.0)).with_visible(before.is_none()).build(&event_loop).map_err(|e| anyhow!("The window could not be opened: {e}"))?;
+    let hwnd = window.hwnd() as *mut std::ffi::c_void;
+    if let Some(p) = before {
+        if !placement::apply(hwnd, p) {
+            window.set_visible(true);
+        }
+    }
+    // What was last written, and when the window last moved or changed size without it being written yet.
+    let mut written: Option<Place> = before;
+    let mut changed: Option<Instant> = None;
+
+    // WebView2 keeps its own files (cache, settings). Beside the program is not writable for a
+    // copy installed from the Store, so they go under LS Code's own folder.
+    let data = crate::settings::ensure_home()?.join("window");
+    let mut context = WebContext::new(Some(data));
+    let ipc = to_bridge.clone();
+    let ui = event_loop.create_proxy();
+    let dark_now = match look {
+        Some(l) if l.system => window.theme() == tao::window::Theme::Dark,
+        Some(l) => l.dark,
+        None => false,
+    };
+    // The on-screen tests hand files over as a drop does; nothing else may. They run the build
+    // made for testing: the one people use cannot be driven from outside, so that a press on one
+    // of its buttons is always a person's (see below).
+    let testing = cfg!(debug_assertions) && std::env::var_os("LSCODE_APP_DEBUG_PORT").is_some();
+    let rt = tokio::runtime::Handle::current();
+    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+        .with_asynchronous_custom_protocol("lscode".into(), move |_id, request: Request<Vec<u8>>, responder| {
+            if request.uri().path() == "/picture" {
+                let query = request.uri().query().unwrap_or("").to_string();
+                rt.spawn_blocking(move || responder.respond(picture(&query)));
+            } else {
+                responder.respond(asset(request.uri().path()));
+            }
+        })
+        // The browser's own keys (reload, find, print, zoom) are off: this is an app, and a reload would only empty it.
+        .with_browser_accelerator_keys(cfg!(debug_assertions))
+        .with_url("lscode://localhost/index.html")
+        .with_background_color(backdrop(dark_now))
+        .with_ipc_handler(move |request: Request<String>| {
+            // Only the built-in pages are listened to.
+            if !is_own_page(&request.uri().to_string()) {
+                return;
+            }
+            if let Ok(msg) = serde_json::from_str::<Value>(request.body()) {
+                match msg["t"].as_str() {
+                    // These two are the window's own business, and must not wait for the bridge
+                    // (which may be signing in, or busy with something else).
+                    Some("theme") => {
+                        let _ = ui.send_event(Ui::Theme { dark: msg["dark"].as_bool().unwrap_or(true), system: msg["system"].as_bool().unwrap_or(false) });
+                    }
+                    Some("dictate") => {
+                        let _ = ui.send_event(Ui::Dictate);
+                    }
+                    // What the window itself tells the bridge is never taken from a page.
+                    Some("closing") | Some("display_restarted") => {}
+                    Some("dropped") if !testing => {}
+                    _ => {
+                        let _ = ipc.send(msg);
+                    }
+                }
+            }
+        })
+        .with_navigation_handler(|url| is_own_page(&url))
+        .with_drag_drop_handler({
+            // Files dropped on the window are attached to the message being written; Enter/Leave drive the drop overlay.
+            let dropped = to_bridge.clone();
+            let drag_page = page.clone();
+            move |event| {
+                match event {
+                    wry::DragDropEvent::Enter { .. } => drag_page.send(json!({ "t": "drag", "on": true })),
+                    wry::DragDropEvent::Leave => drag_page.send(json!({ "t": "drag", "on": false })),
+                    wry::DragDropEvent::Drop { paths, .. } => {
+                        drag_page.send(json!({ "t": "drag", "on": false }));
+                        let _ = dropped.send(json!({ "t": "dropped", "paths": paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>() }));
+                    }
+                    _ => {}
+                }
+                true
+            }
+        })
+        .with_devtools(cfg!(debug_assertions));
+    // For looking at the pages from outside while testing. Only the build made for testing does
+    // this. In the one people use, what the page asks for (Start on the Crew page) has to be the
+    // user's own hand, so the page takes no orders from another program: no port is opened, and
+    // the setting by which the page's engine would open one for anybody is taken away.
+    if cfg!(debug_assertions) {
+        if let Ok(port) = std::env::var("LSCODE_APP_DEBUG_PORT") {
+            if port.parse::<u16>().is_ok() {
+                builder = builder.with_additional_browser_args(format!("--remote-debugging-port={port} --remote-allow-origins=*"));
+            }
+        }
+    } else {
+        // SAFETY: on Windows a variable is taken away by a call to the system, which other
+        // threads may make at the same moment; the danger this is marked for is on other systems.
+        unsafe { std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") };
+    }
+    let webview = builder.build(&window).map_err(|e| anyhow!("The window's page could not be shown ({e}). LS Code's window needs Microsoft Edge WebView2, which comes with Windows 10 and 11; installing it from Microsoft fixes this. The terminal works without it: run lscode."))?;
+
+    // The engine tells the window when one of its processes ends. When it is the page's own, the
+    // engine shows an error page of its own and everything on screen is gone; the window is told
+    // here and starts the page again (see `Ui::PageFailed` below).
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED, ICoreWebView2ProcessFailedEventArgs2};
+        use windows_core::Interface;
+        use wry::WebViewExtWindows;
+        let failed = event_loop.create_proxy();
+        let handler = webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+            unsafe { args.ProcessFailedKind(&mut kind)? };
+            // Only the page's own process is the window's to start again. The engine restarts its
+            // helpers (graphics, network) by itself, and a page that is merely slow may come back.
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                let mut code = 0i32;
+                if let Ok(more) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                    let _ = unsafe { more.ExitCode(&mut code) };
+                }
+                let _ = failed.send_event(Ui::PageFailed { code });
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        let _ = unsafe { webview.webview().add_ProcessFailed(&handler, &mut token) };
+    }
+    // When the page's process last ended, to tell one failure from a page that cannot be shown at all.
+    let mut page_failures: Vec<Instant> = Vec::new();
+    let mut last_title = String::from("LS Code");
+
+    tokio::spawn(async move {
+        bridge(settings, cwd, from_page, page).await;
+        let _ = closing.send(());
+    });
+
+    event_loop.run(move |event, _, flow| {
+        // The place is written a moment after the window stops moving, so it is kept even when
+        // LS Code is ended some other way than by closing its window.
+        if changed.is_some_and(|at| at.elapsed() >= Duration::from_millis(400)) {
+            changed = None;
+            if let Some(p) = placement::read(window.hwnd() as *mut std::ffi::c_void).filter(|p| Some(*p) != written) {
+                save_place(p);
+                written = Some(p);
+            }
+        }
+        *flow = match changed {
+            Some(at) => ControlFlow::WaitUntil(at + Duration::from_millis(400)),
+            None => ControlFlow::Wait,
+        };
+        match event {
+            WinEvent::UserEvent(Ui::Msg(json_text)) => {
+                use wry::WebViewExtWindows;
+                let h = windows_core::HSTRING::from(&json_text);
+                let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+            }
+            WinEvent::UserEvent(Ui::PageFailed { code }) => {
+                // Loading the page again starts a new process for it. The conversation lives in the
+                // background service and is shown again from there, so nothing is lost; the bridge is
+                // told, so the fresh page can be given back what only the old one knew.
+                let now = Instant::now();
+                page_failures.retain(|at| now.duration_since(*at) < PAGE_FAILURE_SPAN);
+                page_failures.push(now);
+                let again = page_failures.len() <= PAGE_RESTARTS;
+                note_page_failure(code, again);
+                if again {
+                    let _ = to_bridge.send(json!({ "t": "display_restarted", "code": code }));
+                    let _ = webview.reload();
+                }
+            }
+            WinEvent::UserEvent(Ui::Nudge) => window.request_user_attention(Some(UserAttentionType::Informational)),
+            WinEvent::UserEvent(Ui::Title(title)) => {
+                if title != last_title {
+                    window.set_title(&title);
+                    last_title = title;
+                }
+            }
+            WinEvent::UserEvent(Ui::Dictate) => {
+                use wry::WebViewExtWindows;
+                // The keys go to whichever window is in front. When that is no longer this one (the
+                // user has moved on), they are not pressed at all.
+                if !dictate::in_front(window.hwnd() as *mut std::ffi::c_void) {
+                    let h = windows_core::HSTRING::from(r#"{"t":"toast","text":"Click in LS Code's window first, then choose Dictate again."}"#);
+                    let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+                } else if !dictate::start() {
+                    let h = windows_core::HSTRING::from(r#"{"t":"toast","text":"Windows did not start voice typing. Press the Windows key and H together to start it yourself."}"#);
+                    let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+                }
+            }
+            WinEvent::UserEvent(Ui::Theme { dark, system }) => {
+                window.set_theme(if system { None } else { Some(if dark { tao::window::Theme::Dark } else { tao::window::Theme::Light }) });
+                let _ = webview.set_background_color(backdrop(dark));
+                let now = Look { dark, system };
+                if look != Some(now) {
+                    save_look(now);
+                    look = Some(now);
+                }
+            }
+            WinEvent::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                // The session is told the window is going, and given a moment to let go properly:
+                // a task that is running carries on in the background service.
+                if let Some(p) = placement::read(window.hwnd() as *mut std::ffi::c_void) {
+                    save_place(p);
+                }
+                let _ = to_bridge.send(json!({ "t": "closing" }));
+                let _ = closed.recv_timeout(Duration::from_millis(1500));
+                *flow = ControlFlow::Exit;
+            }
+            WinEvent::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::Moved(_), .. } => {
+                changed = Some(Instant::now());
+                *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(400));
+            }
+            _ => {}
+        }
+    })
+}
+
+/// A session and its stream of events.
+struct Live {
+    handle: EngineHandle,
+    events: mpsc::UnboundedReceiver<Event>,
+    cwd: PathBuf,
+    /// Its name in the background service, when it lives there.
+    session: Option<String>,
+    /// The session lives in the background service, so what it did before this window opened is replayed first.
+    replaying: bool,
+    /// Set when the background service handed over to a new copy of the program: the stream of
+    /// events ends, and the conversation is opened again in the new service.
+    moved: Arc<AtomicBool>,
+    /// The service is an earlier copy of the program that could not be replaced yet.
+    kept: Option<crate::daemon::Kept>,
+}
+
+/// Starts a session in `cwd`, or (with `attach`) opens one that is running in the background service.
+async fn open_session(startup: &crate::Startup, settings: &Settings, cwd: &std::path::Path, attach: Option<String>) -> Result<Live> {
+    let attaching = attach.is_some();
+    let hello = match attach {
+        Some(id) => crate::daemon::Hello::Attach { session: Some(id) },
+        None => crate::daemon::Hello::New { cwd: cwd.to_path_buf(), settings: settings.clone() },
+    };
+    match crate::daemon::open(hello).await {
+        Ok(link) => Ok(Live { handle: link.handle, events: link.events, cwd: link.cwd, session: Some(link.session), replaying: true, moved: link.moved, kept: link.kept }),
+        Err(e) if attaching => Err(e),
+        // Without the background service a session still works, inside this window.
+        Err(_) => {
+            let (handle, events) = agent::spawn(EngineConfig { api: startup.api.clone(), cwd: cwd.to_path_buf(), settings: settings.clone(), remote: startup.remote.clone(), models: startup.models.clone() }).map_err(|e| anyhow!(e))?;
+            Ok(Live { handle, events, cwd: cwd.to_path_buf(), session: None, replaying: false, moved: Arc::default(), kept: None })
+        }
+    }
+}
+
+/// The model a crew's robot works with when it has none of its own: the one new conversations
+/// start with, as it is at this moment.
+fn usual_model(startup: &crate::Startup) -> Option<String> {
+    agent::starting_model(&Settings::for_new_session(), &startup.remote, &startup.models)
+}
+
+/// Signs this computer in from the window: shows the code, opens the page, waits for the yes.
+async fn sign_in(page: &Page) -> Result<()> {
+    let api = Api::new(None)?;
+    let start = api.login_start().await.map_err(|e| anyhow!(e.to_string()))?;
+    page.send(json!({ "t": "signin", "code": start.user_code, "url": start.verification_url }));
+    let _ = open::that(&start.verification_url_complete);
+    let deadline = Instant::now() + Duration::from_secs(start.expires_in.max(60));
+    let wait = Duration::from_secs(start.interval.clamp(2, 15));
+    loop {
+        tokio::time::sleep(wait).await;
+        if Instant::now() > deadline {
+            return Err(anyhow!("The code ran out of time. Choose Sign in to get a new one."));
+        }
+        match api.login_poll(&start.device_code).await {
+            Ok(p) => match p.status.as_str() {
+                "approved" => {
+                    let token = p.token.ok_or_else(|| anyhow!("The server approved the sign-in but sent no token. Try again."))?;
+                    crate::auth::save_token(&token)?;
+                    return Ok(());
+                }
+                "denied" => return Err(anyhow!("The sign-in was refused in the browser.")),
+                "expired" => return Err(anyhow!("The code ran out of time. Choose Sign in to get a new one.")),
+                _ => {}
+            },
+            Err(crate::api::ApiError::Network(_)) => {}
+            Err(e) if e.status() == 429 => tokio::time::sleep(Duration::from_secs(5)).await,
+            Err(e) => return Err(anyhow!(e.to_string())),
+        }
+    }
+}
+
+/// What came from the page while the bridge waited for one kind of message.
+enum Waited {
+    Got,
+    /// The page was loaded afresh (its process had ended and the window started it again). It
+    /// knows nothing now, and has to be told again where things stand.
+    Reloaded,
+    Closed,
+}
+
+async fn wait_or_reload(from_page: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Waited {
+    loop {
+        let Some(msg) = from_page.recv().await else { return Waited::Closed };
+        match msg["t"].as_str() {
+            Some(t) if t == kind => return Waited::Got,
+            Some("closing") => return Waited::Closed,
+            Some("ready") => return Waited::Reloaded,
+            _ => {}
+        }
+    }
+}
+
+/// Waits for one kind of message from the page. None when the window was closed instead.
+async fn wait_for(from_page: &mut mpsc::UnboundedReceiver<Value>, kind: &str) -> Option<Value> {
+    loop {
+        let msg = from_page.recv().await?;
+        match msg["t"].as_str() {
+            Some(t) if t == kind => return Some(msg),
+            Some("closing") => return None,
+            _ => {}
+        }
+    }
+}
+
+/// The project folders the user added to the list by hand, and the ones they took off it. Every
+/// folder a conversation was had in is a project too; this file only adds to and hides from that.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Projects {
+    #[serde(default)]
+    pinned: Vec<String>,
+    #[serde(default)]
+    hidden: Vec<String>,
+}
+
+impl Projects {
+    fn path() -> PathBuf {
+        crate::settings::home_dir().join("projects.json")
+    }
+    fn load() -> Projects {
+        std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+    fn save(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(Self::path(), text);
+        }
+    }
+    fn same(a: &str, b: &str) -> bool {
+        let tidy = |p: &str| p.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+        tidy(a) == tidy(b)
+    }
+    /// Remembers the folder being left and pins the folder being opened in a single read-write pass.
+    fn switch(from: &str, to: &str) {
+        let mut p = Self::load();
+        if !p.hidden.iter().any(|h| Self::same(h, from)) && !p.pinned.iter().any(|x| Self::same(x, from)) {
+            p.pinned.push(from.to_string());
+        }
+        p.hidden.retain(|h| !Self::same(h, to));
+        if !p.pinned.iter().any(|x| Self::same(x, to)) {
+            p.pinned.push(to.to_string());
+        }
+        p.save();
+    }
+    /// Takes a folder off the list. Its conversations stay saved.
+    fn hide(folder: &str) {
+        let mut p = Self::load();
+        p.pinned.retain(|x| !Self::same(x, folder));
+        if !p.hidden.iter().any(|h| Self::same(h, folder)) {
+            p.hidden.push(folder.to_string());
+        }
+        p.save();
+    }
+}
+
+/// The settings a page may change directly. Everything else has its own message, or is not for a page to set.
+const PAGE_SETTINGS: [&str; 21] = [
+    "browser_own", "browser_sensitive_off", "browser_pointer_off", "browser_windows", "sounds_off", "auto_update_off", "guard_off", "secrets_hidden", "auto_route", "compact_off", "temperature", "proxy_mode", "model_judge", "model_subagent", "effort_judge", "effort_subagent", "judge_max_steps", "judge_questions", "goal_max_rounds", "subagent_max_steps",
+    "compact_at",
+];
+
+/// The files the user chose or dropped, as the page lists them: each with its path and its name.
+fn files_for_page(paths: Vec<PathBuf>) -> Value {
+    {
+        let mut attached = ATTACHED.lock().unwrap();
+        attached.extend(paths.iter().filter_map(|p| p.canonicalize().ok()));
+        // Only the latest are kept; an older one that is still on screen simply shows its name.
+        let extra = attached.len().saturating_sub(200);
+        attached.drain(..extra);
+    }
+    json!({ "t": "files", "list": paths.into_iter().filter(|p| p.is_file()).take(50).map(|p| json!({ "path": p.display().to_string(), "name": p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() })).collect::<Vec<_>>() })
+}
+
+/// Carries messages between the pages and the session, for as long as the window is open.
+async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::UnboundedReceiver<Value>, page: Page) {
+    // Start connecting to LessStrict while WebView2 loads the UI assets, shaving 1-2s off cold launch.
+    let mut preconnect = if crate::auth::load_token().is_some() {
+        Some(tokio::spawn(crate::connect()))
+    } else {
+        None
+    };
+    if wait_for(&mut from_page, "ready").await.is_none() {
+        return;
+    }
+    'account: loop {
+        // Signed in, and the account reachable, before anything else.
+        let (mut problem, mut shown): (Option<String>, bool) = (None, false);
+        let mut startup = loop {
+            if let Some(handle) = preconnect.take() {
+                match handle.await {
+                    Ok(Ok(s)) => break s,
+                    Ok(Err(e)) => problem = Some(format!("{e:#}")),
+                    Err(e) => problem = Some(format!("{e}")),
+                }
+            } else if crate::auth::load_token().is_some() {
+                match crate::connect().await {
+                    Ok(s) => break s,
+                    Err(e) => problem = Some(format!("{e:#}")),
+                }
+            }
+            if !shown {
+                page.send(json!({ "t": "boot", "signedIn": false, "version": VERSION }));
+                shown = true;
+            }
+            if let Some(p) = problem.take() {
+                // When LessStrict cannot be reached and a proxy is in the way, the proxy is the first thing
+                // to look at: the page names it and offers to connect without it.
+                let unreachable = p.contains("Could not reach LessStrict");
+                let proxy = crate::settings::proxy_with(Settings::load().proxy_mode).filter(|_| unreachable).map(|(address, _)| crate::settings::mask_proxy(&address));
+                page.send(json!({ "t": "signin_error", "text": p, "signedIn": crate::auth::load_token().is_some(), "unreachable": unreachable, "proxy": proxy }));
+            }
+            // One press of a button: it signs in, tries the account again, or tries without the proxy.
+            loop {
+                let Some(msg) = from_page.recv().await else { return };
+                match msg["t"].as_str() {
+                    Some("signin") => break,
+                    Some("proxy_off") => {
+                        // The address stays saved; it is only no longer used until it is switched on again in Settings.
+                        let _ = Settings::update_file(|f| f.proxy_mode = crate::settings::ProxyMode::Off);
+                        settings.proxy_mode = crate::settings::ProxyMode::Off;
+                        break;
+                    }
+                    Some("closing") => return,
+                    // A page loaded afresh is shown the sign-in screen again.
+                    Some("ready") => page.send(json!({ "t": "boot", "signedIn": false, "version": VERSION })),
+                    _ => {}
+                }
+            }
+            if crate::auth::load_token().is_none() {
+                if let Err(e) = sign_in(&page).await {
+                    problem = Some(e.to_string());
+                }
+            }
+        };
+
+        // A session running in the background that the user chose to open, instead of starting a new one.
+        let mut attach: Option<String> = None;
+        // A saved conversation to open in the session that is started next.
+        let mut resume_next: Option<String> = None;
+        // The window opens its conversation again by itself when the background service hands over
+        // to a new copy of the program, so the service need not wait for the window to be closed.
+        crate::daemon::follows_a_move();
+        // Said once per window: the service is an earlier copy that has to be restarted by hand.
+        let mut told_old_service = false;
+        // The page's process ended and the window started the page again (the code it ended with).
+        // The fresh page is told once it has been given the conversation back.
+        let mut restarted: Option<i64> = None;
+        'session: loop {
+            let wanted = attach.take();
+            let mut live = match open_session(&startup, &settings, &cwd, wanted.clone()).await {
+                Ok(l) => l,
+                Err(e) if wanted.is_some() => {
+                    page.toast(format!("That session could not be opened: {e:#}"));
+                    continue 'session;
+                }
+                Err(e) => {
+                    loop {
+                        page.send(json!({ "t": "boot", "signedIn": false, "version": VERSION }));
+                        page.send(json!({ "t": "signin_error", "text": format!("A session could not be started: {e:#}") }));
+                        match wait_or_reload(&mut from_page, "signin").await {
+                            Waited::Closed => return,
+                            Waited::Reloaded => continue,
+                            Waited::Got => break,
+                        }
+                    }
+                    continue 'session;
+                }
+            };
+            cwd = live.cwd.clone();
+            *PROJECT.lock().unwrap() = Some(cwd.clone());
+            page.send(json!({ "t": "reset" }));
+            page.send(json!({
+                "t": "boot", "signedIn": true, "version": VERSION,
+                "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+                "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(),
+                "proxy": crate::settings::proxy_address().is_some(), "replaying": live.replaying, "store": crate::store::packaged(),
+            }));
+
+            if let Some(id) = resume_next.take() {
+                live.handle.send(Command::Resume(id));
+            }
+            if let Some(code) = restarted.take() {
+                page.send(json!({ "t": "recovered", "code": code }));
+            }
+            // A service from before the update that cannot hand over by itself: the user is offered
+            // to restart it, since crews and scheduled tasks work the old way until then.
+            if live.kept.as_ref().is_some_and(|k| !k.by_itself) && !told_old_service {
+                told_old_service = true;
+                page.send(json!({ "t": "service_old" }));
+            }
+            // Which saved conversation is on screen, for opening it again after the service moved.
+            let mut saved = String::new();
+
+            // The session's settings as the user last changed them here; see Settings::remember_changes.
+            let mut seen = settings.clone();
+            let mut rev = 0u64;
+            let (mut busy, mut began) = (false, Instant::now());
+            let mut timers = false;
+            let mut jobs = false;
+            // The sound that called for the user, when it last played and how often.
+            let mut waiting: Option<(Cue, Instant, u32)> = None;
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            // Deduplicate periodic poll payloads so unchanged sessions/crews skip WebView2 IPC + JS redraws.
+            let last_sessions: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+            let last_crews: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+            let (folder_tx, mut folder_rx) = mpsc::unbounded_channel::<PathBuf>();
+            let cue = |settings: &Settings, replaying: bool, c: Cue| {
+                if !settings.sounds_off && !replaying {
+                    crate::sound::play(c);
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    Some(dir) = folder_rx.recv() => {
+                        if dir.is_dir() {
+                            let (from_s, to_s) = (cwd.display().to_string(), dir.display().to_string());
+                            let _ = tokio::task::spawn_blocking(move || Projects::switch(&from_s, &to_s)).await;
+                            live.handle.leave(!busy && !timers && !jobs);
+                            cwd = dir;
+                            settings = Settings::for_new_session();
+                            continue 'session;
+                        } else {
+                            page.toast(format!("{} is not there any more.", dir.display()));
+                        }
+                    }
+                    ev = live.events.recv() => {
+                        let Some(first) = ev else {
+                            if live.moved.load(Ordering::Relaxed) {
+                                // Nothing was running: the service waited for that. What is on screen
+                                // is saved, and is opened again in the new service.
+                                resume_next = Some(saved.clone()).filter(|id| !id.is_empty() && crate::history::stamp(id).is_some());
+                                page.send(json!({ "t": "toast", "ms": 6000, "text": "LS Code's background service moved to the updated program. Your conversation carries on." }));
+                                continue 'session;
+                            }
+                            page.send(json!({ "t": "events", "list": [{ "Error": "The session ended. Start a new conversation to carry on." }, { "TurnFinished": "Failed" }] }));
+                            // The user's next message starts a new session; so does a page loaded afresh.
+                            if let Waited::Closed = wait_or_reload(&mut from_page, "cmd").await {
+                                return;
+                            }
+                            continue 'session;
+                        };
+                        // Everything that is already waiting goes to the page in one piece, coalescing
+                        // consecutive text/reasoning deltas. During fast streaming bursts, wait up to
+                        // 12ms to bundle rapid token chunks into a single WebView2 evaluate_script call.
+                        let streaming_chunk = matches!(first, Event::Text(_) | Event::Reasoning(_));
+                        let mut batch = vec![first];
+                        let push_merged = |batch: &mut Vec<Event>, e: Event| match (batch.last_mut(), e) {
+                            (Some(Event::Text(prev)), Event::Text(more)) => prev.push_str(&more),
+                            (Some(Event::Reasoning(prev)), Event::Reasoning(more)) => prev.push_str(&more),
+                            (_, other) => batch.push(other),
+                        };
+                        while batch.len() < 400 {
+                            match live.events.try_recv() {
+                                Ok(e) => push_merged(&mut batch, e),
+                                Err(_) => break,
+                            }
+                        }
+                        if streaming_chunk && !live.replaying && batch.len() < 64 && matches!(batch.last(), Some(Event::Text(_) | Event::Reasoning(_))) {
+                            let deadline = tokio::time::Instant::now() + Duration::from_millis(12);
+                            while batch.len() < 64 {
+                                match tokio::time::timeout_at(deadline, live.events.recv()).await {
+                                    Ok(Some(e)) => {
+                                        let keep = matches!(e, Event::Text(_) | Event::Reasoning(_));
+                                        push_merged(&mut batch, e);
+                                        if !keep {
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        for e in &batch {
+                            match e {
+                                Event::Replayed { pending } => {
+                                    live.replaying = false;
+                                    // What was asked and answered before this window looked must not call for the user again.
+                                    if pending.is_none() {
+                                        waiting = None;
+                                    }
+                                }
+                                Event::PermissionOver { .. } => waiting = None,
+                                Event::TurnStarted => {
+                                    busy = true;
+                                    began = Instant::now();
+                                }
+                                Event::Question { .. } => {
+                                    cue(&settings, live.replaying, Cue::Question);
+                                    waiting = Some((Cue::Question, Instant::now(), 1));
+                                    if !live.replaying {
+                                        let _ = page.0.send_event(Ui::Nudge);
+                                    }
+                                }
+                                Event::PermissionNeeded { .. } | Event::GoalReview { .. } => {
+                                    cue(&settings, live.replaying, Cue::Attention);
+                                    waiting = Some((Cue::Attention, Instant::now(), 1));
+                                    if !live.replaying {
+                                        let _ = page.0.send_event(Ui::Nudge);
+                                    }
+                                }
+                                Event::Attention(_) => {
+                                    cue(&settings, live.replaying, Cue::Attention);
+                                    if !live.replaying {
+                                        let _ = page.0.send_event(Ui::Nudge);
+                                    }
+                                }
+                                Event::TurnFinished(end) => {
+                                    waiting = None;
+                                    match end {
+                                        TurnEnd::Done if busy && began.elapsed() >= Duration::from_secs(5) => cue(&settings, live.replaying, Cue::Done),
+                                        TurnEnd::Failed => cue(&settings, live.replaying, Cue::Failed),
+                                        TurnEnd::BudgetReached => cue(&settings, live.replaying, Cue::Attention),
+                                        _ => {}
+                                    }
+                                    if busy && !live.replaying {
+                                        let _ = page.0.send_event(Ui::Nudge);
+                                    }
+                                    busy = false;
+                                }
+                                // The session's list of models changed (a provider of the user's own was added or removed).
+                                // Or the account was asked about again: its plan may now include, or no longer include, providers of its own.
+                                Event::Refreshed { models, own, local, .. } => {
+                                    startup.models = models.clone();
+                                    startup.remote.features.own_models = *own;
+                                    startup.remote.features.local_models = Some(*local);
+                                    let reason = startup.remote.local_models_reason().to_string();
+                                    let local_ok = *local;
+                                    let page_c = page.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(payload) = tokio::task::spawn_blocking(move || manage::local(local_ok, &reason)).await {
+                                            page_c.send(json!({ "t": "data", "what": "local", "data": payload }));
+                                        }
+                                    });
+                                }
+                                Event::State(s) => {
+                                    if let Some(theirs) = s.settings.as_deref().filter(|_| s.settings_rev >= rev) {
+                                        // What a session says about itself (a resumed one, say) is its own, not a change made here.
+                                        settings.adopt_session(theirs);
+                                        rev = s.settings_rev;
+                                        seen = settings.clone();
+                                    }
+                                    timers = !s.timers.is_empty();
+                                    jobs = !s.jobs.is_empty();
+                                    saved = s.session.clone();
+                                    if !s.cwd.is_empty() {
+                                        cwd = PathBuf::from(&s.cwd);
+                                        *PROJECT.lock().unwrap() = Some(cwd.clone());
+                                    }
+                                    let _ = page.0.send_event(Ui::Title(if s.title.is_empty() { "LS Code".to_string() } else { format!("{} · LS Code", crate::tools::clip(&s.title, 60)) }));
+                                }
+                                _ => {}
+                            }
+                        }
+                        // What "don't ask again" would cover for a command, in the terminal's words; null when nothing can be remembered for it.
+                        for e in &batch {
+                            if let Event::PermissionNeeded { id, detail, access: crate::tools::Access::Shell, .. } = e {
+                                let key = detail.as_deref().map(crate::tools::command_of).and_then(agent::command_key);
+                                page.send(json!({ "t": "scope", "id": id, "key": key }));
+                            }
+                        }
+                        page.send(json!({ "t": "events", "session": live.session, "list": batch }));
+                    }
+                    _ = tick.tick() => {
+                        // A question or a request that is still open calls again: after 20 seconds, then 40, 60... six times in all.
+                        if let Some((c, last, times)) = waiting {
+                            if times >= 6 {
+                                waiting = None;
+                            } else if last.elapsed() >= Duration::from_secs(20 * times as u64) {
+                                cue(&settings, false, c);
+                                let _ = page.0.send_event(Ui::Nudge);
+                                waiting = Some((c, Instant::now(), times + 1));
+                            }
+                        }
+                    }
+                    msg = from_page.recv() => {
+                        let Some(msg) = msg else { return };
+                        // A change of settings made here: into force in this session, and remembered for new ones.
+                        let apply = |settings: &mut Settings, seen: &mut Settings, rev: &mut u64, live: &Live| {
+                            match Settings::remember_changes(seen, settings) {
+                                Ok(held) if !held.is_empty() => {
+                                    let what = held.join(" and ");
+                                    let mut c = what.chars();
+                                    let what = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+                                    page.toast(format!("{what} is for this conversation only. New ones keep the safer setting."));
+                                }
+                                Ok(_) => {}
+                                Err(e) => page.toast(format!("The change is in force here, but could not be saved for new conversations: {e}")),
+                            }
+                            *seen = settings.clone();
+                            *rev += 1;
+                            live.handle.send(Command::Settings { rev: *rev, settings: Box::new(settings.session_part()) });
+                        };
+                        match msg["t"].as_str().unwrap_or("") {
+                            "closing" => {
+                                // A running task, timer or background job carries on in the background service; an idle session ends.
+                                let ending = !busy && !timers && !jobs;
+                                live.handle.leave(ending);
+                                if ending {
+                                    crate::local::stop_managed_server();
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                return;
+                            }
+                            "cmd" => match serde_json::from_value::<Command>(msg["cmd"].clone()) {
+                                // The page may give work, answer, and tidy the conversation. Nothing else comes from a page.
+                                Ok(c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::GoalDrop | Command::Clear | Command::Compact | Command::CompactWith(_) | Command::ShowSummary | Command::UnloadLocal | Command::Rename(_) | Command::Rewind(_) | Command::Redo | Command::Export(_) | Command::Jobs(_) | Command::Timers(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Update | Command::Refresh)) => live.handle.send(c),
+                                Ok(c @ (Command::Permission { .. } | Command::Answer { .. })) => {
+                                    waiting = None;
+                                    live.handle.send(c);
+                                }
+                                _ => {}
+                            },
+                            "stop" => live.handle.cancel(),
+                            // The window says the page's process ended and it has started the page again.
+                            // The fresh page announces itself next ("ready") and is told then.
+                            "display_restarted" => restarted = Some(msg["code"].as_i64().unwrap_or(0)),
+                            // The user chose to restart a background service left from before an update.
+                            // Everything in it stops; what is on screen is saved and opened again.
+                            "service_restart" => {
+                                if busy {
+                                    // Not now, then: it is offered again with the next conversation.
+                                    told_old_service = false;
+                                    page.toast("Stop the running task first, or wait for it to finish.");
+                                } else {
+                                    resume_next = Some(saved.clone()).filter(|id| !id.is_empty() && crate::history::stamp(id).is_some());
+                                    let _ = crate::daemon::stop().await;
+                                    // It lets go of its port and its files before the new one is started.
+                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                    page.send(json!({ "t": "toast", "ms": 6000, "text": "The background service was restarted and is the updated one now." }));
+                                    continue 'session;
+                                }
+                            }
+                            // The page was loaded afresh and has forgotten everything. A session in the background
+                            // service is opened again, which replays it; one inside this window carries on unseen.
+                            "ready" => match live.session.clone() {
+                                Some(id) => {
+                                    live.handle.leave(false);
+                                    attach = Some(id);
+                                    continue 'session;
+                                }
+                                None => {
+                                    *last_sessions.lock().unwrap() = None;
+                                    *last_crews.lock().unwrap() = None;
+                                    page.send(json!({ "t": "boot", "signedIn": true, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
+                                    if let Some(code) = restarted.take() {
+                                        page.send(json!({ "t": "recovered", "code": code }));
+                                    }
+                                }
+                            },
+                            "defaults_save" => match settings.save_as_default() {
+                                Ok(()) => {
+                                    seen = settings.clone();
+                                    page.toast(format!("New conversations will start with all of this one's settings.{}", if settings.permission_mode == PermissionMode::Full { " That includes full access: they will change files and run commands without asking." } else { "" }));
+                                }
+                                Err(e) => page.toast(format!("The settings could not be saved: {e}")),
+                            },
+                            "defaults_load" => {
+                                let usual = Settings::for_new_session().session_part();
+                                // How much may happen without asking, and whether secrets may be read, are only ever changed by hand.
+                                let (mode, hidden) = (settings.permission_mode, settings.secrets_hidden);
+                                settings.adopt_session(&usual);
+                                (settings.permission_mode, settings.secrets_hidden) = (mode, hidden);
+                                seen = settings.clone();
+                                rev += 1;
+                                live.handle.send(Command::Settings { rev, settings: Box::new(settings.session_part()) });
+                                if let Some(m) = usual.model_main.clone().filter(|id| startup.models.iter().any(|x| x.id == *id)) {
+                                    live.handle.send(Command::SetModel(m));
+                                }
+                                live.handle.send(Command::SetEffort(usual.effort.clone()));
+                                live.handle.send(Command::SetBudget(usual.task_budget_usd));
+                                page.toast("This conversation is back to the usual settings. The permission mode and the secret firewall were left as they are.");
+                            }
+                            "set" => {
+                                let mut whole = serde_json::to_value(&settings).unwrap_or(Value::Null);
+                                if let (Some(map), Some(patch)) = (whole.as_object_mut(), msg["patch"].as_object()) {
+                                    for (k, v) in patch {
+                                        if PAGE_SETTINGS.contains(&k.as_str()) {
+                                            map.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                }
+                                if let Ok(next) = serde_json::from_value::<Settings>(whole) {
+                                    let kept = (settings.proxy.clone(), settings.remote_enabled, settings.worker, settings.one_shot);
+                                    let guarded = !settings.guard_off;
+                                    settings = next.cleaned();
+                                    (settings.proxy, settings.remote_enabled, settings.worker, settings.one_shot) = kept;
+                                    apply(&mut settings, &mut seen, &mut rev, &live);
+                                    if guarded && settings.guard_off {
+                                        page.send(json!({ "t": "toast", "ms": 9000, "bad": true, "text": "The guard is off in this conversation: with full access, nothing is asked about any more, not even deleting outside the project or rewriting git history. New conversations start with it on." }));
+                                    }
+                                }
+                            }
+                            "model" => {
+                                if let Some(id) = msg["id"].as_str().filter(|id| startup.models.iter().any(|m| m.id == *id)) {
+                                    settings.model_main = Some(id.to_string());
+                                    apply(&mut settings, &mut seen, &mut rev, &live);
+                                    live.handle.send(Command::SetModel(id.to_string()));
+                                }
+                            }
+                            "effort" => {
+                                settings.effort = msg["id"].as_str().map(str::to_string);
+                                apply(&mut settings, &mut seen, &mut rev, &live);
+                                live.handle.send(Command::SetEffort(settings.effort.clone()));
+                            }
+                            "mode" => {
+                                if let Ok(mode) = serde_json::from_value::<PermissionMode>(msg["mode"].clone()) {
+                                    settings.permission_mode = mode;
+                                    apply(&mut settings, &mut seen, &mut rev, &live);
+                                    live.handle.send(Command::SetMode(mode));
+                                }
+                            }
+                            "budget" => {
+                                settings.task_budget_usd = msg["usd"].as_f64().filter(|b| b.is_finite() && *b > 0.0);
+                                apply(&mut settings, &mut seen, &mut rev, &live);
+                                live.handle.send(Command::SetBudget(settings.task_budget_usd));
+                            }
+                            "sessions" => {
+                                let live_session = live.session.clone();
+                                let cwd_s = cwd.display().to_string();
+                                let page_c = page.clone();
+                                let cache = last_sessions.clone();
+                                tokio::spawn(async move {
+                                    let disk = tokio::task::spawn_blocking(|| {
+                                        let list: Vec<Value> = crate::history::conversations().into_iter().take(120).map(|s| json!({ "id": s.id, "cwd": s.cwd, "title": s.title, "updated": s.updated, "tasks": s.tasks })).collect();
+                                        let projects = Projects::load();
+                                        (list, projects)
+                                    });
+                                    let (disk_res, daemon_list) = tokio::join!(disk, crate::daemon::list());
+                                    let (list, projects) = disk_res.unwrap_or_else(|_| (Vec::new(), Projects::default()));
+                                    // Sessions still at work in the background service, other than the one on screen.
+                                    let running: Vec<Value> = daemon_list.unwrap_or_default().into_iter().filter(|s| Some(&s.id) != live_session.as_ref() && (s.busy || s.waiting)).map(|s| json!({ "id": s.id, "saved": s.saved, "cwd": s.cwd, "title": s.title, "busy": s.busy, "waiting": s.waiting })).collect();
+                                    let serialized = json!({ "t": "sessions", "list": list, "running": running, "pinned": projects.pinned, "hidden": projects.hidden, "cwd": cwd_s }).to_string();
+                                    let mut prev = cache.lock().unwrap();
+                                    if prev.as_deref() == Some(serialized.as_str()) {
+                                        return;
+                                    }
+                                    *prev = Some(serialized.clone());
+                                    drop(prev);
+                                    page_c.send_json(serialized);
+                                });
+                            }
+                            "attach" => {
+                                if let Some(id) = msg["id"].as_str() {
+                                    // What is on screen carries on in the background if it is busy, and ends if it is idle.
+                                    live.handle.leave(!busy && !timers && !jobs);
+                                    attach = Some(id.to_string());
+                                    continue 'session;
+                                }
+                            }
+                            "resume" => {
+                                if let Some(id) = msg["id"].as_str() {
+                                    // The conversation asked for may be at work in the background right now. Then
+                                    // it is that session which is opened, not a second copy of it beside it.
+                                    let at_work = crate::daemon::list().await.unwrap_or_default().into_iter().find(|s| s.saved == id && Some(&s.id) != live.session.as_ref());
+                                    if let Some(running) = at_work {
+                                        live.handle.leave(!busy && !timers && !jobs);
+                                        attach = Some(running.id);
+                                        continue 'session;
+                                    }
+                                    if busy || timers || jobs {
+                                        // What is at work carries on in the background; the other conversation opens beside it.
+                                        live.handle.leave(false);
+                                        let id_owned = id.to_string();
+                                        if let Ok(Some(folder)) = tokio::task::spawn_blocking(move || crate::history::list_all().into_iter().find(|s| s.id == id_owned).map(|s| PathBuf::from(s.cwd)).filter(|p| p.is_dir())).await {
+                                            cwd = folder;
+                                        }
+                                        settings = Settings::for_new_session();
+                                        resume_next = Some(id.to_string());
+                                        continue 'session;
+                                    }
+                                    live.handle.send(Command::Resume(id.to_string()));
+                                }
+                            }
+                            // A new conversation in a project folder: the one given, or one chosen now.
+                            "new_in" | "folder" => {
+                                match msg["cwd"].as_str() {
+                                    Some(given) => {
+                                        let dir = PathBuf::from(given);
+                                        if dir.is_dir() {
+                                            let (from_s, to_s) = (cwd.display().to_string(), dir.display().to_string());
+                                            let _ = tokio::task::spawn_blocking(move || Projects::switch(&from_s, &to_s)).await;
+                                            live.handle.leave(!busy && !timers && !jobs);
+                                            cwd = dir;
+                                            settings = Settings::for_new_session();
+                                            continue 'session;
+                                        } else {
+                                            page.toast(format!("{} is not there any more.", dir.display()));
+                                        }
+                                    }
+                                    None => {
+                                        // Run the native folder picker off the bridge loop so streaming stays live while choosing.
+                                        let start = cwd.clone();
+                                        let tx = folder_tx.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(Some(dir)) = tokio::task::spawn_blocking(move || rfd::FileDialog::new().set_title("Choose a project folder").set_directory(start).pick_folder()).await {
+                                                let _ = tx.send(dir);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            "hide_project" => {
+                                if let Some(folder) = msg["cwd"].as_str() {
+                                    let f = folder.to_string();
+                                    *last_sessions.lock().unwrap() = None;
+                                    tokio::task::spawn_blocking(move || Projects::hide(&f));
+                                }
+                            }
+                            "delete_session" => {
+                                if let Some(id) = msg["id"].as_str() {
+                                    let id_owned = id.to_string();
+                                    let page_c = page.clone();
+                                    let cache = last_sessions.clone();
+                                    tokio::spawn(async move {
+                                        let at_work = crate::daemon::list().await.unwrap_or_default().into_iter().any(|s| s.id == id_owned || s.saved == id_owned);
+                                        if at_work {
+                                            page_c.toast("That conversation is open or at work. Stop it first.");
+                                        } else {
+                                            match tokio::task::spawn_blocking(move || crate::history::delete(&id_owned)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                                                Ok(true) => {
+                                                    *cache.lock().unwrap() = None;
+                                                    page_c.toast("The conversation is deleted.");
+                                                }
+                                                Ok(false) => {}
+                                                Err(e) => page_c.toast(e),
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            "mcp" => {
+                                let list: Vec<Value> = crate::mcp::McpConfig::load().servers.iter().map(|(name, s)| json!({ "name": name, "target": s.url.clone().or_else(|| s.command.clone()).unwrap_or_default(), "off": settings.mcp_is_off(name, s.disabled) })).collect();
+                                page.send(json!({ "t": "mcp", "list": list }));
+                            }
+                            "mcp_set" => {
+                                if let (Some(name), Some(off)) = (msg["name"].as_str(), msg["off"].as_bool()) {
+                                    match crate::mcp::set_default(name, off) {
+                                        Ok(()) => {
+                                            settings.set_mcp(name, off);
+                                            apply(&mut settings, &mut seen, &mut rev, &live);
+                                        }
+                                        Err(e) => page.toast(e.to_string()),
+                                    }
+                                }
+                            }
+                            "sound" => {
+                                if let Some(c) = Cue::ALL.into_iter().find(|c| Some(c.name()) == msg["cue"].as_str()) {
+                                    crate::sound::play(c);
+                                }
+                            }
+                            "switch_page" => {
+                                let help = crate::browser::Browser::help_with_switch_page();
+                                page.send(json!({ "t": "toast", "ms": 9000, "text": if help.copied { format!("The address is copied{}. In Chrome, click the address bar, press Ctrl+V, then Enter. (Chrome does not let another program open this page for you.)", if help.started { ", and Chrome is starting" } else { "" }) } else { format!("In Chrome, type {} into the address bar.", crate::browser::SWITCH_PAGE) } }));
+                            }
+                            "open" => {
+                                // Links in the conversation open in the user's browser, never in this window.
+                                if let Some(url) = msg["url"].as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
+                                    let _ = open::that(url);
+                                }
+                            }
+                            "git_info" => {
+                                let cwd_c = cwd.clone();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::git_info(&cwd_c)).await {
+                                        page_c.send(json!({ "t": "git_info", "data": data }));
+                                    }
+                                });
+                            }
+                            "git_diff" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().map(str::to_string);
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::git_diff(&cwd_c, path.as_deref())).await {
+                                        page_c.send(json!({ "t": "git_diff", "data": data }));
+                                    }
+                                });
+                            }
+                            "git_revert" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let out = workspace::git_revert_file(&cwd_c, &path);
+                                        let info = workspace::git_info(&cwd_c);
+                                        (out, info)
+                                    })
+                                    .await;
+                                    if let Ok((out, info)) = res {
+                                        match out {
+                                            Ok(m) => page_c.send(json!({ "t": "toast", "text": m, "ms": 5000 })),
+                                            Err(e) => page_c.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
+                                        }
+                                        page_c.send(json!({ "t": "git_info", "data": info }));
+                                    }
+                                });
+                            }
+                            "files_search" => {
+                                let cwd_c = cwd.clone();
+                                let q = msg["q"].as_str().unwrap_or("").to_string();
+                                let seq = msg["seq"].as_u64().unwrap_or(0);
+                                let limit = msg["limit"].as_u64().unwrap_or(20) as usize;
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::files_search(&cwd_c, &q, limit)).await {
+                                        page_c.send(json!({ "t": "files_search", "seq": seq, "data": data }));
+                                    }
+                                });
+                            }
+                            "file_read" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().unwrap_or("").to_string();
+                                let line = msg["line"].as_u64();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(mut data) = tokio::task::spawn_blocking(move || workspace::file_read(&cwd_c, &path)).await {
+                                        if let Some(l) = line {
+                                            data["line"] = json!(l);
+                                        }
+                                        page_c.send(json!({ "t": "file_read", "data": data }));
+                                    }
+                                });
+                            }
+                            "open_path" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || workspace::open_in_os(&cwd_c, &path)).await {
+                                        page_c.send(json!({ "t": "toast", "text": e, "ms": 6000, "bad": true }));
+                                    }
+                                });
+                            }
+                            "search_sessions" => {
+                                let q = msg["q"].as_str().unwrap_or("").to_string();
+                                let seq = msg["seq"].as_u64().unwrap_or(0);
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::search_sessions(&q, 30)).await {
+                                        page_c.send(json!({ "t": "search_sessions", "seq": seq, "data": data }));
+                                    }
+                                });
+                            }
+                            "image" => {
+                                let raw = msg["data"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    match tokio::task::spawn_blocking(move || save_picture(&raw)).await.unwrap_or_else(|e| Err(format!("The picture could not be saved: {e}"))) {
+                                        Ok(path) => page_c.send(json!({ "t": "image", "path": path.display().to_string(), "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() })),
+                                        Err(e) => page_c.toast(e),
+                                    }
+                                });
+                            }
+                            "pick_files" => {
+                                let start = cwd.clone();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let picked = tokio::task::spawn_blocking(move || rfd::FileDialog::new().set_title("Attach files").set_directory(start).pick_files()).await.ok().flatten().unwrap_or_default();
+                                    if !picked.is_empty() {
+                                        page_c.send(files_for_page(picked));
+                                    }
+                                });
+                            }
+                            "dropped" => {
+                                let paths: Vec<PathBuf> = msg["paths"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect()).unwrap_or_default();
+                                page.send(files_for_page(paths));
+                            }
+                            "q" => {
+                                let what = msg["what"].as_str().unwrap_or("").to_string();
+                                let msg_c = msg.clone();
+                                let cwd_c = cwd.clone();
+                                let settings_c = settings.clone();
+                                let can_remote = startup.remote.features.remote;
+                                let own_models = startup.remote.features.own_models;
+                                let local_ok = startup.remote.local_models_allowed();
+                                let local_reason = startup.remote.local_models_reason().to_string();
+                                let is_remote = live.handle.is_remote();
+                                let usual = if what == "crews" { Some(usual_model(&startup)) } else { None };
+                                let page_c = page.clone();
+                                let crews_cache = (what == "crews").then(|| last_crews.clone());
+                                if what == "local_search" {
+                                    let query = msg_c["query"].as_str().unwrap_or("").trim().to_string();
+                                    tokio::spawn(async move {
+                                        if !local_ok {
+                                            page_c.send(json!({ "t": "local_search_result", "query": query, "ok": false, "error": local_reason, "results": [] }));
+                                            return;
+                                        }
+                                        let hw = crate::local::detect_hardware();
+                                        match crate::local::search_huggingface(&query, &hw).await {
+                                            Ok(results) => page_c.send(json!({ "t": "local_search_result", "query": query, "ok": true, "results": results })),
+                                            Err(e) => page_c.send(json!({ "t": "local_search_result", "query": query, "ok": false, "error": e, "results": [] })),
+                                        }
+                                    });
+                                    continue;
+                                }
+                                tokio::spawn(async move {
+                                    let is_local = what == "local";
+                                    let res = tokio::task::spawn_blocking({
+                                        let what = what.clone();
+                                        let local_reason = local_reason.clone();
+                                        move || {
+                                            let payload = if what == "providers" {
+                                                manage::providers(own_models)
+                                            } else if what == "local" {
+                                                manage::local(local_ok, &local_reason)
+                                            } else if what == "skill_detail" {
+                                                let sname = msg_c["name"].as_str().unwrap_or("");
+                                                let part = msg_c["part"].as_str().filter(|p| !p.trim().is_empty());
+                                                match crate::skills::read_detail(&cwd_c, sname, part) {
+                                                    Ok(d) => json!({ "ok": true, "detail": d }),
+                                                    Err(e) => json!({ "ok": false, "error": e }),
+                                                }
+                                            } else {
+                                                manage::data(&what, &cwd_c, &settings_c, can_remote, is_remote)
+                                            };
+                                            let mut data = json!({ "t": "data", "what": what, "data": payload });
+                                            if let Some(u) = usual {
+                                                data["usual_model"] = json!(u);
+                                                data["usual_rules"] = json!(crate::crew::USUAL_RULES);
+                                            }
+                                            data.to_string()
+                                        }
+                                    })
+                                    .await;
+                                    if let Ok(serialized) = res {
+                                        if let Some(cache) = crews_cache {
+                                            let mut prev = cache.lock().unwrap();
+                                            if prev.as_deref() == Some(serialized.as_str()) {
+                                                return;
+                                            }
+                                            *prev = Some(serialized.clone());
+                                        }
+                                        page_c.send_json(serialized);
+                                    }
+                                    // Follow up immediately with a fresh async scan (LM Studio / Ollama / GGUFs) for paid users.
+                                    if is_local && local_ok {
+                                        let scan = crate::local::scan_device().await;
+                                        let fresh = crate::local::view_with_scan(true, "", scan);
+                                        page_c.send(json!({ "t": "data", "what": "local", "data": fresh }));
+                                    }
+                                });
+                            }
+                            "do" => {
+                                let what = msg["what"].as_str().unwrap_or("").to_string();
+                                let name = msg["name"].as_str().unwrap_or("").trim().to_string();
+                                let str_map = |key: &str| -> std::collections::BTreeMap<String, String> {
+                                    msg.get(key)
+                                        .and_then(Value::as_object)
+                                        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+                                        .unwrap_or_default()
+                                };
+                                let str_vec = |key: &str| -> Vec<String> {
+                                    msg.get(key)
+                                        .and_then(Value::as_array)
+                                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                                        .unwrap_or_default()
+                                };
+                                // Track whether MCP settings changed in `apply()` so we never reload MCP twice.
+                                let mut settings_reloaded_mcp = false;
+                                // Changes that reach into the session are made here; the rest are the saved lists' own business.
+                                let said: Result<String, String> = match what.as_str() {
+                                    "skill" => match crate::skills::discover_all(&cwd).into_iter().find(|k| k.name == name) {
+                                        Some(skill) => {
+                                            crate::skills::toggle(&skill, &mut settings);
+                                            apply(&mut settings, &mut seen, &mut rev, &live);
+                                            Ok(String::new())
+                                        }
+                                        None => Err(format!("There is no skill called {name}.")),
+                                    },
+                                    "skill_save" => {
+                                        let scope = msg["scope"].as_str().unwrap_or("personal");
+                                        let desc = msg["description"].as_str().unwrap_or("");
+                                        let body = msg["body"].as_str().unwrap_or("");
+                                        match crate::skills::save_skill(&cwd, scope, &name, desc, body) {
+                                            Ok(_) => {
+                                                live.handle.send(Command::ReloadSkills);
+                                                Ok(format!("Skill \"{name}\" saved and loaded."))
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                    "skill_delete" => match crate::skills::delete_skill(&cwd, &name) {
+                                        Ok(removed) => {
+                                            live.handle.send(Command::ReloadSkills);
+                                            Ok(format!("Skill \"{removed}\" deleted."))
+                                        }
+                                        Err(e) => Err(e),
+                                    },
+                                    "skill_reload" => {
+                                        live.handle.send(Command::ReloadSkills);
+                                        Ok("Skills reloaded from disk.".to_string())
+                                    }
+                                    "skill_open_dir" => {
+                                        let scope = msg["scope"].as_str().unwrap_or("personal");
+                                        let target_dir = if !name.is_empty() {
+                                            crate::skills::discover_all(&cwd)
+                                                .into_iter()
+                                                .find(|k| k.name.eq_ignore_ascii_case(&name) && !k.dir.as_os_str().is_empty())
+                                                .map(|k| k.dir)
+                                        } else {
+                                            None
+                                        }
+                                        .unwrap_or_else(|| if scope == "project" { cwd.join(".lscode").join("skills") } else { crate::settings::home_dir().join("skills") });
+                                        let _ = std::fs::create_dir_all(&target_dir);
+                                        open::that(&target_dir).map(|()| String::new()).map_err(|e| format!("Could not open folder: {e}"))
+                                    }
+                                    "mcp_add" => {
+                                        let words = crate::mcp::split_words(msg["target"].as_str().unwrap_or(""));
+                                        match crate::mcp::add_server(&name, &words) {
+                                            Ok(()) => {
+                                                let env = str_map("env");
+                                                let headers = str_map("headers");
+                                                let cwd_opt = msg.get("cwd").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                                                if !env.is_empty() || !headers.is_empty() || cwd_opt.is_some() {
+                                                    if let Err(e) = crate::mcp::edit_server(&name, None, &env, &[], &headers, &[], cwd_opt.map(Some)) {
+                                                        let _ = crate::mcp::remove_server(&name);
+                                                        Err(e.to_string())
+                                                    } else {
+                                                        let warn = crate::mcp::McpConfig::load().servers.get(&name).and_then(crate::mcp::warning).map(|w| format!(" {w}")).unwrap_or_default();
+                                                        Ok(format!("MCP server \"{name}\" is saved. Connecting now.{warn}"))
+                                                    }
+                                                } else {
+                                                    let warn = crate::mcp::McpConfig::load().servers.get(&name).and_then(crate::mcp::warning).map(|w| format!(" {w}")).unwrap_or_default();
+                                                    Ok(format!("MCP server \"{name}\" is saved. Connecting now.{warn}"))
+                                                }
+                                            }
+                                            Err(e) => Err(e.to_string()),
+                                        }
+                                    }
+                                    "mcp_edit" => {
+                                        let target_str = msg.get("target").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                                        let words = if target_str.is_empty() { None } else { Some(crate::mcp::split_words(target_str)) };
+                                        let set_env = str_map("set_env");
+                                        let rm_env = str_vec("remove_env");
+                                        let set_headers = str_map("set_headers");
+                                        let rm_headers = str_vec("remove_headers");
+                                        let cwd_arg = msg.get("cwd").and_then(Value::as_str).map(|s| {
+                                            let t = s.trim();
+                                            if t.is_empty() { None } else { Some(t) }
+                                        });
+                                        crate::mcp::edit_server(&name, words.as_deref(), &set_env, &rm_env, &set_headers, &rm_headers, cwd_arg)
+                                            .map(|()| format!("Updated \"{name}\". Reconnecting now."))
+                                            .map_err(|e| e.to_string())
+                                    }
+                                    "mcp_tool_toggle" => {
+                                        let tool = msg["tool"].as_str().unwrap_or("").trim();
+                                        let disabled = msg["disabled"].as_bool().unwrap_or(false);
+                                        crate::mcp::set_tool_disabled(&name, tool, disabled)
+                                            .map(|_| if disabled { format!("Muted {name}:{tool}.") } else { format!("Enabled {name}:{tool}.") })
+                                            .map_err(|e| e.to_string())
+                                    }
+                                    "mcp_reload" => Ok("Reconnecting MCP servers…".to_string()),
+                                    "mcp_test" => {
+                                        let (page_c, proxy, cwd_c, srv_name) = (page.clone(), settings.proxy_mode, cwd.clone(), name.clone());
+                                        match crate::mcp::McpConfig::read() {
+                                            Err(e) => Err(e),
+                                            Ok(cfg) => match cfg.servers.get(&srv_name).cloned() {
+                                                None => Err(format!("There is no MCP server called {srv_name}.")),
+                                                Some(srv) => {
+                                                    tokio::spawn(async move {
+                                                        let res = crate::mcp::test_server(&srv_name, &srv, proxy, &cwd_c).await;
+                                                        match res {
+                                                            Ok((tools, ms)) => {
+                                                                let n = tools.len();
+                                                                page_c.send(json!({ "t": "toast", "text": format!("{srv_name}: connected in {ms}ms ({n} tool{}).", if n == 1 { "" } else { "s" }), "ms": 7000 }));
+                                                                page_c.send(json!({ "t": "mcp_test_result", "name": srv_name, "ok": true, "latency_ms": ms, "tools": tools }));
+                                                            }
+                                                            Err(err) => {
+                                                                page_c.send(json!({ "t": "toast", "text": format!("{srv_name}: {err}"), "ms": 11000, "bad": true }));
+                                                                page_c.send(json!({ "t": "mcp_test_result", "name": srv_name, "ok": false, "error": err }));
+                                                            }
+                                                        }
+                                                    });
+                                                    Ok(String::new())
+                                                }
+                                            },
+                                        }
+                                    }
+                                    "mcp_import" => {
+                                        let overwrite = msg["overwrite"].as_bool().unwrap_or(false);
+                                        let picks: Vec<(String, String)> = msg["picks"]
+                                            .as_array()
+                                            .map(|a| {
+                                                a.iter()
+                                                    .filter_map(|p| Some((p.get("path")?.as_str()?.to_string(), p.get("name")?.as_str()?.to_string())))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        if picks.is_empty() {
+                                            Err("Select at least one MCP server to import.".to_string())
+                                        } else {
+                                            crate::mcp::import_external_servers(&cwd, &picks, overwrite)
+                                                .map(|n| format!("Imported {n} MCP server{}. Connecting now.", if n == 1 { "" } else { "s" }))
+                                                .map_err(|e| e.to_string())
+                                        }
+                                    }
+                                    "mcp_install" => crate::mcp::install(&name, msg["key"].as_str().map(str::trim).filter(|k| !k.is_empty())).map(|e| format!("{} is added. Connecting to it now.", e.name)).map_err(|e| e.to_string()),
+                                    "mcp_login" => {
+                                        live.handle.send(Command::McpLogin(name.clone()));
+                                        Ok(String::new())
+                                    }
+                                    "mcp_logout" => {
+                                        live.handle.send(Command::McpLogout(name.clone()));
+                                        Ok(String::new())
+                                    }
+                                    "mcp_remove" => match crate::mcp::remove_server(&name) {
+                                        Ok(true) => {
+                                            let had_override = settings.mcp_off.iter().chain(&settings.mcp_on).any(|n| *n == name);
+                                            settings.mcp_off.retain(|n| *n != name);
+                                            settings.mcp_on.retain(|n| *n != name);
+                                            if had_override {
+                                                apply(&mut settings, &mut seen, &mut rev, &live);
+                                                settings_reloaded_mcp = true;
+                                            }
+                                            Ok(format!("MCP server \"{name}\" is removed."))
+                                        }
+                                        Ok(false) => Err(format!("There is no MCP server called {name}.")),
+                                        Err(e) => Err(e.to_string()),
+                                    },
+                                    "server_test" => {
+                                        live.handle.send(Command::TestServer(name.clone()));
+                                        Ok(format!("Trying \"{name}\"; the result appears in the conversation."))
+                                    }
+                                    "local_refresh_plan" => {
+                                        live.handle.send(Command::Refresh);
+                                        Ok("Refreshing LessStrict settings…".to_string())
+                                    }
+                                    w if w.starts_with("local_") && !startup.remote.local_models_allowed() => Err(startup.remote.local_models_reason().to_string()),
+                                    "local_scan" => {
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        tokio::spawn(async move {
+                                            let scan = crate::local::scan_device().await;
+                                            let n = scan.models.len();
+                                            let fresh = crate::local::view_with_scan(true, "", scan);
+                                            page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                            page.send(json!({ "t": "toast", "text": format!("Scan complete: found {n} local model{}.", if n == 1 { "" } else { "s" }), "ms": 4500 }));
+                                            handle.send(Command::ReloadProviders);
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "local_toggle" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let on = msg["on"].as_bool().unwrap_or(true);
+                                        let r = crate::local::set_enabled(id, on);
+                                        if r.is_ok() {
+                                            crate::local::extend(&mut startup.models, true);
+                                            live.handle.send(Command::ReloadProviders);
+                                        }
+                                        r
+                                    }
+                                    "local_use" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let r = crate::local::set_enabled(&id, true);
+                                        if r.is_ok() {
+                                            crate::local::extend(&mut startup.models, true);
+                                            live.handle.send(Command::ReloadProviders);
+                                            live.handle.send(Command::SetModel(id.clone()));
+                                            settings.model_main = Some(id);
+                                            let _ = Settings::update_file(|f| f.model_main = settings.model_main.clone());
+                                        }
+                                        r.map(|_| "Switched to local model.".to_string())
+                                    }
+                                    "local_set_context" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let ctx = msg["context"].as_u64().unwrap_or(32_768);
+                                        let r = crate::local::set_context(id, ctx);
+                                        if r.is_ok() {
+                                            crate::local::extend(&mut startup.models, true);
+                                            live.handle.send(Command::ReloadProviders);
+                                        }
+                                        r
+                                    }
+                                    "local_add_folder" => {
+                                        let folder = msg["folder"].as_str().unwrap_or("");
+                                        let r = crate::local::add_folder(folder);
+                                        if r.is_ok() {
+                                            let (page, handle) = (page.clone(), live.handle.clone());
+                                            tokio::spawn(async move {
+                                                let scan = crate::local::scan_device().await;
+                                                let fresh = crate::local::view_with_scan(true, "", scan);
+                                                page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                handle.send(Command::ReloadProviders);
+                                            });
+                                        }
+                                        r
+                                    }
+                                    "local_remove_folder" => {
+                                        let folder = msg["folder"].as_str().unwrap_or("");
+                                        let r = crate::local::remove_folder(folder);
+                                        if r.is_ok() {
+                                            let (page, handle) = (page.clone(), live.handle.clone());
+                                            tokio::spawn(async move {
+                                                let scan = crate::local::scan_device().await;
+                                                let fresh = crate::local::view_with_scan(true, "", scan);
+                                                page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                handle.send(Command::ReloadProviders);
+                                            });
+                                        }
+                                        r
+                                    }
+                                    "local_add_endpoint" => {
+                                        let url = msg["url"].as_str().unwrap_or("");
+                                        let r = crate::local::add_custom_endpoint(url);
+                                        if r.is_ok() {
+                                            let (page, handle) = (page.clone(), live.handle.clone());
+                                            tokio::spawn(async move {
+                                                let scan = crate::local::scan_device().await;
+                                                let fresh = crate::local::view_with_scan(true, "", scan);
+                                                page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                handle.send(Command::ReloadProviders);
+                                            });
+                                        }
+                                        r
+                                    }
+                                    "local_remove_endpoint" => {
+                                        let url = msg["url"].as_str().unwrap_or("");
+                                        let r = crate::local::remove_custom_endpoint(url);
+                                        if r.is_ok() {
+                                            let (page, handle) = (page.clone(), live.handle.clone());
+                                            tokio::spawn(async move {
+                                                let scan = crate::local::scan_device().await;
+                                                let fresh = crate::local::view_with_scan(true, "", scan);
+                                                page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                handle.send(Command::ReloadProviders);
+                                            });
+                                        }
+                                        r
+                                    }
+                                    "local_pick_folder" => {
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        let start = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                                        tokio::spawn(async move {
+                                            if let Ok(Some(dir)) = tokio::task::spawn_blocking(move || {
+                                                rfd::FileDialog::new()
+                                                    .set_title("Choose a folder containing GGUF models")
+                                                    .set_directory(start)
+                                                    .pick_folder()
+                                            })
+                                            .await
+                                            {
+                                                let path = dir.display().to_string();
+                                                match crate::local::add_folder(&path) {
+                                                    Ok(msg) => {
+                                                        page.send(json!({ "t": "toast", "text": msg, "ms": 4500 }));
+                                                        let scan = crate::local::scan_device().await;
+                                                        let fresh = crate::local::view_with_scan(true, "", scan);
+                                                        page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                        handle.send(Command::ReloadProviders);
+                                                    }
+                                                    Err(e) => page.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
+                                                }
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "local_test" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let page = page.clone();
+                                        tokio::spawn(async move {
+                                            let cancel = tokio_util::sync::CancellationToken::new();
+                                            let res = crate::local::benchmark_model(&id, &cancel).await;
+                                            let toast_txt = if res.ok {
+                                                format!("{}: {:.1} tok/s ({} ms TTFT)", res.model_name, res.tok_per_sec, res.ttft_ms)
+                                            } else {
+                                                format!("{} test failed: {}", res.model_name, res.error.as_deref().unwrap_or("unknown error"))
+                                            };
+                                            let bad = !res.ok;
+                                            page.send(json!({ "t": "local_test_result", "result": res }));
+                                            page.send(json!({ "t": "toast", "text": toast_txt, "ms": if bad { 9000 } else { 5500 }, "bad": bad }));
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "local_unload" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let rt = msg["runtime"].as_str().unwrap_or("").trim().to_string();
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        tokio::spawn(async move {
+                                            let res = if !id.is_empty() {
+                                                crate::local::unload_model(&id).await
+                                            } else if !rt.is_empty() {
+                                                crate::local::unload_runtime(&rt).await
+                                            } else {
+                                                crate::local::unload_all().await
+                                            };
+                                            match res {
+                                                Ok(text) => {
+                                                    page.send(json!({ "t": "toast", "text": text, "ms": 5000 }));
+                                                    let scan = crate::local::scan_device().await;
+                                                    let fresh = crate::local::view_with_scan(true, "", scan);
+                                                    page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                    handle.send(Command::ReloadProviders);
+                                                }
+                                                Err(e) => page.send(json!({ "t": "toast", "text": e, "ms": 8000, "bad": true })),
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "local_set_idle_unload" => {
+                                        let mins = msg["mins"].as_i64().unwrap_or(5) as i32;
+                                        let r = crate::local::set_idle_unload_mins(mins);
+                                        if r.is_ok() {
+                                            let fresh = crate::local::view(true, "");
+                                            page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                        }
+                                        r
+                                    }
+                                    "local_set_unload_on_switch" => {
+                                        let on = msg["on"].as_bool().unwrap_or(true);
+                                        let r = crate::local::set_unload_on_switch(on);
+                                        if r.is_ok() {
+                                            let fresh = crate::local::view(true, "");
+                                            page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                        }
+                                        r
+                                    }
+                                    "local_delete_model" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        tokio::spawn(async move {
+                                            match crate::local::delete_model(&id).await {
+                                                Ok(text) => {
+                                                    page.send(json!({ "t": "toast", "text": text, "ms": 5000 }));
+                                                    let scan = crate::local::scan_device().await;
+                                                    let fresh = crate::local::view_with_scan(true, "", scan);
+                                                    page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                    handle.send(Command::ReloadProviders);
+                                                }
+                                                Err(e) => page.send(json!({ "t": "toast", "text": e, "ms": 8000, "bad": true })),
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "local_start_server" => {
+                                        let runtime = msg["runtime"].as_str().unwrap_or("").trim().to_string();
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        tokio::spawn(async move {
+                                            let res = match runtime.as_str() {
+                                                "ollama" => crate::local::ensure_ollama_running().await.map(|()| "Ollama server is running on port 11434.".to_string()),
+                                                "lmstudio" => crate::local::ensure_lmstudio_running().await.map(|()| "LM Studio server is running on port 1234.".to_string()),
+                                                _ => Err("Unknown local runtime.".to_string()),
+                                            };
+                                            match res {
+                                                Ok(text) => {
+                                                    page.send(json!({ "t": "toast", "text": text, "ms": 5000 }));
+                                                    let scan = crate::local::scan_device().await;
+                                                    let fresh = crate::local::view_with_scan(true, "", scan);
+                                                    page.send(json!({ "t": "data", "what": "local", "ok": true, "data": fresh }));
+                                                    handle.send(Command::ReloadProviders);
+                                                }
+                                                Err(e) => page.send(json!({ "t": "toast", "text": e, "ms": 9000, "bad": true })),
+                                            }
+                                        });
+                                        Ok("Starting local runtime…".to_string())
+                                    }
+                                    "local_download" => {
+                                        let spec = crate::local::DownloadSpec {
+                                            id: msg["id"].as_str().unwrap_or("").trim().to_string(),
+                                            name: msg["name"].as_str().unwrap_or("Local model").trim().to_string(),
+                                            method: msg["method"].as_str().unwrap_or("hf").trim().to_string(),
+                                            ollama_tag: msg["ollama_tag"].as_str().unwrap_or("").trim().to_string(),
+                                            hf_repo: msg["hf_repo"].as_str().unwrap_or("").trim().to_string(),
+                                            hf_file: msg["hf_file"].as_str().unwrap_or("").trim().to_string(),
+                                            target_dir: msg["target_dir"].as_str().unwrap_or("lscode").trim().to_string(),
+                                        };
+                                        let (page_cb, handle_cb) = (page.clone(), live.handle.clone());
+                                        let cb: std::sync::Arc<dyn Fn(crate::local::DownloadProgress) + Send + Sync> = std::sync::Arc::new(move |prog| {
+                                            page_cb.send(json!({ "t": "local_download_progress", "progress": prog }));
+                                            if prog.done {
+                                                if prog.ok {
+                                                    page_cb.send(json!({ "t": "toast", "text": format!("{} downloaded and ready in your model picker!", prog.name), "ms": 7000 }));
+                                                    handle_cb.send(Command::ReloadProviders);
+                                                } else if let Some(ref err) = prog.error {
+                                                    page_cb.send(json!({ "t": "toast", "text": format!("{}: {err}", prog.name), "ms": 9000, "bad": true }));
+                                                }
+                                                let p2 = page_cb.clone();
+                                                tokio::spawn(async move {
+                                                    let scan = crate::local::scan_device().await;
+                                                    let fresh = crate::local::view_with_scan(true, "", scan);
+                                                    p2.send(json!({ "t": "data", "what": "local", "data": fresh }));
+                                                });
+                                            }
+                                        });
+                                        crate::local::start_download(spec, cb).map(|()| String::new())
+                                    }
+                                    "local_cancel_download" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        if crate::local::cancel_download(id) { Ok("Cancelling download…".to_string()) } else { Ok(String::new()) }
+                                    }
+                                    "local_install_runtime" => {
+                                        let (page_cb, handle_cb) = (page.clone(), live.handle.clone());
+                                        let cb: std::sync::Arc<dyn Fn(crate::local::DownloadProgress) + Send + Sync> = std::sync::Arc::new(move |prog| {
+                                            page_cb.send(json!({ "t": "local_download_progress", "progress": prog }));
+                                            if prog.done {
+                                                if prog.ok {
+                                                    page_cb.send(json!({ "t": "toast", "text": "Built-in GGUF runner (llama.cpp) installed and ready!", "ms": 7000 }));
+                                                    handle_cb.send(Command::ReloadProviders);
+                                                } else if let Some(ref err) = prog.error {
+                                                    page_cb.send(json!({ "t": "toast", "text": format!("Runner install failed: {err}"), "ms": 9000, "bad": true }));
+                                                }
+                                                let p2 = page_cb.clone();
+                                                tokio::spawn(async move {
+                                                    let scan = crate::local::scan_device().await;
+                                                    let fresh = crate::local::view_with_scan(true, "", scan);
+                                                    p2.send(json!({ "t": "data", "what": "local", "data": fresh }));
+                                                });
+                                            }
+                                        });
+                                        crate::local::start_install_llama_runtime(cb).map(|()| String::new())
+                                    }
+                                    "local_open_dir" => {
+                                        let dir = crate::local::models_dir();
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        open::that(&dir).map(|()| format!("Opened {}", dir.display())).map_err(|e| format!("Could not open folder: {e}"))
+                                    }
+                                    // The user's own providers. These three reach out to the provider (or wait for a
+                                    // sign-in in the browser), so they run beside the window and report when done.
+                                    "provider_add" | "provider_refresh" | "provider_login" if !startup.remote.features.own_models => Err("Your own AI providers are switched off at LessStrict.".to_string()),
+                                    "provider_add" | "provider_refresh" | "provider_login" => {
+                                        let (page, handle, msg, doing, name) = (page.clone(), live.handle.clone(), msg.clone(), what.clone(), name.clone());
+                                        tokio::spawn(async move {
+                                            let said: Result<String, String> = match doing.as_str() {
+                                                "provider_add" => manage::provider_add(&msg).await,
+                                                "provider_refresh" => crate::providers::refresh(&name).await.map(|n| format!("Models refreshed: {n} available.")),
+                                                _ => {
+                                                    let shown = page.clone();
+                                                    match crate::providers::openrouter_sign_in(|address| {
+                                                        if open::that(address).is_err() {
+                                                            shown.send(json!({ "t": "toast", "text": format!("Open this address in your browser to sign in: {address}"), "ms": 60000 }));
+                                                        }
+                                                    })
+                                                    .await
+                                                    {
+                                                        Ok(key) => crate::providers::add(crate::providers::Adding { preset: "openrouter".to_string(), key, signed_in: true, ..Default::default() }).await.map(|p| crate::providers::added_note(&p)),
+                                                        Err(e) => Err(e),
+                                                    }
+                                                }
+                                            };
+                                            match &said {
+                                                Ok(text) => page.send(json!({ "t": "toast", "text": text, "ms": 9000 })),
+                                                Err(text) => page.send(json!({ "t": "toast", "text": text, "ms": 12000, "bad": true })),
+                                            }
+                                            page.send(json!({ "t": "data", "what": "providers", "ok": said.is_ok(), "data": manage::providers(true) }));
+                                            if said.is_ok() {
+                                                handle.send(Command::ReloadProviders);
+                                            }
+                                        });
+                                        Ok(match what.as_str() {
+                                            "provider_login" => "Finish signing in to OpenRouter in your browser.".to_string(),
+                                            "provider_refresh" => String::new(),
+                                            _ => String::new(),
+                                        })
+                                    }
+                                    "runbook_run" => match crate::runbooks::load(&cwd, &name) {
+                                        Ok(task) => {
+                                            live.handle.send(Command::Submit(task));
+                                            Ok(String::new())
+                                        }
+                                        Err(e) => Err(e),
+                                    },
+                                    "remote_set" => {
+                                        let on = msg["on"].as_bool().unwrap_or(false);
+                                        if !live.handle.is_remote() {
+                                            Err("Remote control needs the background service, which could not be started for this session.".to_string())
+                                        } else if on && !startup.remote.features.remote {
+                                            Err("Remote control is not switched on at LessStrict yet.".to_string())
+                                        } else {
+                                            settings.remote_enabled = on;
+                                            let _ = Settings::update_file(|f| f.remote_enabled = on);
+                                            match crate::daemon::remote(Some(on)).await {
+                                                Some((true, status)) => Ok(format!("Remote control is on ({status}). Open Sessions on your LessStrict dashboard to see this computer.")),
+                                                Some((false, _)) => Ok("Remote control is off.".to_string()),
+                                                None => Err("The background service did not answer.".to_string()),
+                                            }
+                                        }
+                                    }
+                                    _ => manage::act(&msg, &cwd, settings.permission_mode, &startup.models).await,
+                                };
+                                if what.starts_with("mcp_") && !matches!(what.as_str(), "mcp_login" | "mcp_logout" | "mcp_test") && said.is_ok() {
+                                    if !settings_reloaded_mcp {
+                                        apply(&mut settings, &mut seen, &mut rev, &live);
+                                        live.handle.send(Command::ReloadMcp);
+                                    }
+                                }
+                                // A provider was removed, or a model added to or taken out of the lists: the session's list follows.
+                                if matches!(what.as_str(), "provider_remove" | "provider_model_add" | "provider_model_remove" | "provider_pick") && said.is_ok() {
+                                    live.handle.send(Command::ReloadProviders);
+                                }
+                                if what.starts_with("proxy_") && said.is_ok() {
+                                    // The address is the computer's; this session takes it up at once.
+                                    settings.proxy = Settings::load().proxy;
+                                    if settings.proxy.is_some() && settings.proxy_mode == crate::settings::ProxyMode::Off {
+                                        settings.proxy_mode = crate::settings::ProxyMode::Always;
+                                    }
+                                    apply(&mut settings, &mut seen, &mut rev, &live);
+                                }
+                                match &said {
+                                    Ok(text) if text.is_empty() => {}
+                                    Ok(text) => page.send(json!({ "t": "toast", "text": text, "ms": 7000 })),
+                                    Err(text) => page.send(json!({ "t": "toast", "text": text, "ms": 7000, "bad": true })),
+                                }
+                                let part = manage::part_of(&what);
+                                if !part.is_empty() {
+                                    let part_s = part.to_string();
+                                    let cwd_c = cwd.clone();
+                                    let settings_c = settings.clone();
+                                    let can_remote = startup.remote.features.remote;
+                                    let own_models = startup.remote.features.own_models;
+                                    let local_ok = startup.remote.local_models_allowed();
+                                    let local_reason = startup.remote.local_models_reason().to_string();
+                                    let is_remote = live.handle.is_remote();
+                                    let ok = said.is_ok();
+                                    let usual = if part == "crews" { Some(usual_model(&startup)) } else { None };
+                                    let page_c = page.clone();
+                                    let crews_cache = (part == "crews").then(|| last_crews.clone());
+                                    tokio::spawn(async move {
+                                        if let Ok(data) = tokio::task::spawn_blocking(move || {
+                                            let payload = if part_s == "providers" {
+                                                manage::providers(own_models)
+                                            } else if part_s == "local" {
+                                                manage::local(local_ok, &local_reason)
+                                            } else {
+                                                manage::data(&part_s, &cwd_c, &settings_c, can_remote, is_remote)
+                                            };
+                                            let mut data = json!({ "t": "data", "what": part_s, "ok": ok, "data": payload });
+                                            if let Some(u) = usual {
+                                                data["usual_model"] = json!(u);
+                                                data["usual_rules"] = json!(crate::crew::USUAL_RULES);
+                                            }
+                                            data
+                                        })
+                                        .await
+                                        {
+                                            if let Some(cache) = crews_cache {
+                                                *cache.lock().unwrap() = None;
+                                            }
+                                            page_c.send(data);
+                                        }
+                                    });
+                                }
+                            }
+                            "signout" => {
+                                live.handle.leave(true);
+                                let _ = crate::auth::sign_out().await;
+                                continue 'account;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Saves a picture pasted into the window, so the session can be shown it by its path.
+fn save_picture(data_url: &str) -> Result<PathBuf, String> {
+    use base64::Engine;
+    let (head, body) = data_url.split_once(',').ok_or("That picture could not be read.")?;
+    let ext = match head {
+        h if h.starts_with("data:image/png") => "png",
+        h if h.starts_with("data:image/jpeg") => "jpg",
+        h if h.starts_with("data:image/webp") => "webp",
+        h if h.starts_with("data:image/gif") => "gif",
+        _ => return Err("Only png, jpg, gif and webp pictures can be attached.".to_string()),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body).map_err(|_| "That picture could not be read.".to_string())?;
+    if bytes.len() > 5 * 1024 * 1024 {
+        return Err("Pictures can be at most 5 MB.".to_string());
+    }
+    let dir = crate::settings::home_dir().join("uploads");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    static PIC_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("pasted-{}-{seq}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")));
+    std::fs::write(&path, bytes).map_err(|e| format!("The picture could not be saved: {e}"))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_serves_only_its_own_pages_and_listens_only_to_them() {
+        assert_eq!(asset("/index.html").status(), 200);
+        assert_eq!(asset("/").status(), 200);
+        assert_eq!(asset("/app.css").headers()["Content-Type"], "text/css; charset=utf-8");
+        assert_eq!(asset("/app.js").status(), 200);
+        assert_eq!(asset("/first.js").status(), 200);
+        assert_eq!(asset("/../settings.json").status(), 404);
+        assert_eq!(asset("/anything-else").status(), 404);
+        assert!(is_own_page("http://lscode.localhost/index.html") && is_own_page("lscode://localhost/index.html") && is_own_page("http://lscode.localhost"));
+        for other in ["https://example.com/", "http://lscode.localhost.evil.com/", "http://evil.com/lscode.localhost/", "file:///C:/x.html", "http://lscode.localhostx/"] {
+            assert!(!is_own_page(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_pages_load_nothing_from_outside_and_run_no_inline_script() {
+        assert!(INDEX.contains("default-src 'none'") && INDEX.contains("script-src 'self'"));
+        // No script written into the page itself, no handlers in attributes, nothing fetched from the web.
+        assert!(!INDEX.contains("<script>") && !INDEX.contains(" onclick=") && !INDEX.contains("http://") && !INDEX.contains("https://"));
+        assert!(!STYLE.contains("url(") && !STYLE.contains("@import"));
+        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, STUDIO] {
+            assert!(!script.contains("fetch(") && !script.contains("XMLHttpRequest") && !script.contains("eval(") && !script.contains("innerHTML = m."));
+        }
+        assert_eq!(asset("/more.js").status(), 200);
+        assert_eq!(asset("/studio.js").status(), 200);
+        assert_eq!(asset("/studio.css").status(), 200);
+    }
+
+    #[test]
+    fn a_pasted_picture_is_saved_and_anything_else_is_refused() {
+        use base64::Engine;
+        let home = std::env::temp_dir().join(format!("lscode-app-test-{}", std::process::id()));
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let png = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode([0x89, b'P', b'N', b'G', 1, 2, 3]));
+        let path = save_picture(&png).unwrap();
+        assert!(path.is_file() && path.extension().unwrap() == "png" && path.starts_with(home.join("uploads")));
+        assert!(save_picture("data:text/html;base64,PGI+").is_err());
+        assert!(save_picture("not a picture").is_err());
+        assert!(save_picture("data:image/png;base64,***").is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_pictures_from_the_project_or_the_uploads_folder_are_shown() {
+        let home = std::env::temp_dir().join(format!("lscode-picture-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (uploads, project, elsewhere) = (home.join("uploads"), home.join("project"), home.join("elsewhere"));
+        for d in [&uploads, &project, &elsewhere] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        *PROJECT.lock().unwrap() = Some(project.clone());
+        std::fs::write(uploads.join("shot one.jpg"), b"jpg").unwrap();
+        std::fs::write(project.join("logo.png"), b"png").unwrap();
+        std::fs::write(project.join("secrets.env"), b"KEY=1").unwrap();
+        std::fs::write(elsewhere.join("private.png"), b"png").unwrap();
+        let ask = |p: &std::path::Path| picture(&format!("p={}", p.display().to_string().replace(' ', "%20").replace('\\', "%5C"))).status().as_u16();
+        assert_eq!(ask(&uploads.join("shot one.jpg")), 200, "a picture in the uploads folder, with a space in its name");
+        assert_eq!(ask(&project.join("logo.png")), 200, "a picture in the project");
+        assert_eq!(ask(&project.join("secrets.env")), 403, "not a picture");
+        assert_eq!(ask(&elsewhere.join("private.png")), 403, "a picture somewhere else");
+        assert_eq!(ask(&project.join("..").join("elsewhere").join("private.png")), 403, "reached by climbing out of the project");
+        assert_eq!(ask(&project.join("missing.png")), 404);
+        assert_eq!(picture("").status(), 400);
+        assert_eq!(percent_decode("a%20b%5Cc%zz"), "a b\\c%zz");
+        *PROJECT.lock().unwrap() = None;
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_saved_place_that_makes_no_sense_is_not_used() {
+        assert!(Place { l: 200, t: 120, r: 1100, b: 770, max: false }.sound());
+        assert!(Place { l: -1900, t: 40, r: -700, b: 800, max: true }.sound(), "a screen to the left of the main one");
+        assert!(!Place { l: 0, t: 0, r: 100, b: 80, max: false }.sound(), "squeezed to nothing");
+        assert!(!Place { l: -32000, t: -32000, r: -31000, b: -31300, max: false }.sound(), "where Windows parks a minimized window");
+        // A file from before, in the older form, is simply not used.
+        assert!(serde_json::from_str::<Place>(r#"{"w":1920,"h":1009,"x":-8,"y":-8,"max":true}"#).is_err());
+    }
+
+    #[test]
+    fn the_window_has_an_icon() {
+        assert!(icon().is_some());
+    }
+}

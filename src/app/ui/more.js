@@ -1,0 +1,2313 @@
+// The rest of LS Code's window: attaching files, the "more" menu (goal, rewind, saved tasks,
+// publishing, racing two models, background commands, usage), and the parts of Settings that
+// manage what is saved on this computer (skills, MCP servers, memory, servers, databases,
+// channels, schedules, hooks, remote control, the proxy). It builds on app.js.
+"use strict";
+
+S.data = {};
+S.checkpoints = [];
+S.open = new Set();
+
+// ---------- A small dialog, for forms and lists ----------
+function dialog(title, build, actions) {
+  const m = $("modal");
+  $("modal-title").textContent = title;
+  const body = $("modal-body");
+  body.textContent = "";
+  build(body);
+  const acts = $("modal-actions");
+  acts.textContent = "";
+  for (const [label, cls, fn] of actions || []) { const b = el("button", "btn " + cls, label); b.addEventListener("click", fn); acts.appendChild(b); }
+  const close = el("button", "btn", actions && actions.length ? "Cancel" : "Close");
+  close.addEventListener("click", closeDialog);
+  acts.appendChild(close);
+  m.hidden = false;
+  const first = body.querySelector("input, textarea, select");
+  if (first) first.focus();
+}
+function closeDialog() { $("modal").hidden = true; S.dialog = null; }
+// A background service left running from before an update, which cannot hand over to the new
+// program by itself. It runs the crews and the scheduled tasks, so the user is offered to restart it.
+function serviceOld() {
+  dialog("The background service is from before the update", (body) => {
+    body.appendChild(el("p", "d", "LS Code was updated, but the background service that runs your crews, scheduled tasks and conversations is still the earlier copy, because it had work in progress. Until it is restarted, they keep working the old way."));
+    body.appendChild(el("p", "d", "Restarting stops what is running in it right now. A robot in the middle of a turn takes its items up again afterwards. A task running in another conversation stops, and you can tell it to continue."));
+  }, [["Restart it now", "primary", () => { closeDialog(); post({ t: "service_restart" }); }]]);
+}
+// fields: [{key, label, type: text|password|textarea|number|select|check, placeholder, value, options, hint}]
+function form(title, fields, go, onSubmit, hint) {
+  const inputs = {};
+  const submit = () => {
+    const v = {};
+    for (const f of fields) v[f.key] = f.type === "check" ? inputs[f.key].checked : inputs[f.key].value;
+    if (onSubmit(v) !== false) closeDialog();
+  };
+  dialog(title, (body) => {
+    if (hint) body.appendChild(el("p", "d", hint));
+    const fm = el("form", "form");
+    for (const f of fields) {
+      const wrap = el("label", f.type === "check" ? "field-row check" : "field-row");
+      let input;
+      if (f.type === "textarea") { input = el("textarea", "field long tall"); input.rows = f.rows || 4; }
+      else if (f.type === "select") { input = el("select", "field long"); for (const [value, label] of f.options) { const o = el("option", "", label); o.value = value; input.appendChild(o); } }
+      else { input = el("input", f.type === "check" ? "" : "field long"); input.type = f.type === "check" ? "checkbox" : f.type || "text"; }
+      if (f.placeholder) input.placeholder = f.placeholder;
+      if (f.type === "check") input.checked = !!f.value; else if (f.value != null) input.value = f.value;
+      input.autocomplete = "off";
+      inputs[f.key] = input;
+      if (f.type === "check") wrap.append(input, el("span", "", f.label)); else wrap.append(el("span", "lab", f.label), input);
+      if (f.hint) wrap.appendChild(el("span", "d", f.hint));
+      fm.appendChild(wrap);
+    }
+    fm.addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+    fm.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); submit(); } });
+    body.appendChild(fm);
+  }, [[go, "primary", submit]]);
+}
+const act = (what, more) => post({ t: "do", what, ...(more || {}) });
+const idle = (what) => { if (S.busy) { toast(`Stop the running task before you ${what}.`); return false; } return true; };
+
+// ---------- Attaching files ----------
+$("attach").addEventListener("click", () => post({ t: "pick_files" }));
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => e.preventDefault());
+
+// ---------- The "more" menu ----------
+const MORE = [
+  ["Work towards a goal", "A judge checks the work and sends it back until it is really done", () => {
+    form("Work towards a goal", [
+      { key: "text", label: "The goal", type: "textarea", placeholder: "What should be true when this is finished? For example: every test passes and the README explains how to run them.", rows: 5 },
+      { key: "rounds", label: "Rounds", type: "number", placeholder: "8", hint: "How often the judge may send the work back before LS Code stops and asks you." },
+      { key: "budget", label: "Spending limit (USD)", type: "number", placeholder: "no limit", value: S.state && S.state.budget_usd ? S.state.budget_usd : "" },
+    ], "Start", (v) => {
+      const text = v.text.trim();
+      if (!text) { toast("Say what the goal is."); return false; }
+      if (!idle("start a goal")) return false;
+      if (v.budget !== "") post({ t: "budget", usd: Number(v.budget) || null });
+      userMessage(`/goal ${text}`, false);
+      S.own.push(`/goal ${text}`);
+      post({ t: "cmd", cmd: { GoalStart: { text, rounds: v.rounds ? Math.max(1, Math.min(50, Number(v.rounds))) : null } } });
+    });
+  }],
+  ["Undo a task's file changes…", "Put the files back to how they were before an earlier task", () => {
+    if (!S.checkpoints.length) return toast("Nothing to undo yet: no task in this conversation has changed a file.");
+    dialog("Undo file changes", (body) => {
+      body.appendChild(el("p", "d", "Choose a task. Every file changed by it and by the tasks after it is put back to how it was before that task, and the conversation is cut back to that point."));
+      const list = el("div", "options");
+      for (const c of [...S.checkpoints].reverse()) {
+        const b = el("button");
+        const paths = Array.isArray(c.paths) && c.paths.length ? ` · ${c.paths.slice(0, 3).join(", ")}${c.paths.length > 3 ? ` +${c.paths.length - 3}` : ""}` : "";
+        b.append(el("b", "", `#${c.id}`), el("span", "", `${c.label || "(task)"} · ${c.files} file${c.files === 1 ? "" : "s"}${paths}`));
+        b.addEventListener("click", () => { if (!idle("undo changes")) return; post({ t: "cmd", cmd: { Rewind: c.id } }); closeDialog(); });
+        list.appendChild(b);
+      }
+      body.appendChild(list);
+    });
+  }],
+  ["Summarize to free up room…", "Shorten a long conversation; you can say what to keep", () => {
+    form("Summarize the conversation", [{ key: "focus", label: "What to keep in detail (optional)", placeholder: "for example: the API design and the open questions" }], "Summarize", (v) => { post({ t: "cmd", cmd: v.focus.trim() ? { CompactWith: v.focus.trim() } : "Compact" }); });
+  }],
+  ["Review my changes", "A second look at what is not committed yet: bugs and risks, most serious first", () => { if (S.busy) return toast("Wait for the current task to finish first"); userMessage("/review", false); S.own.push("/review"); post({ t: "cmd", cmd: { Submit: "/review" } }); }],
+  ["Run UI Design Check…", "Audit HTML/CSS or a live URL against 39 craft & accessibility rules", () => {
+    form("Run UI Design Check", [
+      { key: "target", label: "Path or URL (optional)", placeholder: "e.g. src/ or http://localhost:3000", hint: "Leave blank to inspect this project's frontend files." },
+    ], "Run check", (v) => {
+      if (!idle("run a design check")) return false;
+      const t = v.target.trim();
+      const prompt = t ? `Run the design_check tool on ${t} and report the Must, Should, and Consider findings clearly.` : "Run the design_check tool on this project's UI and report the Must, Should, and Consider findings clearly.";
+      userMessage(prompt, false); S.own.push(prompt); post({ t: "cmd", cmd: { Submit: prompt } });
+    });
+  }],
+  ["Redo what was undone", "Take the last undo back: the files and the conversation as they were before it", () => post({ t: "cmd", cmd: "Redo" })],
+  ["Export this conversation", "Save it as a file you can read or send, in Documents > LS Code", () => post({ t: "cmd", cmd: { Export: "" } })],
+  ["Show the summary so far", "What LS Code has recorded: files changed, commands run", () => post({ t: "cmd", cmd: "ShowSummary" })],
+  ["Saved tasks…", "Run a task you saved, or save one", () => { S.dialog = "runbooks"; post({ t: "q", what: "runbooks" }); }],
+  ["Publish a folder…", "Put a folder of static files online at a lessstrict.app address", () => {
+    form("Publish a folder", [
+      { key: "folder", label: "Folder", value: ".", hint: "Relative to the project folder. It must have index.html at its top level." },
+      { key: "name", label: "Site name (optional)", placeholder: "my-site", hint: "3 to 40 lowercase letters, digits and hyphens. Empty reuses this folder's earlier name or gets a new one." },
+    ], "Publish", (v) => { if (!idle("publish")) return false; post({ t: "cmd", cmd: { Deploy: { folder: v.folder.trim() || ".", name: v.name.trim() || null } } }); });
+  }],
+  ["Published sites", "List your sites; delete one with /sites delete <name>", () => post({ t: "cmd", cmd: { Sites: "" } })],
+  ["Race two models…", "Give one task to two models and keep the better result", () => {
+    const opts = S.models.map((m) => [m.id, m.name || m.id]);
+    if (opts.length < 2) return toast("Racing needs at least two models.");
+    form("Race two models", [
+      { key: "a", label: "First model", type: "select", options: opts, value: S.state ? S.state.model : opts[0][0] },
+      { key: "b", label: "Second model", type: "select", options: opts, value: (opts.find((o) => !S.state || o[0] !== S.state.model) || opts[1])[0] },
+      { key: "task", label: "The task", type: "textarea", placeholder: "Each model works on a copy of the project; you choose whose changes to keep.", rows: 4 },
+    ], "Start the race", (v) => {
+      if (v.a === v.b) { toast("Choose two different models."); return false; }
+      if (!v.task.trim()) { toast("Say what the task is."); return false; }
+      if (!idle("start a race")) return false;
+      post({ t: "cmd", cmd: { Race: { models: [v.a, v.b], task: v.task.trim() } } });
+    });
+  }],
+  ["Background commands", "Commands the AI left running, such as a dev server", () => askList("jobs", "")],
+  ["Timers", "Timers the AI set to wake itself later", () => askList("timers", "")],
+  ["Usage and cost", "What this conversation has used", () => {
+    const t = S.totals;
+    if (!t) return toast("Nothing has been used yet.");
+    dialog("Usage and cost", (body) => {
+      const rows = [["Requests", t.requests], ["Tokens read", t.input_tokens.toLocaleString()], ["of which from cache", t.cached_tokens.toLocaleString()], ["Tokens written", t.output_tokens.toLocaleString()], ["Size of the conversation", t.context_window ? `${t.context_tokens.toLocaleString()} of ${t.context_window.toLocaleString()} tokens (${Math.round((t.context_tokens * 100) / t.context_window)}%)` : t.context_tokens.toLocaleString()], ["This task", `$${t.task_usd.toFixed(4)}`], ["This conversation is worth", `$${t.value_usd.toFixed(4)}`], ["of which charged to your wallet", `$${t.wallet_usd.toFixed(4)}`]];
+      const tb = el("table", "kv");
+      for (const [k, v] of rows) { const tr = el("tr"); tr.append(el("td", "", k), el("td", "", String(v))); tb.appendChild(tr); }
+      body.appendChild(tb);
+      body.appendChild(el("p", "d", "What your plan covers is not charged to the wallet."));
+    });
+  }],
+  ["Check for updates", "Look for a newer LS Code", () => { if (!idle("update")) return; post({ t: "cmd", cmd: "Refresh" }); post({ t: "cmd", cmd: "Update" }); }],
+];
+(function buildMore() {
+  const menu = $("more").querySelector(".menu");
+  for (const [name, about, fn] of MORE) {
+    const b = el("button");
+    b.append(el("span", "n", name), el("span", "d", about));
+    b.addEventListener("click", () => { closeMenus(); (MORE.find((m) => m[1] === about) || [0, 0, fn])[2](); });
+    menu.appendChild(b);
+  }
+})();
+
+function runbookDialog(list) {
+  dialog("Saved tasks", (body) => {
+    if (!list.length) body.appendChild(el("p", "d", "No saved tasks yet. A saved task is a piece of work you give often, kept under a short name."));
+    for (const r of list) {
+      const row = el("div", "row");
+      const d = el("div");
+      d.append(el("div", "n", r.name), el("div", "d", `${r.about}${r.personal ? " · yours, in every project" : " · this project"}`));
+      const btns = el("div", "chips");
+      const run = el("button", "btn small primary", "Run");
+      run.addEventListener("click", () => { if (!idle("run a saved task")) return; act("runbook_run", { name: r.name }); closeDialog(); });
+      const del = el("button", "btn small", "Delete");
+      del.addEventListener("click", () => { S.dialog = "runbooks"; act("runbook_delete", { name: r.name }); });
+      btns.append(run, del);
+      row.append(d, btns);
+      body.appendChild(row);
+    }
+  }, [["Save a new task…", "", () => form("Save a task", [
+    { key: "name", label: "Name", placeholder: "release", hint: "Letters, digits and hyphens." },
+    { key: "text", label: "The task", type: "textarea", rows: 6, placeholder: "What the AI should do each time you run this." },
+    { key: "personal", label: "Keep it for every project (otherwise: this project only)", type: "check" },
+  ], "Save", (v) => { act("runbook_save", { name: v.name.trim(), text: v.text, personal: v.personal }); })]]);
+}
+
+// ---------- What is going on beside the conversation: a goal, background commands, timers ----------
+const PHASES = { Planning: "working out the finish line", Review: "waiting for you to agree", Working: "working", Judging: "being checked by the judge", Paused: "paused", Approved: "approved", NotApproved: "not approved: the rounds ran out", Blocked: "needs you" };
+window.drawActivity = function () {
+  const box = $("activity");
+  box.textContent = "";
+  const st = S.state;
+  if (!st) { box.hidden = true; return; }
+  const chip = (text, cls) => { const c = el("span", "chip " + (cls || "")); c.appendChild(el("span", "", text)); box.appendChild(c); return c; };
+  if (st.goal) {
+    const g = st.goal;
+    const c = chip(`Goal ${PHASES[g.phase] || g.phase}${g.round ? ` · round ${g.round} of ${g.rounds}` : ""}: ${g.text.length > 70 ? g.text.slice(0, 69) + "…" : g.text}`, g.phase === "Approved" ? "ok" : g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved" ? "warn" : "live");
+    c.title = g.text;
+    if (g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved") {
+      const go = el("button", "", "Carry on");
+      go.addEventListener("click", () => { if (idle("carry on with the goal")) post({ t: "cmd", cmd: "GoalResume" }); });
+      const drop = el("button", "", "Drop");
+      drop.addEventListener("click", () => post({ t: "cmd", cmd: "GoalDrop" }));
+      c.append(go, drop);
+    }
+  }
+  if (st.jobs && st.jobs.length) { const c = chip(`${st.jobs.length} command${st.jobs.length === 1 ? "" : "s"} running in the background`, "live"); c.title = st.jobs.join("\n"); const b = el("button", "", "Show"); b.addEventListener("click", () => askList("jobs", "")); c.appendChild(b); }
+  if (st.timers && st.timers.length) { const c = chip(`${st.timers.length} timer${st.timers.length === 1 ? "" : "s"} set`, ""); const b = el("button", "", "Show"); b.addEventListener("click", () => askList("timers", "")); c.appendChild(b); }
+  const stick = atBottom();
+  box.hidden = !box.childNodes.length;
+  if (stick) { S.stick = true; follow(); }
+};
+window.onMoreEvent = function (kind, v) {
+  if (kind === "Checkpoints") S.checkpoints = v || [];
+  if (kind === "Refreshed") {
+    S.models = v.models || S.models;
+    // The Crew page chooses robots' models from the same list.
+    if (S.boot) S.boot.models = S.models;
+    drawTop();
+    // The settings page for the user's own providers, when it is open, is brought up to date as well.
+    const own = document.querySelector('.part[data-part="providers"]');
+    if (own && own.open && !$("settings").hidden && !document.querySelector(".byo-add input:focus, .byo-find:focus")) post({ t: "q", what: "providers" });
+  }
+};
+
+// ---------- Settings: what is saved on this computer ----------
+// Each part opens on a click and is fetched then, so opening Settings stays instant.
+const PARTS = [
+  ["models", "Judge, subagents and limits", null],
+  ["providers", "Your own models", "providers"],
+  ["local", "Local models", "local"],
+  ["skills", "Skills", "skills"],
+  ["custom", "Commands & agents", "custom"],
+  ["mcp", "MCP servers (extra tools)", "mcp"],
+  ["memory", "Memory", "memory"],
+  ["servers", "Servers", "servers"],
+  ["dbs", "Databases", "dbs"],
+  ["channels", "Telegram and notifications", "channels"],
+  ["schedules", "Scheduled tasks", "schedules"],
+  ["hooks", "Hooks", "hooks"],
+  ["remote", "Remote control", "remote"],
+  ["proxy", "Proxy", "proxy"],
+];
+window.moreSettings = function (body) {
+  for (const [key, title, source] of PARTS) {
+    const d = el("details", "part");
+    d.dataset.part = key;
+    d.appendChild(el("summary", "", title));
+    const inner = el("div", "part-body");
+    d.appendChild(inner);
+    d.open = S.open.has(key);
+    d.addEventListener("toggle", () => { if (d.open) { S.open.add(key); if (source) post({ t: "q", what: source }); else drawPart(key, inner); } else S.open.delete(key); });
+    body.insertBefore(d, body.lastElementChild);
+    if (d.open) { if (source && S.data[source] === undefined) post({ t: "q", what: source }); drawPart(key, inner); }
+  }
+};
+window.onData = function (m) {
+  S.data[m.what] = m.data;
+  if (m.what === "runbooks" && S.dialog === "runbooks") runbookDialog(m.data || []);
+  if (m.what === "skill_detail" && S.dialog === "skill_detail") renderSkillDetailModal(m.data);
+  if (m.what === "mcp_import_scan" && S.dialog === "mcp_import") renderMcpImportModal(m.data || []);
+  if (m.what === "proxy" && S.boot) S.boot.proxy = !!(m.data && m.data.address);
+  const part = document.querySelector(`.part[data-part="${m.what}"] .part-body`);
+  if (part) drawPart(m.what, part);
+};
+const line = (box, name, about, ...controls) => { const r = el("div", "row"); const d = el("div"); d.append(el("div", "n", name), el("div", "d", about || "")); const c = el("div", "chips"); for (const k of controls) if (k.getAttribute("role") === "switch") k.setAttribute("aria-label", name); c.append(...controls); r.append(d, c); box.appendChild(r); return r; };
+const button = (label, fn, cls) => { const b = el("button", "btn small " + (cls || ""), label); b.addEventListener("click", fn); return b; };
+const toggle = (on, fn) => { const b = el("button", "switch"); b.setAttribute("role", "switch"); b.setAttribute("aria-checked", String(!!on)); b.addEventListener("click", () => fn(!on)); return b; };
+const para = (box, text) => box.appendChild(el("p", "d", text));
+// A long text is shown by its first lines, and in full on a click.
+const folded = (text, lines) => {
+  const w = el("div", "folded");
+  w.style.setProperty("--lines", lines);
+  w.appendChild(el("div", "text", text));
+  if (text.length > lines * 95 || text.split(/\r?\n/).length > lines) {
+    const more = el("button", "more-btn", "Show all");
+    more.addEventListener("click", () => { more.textContent = w.classList.toggle("all") ? "Show less" : "Show all"; });
+    w.appendChild(more);
+  }
+  return w;
+};
+const setting = (patch) => { S.settings = { ...S.settings, ...patch }; post({ t: "set", patch }); };
+
+// ---------- Your own models: AI providers used with the user's own API key ----------
+const PROVIDER_ABOUT = {
+  openai: "GPT and o-series models", anthropic: "Claude models", google: "Gemini models", xai: "Grok models", deepseek: "DeepSeek models",
+  mistral: "Mistral and Codestral", groq: "Open models, served fast", openrouter: "Hundreds of models, one account",
+  custom: "Ollama, LM Studio, or any OpenAI-compatible API",
+};
+const tokens = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1000)}k`);
+function drawProviders(box, d) {
+  para(box, "Add models from other providers with your own API key. Model requests go straight from this computer to the provider, which bills you for them. Your API keys stay in your system keychain and transcripts stay on this computer.");
+  if (!d.allowed) {
+    const note = el("div", "byo-locked");
+    const words = el("div");
+    words.append(el("b", "", "Switched off at LessStrict"), el("p", "d", "An admin has switched own AI providers off. Providers you added before stay saved."));
+    note.append(words);
+    box.appendChild(note);
+    return;
+  }
+  // The session puts these models in its list. A session that lives in a background service from
+  // before this feature cannot, so when they have not arrived after a moment the way out is offered.
+  if (d.providers.some((p) => p.shown > 0 && (p.has_key || p.preset === "custom"))) {
+    const stale = el("div", "byo-stale");
+    stale.hidden = true;
+    stale.append(el("span", "", "These models are not in your model list yet: the background service is an older copy of LS Code."), button("Restart service", () => post({ t: "service_restart" })));
+    box.appendChild(stale);
+    clearTimeout(drawProviders.timer);
+    drawProviders.timer = setTimeout(() => { stale.hidden = S.models.some((m) => m.provider); }, 2500);
+  }
+  for (const p of d.providers) box.appendChild(providerCard(p, d));
+  box.appendChild(button("Add provider", () => addProvider(d), "primary"));
+}
+// One model of a provider: its name, its ID and size on one line, and one control at the end.
+function modelRow(m, control) {
+  const row = el("div", "byo-row");
+  const text = el("div", "byo-text");
+  text.appendChild(el("span", "byo-name", m.name));
+  text.appendChild(el("span", "byo-id", m.name === m.id ? `${tokens(m.context)} context` : `${m.id} · ${tokens(m.context)}`));
+  row.append(text, control);
+  return row;
+}
+function providerCard(p, d) {
+  const card = el("div", "byo");
+  const head = el("div", "byo-head");
+  const title = el("div", "byo-title");
+  const all = p.models.length;
+  title.append(el("b", "", p.name), el("span", "byo-count", p.shown === all ? `${all} model${all === 1 ? "" : "s"}` : `${p.shown} of ${all} models`));
+  const acts = el("div", "chips");
+  const refresh = button("Refresh", () => act("provider_refresh", { name: p.id }));
+  refresh.title = "Get this provider's current list of models";
+  acts.append(
+    refresh,
+    button(p.signed_in ? "Sign in again" : "Change key", () => (p.signed_in ? act("provider_login", { name: p.id }) : providerForm(d.presets.find((x) => x.id === p.preset) || { id: "custom", name: p.name }, p))),
+    button("Remove", () => act("provider_remove", { name: p.id })),
+  );
+  head.append(title, acts);
+  card.appendChild(head);
+  if (p.problem) card.appendChild(el("p", "byo-note", `${p.problem} Add a model by its id below.`));
+  if (!p.has_key && p.preset !== "custom") card.appendChild(el("p", "byo-warn", "API key missing. Change the key to use these models."));
+  const list = el("div", "byo-list");
+  if (p.pick) {
+    // Models are added one at a time: type part of an ID or a name and take one of those that fit.
+    const add = el("div", "byo-add");
+    const input = el("input", "field");
+    const sample = p.models[Math.min(3, all - 1)];
+    input.placeholder = sample ? `Model ID, e.g. ${sample.id}` : "Model ID";
+    input.setAttribute("aria-label", `Add a ${p.name} model by ID`);
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    const hits = el("div", "byo-hits");
+    const go = (id) => { if (id.trim()) act("provider_model_add", { name: p.id, model: id.trim() }); };
+    input.addEventListener("input", () => {
+      hits.textContent = "";
+      const q = input.value.trim().toLowerCase();
+      if (q.length < 2) return;
+      for (const m of p.models.filter((m) => !m.shown && `${m.id} ${m.name}`.toLowerCase().includes(q)).slice(0, 6)) {
+        const b = el("button", "byo-hit");
+        b.type = "button";
+        b.append(el("span", "byo-name", m.name), el("span", "byo-id", `${m.id} · ${tokens(m.context)}`));
+        b.addEventListener("click", () => go(m.id));
+        hits.appendChild(b);
+      }
+    });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); go(input.value); } });
+    add.append(input, button("Add", () => go(input.value)));
+    card.append(add, hits);
+    for (const m of p.models.filter((m) => m.shown)) {
+      const x = el("button", "x-btn", "×");
+      x.title = `Remove ${m.name}`;
+      x.setAttribute("aria-label", x.title);
+      x.addEventListener("click", () => act("provider_model_remove", { name: p.id, model: m.id }));
+      list.appendChild(modelRow(m, x));
+    }
+  } else {
+    const rows = [];
+    for (const m of p.models) {
+      const sw = toggle(m.shown, (on) => act(on ? "provider_model_add" : "provider_model_remove", { name: p.id, model: m.id }));
+      sw.setAttribute("aria-label", m.name);
+      const row = modelRow(m, sw);
+      rows.push([row, `${m.id} ${m.name}`.toLowerCase()]);
+      list.appendChild(row);
+    }
+    // A long list gets a box to narrow it.
+    if (all > 10) {
+      const find = el("input", "field byo-find");
+      find.type = "search";
+      find.placeholder = "Filter models";
+      find.setAttribute("aria-label", `Filter ${p.name} models`);
+      find.autocomplete = "off";
+      find.addEventListener("input", () => { const q = find.value.trim().toLowerCase(); for (const [row, text] of rows) row.hidden = !!q && !text.includes(q); });
+      card.appendChild(find);
+    }
+  }
+  if (list.childNodes.length) card.appendChild(list);
+  const foot = el("div", "byo-row byo-foot");
+  const words = el("div", "byo-text");
+  words.append(el("span", "byo-name", "Show all models"), el("span", "byo-id", p.pick ? "Off: only the models you add are listed" : "On: every model from this provider is listed"));
+  const sw = toggle(!p.pick, (on) => act("provider_pick", { name: p.id, on: !on }));
+  sw.setAttribute("aria-label", `Show all ${p.name} models`);
+  foot.append(words, sw);
+  card.appendChild(foot);
+  return card;
+}
+// Choosing which provider to add: the ones LS Code knows, and any other that speaks the same format.
+function addProvider(d) {
+  dialog("Add provider", (body) => {
+    const pick = el("div", "byo-presets");
+    for (const p of [...d.presets, { id: "custom", name: "Custom" }]) {
+      const b = el("button", "byo-preset");
+      b.type = "button";
+      const name = el("b", "", p.name);
+      if (d.providers.some((x) => x.id === p.id)) name.appendChild(el("span", "tag", "Connected"));
+      b.append(name, el("span", "byo-id", PROVIDER_ABOUT[p.id] || ""));
+      b.addEventListener("click", () => providerForm(p));
+      pick.appendChild(b);
+    }
+    body.appendChild(pick);
+  }, []);
+}
+// The key for one provider (and, for a custom one, where it is). `had` is the saved provider
+// when its key is being changed.
+function providerForm(p, had) {
+  const sending = () => toast(`Connecting to ${p.id === "custom" ? "the provider" : p.name}…`, 4000);
+  if (p.id === "custom") {
+    return form(had ? `Change key for ${had.name}` : "Add custom provider", [
+      { key: "name", label: "Name", placeholder: "Ollama", value: had ? had.name : "" },
+      { key: "base", label: "Base URL", placeholder: "http://localhost:11434/v1", value: had ? had.base : "", hint: "Must be OpenAI-compatible. Usually ends in /v1." },
+      { key: "key", label: "API key (optional)", type: "password", hint: had ? "Leave blank to keep the saved key. Stored in your system keychain and on your LessStrict account." : "Stored in your system keychain and on your LessStrict account." },
+      { key: "context", label: "Context window (optional)", placeholder: "128000", hint: "In tokens, if the server doesn't report it." },
+    ], had ? "Save" : "Connect", (v) => {
+      if (!v.name.trim() || !v.base.trim()) return false;
+      act("provider_add", { preset: "custom", name: v.name, base: v.base, key: v.key, context: v.context });
+      sending();
+    });
+  }
+  form(had ? `Change key for ${p.name}` : `Connect ${p.name}`, [
+    { key: "key", label: "API key", type: "password", hint: had ? `Leave blank to keep the saved key. Stored in your system keychain and on your LessStrict account.` : `Stored in your system keychain and on your LessStrict account.` },
+  ], had ? "Save" : "Connect", (v) => {
+    if (!had && !v.key.trim()) return false;
+    act("provider_add", { preset: p.id, key: v.key, signed_in: Boolean(had && had.signed_in) });
+    sending();
+  });
+  // Where a key is made, and for OpenRouter the other way in: signing in.
+  const extra = el("div", "byo-alt");
+  if (p.keys_at) extra.appendChild(button("Get an API key", () => post({ t: "open", url: p.keys_at })));
+  if (p.sign_in) extra.appendChild(button("Sign in with OpenRouter", () => { closeDialog(); act("provider_login", { name: p.id }); }));
+  if (extra.childNodes.length) $("modal-body").appendChild(extra);
+}
+
+let drawPart = function (key, box) {
+  const d = S.data[key];
+  box.textContent = "";
+  if (key !== "models" && d === undefined) { para(box, "Loading…"); return; }
+  if (key === "models") {
+    const s = S.settings;
+    const pick = (field, label, about) => {
+      const sel = el("select", "field wide");
+      for (const [v, l] of [["", "Default"], ...S.models.map((m) => [m.id, m.name || m.id])]) { const o = el("option", "", l); o.value = v; sel.appendChild(o); }
+      sel.value = s[field] || "";
+      sel.addEventListener("change", () => setting({ [field]: sel.value || null }));
+      line(box, label, about, sel);
+    };
+    pick("model_judge", "Judge model", "Checks a goal's work.");
+    pick("model_subagent", "Subagent model", "Research subagents and coding workers. Default: the fast model for research, your model for workers. While you work on a free model, both stay on it.");
+    const num = (field, label, about, min, max, dflt) => {
+      const i = el("input", "field");
+      i.type = "number"; i.min = min; i.max = max; i.placeholder = String(dflt); i.value = s[field] ?? "";
+      i.addEventListener("change", () => setting({ [field]: i.value === "" ? null : Math.max(min, Math.min(max, Number(i.value))) }));
+      line(box, label, about, i);
+    };
+    num("judge_max_steps", "Judge steps", "Steps the judge may take to check a goal once.", 10, 500, 100);
+    num("judge_questions", "Judge questions", "Times the judge may question the worker before checking.", 0, 5, 2);
+    num("goal_max_rounds", "Goal rounds", "Times the judge may send the work back before LS Code asks you.", 1, 50, 8);
+    num("subagent_max_steps", "Research steps", "Steps a research subagent may take on one question.", 10, 300, 40);
+    num("compact_at", "Make room at (%)", "How full the model's limit may get before room is made.", 40, 95, 80);
+  } else if (key === "skills") {
+    drawSkillsSection(box, Array.isArray(d) ? d : []);
+  } else if (key === "mcp") {
+    drawMcpSection(box, d || { servers: [], catalog: [] });
+  } else if (key === "memory") {
+    para(box, "Facts LS Code keeps between conversations. The AI adds to them when it learns something lasting; you can add and remove them too.");
+    for (const [scope, title] of [["project", "About this project"], ["personal", "About you, in every project"]]) {
+      box.appendChild(el("div", "sub", title));
+      (d[scope] || []).forEach((f, i) => line(box, f, "", button("Forget", () => act("memory_forget", { scope, number: i + 1 }))));
+      if (!(d[scope] || []).length) para(box, "Nothing yet.");
+      box.appendChild(button("Add a fact…", () => form("Remember a fact", [{ key: "fact", label: "One sentence", placeholder: scope === "project" ? "Tests run with npm test" : "I prefer short answers" }], "Remember", (v) => { if (!v.fact.trim()) return false; act("memory_add", { scope, fact: v.fact.trim() }); })));
+    }
+  } else if (key === "providers") {
+    drawProviders(box, d);
+  } else if (key === "local") {
+    drawLocalSection(box, d || { allowed: false, models: [], runtimes: [], recommended: [] });
+  } else if (key === "servers") {
+    para(box, "Servers the AI can work on by nickname, over SSH. Where they are and how to log in stays in this computer's keychain; the AI never sees it.");
+    for (const s of d) line(box, s.name, `${s.where} · ${s.key ? "key file" : "password"}${s.note ? ` · ${s.note}` : ""}`, button(s.trusted ? "Trusted" : "Asks first", () => act("server_policy", { name: s.name, trusted: !s.trusted })), button("Test", () => { act("server_test", { name: s.name }); $("settings").hidden = true; }), button("Remove", () => act("server_remove", { name: s.name })));
+    box.appendChild(button("Add a server…", () => form("Add a server", [
+      { key: "name", label: "Nickname", placeholder: "staging" },
+      { key: "host", label: "Address", placeholder: "203.0.113.10 or server.example.com" },
+      { key: "port", label: "Port", placeholder: "22" },
+      { key: "user", label: "User", placeholder: "deploy" },
+      { key: "key_file", label: "Private key file (optional)", placeholder: "C:\\Users\\you\\.ssh\\id_ed25519", hint: "Leave empty to sign in with a password." },
+      { key: "secret", label: "Password, or the key file's passphrase", type: "password", hint: "Stored in this computer's keychain." },
+      { key: "note", label: "Note for the AI (optional)", placeholder: "staging web server, Ubuntu 24.04" },
+    ], "Save", (v) => { act("server_add", v); })));
+  } else if (key === "dbs") {
+    para(box, "Databases the AI can query by nickname. The address and password stay in this computer's keychain; the AI never sees them.");
+    for (const b of d) line(box, b.name, `${b.kind} · ${b.read_only ? "read-only" : "changes need your yes"}${b.note ? ` · ${b.note}` : ""}`, button("Remove", () => act("db_remove", { name: b.name })));
+    box.appendChild(button("Add a database…", () => form("Add a database", [
+      { key: "name", label: "Nickname", placeholder: "shop" },
+      { key: "url", label: "Connection address", type: "password", placeholder: "postgres://user:password@host:5432/dbname  or  mysql://…", hint: "PostgreSQL or MySQL. Stored in this computer's keychain." },
+      { key: "read_only", label: "Read-only: never let the AI change data here", type: "check", value: true },
+      { key: "note", label: "Note for the AI (optional)", placeholder: "production orders database" },
+    ], "Save", (v) => { act("db_add", v); })));
+  } else if (key === "channels") {
+    box.appendChild(el("div", "sub", "Telegram"));
+    if (d.telegram) {
+      const t = d.telegram;
+      line(box, `@${t.bot}`, t.paired ? `Paired with ${t.chat || "your chat"}. Tasks sent there run in ${t.folder}.` : t.code ? `Not paired yet. Send this code to the bot in Telegram: ${t.code}` : "Not paired yet.", ...(t.paired ? [] : [button("New code", () => act("telegram_code"))]), button("Disconnect", () => act("telegram_off")));
+    } else {
+      para(box, "Give LS Code tasks from your phone through your own Telegram bot. It runs on this computer with your bot's token; nothing goes through LessStrict.");
+      box.appendChild(button("Connect Telegram…", () => form("Connect Telegram", [{ key: "token", label: "Bot token", type: "password", hint: "In Telegram, open @BotFather, send /newbot and follow it. Paste the token it gives you. It stays on this computer." }], "Connect", (v) => { act("telegram_connect", { token: v.token }); })));
+    }
+    box.appendChild(el("div", "sub", "Notifications when a task finishes"));
+    for (const n of d.notify) line(box, n.name, n.kind, button("Remove", () => act("notify_remove", { name: n.name })));
+    box.appendChild(button("Add a notification…", () => form("Add a notification", [{ key: "name", label: "Name", placeholder: "team" }, { key: "url", label: "Webhook address", type: "password", placeholder: "https://hooks.slack.com/services/…", hint: "A Slack or Discord webhook, or any address that takes JSON." }], "Add", (v) => { act("notify_add", { name: v.name.trim(), url: v.url }); })));
+  } else if (key === "schedules") {
+    para(box, "Work that starts by itself, in the background, in the project folder that is open now. A task's runs are kept here with it, not among your conversations.");
+    for (const j of d) {
+      const card = el("div", "sched");
+      const head = el("div", "sched-head");
+      head.append(el("b", "", j.when), el("span", "muted", `${short(j.folder)} · ${j.mode} mode`), el("span", "sched-state" + (j.running ? " on" : ""), j.running ? "Running now" : j.ran ? `Last run ${ago(j.ran)}` : "Has not run yet"));
+      card.append(head, folded(j.task, 3));
+      if (j.last) card.append(el("div", "sub", j.running ? "What the run before this one reported" : "What it reported"), folded(j.last, 4));
+      const acts = el("div", "chips");
+      // The run itself, step by step. Reading it changes nothing; writing in it starts a conversation of the user's own.
+      if (j.run) acts.append(button(j.running ? "See the run so far" : "Open the last run", () => { $("close-settings").click(); post({ t: "resume", id: j.run }); }));
+      acts.append(button("Run now", () => { S.schedWatch = Date.now() + 45000; act("schedule_run", { n: j.n }); }), button("Remove", () => act("schedule_remove", { n: j.n })));
+      card.appendChild(acts);
+      box.appendChild(card);
+    }
+    // While a run is under way (or one was just asked for), the list keeps itself up to date.
+    clearTimeout(S.schedPoll);
+    if (d.some((j) => j.running) || Date.now() < (S.schedWatch || 0)) S.schedPoll = setTimeout(() => { if (!$("settings").hidden && box.offsetParent !== null) post({ t: "q", what: "schedules" }); }, 4000);
+    box.appendChild(button("Schedule a task…", () => form("Schedule a task", [
+      { key: "when", label: "When", placeholder: "daily 09:00", hint: "every 2h · every 30m · daily 09:00 · weekdays 9:30 · once 18:30 · once 2026-12-01 18:30" },
+      { key: "task", label: "The task", type: "textarea", rows: 4, placeholder: "What the AI should do each time." },
+    ], "Schedule", (v) => { act("schedule_add", { when: v.when.trim(), task: v.task.trim() }); }, "It runs with the permission mode this conversation has now.")));
+  } else if (key === "custom") {
+    para(box, "Your own reusable /commands and subagents from .lscode/, .claude/, and .opencode/ (both in this project and in your home folder).");
+    const cmds = d.commands || [], agents = d.agents || [];
+    box.appendChild(el("div", "sub", `Commands (${cmds.length})`));
+    if (!cmds.length) para(box, "No custom commands yet. Add a markdown file in .lscode/commands/<name>.md to run it with /<name>.");
+    for (const c of cmds) {
+      const hint = c.hint ? ` ${c.hint}` : "";
+      line(box, `/${c.name}${hint}`, `${c.about || "Custom command"} · ${c.origin}`, button("Use", () => { $("close-settings").click(); const i = $("input"); i.value = `/${c.name} `; grow(); i.focus(); }));
+    }
+    box.appendChild(el("div", "sub", `Custom agents (${agents.length})`));
+    if (!agents.length) para(box, "No custom agents yet. Add a markdown file in .lscode/agents/<name>.md with optional model and tool constraints.");
+    for (const a of agents) {
+      const tags = [a.origin, a.read_only ? "read-only" : "read/write", a.model ? `model: ${a.model}` : ""].filter(Boolean).join(" · ");
+      line(box, a.name, `${a.about || "Custom agent"} (${tags})`, el("span", "muted", ""));
+    }
+  } else if (key === "hooks") {
+    para(box, "Your own commands, run by LS Code: after it changes a file (a formatter, a linter; what they complain about goes to the AI), and when a task finishes. One command per line.");
+    if (d.error) box.appendChild(el("p", "error-text", d.error));
+    const a = el("textarea", "field long tall"); a.rows = 3; a.value = (d.after_edit || []).join("\n"); a.placeholder = "After a file change, e.g. npx prettier --write {file}";
+    const f = el("textarea", "field long tall"); f.rows = 3; f.value = (d.on_finish || []).join("\n"); f.placeholder = "When a task finishes";
+    box.append(el("div", "sub", "After a file change"), a, el("div", "sub", "When a task finishes"), f, button("Save hooks", () => act("hooks_save", { after_edit: a.value.split("\n"), on_finish: f.value.split("\n") }), "primary"));
+  } else if (key === "remote") {
+    para(box, "Watch and control the sessions on this computer from your LessStrict dashboard.");
+    if (!d.available) para(box, "Remote control is not switched on for your account at LessStrict yet.");
+    line(box, "Remote control", d.service ? "Shared by every session on this computer." : "Needs the background service, which is not running for this session.", toggle(d.enabled, (on) => act("remote_set", { on })));
+    line(box, "Passphrase lock", d.locked ? "On: the dashboard needs your passphrase, and LessStrict only ever sees scrambled data." : "Off: set one so that your account alone is not enough.", button(d.locked ? "Change…" : "Set…", () => form("Lock remote control", [{ key: "passphrase", label: "Passphrase", type: "password", hint: "At least 8 characters; a few random words work well. It cannot be recovered: if you forget it, set a new one here." }], "Lock", (v) => { act("lock_set", { passphrase: v.passphrase }); })), ...(d.locked ? [button("Remove", () => act("lock_clear"))] : []));
+  } else if (key === "proxy") {
+    para(box, "Send LS Code's traffic and the AI's commands through a proxy. It only applies inside LS Code; your computer's own network settings are not changed.");
+    line(box, d.address || "No proxy saved", d.address ? "The password is hidden." : "", button(d.address ? "Change…" : "Set…", () => form("Proxy address", [{ key: "address", label: "Address", type: "password", placeholder: "host:port  ·  host:port:user:password  ·  socks5://user:password@host:1080" }], "Save", (v) => { act("proxy_set", { address: v.address }); })), ...(d.address ? [button("Forget", () => act("proxy_forget"))] : []));
+    if (d.address) {
+      const c = el("div", "choice");
+      for (const [mode, name, about] of [["always", "Always", "Everything LS Code and the AI's commands do goes through it."], ["when-needed", "When needed", "Only when the AI asks for it on a command."], ["off", "Off", "Saved but not used."]]) {
+        const b = el("button");
+        b.setAttribute("role", "radio");
+        b.setAttribute("aria-checked", String((S.settings.proxy_mode || "always") === mode));
+        b.append(el("span", "n", name), el("span", "d", about));
+        b.addEventListener("click", () => { setting({ proxy_mode: mode }); drawPart("proxy", box); });
+        c.appendChild(b);
+      }
+      box.appendChild(c);
+    }
+  }
+};
+
+// ---------- Pictures the work produced are shown where they were made ----------
+window.onToolOutput = function (t, e) {
+  const text = `${e.output || ""}\n${t.summary || ""}`;
+  const found = text.match(/(?:[A-Za-z]:[\\/]|\/)[^\n"<>|*?]+?\.(?:png|jpe?g|webp|gif)\b/gi) || [];
+  const made = (t.summary || "").match(/^Create image (.+\.(?:png|jpe?g|webp|gif))$/i);
+  if (made) found.push(made[1]);
+  for (const p of [...new Set(found.map((f) => f.trim()))].slice(0, 4)) {
+    const img = el("img", "shot");
+    img.src = "picture?p=" + encodeURIComponent(p);
+    img.alt = `Picture: ${p}`;
+    img.title = "Click to enlarge";
+    img.addEventListener("error", () => img.remove());
+    img.addEventListener("load", () => follow());
+    img.addEventListener("click", () => img.classList.toggle("big"));
+    t.body.appendChild(img);
+    t.body.hidden = false;
+  }
+};
+
+// ---------- What was undone is dimmed, so the conversation shows where it now stands ----------
+window.onNotice = function (text, node) {
+  // An undo taken back: what was dimmed stands again.
+  if (/^(Put back what the rewind|Redone:)/.test(text)) { document.querySelectorAll("#feed .undone").forEach((n) => n.classList.remove("undone")); return; }
+  const m = text.match(/^Rewound to before "([\s\S]*?)":/);
+  if (!m) return;
+  const label = m[1].replace(/(…|\.\.\.)$/, "");
+  const start = [...document.querySelectorAll("#feed .msg-user")].reverse().find((u) => u.firstChild && u.firstChild.textContent.startsWith(label));
+  for (let n = start; n && n !== node; n = n.nextElementSibling) n.classList.add("undone");
+};
+
+// ---------- Earlier messages come back with the up arrow, as in the terminal ----------
+S.sent = [];
+S.sentAt = -1;
+document.addEventListener("keydown", (e) => {
+  const input = $("input");
+  if (e.target !== input) return;
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && input.value.trim()) { if (S.sent[S.sent.length - 1] !== input.value) S.sent.push(input.value); S.sentAt = -1; return; }
+  const single = !input.value.includes("\n");
+  if (e.key === "ArrowUp" && S.sent.length && single && (input.value === "" || S.sentAt >= 0)) {
+    e.preventDefault();
+    S.sentAt = S.sentAt < 0 ? S.sent.length - 1 : Math.max(0, S.sentAt - 1);
+    input.value = S.sent[S.sentAt];
+    grow();
+  } else if (e.key === "ArrowDown" && S.sentAt >= 0 && single) {
+    e.preventDefault();
+    S.sentAt += 1;
+    if (S.sentAt >= S.sent.length) { S.sentAt = -1; input.value = ""; } else input.value = S.sent[S.sentAt];
+    grow();
+  }
+}, true);
+
+// ---------- A skill can be asked for by its name, /debug for example ----------
+S.skills = [];
+window.trySkill = function (name, rest) {
+  const k = S.skills.find((s) => s[0].toLowerCase() === name.toLowerCase());
+  if (!k) return false;
+  // Sent while a task runs it would reach the AI as the bare words, not as the command or the skill. What was typed stays in the box.
+  if (S.busy) { $("input").value = `/${name}${rest.trim() ? " " + rest.trim() : ""}`; grow(); toast("Wait for the current task to finish first"); return true; }
+  // One of the user's own commands goes as typed; the engine puts its saved text in.
+  const typed = `/${k[0]}${rest.trim() ? " " + rest.trim() : ""}`;
+  const text = k[2] === "command" ? typed : rest.trim() ? `Use the ${k[0]} skill: ${rest.trim()}` : `Use the ${k[0]} skill.`;
+  userMessage(`/${name}${rest.trim() ? " " + rest.trim() : ""}`, S.busy);
+  S.own.push(text);
+  post({ t: "cmd", cmd: { Submit: text } });
+  return true;
+};
+const moreEvents = window.onMoreEvent;
+window.onMoreEvent = function (kind, v) {
+  moreEvents(kind, v);
+  if (kind === "Skills") S.skills = v || [];
+  if (kind === "Refreshed" && v.latest_version && S.boot && !S.boot.store && newer(v.latest_version, S.boot.version) && !S.toldUpdate && S.settings && S.settings.auto_update_off) {
+    S.toldUpdate = true;
+    toast(`LS Code ${v.latest_version} is available (you have ${S.boot.version}). Choose "Check for updates" in the menu at the top right.`, 9000);
+  }
+};
+function newer(a, b) {
+  const [x, y] = [a, b].map((v) => String(v).split(".").map((n) => parseInt(n, 10) || 0));
+  for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
+  return false;
+}
+
+// ---------- Keys and tips ----------
+MORE.push(["Keys and tips", "What the keys do, and what you can type", () => {
+  dialog("Keys and tips", (body) => {
+    const tb = el("table", "kv keys");
+    for (const [k, v] of [
+      ["Enter", "Send. While the AI works, your message reaches it at its next step"],
+      ["Shift+Enter", "A new line in your message"],
+      ["Esc, then Esc", "Stop the running task (or pause a goal)"],
+      ["Up / Down", "Bring back messages you sent earlier"],
+      ["Y  ·  A  ·  N", "Yes, yes and do not ask again, no: when the AI asks for a yes"],
+      ["1 to 9", "Choose an answer when the AI asks a question"],
+      ["Ctrl+N", "A new conversation"],
+      ["Ctrl+,", "Settings"],
+      ["Ctrl+K", "Command palette — jump to any command, project, or conversation"],
+      ["Ctrl+B", "Collapse or expand the sidebar"],
+      ["Ctrl+Shift+D", "Workspace inspector (Changes & Diffs, Files, Checkpoints)"],
+      ["Ctrl+F", "Find in the current conversation"],
+      ["Ctrl+Shift+M", "Cycle permission mode (Ask · Auto-edit · Plan · Full)"],
+      ["Ctrl+Shift+C", "Copy the latest AI response"],
+      ["Ctrl+/", "Show keyboard shortcuts"],
+      ["Alt+↑ / Alt+↓", "Jump to the previous or next prompt"],
+      ["@file", "Fuzzy-search and mention any project file"],
+      ["Paste or drop", "Attach pictures and files to your message"],
+      ["/goal  /compact  /clear", "A goal with a judge, make room, start afresh"],
+      ["/review  /redo  /export", "A second look at your changes, take the last undo back, save the conversation as a file"],
+      ["/jobs  /timers  /sites  /summary", "As in the terminal; they answer in the conversation"],
+      ["/<your own command>", "A prompt you saved once, sent by its name. Type / to see them all"],
+      ["/<skill name>", "Use one of your skills for the task, for example /debug the login fails"],
+    ]) { const tr = el("tr"); tr.append(el("td", "", k), el("td", "", v)); tb.appendChild(tr); }
+    body.appendChild(tb);
+    body.appendChild(el("p", "d", "Closing the window while a task runs leaves it running in the background; open LS Code again and it is listed on the left. The terminal (lscode) shows the same conversations and settings."));
+  });
+}]);
+(function addHelp() {
+  const menu = $("more").querySelector(".menu");
+  const [name, about, fn] = MORE[MORE.length - 1];
+  const b = el("button");
+  b.append(el("span", "n", name), el("span", "d", about));
+  b.addEventListener("click", () => { closeMenus(); fn(); });
+  menu.appendChild(b);
+})();
+
+// ---------- More in Settings: efforts, what each MCP server is doing, and these settings as the usual ones ----------
+const drawPartBase = drawPart;
+drawPart = function (key, box) {
+  drawPartBase(key, box);
+  if (key === "models") {
+    const levels = [...new Map(S.models.flatMap((m) => m.effort_levels || []).map((l) => [l.id, l.name])).entries()];
+    if (levels.length) {
+      for (const [field, label, about] of [["effort_judge", "Judge effort", "How hard the judge thinks, when its model has that level."], ["effort_subagent", "Subagent effort", "How hard subagents think, when their model has that level."]]) {
+        const sel = el("select", "field wide");
+        for (const [v, l] of [["", "The model's default"], ...levels]) { const o = el("option", "", l); o.value = v; sel.appendChild(o); }
+        sel.value = S.settings[field] || "";
+        sel.addEventListener("change", () => setting({ [field]: sel.value || null }));
+        line(box, label, about, sel);
+      }
+    }
+  }
+  // Live MCP status, tools, sign-in & sign-out are rendered directly inside drawMcpSection.
+};
+
+// ---------- Skills & MCP Flagship UI (Search, Authoring, Tool Inspector, Edit, Test, Import) ----------
+const SK_UI = { query: "", scope: "all", detailName: null, detailPart: "" };
+const MCP_UI = { catQuery: "", catGroup: "All", openTools: new Set(), testing: new Set(), tests: new Map() };
+
+const SKILL_TEMPLATES = [
+  {
+    id: "workflow",
+    label: "Workflow checklist",
+    name: "release-checklist",
+    desc: "Step-by-step release checklist before tagging and shipping",
+    body: "# When to use\nUse this skill before tagging a release or pushing production updates.\n\n# Steps\n1. Run the full test suite and confirm zero warnings.\n2. Verify version bump, changelog, and lockfiles match.\n3. Check for stray debug code or untracked scratch files.\n4. Summarize every verification command and its outcome.",
+  },
+  {
+    id: "style",
+    label: "Code conventions",
+    name: "house-style",
+    desc: "Follow our team's architecture, naming, and error-handling standards",
+    body: "# Principles\n- Prefer small, single-responsibility modules.\n- Return actionable, user-facing errors without leaking internals.\n- Keep public interfaces minimal and backwards-compatible.\n\n# Verification\nAlways add a focused unit test for each behavior change.",
+  },
+  {
+    id: "review",
+    label: "Review & audit",
+    name: "api-review",
+    desc: "Audit API endpoints for auth, validation, rate limits, and edge cases",
+    body: "# Audit checklist\n1. Verify authentication and authorization on every mutating route.\n2. Confirm strict input validation and safe error codes.\n3. Check idempotency and concurrency edge cases.\n4. Report concrete file:line findings ordered by severity.",
+  },
+  {
+    id: "blank",
+    label: "Blank",
+    name: "",
+    desc: "",
+    body: "# Instructions\nWrite clear, step-by-step instructions for the AI to follow when this skill is loaded.",
+  },
+];
+
+function openSkillEditor(opts) {
+  const init = opts || {};
+  const isEdit = !!init.edit;
+  let scope = init.scope || "project";
+  dialog(isEdit ? `Edit skill · ${init.name}` : "Create a new skill", (body) => {
+    const wrap = el("div", "sk-editor");
+    if (!isEdit) {
+      const tRow = el("div", "sk-tpl-row");
+      tRow.append(el("span", "muted", "Templates:"));
+      for (const tpl of SKILL_TEMPLATES) {
+        const tb = button(tpl.label, () => {
+          if (!isEdit && tpl.name && !nameIn.value.trim()) nameIn.value = tpl.name;
+          if (tpl.desc && !descIn.value.trim()) descIn.value = tpl.desc;
+          bodyIn.value = tpl.body;
+          bodyIn.focus();
+        });
+        tRow.append(tb);
+      }
+      wrap.append(tRow);
+
+      const scRow = el("div", "sk-scope-row");
+      const mkScope = (val, label) => {
+        const b = el("button", "sk-pill", label);
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(scope === val));
+        b.addEventListener("click", () => {
+          scope = val;
+          for (const x of scRow.querySelectorAll(".sk-pill")) x.setAttribute("aria-pressed", String(x === b));
+        });
+        return b;
+      };
+      scRow.append(el("span", "muted", "Save in:"), mkScope("project", "This project (.lscode/skills)"), mkScope("personal", "Personal (~/.lscode/skills)"));
+      wrap.append(scRow);
+    }
+
+    const nameLab = el("label", "field-row");
+    const nameIn = el("input", "field long");
+    nameIn.value = init.name || "";
+    nameIn.placeholder = "e.g. release-notes";
+    nameIn.disabled = isEdit;
+    nameLab.append(el("span", "lab", "Name (used as /name)"), nameIn, el("span", "muted", "Letters, digits, - and _ (up to 64 chars)."));
+
+    const descLab = el("label", "field-row");
+    const descIn = el("input", "field long");
+    descIn.value = init.description || "";
+    descIn.placeholder = "When the AI should load this skill (1 concise sentence)";
+    descLab.append(el("span", "lab", "Description"), descIn);
+
+    const bodyLab = el("label", "field-row");
+    const bodyIn = el("textarea", "field long tall sk-md");
+    bodyIn.rows = 11;
+    bodyIn.value = init.body || "";
+    bodyIn.placeholder = "# Steps\nWrite clear instructions for the AI to follow…";
+    bodyLab.append(el("span", "lab", "Instructions (Markdown)"), bodyIn);
+
+    wrap.append(nameLab, descLab, bodyLab);
+    wrap._get = () => ({ scope, name: nameIn.value.trim(), description: descIn.value.trim(), body: bodyIn.value });
+    body.append(wrap);
+    requestAnimationFrame(() => (isEdit ? bodyIn : nameIn).focus());
+  }, [
+    [isEdit ? "Save changes" : "Save skill", "primary", () => {
+      const wrap = $("modal-body")?.querySelector(".sk-editor");
+      if (!wrap) return false;
+      const v = wrap._get();
+      if (!v.name) { toast("Enter a skill name first.", 3000, true); return false; }
+      if (!v.body.trim()) { toast("Write the skill instructions first.", 3000, true); return false; }
+      act("skill_save", v);
+      closeDialog();
+    }],
+  ]);
+}
+
+function openSkillDetail(name, part) {
+  SK_UI.detailName = name;
+  SK_UI.detailPart = part || "";
+  S.dialog = "skill_detail";
+  dialog(`Skill · ${name}`, (body) => {
+    body.append(el("p", "d", "Loading skill instructions…"));
+  }, []);
+  post({ t: "q", what: "skill_detail", name, part: part || "" });
+}
+
+function renderSkillDetailModal(payload) {
+  if (!payload || !payload.ok || !payload.detail) {
+    dialog(`Skill · ${SK_UI.detailName || ""}`, (body) => {
+      body.append(el("p", "error-text", (payload && payload.error) || "Could not load skill."));
+    }, []);
+    return;
+  }
+  const d = payload.detail;
+  const acts = [];
+  if (d.builtin) {
+    acts.push(["Customize copy…", "primary", () => openSkillEditor({ name: d.name, description: d.description, body: d.body, scope: "project", edit: false })]);
+  } else {
+    acts.push(["Delete", "quiet", () => {
+      dialog(`Delete skill "${d.name}"?`, (b) => b.append(el("p", "d", `Removes ${d.path || "this skill folder"} from disk. This cannot be undone.`)), [
+        ["Delete skill", "danger", () => { act("skill_delete", { name: d.name }); closeDialog(); }],
+      ]);
+    }]);
+    acts.push(["Open folder", "", () => act("skill_open_dir", { name: d.name, scope: d.origin })]);
+    acts.push(["Edit", "primary", () => openSkillEditor({ name: d.name, description: d.description, body: d.body, scope: d.origin, edit: true })]);
+  }
+  dialog(`/${d.name}`, (body) => {
+    const meta = el("div", "sk-detail-meta");
+    meta.append(
+      el("span", `sk-badge orig-${d.origin}`, d.origin),
+      el("span", "sk-badge", `${d.lines} lines · ~${d.tokens} prompt tok`),
+      d.path ? el("span", "muted sk-path", d.path) : el("span", "muted", "Built into LS Code")
+    );
+    body.append(meta);
+    if (d.description) body.append(el("p", "d", d.description));
+    if (d.parts && d.parts.length) {
+      const tabs = el("div", "sk-parts-tabs");
+      const mkTab = (label, pVal) => {
+        const b = el("button", "sk-pill", label);
+        b.type = "button";
+        b.setAttribute("aria-pressed", String((SK_UI.detailPart || "") === pVal));
+        b.addEventListener("click", () => {
+          SK_UI.detailPart = pVal;
+          post({ t: "q", what: "skill_detail", name: d.name, part: pVal });
+        });
+        return b;
+      };
+      tabs.append(mkTab("SKILL.md", ""));
+      for (const p of d.parts) tabs.append(mkTab(p, p));
+      body.append(tabs);
+    }
+    const pre = el("pre", "sk-pre", d.body || "(empty)");
+    body.append(pre);
+  }, acts);
+}
+
+function drawSkillsSection(box, list) {
+  const onCount = list.filter((k) => k.on).length;
+  const promptToks = list.filter((k) => k.on).reduce((n, k) => n + (k.tokens || 0), 0);
+
+  const head = el("div", "ms-head");
+  const kpi = el("div", "ms-kpi");
+  kpi.append(
+    el("span", "ms-stat", `${onCount} of ${list.length} active`),
+    el("span", "ms-stat mono", `~${promptToks} prompt tok`),
+  );
+  const headBtns = el("div", "ms-head-acts");
+  headBtns.append(
+    button("+ New skill", () => openSkillEditor({}), "primary"),
+    button("Reload", () => act("skill_reload")),
+    button("Open folder", () => act("skill_open_dir", { scope: "personal" }), "ghost"),
+  );
+  head.append(kpi, headBtns);
+  box.append(head);
+
+  para(box, "Skills load specialized workflows on demand. Only enabled skill titles and short descriptions are sent in each prompt; full instructions load when invoked.");
+
+  const bar = el("div", "ms-bar");
+  const search = el("input", "field ms-search");
+  search.type = "search";
+  search.placeholder = "Filter skills by name or description…";
+  search.setAttribute("aria-label", "Filter skills");
+  search.value = SK_UI.query || "";
+  const listHost = el("div", "ms-list");
+
+  const scopes = el("div", "ms-pills");
+  const renderList = () => {
+    listHost.textContent = "";
+    const q = (SK_UI.query || "").trim().toLowerCase();
+    const filtered = list.filter((k) => {
+      if (SK_UI.scope === "enabled" && !k.on) return false;
+      if (SK_UI.scope !== "all" && SK_UI.scope !== "enabled" && k.origin !== SK_UI.scope) return false;
+      if (q && !(k.name.toLowerCase().includes(q) || (k.about || "").toLowerCase().includes(q) || (k.origin || "").toLowerCase().includes(q))) return false;
+      return true;
+    });
+    if (!filtered.length) {
+      listHost.append(el("p", "d ms-empty", list.length ? "No skills match this filter." : "No skills found yet. Create one with + New skill."));
+      return;
+    }
+    for (const k of filtered) {
+      const r = el("div", "row sk-row");
+      const info = el("div", "ms-info");
+      const top = el("div", "ms-title-row");
+      top.append(el("span", "n", k.name), el("code", "sk-slash", `/${k.name}`), el("span", `sk-badge orig-${k.origin || "built-in"}`, k.origin || "built-in"));
+      if (k.parts && k.parts.length) top.append(el("span", "sk-badge", `${k.parts.length} part${k.parts.length === 1 ? "" : "s"}`));
+      if (k.tokens) top.append(el("span", "sk-tok", `~${k.tokens} tok`));
+      info.append(top, el("div", "d", k.about || "No description"));
+
+      const sw = toggle(k.on, () => act("skill", { name: k.name }));
+      sw.setAttribute("aria-label", k.name);
+      const useBtn = button("Use", () => {
+        if (!k.on) act("skill", { name: k.name });
+        $("close-settings")?.click();
+        const inp = $("input");
+        if (inp) {
+          inp.value = `/${k.name} `;
+          if (typeof grow === "function") grow();
+          inp.focus();
+        }
+      }, "ghost");
+      useBtn.title = `Use /${k.name} in this conversation`;
+      const inspectBtn = button(k.builtin ? "Inspect" : "Edit", () => openSkillDetail(k.name), "ghost");
+
+      const chips = el("div", "chips");
+      chips.append(sw, useBtn, inspectBtn);
+      r.append(info, chips);
+      listHost.append(r);
+    }
+  };
+
+  search.addEventListener("input", () => {
+    SK_UI.query = search.value;
+    renderList();
+  });
+  for (const [val, label] of [["all", `All (${list.length})`], ["enabled", `Enabled (${onCount})`], ["project", "Project"], ["personal", "Personal"], ["built-in", "Built-in"]]) {
+    const p = el("button", "sk-pill", label);
+    p.type = "button";
+    p.setAttribute("aria-pressed", String(SK_UI.scope === val));
+    p.addEventListener("click", () => {
+      SK_UI.scope = val;
+      for (const x of scopes.querySelectorAll(".sk-pill")) x.setAttribute("aria-pressed", String(x === p));
+      renderList();
+    });
+    scopes.append(p);
+  }
+  bar.append(search, scopes);
+  box.append(bar, listHost);
+  renderList();
+}
+
+function parseKvLines(text, sep) {
+  const out = {};
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const idx = line.indexOf(sep);
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+function openAddMcpModal() {
+  // Preserves exact input order for dev/app-more.mjs: [0]=name, [1]=target!
+  form(
+    "Add an MCP server",
+    [
+      { key: "name", label: "Name", placeholder: "files", hint: "Letters, digits, - and _." },
+      { key: "target", label: "Program to start, or address", placeholder: "npx -y @modelcontextprotocol/server-filesystem .   or   https://example.com/mcp", hint: "Enter a local command (stdio) or an https:// Streamable HTTP address." },
+      { key: "pairs", label: "Environment variables or HTTP headers (optional)", type: "textarea", rows: 3, placeholder: "API_KEY=your_token\nAuthorization: Bearer your_token", hint: "Use KEY=value for local programs, or Header-Name: value for remote HTTP servers (one per line)." },
+      { key: "cwd", label: "Working folder for local command (optional)", placeholder: "Leave empty to use the active project folder" },
+    ],
+    "Add",
+    (v) => {
+      const target = v.target.trim();
+      const isHttp = /^https?:\/\//i.test(target);
+      const env = isHttp ? {} : parseKvLines(v.pairs, "=");
+      const headers = isHttp ? parseKvLines(v.pairs, ":") : {};
+      act("mcp_add", { name: v.name.trim(), target, env, headers, cwd: (v.cwd || "").trim() });
+    }
+  );
+}
+
+function openEditMcpModal(m) {
+  const rmEnv = new Set();
+  const rmHeaders = new Set();
+  dialog(`Edit MCP server · ${m.name}`, (body) => {
+    const wrap = el("div", "sk-editor");
+    const targetLab = el("label", "field-row");
+    const targetIn = el("input", "field long");
+    targetIn.value = m.target || "";
+    targetIn.placeholder = m.web ? "https://example.com/mcp" : "npx -y @scope/server";
+    targetLab.append(el("span", "lab", m.web ? "Server URL" : "Command & arguments"), targetIn);
+    wrap.append(targetLab);
+
+    const existingKeys = m.web ? m.header_keys || [] : m.env_keys || [];
+    if (existingKeys.length) {
+      const kSec = el("div", "field-row");
+      kSec.append(el("span", "lab", m.web ? "Saved HTTP headers (click × to remove)" : "Saved env vars (click × to remove)"));
+      const kChips = el("div", "mcp-kv-chips");
+      for (const k of existingKeys) {
+        const chip = el("span", "mcp-kv-chip");
+        chip.append(el("code", "", k), el("span", "muted", "••••"));
+        const x = el("button", "x-mini", "×");
+        x.type = "button";
+        x.title = `Remove ${k}`;
+        x.addEventListener("click", () => {
+          const set = m.web ? rmHeaders : rmEnv;
+          if (set.has(k)) { set.delete(k); chip.classList.remove("removed"); }
+          else { set.add(k); chip.classList.add("removed"); }
+        });
+        chip.append(x);
+        kChips.append(chip);
+      }
+      kSec.append(kChips);
+      wrap.append(kSec);
+    }
+
+    const addLab = el("label", "field-row");
+    const addIn = el("textarea", "field long tall");
+    addIn.rows = 3;
+    addIn.placeholder = m.web ? "Authorization: Bearer new_token\nX-Custom: value" : "API_KEY=new_value\nDEBUG=1";
+    addLab.append(
+      el("span", "lab", m.web ? "Add or replace HTTP headers (Header: value, one per line)" : "Add or replace environment variables (KEY=value, one per line)"),
+      addIn,
+      el("span", "muted", "Existing saved keys stay untouched unless replaced or marked for removal above.")
+    );
+    wrap.append(addLab);
+
+    let cwdIn = null;
+    if (!m.web) {
+      const cwdLab = el("label", "field-row");
+      cwdIn = el("input", "field long");
+      cwdIn.value = m.cwd || "";
+      cwdIn.placeholder = "Active project folder";
+      cwdLab.append(el("span", "lab", "Working folder (optional)"), cwdIn);
+      wrap.append(cwdLab);
+    }
+
+    wrap._get = () => {
+      const target = targetIn.value.trim();
+      const isHttp = /^https?:\/\//i.test(target);
+      return {
+        name: m.name,
+        target,
+        set_env: isHttp ? {} : parseKvLines(addIn.value, "="),
+        remove_env: [...rmEnv],
+        set_headers: isHttp ? parseKvLines(addIn.value, ":") : {},
+        remove_headers: [...rmHeaders],
+        cwd: cwdIn ? cwdIn.value.trim() : "",
+      };
+    };
+    body.append(wrap);
+    requestAnimationFrame(() => targetIn.focus());
+  }, [
+    ["Save changes", "primary", () => {
+      const wrap = $("modal-body")?.querySelector(".sk-editor");
+      if (!wrap) return false;
+      const v = wrap._get();
+      if (!v.target) { toast("Command or URL cannot be empty.", 3000, true); return false; }
+      act("mcp_edit", v);
+      closeDialog();
+    }],
+  ]);
+}
+
+function openMcpImportModal() {
+  S.dialog = "mcp_import";
+  dialog("Import MCP servers", (body) => {
+    body.append(el("p", "d", "Scanning project .mcp.json, VS Code, Claude Code, Claude Desktop, and Cursor…"));
+  }, []);
+  post({ t: "q", what: "mcp_import_scan" });
+}
+
+function renderMcpImportModal(found) {
+  const picks = new Map();
+  dialog("Import MCP servers", (body) => {
+    if (!found.length) {
+      body.append(el("p", "d", "No external MCP server configurations were found in .mcp.json, .vscode/mcp.json, Claude Code, Claude Desktop, or Cursor."));
+      return;
+    }
+    body.append(el("p", "d", "Select servers to copy into LS Code (~/.lscode/mcp.json). Credentials stay strictly on this computer."));
+    const list = el("div", "mcp-imp-list");
+    for (const item of found) {
+      const key = `${item.path}|${item.name}`;
+      const lab = el("label", "mcp-imp-row");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.checked = !item.already_added;
+      if (cb.checked) picks.set(key, { path: item.path, name: item.name });
+      cb.addEventListener("change", () => {
+        if (cb.checked) picks.set(key, { path: item.path, name: item.name });
+        else picks.delete(key);
+      });
+      const info = el("div", "ms-info");
+      const top = el("div", "ms-title-row");
+      top.append(el("span", "n", item.name), el("span", "sk-badge", item.source), el("span", "sk-badge", item.web ? "HTTP" : "STDIO"));
+      if (item.already_added) top.append(el("span", "sk-badge", "already added"));
+      info.append(top, el("div", "d", item.target));
+      lab.append(cb, info);
+      list.append(lab);
+    }
+    body.append(list);
+  }, found.length ? [
+    ["Import selected", "primary", () => {
+      const selected = [...picks.values()];
+      if (!selected.length) { toast("Select at least one server to import.", 3000, true); return false; }
+      act("mcp_import", { picks: selected, overwrite: false });
+      closeDialog();
+    }],
+  ] : []);
+}
+
+window.onMcpTestResult = function (m) {
+  MCP_UI.testing.delete(m.name);
+  MCP_UI.tests.set(m.name, m);
+  if (window.refreshMcpSection) window.refreshMcpSection();
+};
+
+window.refreshMcpSection = function () {
+  const box = document.querySelector('.part[data-part="mcp"] .part-body');
+  if (box && S.data.mcp) {
+    if (document.activeElement && box.contains(document.activeElement) && document.activeElement.classList.contains("mcp-cat-find")) return;
+    drawMcpSection(box, S.data.mcp);
+  }
+};
+
+function cleanMcpError(err) {
+  return String(err || "").replace(/\/mcp reload\s+starts it again/gi, "Click Reconnect to restart it").replace(/\/mcp reload\s+tries again/gi, "Click Reconnect to try again").replace(/Check the command with \/mcp/gi, "Click Edit to check the command");
+}
+
+function drawMcpSection(box, d) {
+  const servers = d.servers || [];
+  const catalog = d.catalog || [];
+  const liveList = S.mcpLive || [];
+  box.textContent = "";
+
+  let connectedCount = 0;
+  let activeTools = 0;
+  for (const m of servers) {
+    const live = liveList.find((x) => x.name === m.name);
+    if (!m.off && live && live.state && live.state.Ok) {
+      connectedCount++;
+      activeTools += live.state.Ok.length;
+    }
+  }
+
+  const head = el("div", "ms-head");
+  const kpi = el("div", "ms-kpi");
+  kpi.append(
+    el("span", "ms-stat", `${connectedCount} of ${servers.length} connected`),
+    el("span", "ms-stat mono", `${activeTools} tool${activeTools === 1 ? "" : "s"} active`),
+  );
+  const headBtns = el("div", "ms-head-acts");
+  headBtns.append(
+    button("Add a server…", openAddMcpModal, "primary"),
+    button("Import…", openMcpImportModal),
+    button("Reconnect all", () => act("mcp_reload"), "ghost"),
+  );
+  head.append(kpi, headBtns);
+  box.append(head);
+
+  para(box, "MCP servers give the AI extra tools. Mute individual tools inside any server to save context tokens.");
+  if (d.error) box.append(el("p", "error-text mcp-err-banner", d.error));
+
+  if (!servers.length && !d.error) {
+    box.append(el("p", "d ms-empty", "No MCP servers added yet. Add one above, import from Claude/Cursor, or pick from the catalog below."));
+  }
+  for (const m of servers) {
+    const live = liveList.find((x) => x.name === m.name);
+    const tested = MCP_UI.tests.get(m.name);
+    const wantsSignIn = !m.off && live && !live.state.Ok && /\/mcp login/.test(live.state.Err || "");
+    const isConnected = !m.off && live && live.state && Array.isArray(live.state.Ok);
+    const toolsDetail = isConnected && Array.isArray(live.tools) && live.tools.length
+      ? live.tools
+      : tested && tested.ok && Array.isArray(tested.tools)
+        ? tested.tools
+        : isConnected
+          ? live.state.Ok.map((tn) => ({ name: tn, description: "", read_only: false, disabled: (m.disabled_tools || []).includes(tn) }))
+          : [];
+    const mutedCount = (m.disabled_tools || []).length;
+
+    const card = el("div", "mcp-card");
+    const r = el("div", "row mcp-row");
+    r.dataset.server = m.name;
+
+    const info = el("div", "ms-info");
+    const titleRow = el("div", "ms-title-row");
+    // IMPORTANT: m.name MUST be the very first text in .row for dev/app-more.mjs compatibility!
+    titleRow.append(el("span", "n", m.name));
+    titleRow.append(el("span", "sk-badge", m.web ? "HTTP" : "STDIO"));
+    if (m.off) {
+      titleRow.append(el("span", "mcp-st off", "Off"));
+    } else if (isConnected) {
+      const ms = live.latency_ms != null ? ` · ${live.latency_ms}ms` : "";
+      titleRow.append(el("span", "mcp-st ok", `Connected · ${live.state.Ok.length} tool${live.state.Ok.length === 1 ? "" : "s"}${ms}`));
+    } else if (wantsSignIn) {
+      titleRow.append(el("span", "mcp-st warn", "Sign-in needed"));
+    } else if (live && live.state && live.state.Err) {
+      titleRow.append(el("span", "mcp-st bad", "Disconnected"));
+    } else if (tested) {
+      titleRow.append(el("span", `mcp-st ${tested.ok ? "ok" : "bad"}`, tested.ok ? `Tested · ${tested.tools.length} tools · ${tested.latency_ms}ms` : "Test failed"));
+    }
+    if ((m.env_keys || []).length) titleRow.append(el("span", "sk-tok", `${m.env_keys.length} env`));
+    if ((m.header_keys || []).length) titleRow.append(el("span", "sk-tok", `${m.header_keys.length} header${m.header_keys.length === 1 ? "" : "s"}`));
+    if (mutedCount) titleRow.append(el("span", "sk-tok warn", `${mutedCount} muted`));
+
+    info.append(titleRow, el("div", "d mcp-target", m.target));
+    if (!m.off && live && !live.state.Ok) {
+      const msgText = wantsSignIn ? "It wants you to sign in before it can be used." : cleanMcpError(live.state.Err);
+      info.append(el("div", wantsSignIn ? "d warn" : "d bad", msgText));
+    } else if (tested && !tested.ok && !isConnected) {
+      info.append(el("div", "d bad", cleanMcpError(tested.error)));
+    }
+
+    // IMPORTANT button DOM order: [0]=switch, [1]=Remove, [2+]=Test/Edit/Tools/Sign in/Sign out!
+    const chips = el("div", "chips");
+    const sw = toggle(!m.off, (on) => {
+      post({ t: "mcp_set", name: m.name, off: !on });
+      post({ t: "q", what: "mcp" });
+    });
+    sw.setAttribute("aria-label", m.name);
+    const rmBtn = button("Remove", () => act("mcp_remove", { name: m.name }), "quiet");
+    const testBtn = button(MCP_UI.testing.has(m.name) ? "Testing…" : "Test", () => {
+      MCP_UI.testing.add(m.name);
+      drawMcpSection(box, d);
+      act("mcp_test", { name: m.name });
+    }, "ghost");
+    testBtn.disabled = MCP_UI.testing.has(m.name);
+    const editBtn = button("Edit", () => openEditMcpModal(m), "ghost");
+    chips.append(sw, rmBtn, testBtn, editBtn);
+
+    if (toolsDetail.length) {
+      const open = MCP_UI.openTools.has(m.name);
+      const tBtn = button(`Tools (${toolsDetail.length})`, () => {
+        if (MCP_UI.openTools.has(m.name)) MCP_UI.openTools.delete(m.name);
+        else MCP_UI.openTools.add(m.name);
+        drawMcpSection(box, d);
+      }, open ? "" : "ghost");
+      chips.append(tBtn);
+    }
+    if (wantsSignIn) {
+      const sIn = button("Sign in", () => { if (!idle("sign in")) return; $("settings").hidden = true; act("mcp_login", { name: m.name }); }, "primary");
+      sIn.dataset.signin = m.name;
+      chips.append(sIn);
+    }
+    if (m.web && m.signed_in) {
+      const sOut = button("Sign out", () => { if (!idle("sign out")) return; act("mcp_logout", { name: m.name }); toast(`Signing out of ${m.name}.`); }, "ghost");
+      sOut.dataset.signout = m.name;
+      chips.append(sOut);
+    }
+
+    r.append(info, chips);
+    card.append(r);
+
+    if (toolsDetail.length && MCP_UI.openTools.has(m.name)) {
+      const drawer = el("div", "mcp-tools-drawer");
+      const dh = el("div", "mcp-tools-head");
+      dh.append(el("span", "muted", `Discovered tools on ${m.name} — mute unused tools to reduce prompt tokens:`));
+      drawer.append(dh);
+      const tGrid = el("div", "mcp-tools-grid");
+      for (const t of toolsDetail) {
+        const isMuted = t.disabled || (m.disabled_tools || []).includes(t.name);
+        const item = el("label", `mcp-tool-item${isMuted ? " muted-tool" : ""}`);
+        const cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = !isMuted;
+        cb.addEventListener("change", () => {
+          act("mcp_tool_toggle", { name: m.name, tool: t.name, disabled: !cb.checked });
+        });
+        const tMeta = el("div", "mcp-tool-meta");
+        const tTop = el("div", "mcp-tool-top");
+        tTop.append(el("code", "", t.name));
+        if (t.read_only) tTop.append(el("span", "sk-badge", "read-only"));
+        tMeta.append(tTop);
+        if (t.description) tMeta.append(el("span", "d", t.description));
+        item.append(cb, tMeta);
+        tGrid.append(item);
+      }
+      drawer.append(tGrid);
+      card.append(drawer);
+    }
+    box.append(card);
+  }
+
+  const more = catalog.filter((c) => !c.added);
+  if (more.length) {
+    box.append(el("div", "sub", `Well-known MCP servers (${more.length})`));
+    para(box, "Curated third-party servers. Local npx/uvx servers run on this computer; remote HTTP servers receive what the AI sends them. Add only ones you trust.");
+    const catBar = el("div", "ms-bar");
+    const catFind = el("input", "field ms-search mcp-cat-find");
+    catFind.type = "search";
+    catFind.placeholder = "Search catalog…";
+    catFind.setAttribute("aria-label", "Search MCP catalog");
+    catFind.value = MCP_UI.catQuery || "";
+    const catPills = el("div", "ms-pills");
+    const catGrid = el("div", "mcp-cat-grid");
+    const cats = ["All", ...new Set(more.map((c) => c.category || "Other"))];
+
+    const renderCat = () => {
+      catGrid.textContent = "";
+      const q = (MCP_UI.catQuery || "").trim().toLowerCase();
+      const shown = more.filter((c) => {
+        if (MCP_UI.catGroup !== "All" && (c.category || "Other") !== MCP_UI.catGroup) return false;
+        if (q && !(c.name.toLowerCase().includes(q) || (c.about || "").toLowerCase().includes(q) || (c.category || "").toLowerCase().includes(q))) return false;
+        return true;
+      });
+      if (!shown.length) {
+        catGrid.append(el("p", "d ms-empty", "No catalog servers match your filter."));
+        return;
+      }
+      for (const c of shown) {
+        const card = el("div", "mcp-cat-card");
+        const top = el("div", "ms-title-row");
+        top.append(el("span", "n", c.name), el("span", "sk-badge", c.web ? (c.key ? "HTTP · Key" : "HTTP · OAuth") : c.key ? "Local · Key" : "Local"));
+        const addB = button("Add", () =>
+          c.key
+            ? form(`Add ${c.name}`, [{ key: "key", label: `Token or key (${c.needs || "from its provider"})`, type: "password" }], "Add", (v) => { act("mcp_install", { name: c.name, key: v.key }); })
+            : act("mcp_install", { name: c.name })
+        );
+        top.append(el("span", "grow"), addB);
+        card.append(top, el("div", "d", c.about));
+        if (c.needs) card.append(el("div", "mcp-cat-needs", `Requires: ${c.needs}`));
+        catGrid.append(card);
+      }
+    };
+
+    catFind.addEventListener("input", () => {
+      MCP_UI.catQuery = catFind.value;
+      renderCat();
+    });
+    for (const grp of cats) {
+      const p = el("button", "sk-pill", grp);
+      p.type = "button";
+      p.setAttribute("aria-pressed", String(MCP_UI.catGroup === grp));
+      p.addEventListener("click", () => {
+        MCP_UI.catGroup = grp;
+        for (const x of catPills.querySelectorAll(".sk-pill")) x.setAttribute("aria-pressed", String(x === p));
+        renderCat();
+      });
+      catPills.append(p);
+    }
+    catBar.append(catFind, catPills);
+    box.append(catBar, catGrid);
+    renderCat();
+  }
+}
+
+// ---------- Local AI Models Studio (LM Studio, Ollama, GGUF / llama.cpp — All Signed-In Accounts) ----------
+const LOCAL_UI = {
+  tab: "device",
+  query: "",
+  src: "all",
+  recCat: "All",
+  recQuery: "",
+  hfQuery: "",
+  hfBusy: false,
+  hfResults: [],
+  hfError: "",
+  hfPicked: new Map(),
+  downloads: new Map(),
+  testing: new Set(),
+  bench: new Map(),
+  targetDir: "lscode",
+};
+
+function fmtBytesJs(b) {
+  if (!b || b <= 0) return "";
+  const gb = b / 1073741824;
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  return `${Math.max(1, Math.round(b / 1048576))} MB`;
+}
+
+function fmtSpeedJs(bps) {
+  if (!bps || bps <= 0) return "";
+  const mb = bps / 1048576;
+  return mb >= 1 ? `${mb.toFixed(1)} MB/s` : `${Math.max(1, Math.round(bps / 1024))} KB/s`;
+}
+
+function fmtCountJs(n) {
+  if (!n) return "0";
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(n);
+}
+
+function makeFitBadge(fit) {
+  if (!fit || !fit.label) return null;
+  const sp = el("span", `loc-fit fit-${fit.level || "good"}`, fit.label);
+  if (fit.note) sp.title = fit.note;
+  return sp;
+}
+
+function renderDownloadTray(tray) {
+  if (!tray) return;
+  tray.textContent = "";
+  const active = [...LOCAL_UI.downloads.values()].filter((p) => !p.done);
+  tray.hidden = active.length === 0;
+  for (const p of active) {
+    const row = el("div", "loc-dl-item");
+    const top = el("div", "loc-dl-top");
+    const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
+    const stats = [
+      p.total > 0 ? `${pct}%` : "",
+      p.total > 0 ? `${fmtBytesJs(p.downloaded)} / ${fmtBytesJs(p.total)}` : p.downloaded > 0 ? fmtBytesJs(p.downloaded) : "",
+      fmtSpeedJs(p.speed_bps),
+    ].filter(Boolean).join(" · ");
+    top.append(
+      el("span", "n", p.name || "Downloading…"),
+      el("span", "muted mono", stats || p.status || "Starting…"),
+      button("Cancel", () => act("local_cancel_download", { id: p.id }), "quiet"),
+    );
+    const bar = el("div", "loc-dl-bar");
+    const fill = el("div", `loc-dl-fill${p.total > 0 ? "" : " indet"}`);
+    if (p.total > 0) fill.style.width = `${pct}%`;
+    bar.append(fill);
+    row.append(top, bar, el("div", "d", p.status || ""));
+    tray.append(row);
+  }
+}
+
+window.onLocalDownloadProgress = function (prog) {
+  if (!prog || !prog.id) return;
+  if (prog.done) LOCAL_UI.downloads.delete(prog.id);
+  else LOCAL_UI.downloads.set(prog.id, prog);
+  const tray = document.querySelector('.part[data-part="local"] .loc-dl-tray');
+  if (tray) renderDownloadTray(tray);
+};
+
+window.onLocalSearchResult = function (m) {
+  LOCAL_UI.hfBusy = false;
+  LOCAL_UI.hfQuery = m.query || LOCAL_UI.hfQuery;
+  LOCAL_UI.hfResults = m.ok && Array.isArray(m.results) ? m.results : [];
+  LOCAL_UI.hfError = m.ok ? "" : (m.error || "Could not search Hugging Face.");
+  const host = document.querySelector('.part[data-part="local"] .loc-hf-host');
+  if (host) renderHfResults(host, S.data.local || {});
+};
+
+window.onLocalTestResult = function (res) {
+  if (!res || !res.model_id) return;
+  LOCAL_UI.testing.delete(res.model_id);
+  LOCAL_UI.bench.set(res.model_id, res);
+  const box = document.querySelector('.part[data-part="local"] .part-body');
+  if (box && S.data.local) drawLocalSection(box, S.data.local);
+};
+
+function renderHfResults(host, d) {
+  host.textContent = "";
+  if (LOCAL_UI.hfBusy) {
+    host.append(el("p", "d ms-empty", `Searching Hugging Face GGUF models for "${LOCAL_UI.hfQuery}"…`));
+    return;
+  }
+  if (LOCAL_UI.hfError) {
+    host.append(el("p", "error-text", LOCAL_UI.hfError));
+    return;
+  }
+  if (!LOCAL_UI.hfResults.length) {
+    host.append(el("p", "d ms-empty", LOCAL_UI.hfQuery ? `No GGUF models found matching "${LOCAL_UI.hfQuery}".` : "Type a model name above (like qwen3, devstral, deepseek, or gemma) to search Hugging Face GGUF releases with device-fit badges."));
+    return;
+  }
+  const hasLms = (d.runtimes || []).some((r) => r.id === "lmstudio" && r.installed);
+  for (const r of LOCAL_UI.hfResults) {
+    const files = r.files || [];
+    if (!files.length) continue;
+    const pickedFile = LOCAL_UI.hfPicked.get(r.repo) || files[0].file;
+    const selObj = files.find((f) => f.file === pickedFile) || files[0];
+
+    const card = el("div", "loc-card");
+    const top = el("div", "loc-card-top");
+    const info = el("div", "ms-info");
+    const tRow = el("div", "ms-title-row");
+    tRow.append(el("span", "n", r.name));
+    if (r.author) tRow.append(el("span", "sk-badge", r.author));
+    if (r.params) tRow.append(el("span", "sk-badge", r.params));
+    if (r.vision) tRow.append(el("span", "sk-badge orig-personal", "Vision"));
+    if (r.reasoning) tRow.append(el("span", "sk-badge orig-project", "Reasoning"));
+    const fb = makeFitBadge(selObj.fit);
+    if (fb) tRow.append(fb);
+    info.append(tRow, el("div", "d", `${r.repo} · ${fmtCountJs(r.downloads)} downloads · ${fmtCountJs(r.likes)} likes`));
+
+    const jobId = `hf:${r.repo}/${selObj.file}`;
+    const isDl = LOCAL_UI.downloads.has(jobId);
+    const dlBtn = button(isDl ? "Downloading…" : `Download (${selObj.size_label})`, () => {
+      act("local_download", {
+        id: jobId,
+        name: `${r.name} (${selObj.quant})`,
+        method: "hf",
+        hf_repo: r.repo,
+        hf_file: selObj.file,
+        target_dir: hasLms && LOCAL_UI.targetDir === "lmstudio" ? "lmstudio" : "lscode",
+      });
+    }, "primary");
+    dlBtn.disabled = isDl;
+    top.append(info, dlBtn);
+    card.append(top);
+
+    const qRow = el("div", "loc-quant-row");
+    qRow.append(el("span", "muted", "Quant:"));
+    for (const f of files) {
+      const qb = el("button", "sk-pill", `${f.quant} · ${f.size_label}`);
+      qb.type = "button";
+      qb.setAttribute("aria-pressed", String(f.file === selObj.file));
+      if (f.fit && f.fit.note) qb.title = f.fit.note;
+      qb.addEventListener("click", () => {
+        LOCAL_UI.hfPicked.set(r.repo, f.file);
+        renderHfResults(host, d);
+      });
+      qRow.append(qb);
+    }
+    card.append(qRow);
+    host.append(card);
+  }
+}
+
+function drawHardwareCard(box, hw, runtimes, allowed) {
+  const card = el("div", "loc-hw-card");
+  const top = el("div", "loc-hw-top");
+  const titleWrap = el("div", "loc-hw-title");
+  titleWrap.append(
+    el("span", "loc-hw-kicker", "YOUR DEVICE"),
+    el("div", "loc-hw-summary", (hw && hw.summary) || "Detecting hardware…"),
+  );
+  top.append(titleWrap);
+
+  const specs = el("div", "loc-hw-specs");
+  if (hw && hw.gpu_name) {
+    const vramTxt = hw.gpu_vram_bytes > 0 ? `${fmtBytesJs(hw.gpu_vram_bytes)} ${hw.unified_memory ? "unified" : "VRAM"}` : "GPU detected";
+    specs.append(el("span", "ms-stat mono", vramTxt));
+  }
+  if (hw && hw.ram_total_bytes > 0) specs.append(el("span", "ms-stat mono", `${Math.round(hw.ram_total_bytes / 1073741824)} GB RAM`));
+  if (hw && hw.cpu_cores > 0) specs.append(el("span", "ms-stat mono", `${hw.cpu_cores} threads`));
+  top.append(specs);
+  card.append(top);
+
+  if (allowed && Array.isArray(runtimes) && runtimes.length) {
+    const rtRow = el("div", "loc-rt-row");
+    for (const rt of runtimes) {
+      const chip = el("div", "loc-rt-chip");
+      const stCls = rt.running ? "ok" : rt.installed ? "warn" : "off";
+      const stTxt = rt.running ? "Running" : rt.installed ? "Ready" : "Not installed";
+      chip.append(el("span", "n", rt.name), el("span", `mcp-st ${stCls}`, stTxt));
+      if (rt.models_count > 0) chip.append(el("span", "sk-tok", `${rt.models_count} model${rt.models_count === 1 ? "" : "s"}`));
+      if (rt.installed && !rt.running && (rt.id === "ollama" || rt.id === "lmstudio")) {
+        chip.append(button("Start", () => act("local_start_server", { runtime: rt.id }), "ghost"));
+      } else if (rt.running && (rt.id === "ollama" || rt.id === "lmstudio" || rt.id === "llama")) {
+        const unl = button("Unload", () => act("local_unload", { runtime: rt.id }), "quiet");
+        unl.title = `Unload active ${rt.name} model(s) to free VRAM`;
+        chip.append(unl);
+      } else if (rt.id === "llama" && !rt.installed) {
+        const inst = button(LOCAL_UI.downloads.has("__runtime_llama") ? "Installing…" : "Install runner", () => act("local_install_runtime"), "primary");
+        inst.disabled = LOCAL_UI.downloads.has("__runtime_llama");
+        chip.append(inst);
+      }
+      if (rt.note) chip.title = rt.note;
+      rtRow.append(chip);
+    }
+    card.append(rtRow);
+  }
+  box.append(card);
+}
+
+function drawLocalSection(box, d) {
+  // Preserve search focus & caret across background scan/test updates.
+  const activeSearch = box.contains(document.activeElement) && document.activeElement?.dataset?.locSearch
+    ? { key: document.activeElement.dataset.locSearch, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
+    : null;
+  box.textContent = "";
+  const hw = d.hardware || {};
+  const runtimes = d.runtimes || [];
+  const models = d.models || [];
+  const recommended = d.recommended || [];
+  if (Array.isArray(d.downloads)) {
+    for (const p of d.downloads) if (p && p.id && !p.done) LOCAL_UI.downloads.set(p.id, p);
+  }
+
+  drawHardwareCard(box, hw, runtimes, !!d.allowed);
+
+  // Shown only if an admin has switched local models off at LessStrict.
+  if (!d.allowed) {
+    const lock = el("div", "loc-locked");
+    const copy = el("div", "loc-locked-copy");
+    copy.append(
+      el("b", "", "Switched off at LessStrict"),
+      el("p", "d", d.reason || "An admin has switched local models off at LessStrict. Models already on your computer stay untouched."),
+    );
+    const acts = el("div", "loc-locked-acts");
+    acts.append(button("Refresh", () => act("local_refresh_plan"), "ghost"));
+    lock.append(copy, acts);
+    box.append(lock);
+    return;
+  }
+
+  const enabledCount = models.filter((m) => m.enabled).length;
+  const loadedCount = models.filter((m) => m.loaded).length;
+  const head = el("div", "ms-head");
+  const kpi = el("div", "ms-kpi");
+  kpi.append(
+    el("span", "ms-stat", `${enabledCount} of ${models.length} enabled`),
+    el("span", "ms-stat mono", "$0 local inference"),
+  );
+  if (loadedCount > 0) kpi.append(el("span", "mcp-st ok", `${loadedCount} loaded in memory`));
+  const headBtns = el("div", "ms-head-acts");
+  headBtns.append(
+    button("Scan device", () => act("local_scan"), "primary"),
+    button("+ Folder", () => act("local_pick_folder")),
+    button("+ Local URL", () => form("Add local OpenAI-compatible server", [{ key: "url", label: "Localhost URL", placeholder: "http://127.0.0.1:8080/v1", hint: "Must be localhost or 127.0.0.1 (e.g. llama-server, Jan, vLLM)." }], "Add server", (v) => { if (!v.url.trim()) return false; act("local_add_endpoint", { url: v.url.trim() }); }), "ghost"),
+    button("Open folder", () => act("local_open_dir"), "ghost"),
+  );
+  head.append(kpi, headBtns);
+  box.append(head);
+
+  // GPU & system RAM auto-unload controls (applies to Built-in runner, Ollama, and LM Studio).
+  const memBar = el("div", "loc-mem-bar");
+  const memCtrls = el("div", "loc-mem-controls");
+
+  const ttlWrap = el("label", "loc-mem-ctl");
+  ttlWrap.append(el("span", "loc-mem-lbl", "Auto-unload idle:"));
+  const ttlSel = el("select", "loc-ctx-sel");
+  ttlSel.setAttribute("aria-label", "Auto-unload idle local models");
+  const curTtl = typeof d.idle_unload_mins === "number" ? d.idle_unload_mins : 5;
+  const ttlOpts = [
+    [0, "After each turn"],
+    [5, "After 5 min"],
+    [10, "After 10 min"],
+    [30, "After 30 min"],
+    [-1, "Never"],
+  ];
+  if (!ttlOpts.some(([v]) => v === curTtl)) ttlOpts.push([curTtl, `After ${curTtl} min`]);
+  for (const [val, label] of ttlOpts) {
+    const o = el("option", "", label);
+    o.value = String(val);
+    ttlSel.append(o);
+  }
+  ttlSel.value = String(curTtl);
+  ttlSel.addEventListener("change", () => act("local_set_idle_unload", { mins: Number(ttlSel.value) }));
+  ttlWrap.append(ttlSel);
+
+  const swWrap = el("div", "loc-mem-ctl");
+  const swLbl = el("span", "loc-mem-lbl", "Unload on model switch");
+  const swAuto = toggle(d.unload_on_switch !== false, (on) => act("local_set_unload_on_switch", { on }));
+  swAuto.setAttribute("aria-label", "Unload local model when switching models");
+  swWrap.append(swLbl, swAuto);
+  memCtrls.append(ttlWrap, swWrap);
+
+  const memActs = el("div", "loc-mem-acts");
+  const unlAllBtn = button("Unload all now", () => {
+    if (S.busy) return toast("Wait for the current task to finish before unloading local models.");
+    act("local_unload", {});
+  }, loadedCount > 0 ? "primary" : "");
+  unlAllBtn.title = "Immediately unload all local models across Ollama, LM Studio, and the built-in runner to free GPU & RAM";
+  memActs.append(unlAllBtn);
+  memBar.append(memCtrls, memActs);
+  box.append(memBar);
+
+  para(box, "Use models already downloaded in LM Studio, Ollama, or GGUF folders — or download new ones matched to your hardware. Enabled models appear under Local in your model picker.");
+
+  const tray = el("div", "loc-dl-tray");
+  renderDownloadTray(tray);
+  box.append(tray);
+
+  const tabBar = el("div", "loc-tabs");
+  const tabHost = el("div", "loc-tab-host");
+  const hasOllama = runtimes.some((r) => r.id === "ollama" && r.installed);
+  const hasLms = runtimes.some((r) => r.id === "lmstudio" && r.installed);
+
+  const renderTab = () => {
+    tabHost.textContent = "";
+    if (LOCAL_UI.tab === "device") {
+      const bar = el("div", "ms-bar");
+      const find = el("input", "field ms-search");
+      find.type = "search";
+      find.dataset.locSearch = "device";
+      find.placeholder = "Filter discovered models…";
+      find.setAttribute("aria-label", "Filter local models");
+      find.value = LOCAL_UI.query || "";
+      const pills = el("div", "ms-pills");
+      const listHost = el("div", "ms-list");
+
+      const drawDevList = () => {
+        listHost.textContent = "";
+        const q = (LOCAL_UI.query || "").trim().toLowerCase();
+        const filtered = models.filter((m) => {
+          if (LOCAL_UI.src === "enabled" && !m.enabled) return false;
+          if (LOCAL_UI.src === "lmstudio" && m.runtime !== "lm_studio" && m.source !== "LM Studio") return false;
+          if (LOCAL_UI.src === "ollama" && m.runtime !== "ollama") return false;
+          if (LOCAL_UI.src === "gguf" && m.runtime !== "gguf") return false;
+          if (LOCAL_UI.src === "server" && m.runtime !== "open_ai_local") return false;
+          if (q && !`${m.name} ${m.source} ${m.quant} ${m.params} ${m.api_model}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        if (!filtered.length) {
+          listHost.append(el("p", "d ms-empty", models.length ? "No local models match this filter." : "No local models detected yet. Click Scan device, add a folder, or download a model from Recommended / Hugging Face."));
+          return;
+        }
+        for (const m of filtered) {
+          const r = el("div", "row loc-row");
+          const info = el("div", "ms-info");
+          const tRow = el("div", "ms-title-row");
+          tRow.append(el("span", "n", m.name), el("span", "sk-badge", m.source || m.runtime_label));
+          if (m.loaded) tRow.append(el("span", "mcp-st ok", "Loaded"));
+          if (m.params) tRow.append(el("span", "sk-badge", m.params));
+          if (m.quant) tRow.append(el("span", "sk-tok", m.quant));
+          if (m.size_label) tRow.append(el("span", "sk-tok", m.size_label));
+          if (m.vision) tRow.append(el("span", "sk-badge orig-personal", "Vision"));
+          if (m.reasoning) tRow.append(el("span", "sk-badge orig-project", "Reasoning"));
+          const fb = makeFitBadge(m.fit);
+          if (fb) tRow.append(fb);
+          const bench = LOCAL_UI.bench.get(m.id);
+          if (bench) {
+            const bEl = el(
+              "span",
+              `loc-bench ${bench.ok ? "ok" : "bad"}`,
+              bench.ok ? `${Number(bench.tok_per_sec || 0).toFixed(1)} tok/s · ${bench.ttft_ms} ms` : "Test failed",
+            );
+            if (!bench.ok && bench.error) bEl.title = bench.error;
+            else if (bench.ok) bEl.title = `${bench.output_tokens} tokens in ${bench.total_ms} ms`;
+            tRow.append(bEl);
+          }
+          const subParts = [
+            m.context_length ? `${Math.round(m.context_length / 1024)}k ctx` : "",
+            m.path ? m.path : m.api_model,
+          ].filter(Boolean);
+          info.append(tRow, el("div", "d mcp-target", subParts.join(" · ")));
+
+          const chips = el("div", "chips");
+          const sw = toggle(m.enabled, (on) => act("local_toggle", { id: m.id, on }));
+          sw.setAttribute("aria-label", `Enable ${m.name}`);
+          const ctxSel = el("select", "loc-ctx-sel");
+          ctxSel.setAttribute("aria-label", `Context length for ${m.name}`);
+          const ctxChoices = [8192, 16384, 32768, 65536, 131072];
+          if (m.context_length >= 2048 && !ctxChoices.includes(m.context_length)) {
+            ctxChoices.push(m.context_length);
+            ctxChoices.sort((a, b) => a - b);
+          }
+          for (const tok of ctxChoices) {
+            const lbl = tok % 1024 === 0 ? `${tok / 1024}k` : `${Math.round(tok / 1000)}k`;
+            const o = el("option", "", lbl);
+            o.value = String(tok);
+            ctxSel.append(o);
+          }
+          ctxSel.value = String(m.context_length >= 2048 ? m.context_length : 32768);
+          ctxSel.addEventListener("change", () => act("local_set_context", { id: m.id, context: Number(ctxSel.value) }));
+
+          const isTesting = LOCAL_UI.testing.has(m.id);
+          const testBtn = button(isTesting ? "Testing…" : "Test", () => {
+            LOCAL_UI.testing.add(m.id);
+            drawDevList();
+            act("local_test", { id: m.id });
+          }, "ghost");
+          testBtn.disabled = isTesting;
+          testBtn.title = "Run a live 1-turn speed probe (tok/s and TTFT)";
+
+          const useBtn = button("Use", () => {
+            act("local_use", { id: m.id });
+            $("close-settings")?.click();
+          }, m.enabled ? "primary" : "ghost");
+          chips.append(sw, ctxSel, testBtn, useBtn);
+          if (m.loaded && m.runtime !== "open_ai_local") {
+            const unlBtn = button("Unload", () => act("local_unload", { id: m.id }), "quiet");
+            unlBtn.title = "Unload model from GPU/RAM to free VRAM";
+            chips.append(unlBtn);
+          }
+          if (m.removable) {
+            chips.append(button("Delete", () => {
+              dialog(`Delete "${m.name}"?`, (b) => b.append(el("p", "d", "Permanently deletes this downloaded local model from disk to free space.")), [
+                ["Delete model", "danger", () => { act("local_delete_model", { id: m.id }); closeDialog(); }],
+              ]);
+            }, "quiet"));
+          }
+          r.append(info, chips);
+          listHost.append(r);
+        }
+      };
+
+      find.addEventListener("input", () => { LOCAL_UI.query = find.value; drawDevList(); });
+      const pillSpecs = [["all", `All (${models.length})`], ["enabled", `Enabled (${enabledCount})`], ["lmstudio", "LM Studio"], ["ollama", "Ollama"], ["gguf", "GGUF files"]];
+      if (models.some((m) => m.runtime === "open_ai_local")) pillSpecs.push(["server", "Local server"]);
+      for (const [val, label] of pillSpecs) {
+        const p = el("button", "sk-pill", label);
+        p.type = "button";
+        p.setAttribute("aria-pressed", String(LOCAL_UI.src === val));
+        p.addEventListener("click", () => {
+          LOCAL_UI.src = val;
+          for (const x of pills.querySelectorAll(".sk-pill")) x.setAttribute("aria-pressed", String(x === p));
+          drawDevList();
+        });
+        pills.append(p);
+      }
+      bar.append(find, pills);
+      tabHost.append(bar, listHost);
+      drawDevList();
+    } else if (LOCAL_UI.tab === "recommended") {
+      if (hasLms) {
+        const destBar = el("div", "sk-scope-row loc-dest-row");
+        destBar.append(el("span", "muted", "Save GGUF downloads in:"));
+        for (const [val, label] of [["lscode", "LS Code models (~/.lscode/models)"], ["lmstudio", "LM Studio (~/.lmstudio/models)"]]) {
+          const b = el("button", "sk-pill", label);
+          b.type = "button";
+          b.setAttribute("aria-pressed", String(LOCAL_UI.targetDir === val));
+          b.addEventListener("click", () => {
+            LOCAL_UI.targetDir = val;
+            for (const x of destBar.querySelectorAll(".sk-pill")) x.setAttribute("aria-pressed", String(x === b));
+          });
+          destBar.append(b);
+        }
+        tabHost.append(destBar);
+      }
+      const bar = el("div", "ms-bar");
+      const find = el("input", "field ms-search");
+      find.type = "search";
+      find.dataset.locSearch = "recommended";
+      find.placeholder = "Filter recommended models…";
+      find.value = LOCAL_UI.recQuery || "";
+      const pills = el("div", "ms-pills");
+      const grid = el("div", "mcp-cat-grid");
+
+      const drawRecs = () => {
+        grid.textContent = "";
+        const q = (LOCAL_UI.recQuery || "").trim().toLowerCase();
+        const shown = recommended.filter((r) => {
+          if (LOCAL_UI.recCat !== "All" && r.category !== LOCAL_UI.recCat) return false;
+          if (q && !`${r.name} ${r.about} ${r.family} ${r.params} ${r.category}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        if (!shown.length) {
+          grid.append(el("p", "d ms-empty", "No recommended models match this filter."));
+          return;
+        }
+        for (const r of shown) {
+          const c = el("div", "mcp-cat-card loc-rec-card");
+          const top = el("div", "ms-title-row");
+          top.append(el("span", "n", r.name), el("span", "sk-badge", r.params), el("span", "sk-tok", r.size_label));
+          if (r.vision) top.append(el("span", "sk-badge orig-personal", "Vision"));
+          if (r.reasoning) top.append(el("span", "sk-badge orig-project", "Reasoning"));
+          c.append(top);
+          const fitRow = el("div", "ms-title-row");
+          const fb = makeFitBadge(r.fit);
+          if (fb) fitRow.append(fb);
+          fitRow.append(el("span", "muted", `${r.quant} · ${Math.round((r.context || 32768) / 1024)}k ctx`));
+          c.append(fitRow, el("div", "d", r.about));
+
+          const foot = el("div", "loc-rec-foot");
+          if (r.installed) {
+            foot.append(el("span", "mcp-st ok", "Installed on device"));
+          } else {
+            const oId = `ollama:${r.ollama_tag}`;
+            const gId = `hf:${r.hf_repo}/${r.hf_file}`;
+            if (hasOllama) {
+              const ob = button(LOCAL_UI.downloads.has(oId) ? "Pulling…" : "Pull via Ollama", () => {
+                act("local_download", { id: oId, name: r.name, method: "ollama", ollama_tag: r.ollama_tag });
+              }, "primary");
+              ob.disabled = LOCAL_UI.downloads.has(oId);
+              const gb = button(LOCAL_UI.downloads.has(gId) ? "Downloading…" : "GGUF", () => {
+                act("local_download", { id: gId, name: r.name, method: "hf", hf_repo: r.hf_repo, hf_file: r.hf_file, target_dir: hasLms && LOCAL_UI.targetDir === "lmstudio" ? "lmstudio" : "lscode" });
+              }, "ghost");
+              gb.disabled = LOCAL_UI.downloads.has(gId);
+              foot.append(ob, gb);
+            } else {
+              const gb = button(LOCAL_UI.downloads.has(gId) ? "Downloading…" : `Download (${r.size_label})`, () => {
+                act("local_download", { id: gId, name: r.name, method: "hf", hf_repo: r.hf_repo, hf_file: r.hf_file, target_dir: hasLms && LOCAL_UI.targetDir === "lmstudio" ? "lmstudio" : "lscode" });
+              }, "primary");
+              gb.disabled = LOCAL_UI.downloads.has(gId);
+              foot.append(gb);
+            }
+          }
+          c.append(foot);
+          grid.append(c);
+        }
+      };
+
+      find.addEventListener("input", () => { LOCAL_UI.recQuery = find.value; drawRecs(); });
+      for (const cat of ["All", "Coding", "Reasoning", "Fast", "Vision"]) {
+        const p = el("button", "sk-pill", cat);
+        p.type = "button";
+        p.setAttribute("aria-pressed", String(LOCAL_UI.recCat === cat));
+        p.addEventListener("click", () => {
+          LOCAL_UI.recCat = cat;
+          for (const x of pills.querySelectorAll(".sk-pill")) x.setAttribute("aria-pressed", String(x === p));
+          drawRecs();
+        });
+        pills.append(p);
+      }
+      bar.append(find, pills);
+      tabHost.append(bar, grid);
+      drawRecs();
+    } else {
+      const sRow = el("div", "loc-hf-bar");
+      const inp = el("input", "field ms-search");
+      inp.type = "search";
+      inp.dataset.locSearch = "hf";
+      inp.placeholder = "Search Hugging Face GGUF models (e.g. qwen3, devstral, deepseek, gemma)…";
+      inp.setAttribute("aria-label", "Search Hugging Face GGUF models");
+      inp.value = LOCAL_UI.hfQuery || "";
+      const goSearch = (qVal) => {
+        const q = (qVal != null ? qVal : inp.value).trim();
+        if (!q) return;
+        inp.value = q;
+        LOCAL_UI.hfQuery = q;
+        LOCAL_UI.hfBusy = true;
+        LOCAL_UI.hfError = "";
+        renderHfResults(hfHost, d);
+        post({ t: "q", what: "local_search", query: q });
+      };
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); goSearch(); } });
+      sRow.append(inp, button("Search", () => goSearch(), "primary"));
+
+      const quick = el("div", "sk-tpl-row");
+      quick.append(el("span", "muted", "Try:"));
+      for (const tag of ["qwen3", "qwen2.5-coder", "devstral", "deepseek-r1", "gemma-3", "llama-3"]) {
+        const qb = el("button", "sk-pill", tag);
+        qb.type = "button";
+        qb.addEventListener("click", () => goSearch(tag));
+        quick.append(qb);
+      }
+      const hfHost = el("div", "loc-hf-host");
+      tabHost.append(sRow, quick, hfHost);
+      renderHfResults(hfHost, d);
+    }
+  };
+
+  for (const [id, label] of [
+    ["device", `On this device (${models.length})`],
+    ["recommended", `Recommended for your PC (${recommended.length})`],
+    ["search", "Search Hugging Face"],
+  ]) {
+    const tb = el("button", "loc-tab", label);
+    tb.type = "button";
+    tb.setAttribute("aria-pressed", String(LOCAL_UI.tab === id));
+    tb.addEventListener("click", () => {
+      LOCAL_UI.tab = id;
+      for (const x of tabBar.querySelectorAll(".loc-tab")) x.setAttribute("aria-pressed", String(x === tb));
+      renderTab();
+    });
+    tabBar.append(tb);
+  }
+  box.append(tabBar, tabHost);
+  renderTab();
+
+  // Custom folders & localhost endpoints footer.
+  const folders = d.folders || [];
+  const eps = d.custom_endpoints || [];
+  if (folders.length || eps.length) {
+    const fSec = el("div", "loc-extra-sec");
+    if (folders.length) {
+      fSec.append(el("div", "sub", "Custom GGUF folders"));
+      const chips = el("div", "mcp-kv-chips");
+      for (const f of folders) {
+        const c = el("span", "mcp-kv-chip");
+        c.append(el("code", "", f));
+        const x = el("button", "x-mini", "×");
+        x.type = "button";
+        x.title = `Remove ${f}`;
+        x.addEventListener("click", () => act("local_remove_folder", { folder: f }));
+        c.append(x);
+        chips.append(c);
+      }
+      fSec.append(chips);
+    }
+    if (eps.length) {
+      fSec.append(el("div", "sub", "Custom local server URLs"));
+      const chips = el("div", "mcp-kv-chips");
+      for (const ep of eps) {
+        const c = el("span", "mcp-kv-chip");
+        c.append(el("code", "", ep));
+        const x = el("button", "x-mini", "×");
+        x.type = "button";
+        x.title = `Remove ${ep}`;
+        x.addEventListener("click", () => act("local_remove_endpoint", { url: ep }));
+        c.append(x);
+        chips.append(c);
+      }
+      fSec.append(chips);
+    }
+    box.append(fSec);
+  }
+  if (activeSearch) {
+    const restored = box.querySelector(`input[data-loc-search="${activeSearch.key}"]`);
+    if (restored) {
+      restored.focus();
+      if (activeSearch.start != null) try { restored.setSelectionRange(activeSearch.start, activeSearch.end); } catch {}
+    }
+  }
+}
+const moreSettingsBase = window.moreSettings;
+window.moreSettings = function (body) {
+  moreSettingsBase(body);
+  const about = body.lastElementChild;
+  const chips = el("div", "chips");
+  chips.append(
+    button("Use these for new conversations", () => post({ t: "defaults_save" })),
+    button("Back to the usual settings", () => { post({ t: "defaults_load" }); setTimeout(drawSettings, 500); }),
+  );
+  about.insertBefore(chips, about.lastElementChild);
+};
+
+// ---------- Several files and pictures on one message ----------
+const IS_PICTURE = /\.(png|jpe?g|webp|gif)$/i;
+// A small picture of an attached image, in front of its name.
+window.thumb = function (chip, path) {
+  if (!IS_PICTURE.test(path)) return;
+  const img = el("img", "thumb");
+  img.src = "picture?p=" + encodeURIComponent(path);
+  img.alt = "";
+  img.addEventListener("error", () => img.remove());
+  chip.prepend(img);
+  chip.classList.add("pic");
+};
+// The pictures sent with a message are shown under it; other files are listed by name.
+window.showAttached = function (node, text) {
+  const m = text.match(/(?:^|\n)Attached: (".+")\s*$/);
+  if (!m) return;
+  const paths = [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+  node.firstChild.textContent = text.slice(0, m.index).trimEnd();
+  const row = el("div", "sent-files");
+  for (const p of paths) {
+    const name = p.split(/[\\/]/).pop();
+    if (IS_PICTURE.test(p)) {
+      const img = el("img", "shot small");
+      img.src = "picture?p=" + encodeURIComponent(p);
+      img.alt = name;
+      img.title = name;
+      img.addEventListener("error", () => img.replaceWith(el("span", "file", name)));
+      img.addEventListener("click", () => img.classList.toggle("big"));
+      row.appendChild(img);
+    } else row.appendChild(el("span", "file", name));
+  }
+  node.appendChild(row);
+};
+const drawAttachedBase = drawAttached;
+drawAttached = function () {
+  drawAttachedBase();
+  const box = document.querySelector(".attached");
+  if (!box || S.attached.length < 2) return;
+  const all = el("button", "clear-all", `Remove all ${S.attached.length}`);
+  all.addEventListener("click", () => { S.attached = []; drawAttached(); });
+  box.appendChild(all);
+};
+// Several pictures copied at once (or files copied in Explorer that are pictures) are all attached.
+$("input").addEventListener("paste", (e) => {
+  const seen = new Set([...(e.clipboardData?.items || [])].filter((i) => i.type.startsWith("image/")).map((i) => i.getAsFile()).filter(Boolean).map((f) => f.name + f.size));
+  for (const f of e.clipboardData?.files || []) {
+    if (!f.type.startsWith("image/") || seen.has(f.name + f.size)) continue;
+    e.preventDefault();
+    const r = new FileReader();
+    r.onload = () => post({ t: "image", data: String(r.result) });
+    r.readAsDataURL(f);
+  }
+});
+
+// ---------- Goal, switched on in the message box ----------
+// With it on, what is written is the goal: the AI works on it and a judge checks the result,
+// sending it back until it is really done. Rounds and a spending limit sit right above.
+S.goalMode = false;
+const PLAIN = { busy: "Write to the AI while it works; it takes your message in at its next step", idle: "Describe a task and press Enter" };
+function setGoalMode(on) {
+  if (on && S.busy) { toast("A goal can be started when the running task has finished or been stopped."); return; }
+  S.goalMode = on;
+  $("goal-bar").hidden = !on;
+  $("goal-toggle").setAttribute("aria-pressed", String(on));
+  $("composer").classList.toggle("goal", on);
+  if (on && !$("goal-budget").value && S.state && S.state.budget_usd) $("goal-budget").value = S.state.budget_usd;
+  $("input").placeholder = on ? "Describe the goal: what should be true when it is finished?" : S.busy ? PLAIN.busy : PLAIN.idle;
+  $("input").focus();
+}
+$("goal-toggle").addEventListener("click", () => setGoalMode(!S.goalMode));
+$("goal-off").addEventListener("click", () => setGoalMode(false));
+window.sendGoal = function (text) {
+  if (!text.trim()) return;
+  if (S.busy) { $("input").value = text; grow(); return toast("A goal can be started when the running task has finished or been stopped."); }
+  const rounds = $("goal-rounds").value ? Math.max(1, Math.min(50, Number($("goal-rounds").value))) : null;
+  if ($("goal-budget").value !== "") post({ t: "budget", usd: Number($("goal-budget").value) || null });
+  userMessage(`/goal ${text}`, false);
+  S.own.push(`/goal ${text}`);
+  post({ t: "cmd", cmd: { GoalStart: { text, rounds } } });
+  setGoalMode(false);
+};
+// The menu's entry switches the same thing on.
+MORE[0][2] = () => setGoalMode(true);
+MORE[0][0] = "Work towards a goal";
+const setBusyGoal = setBusy;
+setBusy = function (on) { setBusyGoal(on); if (S.goalMode) $("input").placeholder = "Describe the goal: what should be true when it is finished?"; };
+
+// ---------- Background commands and timers, shown in a window of their own ----------
+// "Show" asks the engine; its answer is put where the user is looking, not at the end of the conversation.
+S.wantList = null;
+// Timers are known to the page already, so their list needs no asking and shows at once.
+function showTimers() {
+  const list = (S.state && S.state.timers) || [];
+  dialog("Timers", (body) => {
+    if (!list.length) { body.appendChild(el("p", "d", "No timers are set. The AI sets one to wake itself later in this conversation: to check on something, or to carry on at a time you named.")); return; }
+    body.appendChild(el("p", "d", "The AI set these to wake itself in this conversation. They go off while the conversation is open or left running in the background."));
+    for (const [due, note] of list) {
+      const left = Math.max(0, due - Date.now() / 1000);
+      const when = left < 90 ? "in under two minutes" : left < 3600 ? `in ${Math.round(left / 60)} minutes` : left < 86400 ? `in ${(left / 3600).toFixed(1)} hours` : `in ${Math.round(left / 86400)} days`;
+      const row = el("div", "row");
+      const d = el("div");
+      d.append(el("div", "n", note || "(no note)"), el("div", "d", `${when} · ${new Date(due * 1000).toLocaleString()}`));
+      row.appendChild(d);
+      body.appendChild(row);
+    }
+  }, list.length ? [["Cancel all timers", "", () => { post({ t: "cmd", cmd: { Timers: "clear" } }); closeDialog(); toast(S.busy ? "The timers are cancelled at the AI's next step." : "The timers are cancelled."); }]] : []);
+}
+function askList(kind, arg) {
+  if (kind === "timers" && !arg) return showTimers();
+  S.wantList = { kind, until: Date.now() + 8000 };
+  post({ t: "cmd", cmd: kind === "jobs" ? { Jobs: arg || "" } : { Timers: arg || "" } });
+}
+function showList(kind, text) {
+  dialog(kind === "jobs" ? "Background commands" : "Timers", (body) => {
+    const pre = el("pre", "listing", text);
+    body.appendChild(pre);
+    // Each numbered line gets its own buttons.
+    const rows = el("div", "options");
+    for (const m of text.matchAll(/^\s*(\d+)\.\s+(.*)$/gm)) {
+      const row = el("div", "row");
+      row.appendChild(el("div", "n", `${m[1]}. ${m[2].replace(/\s+/g, " ").slice(0, 90)}`));
+      const btns = el("div", "chips");
+      if (kind === "jobs") {
+        const out = el("button", "btn small", "Latest output");
+        out.addEventListener("click", () => askList("jobs", m[1]));
+        const stop = el("button", "btn small danger", "Stop");
+        stop.addEventListener("click", () => askList("jobs", `stop ${m[1]}`));
+        btns.append(out, stop);
+      } else {
+        const cancel = el("button", "btn small", "Cancel");
+        cancel.addEventListener("click", () => askList("timers", `cancel ${m[1]}`));
+        btns.appendChild(cancel);
+      }
+      row.appendChild(btns);
+      rows.appendChild(row);
+    }
+    if (rows.children.length) body.appendChild(rows);
+  }, [["Refresh", "", () => askList(kind, "")]]);
+}
+const onNoticeBase = window.onNotice;
+window.onNotice = function (text, node) {
+  if (onNoticeBase) onNoticeBase(text, node);
+  const w = S.wantList;
+  if (!w || Date.now() > w.until) return;
+  S.wantList = null;
+  // The answer is shown in the window, so the line in the conversation is not needed as well.
+  if (node && node.remove) node.remove();
+  showList(w.kind, text);
+};
+
+// ---------- The slash menu: type / and what can follow it is listed above the message box ----------
+// The window's own commands first, then the user's commands and skills, each with what it does.
+// Up and Down move, Enter or Tab writes the name in, Esc puts the list away.
+const SLASH = [
+  ["goal", "Work on a goal until a judge confirms it is really done", "<what should be true at the end>"],
+  ["review", "A second look at your changes that are not committed yet, or at what you name", "[what to review]"],
+  ["redo", "Take the last undo back", ""],
+  ["export", "Save this conversation as a file you can read or send", "[file name]"],
+  ["compact", "Shorten a long conversation to make room", ""],
+  ["unload", "Unload loaded local AI models to free GPU and system memory", ""],
+  ["clear", "Start a new conversation", ""],
+  ["summary", "What has been recorded so far: files changed, commands run", ""],
+  ["jobs", "Commands the AI left running", ""],
+  ["timers", "Timers the AI set to wake itself later", ""],
+  ["sites", "Your published sites", ""],
+  ["settings", "Open Settings", ""],
+];
+const slashBox = el("div", "slash");
+slashBox.id = "slash";
+slashBox.hidden = true;
+slashBox.setAttribute("role", "listbox");
+slashBox.setAttribute("aria-label", "Commands");
+document.querySelector(".input-box").appendChild(slashBox);
+$("input").setAttribute("aria-controls", "slash");
+let slashAt = 0, slashItems = [], slashShut = null;
+function slashList(typed) {
+  const t = typed.toLowerCase();
+  const all = SLASH.map(([name, about, hint]) => ({ name, about, hint, kind: "" }));
+  for (const k of S.skills) if (!all.some((c) => c.name === String(k[0]).toLowerCase())) all.push({ name: k[0], about: k[1] || "", hint: "", kind: k[2] === "command" ? "your command" : "skill" });
+  const starts = all.filter((c) => c.name.toLowerCase().startsWith(t));
+  const has = all.filter((c) => !c.name.toLowerCase().startsWith(t) && c.name.toLowerCase().includes(t));
+  // What was typed in full comes first, so Enter sends it.
+  starts.sort((a, b) => (b.name.toLowerCase() === t) - (a.name.toLowerCase() === t));
+  return [...starts, ...has].slice(0, 40);
+}
+function closeSlash() {
+  if (slashBox.hidden) return;
+  slashBox.hidden = true;
+  $("input").removeAttribute("aria-activedescendant");
+}
+function drawSlash() {
+  const input = $("input");
+  const m = document.activeElement === input ? input.value.match(/^\/([\w-]*)$/) : null;
+  if (!m || slashShut === input.value) return closeSlash();
+  slashShut = null;
+  slashItems = slashList(m[1]);
+  if (!slashItems.length) return closeSlash();
+  slashAt = Math.max(0, Math.min(slashAt, slashItems.length - 1));
+  slashBox.textContent = "";
+  slashItems.forEach((c, i) => {
+    const row = el("div", "slash-item" + (i === slashAt ? " on" : ""));
+    row.id = `slash-${i}`;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(i === slashAt));
+    const n = el("span", "n", `/${c.name}`);
+    if (c.hint) n.appendChild(el("span", "hint", ` ${c.hint}`));
+    row.append(n, el("span", "d", c.about));
+    if (c.kind) row.appendChild(el("span", "slash-kind", c.kind));
+    row.title = c.about;
+    // The message box keeps the keyboard: a click chooses without taking it away.
+    row.addEventListener("mousedown", (e) => { e.preventDefault(); pickSlash(i); });
+    slashBox.appendChild(row);
+  });
+  slashBox.hidden = false;
+  input.setAttribute("aria-activedescendant", `slash-${slashAt}`);
+  const on = slashBox.children[slashAt];
+  if (on.offsetTop < slashBox.scrollTop) slashBox.scrollTop = on.offsetTop;
+  else if (on.offsetTop + on.offsetHeight > slashBox.scrollTop + slashBox.clientHeight) slashBox.scrollTop = on.offsetTop + on.offsetHeight - slashBox.clientHeight;
+}
+function pickSlash(i) {
+  const c = slashItems[i];
+  if (!c) return;
+  const input = $("input");
+  input.value = `/${c.name} `;
+  closeSlash();
+  grow();
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+$("input").addEventListener("input", () => { slashAt = 0; drawSlash(); });
+$("input").addEventListener("focus", drawSlash);
+$("input").addEventListener("blur", closeSlash);
+function moveSlash(delta) {
+  const n = slashItems.length;
+  if (!n) return;
+  const prev = slashBox.children[slashAt];
+  if (prev) { prev.classList.remove("on"); prev.setAttribute("aria-selected", "false"); }
+  slashAt = (slashAt + delta + n) % n;
+  const on = slashBox.children[slashAt];
+  if (on) {
+    on.classList.add("on");
+    on.setAttribute("aria-selected", "true");
+    $("input").setAttribute("aria-activedescendant", `slash-${slashAt}`);
+    if (on.offsetTop < slashBox.scrollTop) slashBox.scrollTop = on.offsetTop;
+    else if (on.offsetTop + on.offsetHeight > slashBox.scrollTop + slashBox.clientHeight) slashBox.scrollTop = on.offsetTop + on.offsetHeight - slashBox.clientHeight;
+  }
+}
+// Before every other key handler, so the arrows move in the list instead of through earlier messages.
+window.addEventListener("keydown", (e) => {
+  if (slashBox.hidden || e.target !== $("input") || e.isComposing) return;
+  const mine = () => { e.preventDefault(); e.stopImmediatePropagation(); };
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { mine(); moveSlash(e.key === "ArrowDown" ? 1 : -1); }
+  else if (e.key === "Tab" && !e.shiftKey) { mine(); pickSlash(slashAt); }
+  else if (e.key === "Enter" && !e.shiftKey) {
+    // A name typed in full is sent as it is; a part of one is completed first.
+    const c = slashItems[slashAt];
+    if (c && `/${c.name}`.toLowerCase() !== $("input").value.toLowerCase()) { mine(); pickSlash(slashAt); } else closeSlash();
+  } else if (e.key === "Escape") { mine(); slashShut = $("input").value; closeSlash(); }
+}, true);
+// Sending by the button, or by a script, puts the list away as well.
+const submitSlash = submit;
+submit = function () { closeSlash(); return submitSlash(); };
+
+$("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeDialog(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("modal").hidden) { e.stopImmediatePropagation(); closeDialog(); } }, true);

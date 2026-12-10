@@ -1,0 +1,19 @@
+/target
+*.log
+.DS_Store
+
+__pycache__/
+*.pyc
+
+.env
+.env.*
+
+# Store package signing & Partner Center identity (copy from identity.example.json)
+packaging/store/identity.json
+*.msix
+*.pfx
+*.cer
+
+# Local scratch & test artifacts
+.test-plan/
+/*.png

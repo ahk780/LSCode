@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'">
+<title>LS Code</title>
+<script src="first.js"></script>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="look.css">
+<link rel="stylesheet" href="steps.css">
+<link rel="stylesheet" href="crew.css">
+<link rel="stylesheet" href="finish.css">
+<link rel="stylesheet" href="side.css">
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="studio.css">
+</head>
+<body>
+<div id="app" class="loading">
+  <!-- Shown until the program has said who is signed in. -->
+  <section id="boot" class="center-screen" aria-live="polite">
+    <div class="mark" aria-hidden="true"><svg viewBox="0 0 64 64"><path class="m-fg" d="M13 13h9v29h14v9H13V13z"/><path class="m-fg" d="M28 13h23v23h-9V22H28V13z"/><rect class="m-ac" x="42" y="42" width="9" height="9" rx="1.5"/></svg></div>
+    <p class="boot-note">Starting LS Code…</p>
+  </section>
+
+  <section id="signin" class="center-screen" hidden>
+    <div class="signin-card">
+      <div class="mark" aria-hidden="true"><svg viewBox="0 0 64 64"><path class="m-fg" d="M13 13h9v29h14v9H13V13z"/><path class="m-fg" d="M28 13h23v23h-9V22H28V13z"/><rect class="m-ac" x="42" y="42" width="9" height="9" rx="1.5"/></svg></div>
+      <h1 id="signin-title">Sign in to LS Code</h1>
+      <p class="muted" id="signin-about">LS Code works with your LessStrict account. Signing in opens a page in your browser where you confirm a short code.</p>
+      <div id="signin-code" class="code-box" hidden>
+        <span class="muted">Confirm this code in your browser</span>
+        <strong id="signin-code-value"></strong>
+        <span class="waiting"><i class="dot"></i> Waiting for you to approve…</span>
+      </div>
+      <p id="signin-error" class="error-text" hidden></p>
+      <button id="signin-go" class="btn primary">Sign in</button>
+      <button id="signin-noproxy" class="btn" hidden>Connect without the proxy</button>
+    </div>
+  </section>
+
+  <div id="shell" hidden>
+    <aside id="side" aria-label="Sessions">
+      <div class="brand"><span class="mark small" aria-hidden="true"><svg viewBox="0 0 64 64"><path class="m-fg" d="M13 13h9v29h14v9H13V13z"/><path class="m-fg" d="M28 13h23v23h-9V22H28V13z"/><rect class="m-ac" x="42" y="42" width="9" height="9" rx="1.5"/></svg></span><span>LS Code</span><span id="version" class="version"></span><button id="side-collapse" class="icon-btn side-collapse" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg></button></div>
+      <button id="new-session" class="btn wide"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>New conversation<span class="keys" aria-hidden="true">Ctrl N</span></button>
+      <button id="folder" class="folder" hidden title="Change the project folder">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h6.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg>
+        <span><span class="label">Project folder</span><span id="folder-name" class="value"></span></span>
+      </button>
+      <div class="side-title with-button"><span>Conversations</span><button id="add-project" title="Open a folder and start a conversation in it" aria-label="Open a folder"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.500 1.500h6.500a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/><path d="M8 7.300v3.400M6.300 9h3.400"/></svg></button></div>
+      <input id="find" class="find" type="search" placeholder="Search conversations" aria-label="Search conversations" autocomplete="off">
+      <nav id="sessions" class="sessions"></nav>
+      <div class="side-foot">
+        <div class="foot-row" id="foot-row">
+          <button id="open-settings" class="foot-btn" title="Settings (Ctrl+,)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.600 1.800h2.800l.400 1.700 1.200.700 1.700-.500 1.400 2.400-1.300 1.200v1.400l1.300 1.200-1.400 2.400-1.700-.500-1.200.700-.400 1.700H6.600l-.400-1.700-1.200-.700-1.700.500-1.400-2.400 1.300-1.200V7.300L1.900 6.100l1.400-2.400 1.700.500 1.200-.700z"/><circle cx="8" cy="8" r="2.100"/></svg><span>Settings</span></button>
+        </div>
+        <div id="account" class="account"></div>
+      </div>
+    </aside>
+    <div id="side-veil" hidden></div>
+
+    <main id="main">
+      <header id="top">
+        <button id="side-toggle" class="icon-btn side-toggle" aria-label="Show conversations" aria-expanded="false" title="Show conversations (Ctrl+B)"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg></button>
+        <button id="title" class="title" title="Rename this conversation">New conversation</button>
+        <div id="ws-strip" class="ws-strip" aria-label="Workspace tools">
+          <button id="ws-git" class="ws-pill" hidden title="Changed files &amp; diffs (Ctrl+Shift+D)"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4.5" cy="4" r="1.5"/><circle cx="4.5" cy="12" r="1.5"/><circle cx="11.5" cy="6" r="1.5"/><path d="M4.5 5.5v5M11.5 7.5c0 2-2 2.5-7 2.5"/></svg><span id="ws-branch"></span><span id="ws-stat" class="ws-stat"></span></button>
+          <button id="ws-cp" class="ws-pill" hidden title="Checkpoints &amp; undo history"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.5-3.5L3 6"/><path d="M3 2.8V6h3.2"/></svg><span id="ws-cp-n"></span></button>
+          <button id="ws-inspector-btn" class="icon-btn ws-btn" title="Workspace inspector: Changes, Files, Checkpoints (Ctrl+Shift+D)" aria-label="Workspace inspector" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg></button>
+        </div>
+        <div class="top-controls">
+          <button id="ws-find-btn" class="icon-btn ws-btn" title="Find in conversation (Ctrl+F)" aria-label="Find in conversation"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg></button>
+          <button id="ws-palette-btn" class="icon-btn ws-btn" title="Command palette (Ctrl+K)" aria-label="Command palette"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"/></svg></button>
+          <div class="select" id="more"><button class="select-btn dots" aria-haspopup="menu" aria-label="More" title="More"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.6"/></svg></button><div class="menu wide" role="menu" hidden></div></div>
+        </div>
+      </header>
+
+      <div id="find-bar" class="find-bar" hidden role="search" aria-label="Find in conversation">
+        <input id="find-in-chat" type="text" placeholder="Find in conversation…" autocomplete="off" spellcheck="false">
+        <span id="find-count" class="find-count"></span>
+        <button id="find-prev" class="icon-btn" title="Previous match (Shift+Enter)" aria-label="Previous match"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 10l4-4 4 4"/></svg></button>
+        <button id="find-next" class="icon-btn" title="Next match (Enter)" aria-label="Next match"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+        <button id="find-close" class="icon-btn" title="Close (Esc)" aria-label="Close find">×</button>
+      </div>
+
+      <div id="attention" class="attention" hidden role="alert"><i class="dot"></i><span id="attention-text"></span><button id="attention-close" aria-label="Dismiss">×</button></div>
+
+      <div id="scroll" tabindex="-1">
+        <div id="feed" aria-live="polite"></div>
+        <div id="welcome" class="welcome">
+          <div class="mark big" aria-hidden="true"><svg viewBox="0 0 64 64"><path class="m-fg" d="M13 13h9v29h14v9H13V13z"/><path class="m-fg" d="M28 13h23v23h-9V22H28V13z"/><rect class="m-ac" x="42" y="42" width="9" height="9" rx="1.5"/></svg></div>
+          <h2>What are we building?</h2>
+          <p class="muted">Working in <span id="welcome-folder"></span><span id="welcome-git" class="welcome-git"></span></p>
+          <div class="ideas">
+            <button class="idea" data-text="Map out this project's architecture, key entry points, build and test setup, and highlight the top 3 improvements worth making."><span class="idea-k">Explore</span><span class="idea-t">Explain this codebase</span></button>
+            <button class="idea" data-text="Review all uncommitted changes in this workspace for bugs, edge cases, and regressions, ordered most serious first."><span class="idea-k">Review</span><span class="idea-t">Audit uncommitted diffs</span></button>
+            <button class="idea" data-text="Run the project's test suite, diagnose every failure or warning, and fix the root causes."><span class="idea-k">Verify</span><span class="idea-t">Run &amp; fix tests</span></button>
+            <button class="idea" data-text="Open my site in the browser, walk through the core user flows like a real visitor, and report anything broken or rough."><span class="idea-k">Browser</span><span class="idea-t">Test my site live</span></button>
+          </div>
+          <div class="welcome-keys" aria-hidden="true"><span><kbd>Ctrl K</kbd> Commands</span><span><kbd>@</kbd> Mention files</span><span><kbd>/</kbd> Skills &amp; tools</span><span><kbd>Ctrl Shift D</kbd> Diffs &amp; files</span></div>
+        </div>
+      </div>
+      <button id="to-bottom" class="to-bottom" hidden aria-label="Go to the newest message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9M4 8.5l4 4 4-4"/></svg></button>
+
+      <div id="sheet" class="sheet" hidden></div>
+
+      <footer id="composer">
+        <div id="mention-pop" class="mention-pop" hidden role="listbox" aria-label="Mention project files"></div>
+        <div id="plan" class="plan" hidden aria-label="Task list"></div>
+        <div id="activity" class="activity" hidden></div>
+        <div id="status" class="status" hidden><i class="spinner"></i><span id="status-text">Working</span><span id="status-time" class="muted"></span></div>
+        <div id="goal-bar" class="goal-bar" hidden>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.6"/></svg>
+          <span class="what"><b>Goal</b> · the AI works until a judge confirms it is really done</span>
+          <label>Rounds <input id="goal-rounds" type="number" min="1" max="50" placeholder="8" title="How often the judge may send the work back before LS Code stops and asks you"></label>
+          <label>Limit $ <input id="goal-budget" type="number" min="0" step="0.5" placeholder="none" title="Stop when the goal has cost this much"></label>
+          <button id="goal-off" aria-label="Turn goal off" title="Back to an ordinary message">×</button>
+        </div>
+        <div class="input-box">
+          <textarea id="input" rows="1" placeholder="Describe a task and press Enter" aria-label="Message"></textarea>
+          <div class="input-tools">
+            <button id="attach" class="icon-btn clip" aria-label="Attach files" title="Attach files (or drop them on the window)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 7.5l-5.2 5.2a3.2 3.2 0 0 1-4.5-4.5L8.6 2.9a2.1 2.1 0 0 1 3 3L6.4 11.1a1 1 0 0 1-1.5-1.5l4.6-4.6"/></svg></button>
+            <button id="goal-toggle" class="icon-btn clip" aria-pressed="false" aria-label="Goal" title="Goal: describe what should be true at the end, and the AI works until a judge confirms it"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.6"/></svg></button>
+            <span class="rule" aria-hidden="true"></span>
+            <div class="select up" id="where"><button class="select-btn where-btn" aria-haspopup="listbox" aria-label="Project folder"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h6.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="v" id="where-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
+            <div class="select up" id="model-select"><button class="select-btn" aria-haspopup="listbox"><span class="v" id="model-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
+            <div class="select up" id="effort-select" hidden><button class="select-btn" aria-haspopup="listbox"><span class="k">Effort</span><span class="v" id="effort-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
+            <span class="grow"></span>
+            <div class="select up" id="mode-select"><button class="select-btn mode-btn" aria-haspopup="listbox" title="What the AI may do without asking"><i class="mode-dot" aria-hidden="true"></i><span class="v" id="mode-name">Ask</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" id="mode" role="radiogroup" aria-label="What may happen without asking" hidden>
+              <button data-mode="ask" role="radio"><span class="n">Ask</span><span class="d">Asks before every file change and every command</span></button>
+              <button data-mode="auto-edit" role="radio"><span class="n">Auto-edit</span><span class="d">Edits files in this project freely, asks before commands</span></button>
+              <button data-mode="full" role="radio"><span class="n">Full</span><span class="d">Never asks. Only for machines you can afford to break</span></button>
+              <button data-mode="plan" role="radio"><span class="n">Plan</span><span class="d">Reads and plans only. No file changes, no commands</span></button>
+            </div></div>
+            <button id="send" class="btn primary icon" aria-label="Send" title="Send (Enter)"><svg class="i-send" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg><svg class="i-stop" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg></button>
+          </div>
+        </div>
+        <div class="meter"><span id="hint" class="muted">Enter to send · Shift+Enter for a new line · drop or paste files to attach them</span><span id="usage" class="muted"></span><div id="usage-pop" class="usage-pop" hidden role="dialog" aria-label="Context and session usage"></div></div>
+      </footer>
+    </main>
+
+    <aside id="inspector" class="inspector" hidden aria-label="Workspace inspector">
+      <div id="inspector-resize" class="inspector-resize" title="Drag to resize"></div>
+      <div class="ins-head">
+        <div class="ins-tabs" role="tablist">
+          <button class="ins-tab on" data-tab="changes" role="tab" aria-selected="true">Changes <span id="ins-changes-n" class="ins-badge"></span></button>
+          <button class="ins-tab" data-tab="files" role="tab" aria-selected="false">Files</button>
+          <button class="ins-tab" data-tab="checkpoints" role="tab" aria-selected="false">Checkpoints <span id="ins-cp-n" class="ins-badge"></span></button>
+        </div>
+        <div class="ins-actions">
+          <button id="ins-refresh" class="icon-btn" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.5L13 6"/><path d="M13 2.8V6H9.8"/></svg></button>
+          <button id="ins-close" class="icon-btn" title="Close inspector (Ctrl+Shift+D)" aria-label="Close inspector">×</button>
+        </div>
+      </div>
+      <div id="ins-body" class="ins-body"></div>
+    </aside>
+
+    <div id="drop-veil" class="drop-veil" hidden aria-hidden="true">
+      <div class="drop-card">
+        <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></svg>
+        <strong>Drop files or screenshots to attach</strong>
+        <span>They will be added to your current prompt</span>
+      </div>
+    </div>
+
+    <aside id="settings" class="settings" hidden aria-label="Settings">
+      <div class="settings-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="settings-side"><div class="settings-name">Settings</div><nav id="settings-nav" aria-label="Sections"></nav></div>
+        <div class="settings-main">
+          <div class="drawer-head"><h2 id="settings-title">Settings</h2><button id="close-settings" class="icon-btn" aria-label="Close settings">×</button></div>
+          <div id="settings-body" class="drawer-body"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+  <div id="modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-card"><h3 id="modal-title"></h3><div id="modal-body"></div><div id="modal-actions" class="sheet-actions"></div></div></div>
+  <div id="toast" class="toast" hidden role="status"></div>
+</div>
+<script src="app.js"></script>
+<script src="more.js"></script>
+<script src="projects.js"></script>
+<script src="look.js"></script>
+<script src="steps.js"></script>
+<script src="theme.js"></script>
+<script src="crew.js"></script>
+<script src="studio.js"></script>
+</body>
+</html>
