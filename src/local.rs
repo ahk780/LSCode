@@ -260,9 +260,30 @@ fn detect_gpu() -> (Option<String>, u64, usize, bool) {
         }
     }
 
-    // Windows non-NVIDIA fallback via WMI adapter names (ignores virtual display adapters).
+    // Windows non-NVIDIA fallback: read Display Adapters directly from the registry (~15ms,
+    // no 1.5-4s PowerShell + WMI cold start), falling back to a bounded 2s PowerShell query only if needed.
     #[cfg(windows)]
     {
+        if let Some(out) = run_quiet(
+            "reg",
+            &[
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                "/s",
+                "/v",
+                "DriverDesc",
+            ],
+        ) {
+            for line in out.lines() {
+                if let Some((_, val)) = line.split_once("REG_SZ") {
+                    let name = val.trim();
+                    let low = name.to_ascii_lowercase();
+                    if !name.is_empty() && !low.contains("microsoft basic") && !low.contains("virtual") && !low.contains("parsec") {
+                        return (Some(name.to_string()), 0, 1, false);
+                    }
+                }
+            }
+        }
         if let Some(out) = run_quiet(
             "powershell",
             &[
@@ -285,11 +306,37 @@ fn run_quiet(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     hide_console(&mut cmd);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain stdout on a short-lived thread so pipe buffers never deadlock before the timeout fires.
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().ok()?;
+                return status.success().then(|| String::from_utf8_lossy(&bytes).to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 /// Estimates how well a model of `size_bytes` fits on `hw` (weights + ~18% KV cache overhead).
@@ -636,6 +683,9 @@ pub fn extend(models: &mut Vec<ModelInfo>, allowed: bool) {
             local_runtime: m.runtime.label().to_string(),
             local_size: format_bytes(m.size_bytes),
             subscription: String::new(),
+            team_name: String::new(),
+            team_provider: String::new(),
+            team_provider_id: String::new(),
         });
     }
 
@@ -987,14 +1037,18 @@ pub async fn scan_device() -> DiscoveryResult {
 
 async fn probe_lmstudio(client: &reqwest::Client) -> (bool, Vec<LocalModel>) {
     // Try rich LM Studio v0 API first (returns ALL downloaded models, not just loaded ones!).
-    if let Ok(res) = client.get("http://127.0.0.1:1234/api/v0/models").send().await {
-        if res.status().is_success() {
+    match client.get("http://127.0.0.1:1234/api/v0/models").send().await {
+        Ok(res) if res.status().is_success() => {
             if let Ok(v) = res.json::<Value>().await {
                 return (true, parse_lmstudio_v0(&v));
             }
         }
+        Ok(_) => {}
+        // Connection refused / timeout means LM Studio is not listening; skip redundant /v1 probe.
+        Err(e) if e.is_connect() || e.is_timeout() => return (false, Vec::new()),
+        Err(_) => {}
     }
-    // Fallback to OpenAI-compatible /v1/models.
+    // Fallback to OpenAI-compatible /v1/models when server responded with 404 on /api/v0.
     if let Ok(res) = client.get("http://127.0.0.1:1234/v1/models").send().await {
         if res.status().is_success() {
             if let Ok(v) = res.json::<Value>().await {
@@ -4322,6 +4376,9 @@ mod tests {
             local_runtime: String::new(),
             local_size: String::new(),
             subscription: String::new(),
+            team_name: String::new(),
+            team_provider: String::new(),
+            team_provider_id: String::new(),
         }];
 
         // Feature flag off (allowed = false): zero local models and route() returns None!

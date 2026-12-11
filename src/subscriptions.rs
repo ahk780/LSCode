@@ -391,13 +391,19 @@ fn zai_secret_entry() -> Option<keyring::Entry> {
 }
 
 fn load_zai_key() -> Option<(String, String)> {
-    // 1. Saved in OS system keychain
-    if let Some(raw) = zai_secret_entry().and_then(|e| e.get_password().ok()) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let key = v.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            let base = v.get("base").and_then(Value::as_str).unwrap_or(ZAI_GLOBAL_BASE).trim().to_string();
-            if !key.is_empty() {
-                return Some((key, if base.is_empty() { ZAI_GLOBAL_BASE.to_string() } else { base }));
+    load_zai_key_with_source(true).map(|(k, b, _)| (k, b))
+}
+
+fn load_zai_key_with_source(check_keychain: bool) -> Option<(String, String, &'static str)> {
+    // 1. Saved in OS system keychain (only queried when Z.AI is enabled or explicitly requested)
+    if check_keychain {
+        if let Some(raw) = zai_secret_entry().and_then(|e| e.get_password().ok()) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let key = v.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let base = v.get("base").and_then(Value::as_str).unwrap_or(ZAI_GLOBAL_BASE).trim().to_string();
+                if !key.is_empty() {
+                    return Some((key, if base.is_empty() { ZAI_GLOBAL_BASE.to_string() } else { base }, "Keychain"));
+                }
             }
         }
     }
@@ -411,7 +417,7 @@ fn load_zai_key() -> Option<(String, String)> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| zai_base_for_region(&load_config().zai_region).to_string());
-                return Some((k, base));
+                return Some((k, base, "Environment"));
             }
         }
     }
@@ -425,7 +431,7 @@ fn load_zai_key() -> Option<(String, String)> {
             let key = key.trim().to_string();
             if !key.is_empty() {
                 let coding_base = if low.contains("bigmodel.cn") { ZAI_CHINA_BASE } else { ZAI_GLOBAL_BASE };
-                return Some((key, coding_base.to_string()));
+                return Some((key, coding_base.to_string(), "Environment"));
             }
         }
     }
@@ -473,6 +479,53 @@ pub async fn connect_zai(api_key: &str, region: &str) -> Result<String, String> 
     ))
 }
 
+/// Builds the upload payload for an explicitly consented Team API key share of the user's official
+/// Z.AI GLM Coding Plan API key. Strictly limited to Z.AI's API-key endpoint — CLI OAuth
+/// subscriptions (Claude Code, Antigravity, Gemini CLI, Codex, Kimi, Copilot, OpenCode) are never extracted.
+pub fn zai_team_share_payload() -> Result<crate::providers::TeamSharePayload, String> {
+    let (key, base) = load_zai_key()
+        .filter(|(k, _)| k.trim().len() >= 6)
+        .ok_or_else(|| "Connect your Z.AI GLM Coding Plan API key first before sharing it with your team.".to_string())?;
+    let base = base.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("https://") {
+        return Err(format!("Z.AI endpoint must use HTTPS ({base})."));
+    }
+    let models: Vec<Value> = cached()
+        .into_iter()
+        .find(|s| s.id == "zai")
+        .map(|s| {
+            s.models
+                .into_iter()
+                .filter(|m| !m.cli_model.trim().is_empty())
+                .take(200)
+                .map(|m| {
+                    json!({
+                        "id": m.cli_model,
+                        "name": if m.name.is_empty() { m.cli_model.clone() } else { m.name },
+                        "context_length": if m.context_length >= 4096 { m.context_length } else { 128_000 },
+                        "vision": m.vision,
+                        "video": m.video,
+                        "audio": m.audio,
+                        "reasoning": m.reasoning,
+                        "tools": true,
+                        "input_per_1m": 0.0,
+                        "output_per_1m": 0.0,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(crate::providers::TeamSharePayload {
+        slug: "zai".to_string(),
+        name: "Z.AI GLM Coding Plan".to_string(),
+        wire: "OPENAI_COMPATIBLE",
+        base_url: base,
+        api_key: key,
+        allowed_models: Vec::new(),
+        models,
+    })
+}
+
 /// Removes the saved Z.AI Coding Plan key from the OS keychain and disconnects Z.AI.
 pub fn disconnect_zai() -> Result<String, String> {
     if let Some(entry) = zai_secret_entry() {
@@ -504,8 +557,85 @@ pub fn kind_of_model(model_id: &str) -> Option<SubKind> {
     SubKind::from_id(kind_id)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SubCacheDisk {
+    #[serde(default)]
+    cached_at: u64,
+    #[serde(default)]
+    items: Vec<DetectedSub>,
+}
+
+fn cache_disk_path() -> PathBuf {
+    crate::settings::home_dir().join("subscriptions-cache.json")
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Loads previously detected subscription metadata from `~/.lscode/subscriptions-cache.json` (<1ms)
+/// so CLI startup never blocks spawning 20+ external CLI probes. Contains zero credentials.
+pub fn load_cached_from_disk() -> Vec<DetectedSub> {
+    if let Ok(r) = DETECTED.read() {
+        if !r.is_empty() {
+            return r.clone();
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(cache_disk_path()) else {
+        return Vec::new();
+    };
+    let Ok(mut disk) = serde_json::from_str::<SubCacheDisk>(&raw) else {
+        return Vec::new();
+    };
+    if disk.items.is_empty() {
+        return Vec::new();
+    }
+    let cfg = load_config();
+    for s in disk.items.iter_mut() {
+        if let Some(kind) = SubKind::from_id(&s.id) {
+            append_custom_models(&mut s.models, kind, &cfg, &s.cli_caps);
+            apply_config_state(s, kind, &cfg);
+            refresh_sub_cap_flags(s);
+        }
+    }
+    if let Ok(mut w) = DETECTED.write() {
+        if w.is_empty() {
+            *w = disk.items.clone();
+        }
+    }
+    disk.items
+}
+
+/// True when the on-disk subscription detection cache exists and is newer than `max_age_secs`.
+pub fn cache_is_fresh(max_age_secs: u64) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cache_disk_path()) else {
+        return false;
+    };
+    let Ok(disk) = serde_json::from_str::<SubCacheDisk>(&raw) else {
+        return false;
+    };
+    !disk.items.is_empty() && now_epoch_secs().saturating_sub(disk.cached_at) < max_age_secs
+}
+
+fn save_cached_to_disk(items: &[DetectedSub]) {
+    let path = cache_disk_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let disk = SubCacheDisk { cached_at: now_epoch_secs(), items: items.to_vec() };
+    if let Ok(text) = serde_json::to_string(&disk) {
+        let tmp = path.with_extension("json.tmp");
+        let _ = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+    }
+}
+
+/// Latest detected subscriptions from memory (hydrating once from disk cache if memory is empty).
 pub fn cached() -> Vec<DetectedSub> {
-    DETECTED.read().map(|v| v.clone()).unwrap_or_default()
+    let mem = DETECTED.read().map(|v| v.clone()).unwrap_or_default();
+    if !mem.is_empty() {
+        return mem;
+    }
+    load_cached_from_disk()
 }
 
 /// Resolves an active subscription model into its live route (CLI binary or Z.AI API plan + model metadata).
@@ -525,8 +655,14 @@ pub fn route(model_id: &str) -> Option<SubRoute> {
             return None;
         }
         let binary = if kind.is_cli() {
-            find_binary(kind, cfg.custom_paths.get(kind.id()).map(String::as_str))
-                .or_else(|| (!d.binary_path.is_empty()).then(|| PathBuf::from(&d.binary_path)))
+            let custom = cfg.custom_paths.get(kind.id()).map(String::as_str).filter(|p| !p.trim().is_empty());
+            if let Some(cp) = custom {
+                find_binary(kind, Some(cp))
+            } else if !d.binary_path.is_empty() && Path::new(&d.binary_path).is_file() {
+                Some(PathBuf::from(&d.binary_path))
+            } else {
+                find_binary(kind, None)
+            }
         } else {
             None
         };
@@ -664,6 +800,9 @@ pub fn extend(models: &mut Vec<ModelInfo>) {
                 local_runtime: String::new(),
                 local_size: String::new(),
                 subscription: sub_label.clone(),
+                team_name: String::new(),
+                team_provider: String::new(),
+                team_provider_id: String::new(),
             });
         }
     }
@@ -1223,6 +1362,7 @@ pub async fn detect_all() -> Vec<DetectedSub> {
     if let Ok(mut w) = DETECTED.write() {
         *w = list.clone();
     }
+    save_cached_to_disk(&list);
     list
 }
 
@@ -1231,15 +1371,12 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
     // Special API-backed Coding Plan: Z.AI (GLM Coding Plan)
     if kind == SubKind::Zai {
-        if let Some((key, base)) = load_zai_key() {
+        let check_keychain = cfg.force_enabled.iter().any(|x| x == "zai");
+        if let Some((key, base, src)) = load_zai_key_with_source(check_keychain) {
             sub.installed = true;
             sub.signed_in = true;
             sub.binary_path = base.clone();
-            sub.auth_method = if zai_secret_entry().and_then(|e| e.get_password().ok()).is_some() {
-                "Keychain".to_string()
-            } else {
-                "Environment".to_string()
-            };
+            sub.auth_method = src.to_string();
             sub.plan_label = if base.contains("bigmodel.cn") { "Coding Plan (CN)".to_string() } else { "Coding Plan".to_string() };
             if let Ok(models) = fetch_zai_models(&base, &key).await {
                 if !models.is_empty() {
@@ -1883,13 +2020,13 @@ fn read_codex_configured_model() -> Option<String> {
 /// Dynamically fetches live models from Z.AI's official Coding Plan OpenAI-compatible `/models` endpoint.
 async fn fetch_zai_models(base: &str, api_key: &str) -> Result<Vec<DiscoveredModel>, String> {
     let url = format!("{}/models", base.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
+    let mode = crate::settings::Settings::load().proxy_mode;
+    let client = crate::settings::http_client_cached(mode, 4, Some(5), Some(5))
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let resp = client
         .get(&url)
         .bearer_auth(api_key)
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| format!("Could not reach Z.AI ({base}): {e}"))?;

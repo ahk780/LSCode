@@ -89,12 +89,32 @@ pub struct SessionInfo {
     /// uses it to know that a saved conversation is the one at work, whatever the two are titled.
     #[serde(default)]
     pub saved: String,
+    /// True when the session has an active Repeat Prompt loop armed or running.
+    #[serde(default)]
+    pub repeating: bool,
+}
+
+/// Startup account, feature flags, and model catalog returned alongside [`ToClient::Attached`] so
+/// CLI clients skip a duplicate `connect()` handshake on launch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachedStartup {
+    pub signed_in: bool,
+    pub remote: crate::api::RemoteConfig,
+    pub models: Vec<crate::api::ModelInfo>,
+    #[serde(default)]
+    pub offline_note: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToClient {
-    Attached { session: String, cwd: String, fresh: bool },
+    Attached {
+        session: String,
+        cwd: String,
+        fresh: bool,
+        #[serde(default)]
+        startup: Option<AttachedStartup>,
+    },
     Event(Event),
     Sessions(Vec<SessionInfo>),
     Pong {
@@ -210,7 +230,7 @@ struct Held {
 
 fn held(s: &Session) -> Held {
     let sh = s.shared.lock().unwrap();
-    let pending_work = matches!(&sh.current.state, Some(Event::State(st)) if !st.timers.is_empty() || !st.jobs.is_empty());
+    let pending_work = matches!(&sh.current.state, Some(Event::State(st)) if !st.timers.is_empty() || !st.jobs.is_empty() || st.repeat.is_some());
     Held { robot: s.robot, busy: sh.busy, waiting: sh.pending.is_some(), pending_work }
 }
 
@@ -281,6 +301,11 @@ impl Current {
     fn note(&mut self, ev: &Event) {
         match ev {
             Event::State(_) => self.state = Some(ev.clone()),
+            Event::Repeat(r) => {
+                if let Some(Event::State(st)) = self.state.as_mut() {
+                    st.repeat = r.clone();
+                }
+            }
             Event::Usage(_) => self.usage = Some(ev.clone()),
             Event::Mcp(_) => self.mcp = Some(ev.clone()),
             Event::Skills(_) => self.skills = Some(ev.clone()),
@@ -301,6 +326,7 @@ pub struct Session {
     pub cwd: PathBuf,
     pub handle: EngineHandle,
     pub shared: Arc<Mutex<Shared>>,
+    pub startup: Arc<Mutex<AttachedStartup>>,
 }
 
 pub type Sessions = Arc<Mutex<HashMap<String, Arc<Session>>>>;
@@ -316,7 +342,8 @@ pub fn info(s: &Session) -> SessionInfo {
         Some(Event::State(st)) => st.session.clone(),
         _ => String::new(),
     };
-    SessionInfo { id: s.id.clone(), cwd, title: sh.title.clone(), busy: sh.busy, waiting: sh.pending.is_some(), attached: sh.subs.iter().filter(|t| !t.is_closed()).count(), idle_secs: sh.last_active.elapsed().as_secs(), robot: s.robot, saved }
+    let repeating = matches!(&sh.current.state, Some(Event::State(st)) if st.repeat.is_some());
+    SessionInfo { id: s.id.clone(), cwd, title: sh.title.clone(), busy: sh.busy, waiting: sh.pending.is_some(), attached: sh.subs.iter().filter(|t| !t.is_closed()).count(), idle_secs: sh.last_active.elapsed().as_secs(), robot: s.robot, saved, repeating }
 }
 
 /// Cached by `hand_over_when_replaced` so `Hello::Ping` does zero synchronous `stat` calls.
@@ -338,23 +365,27 @@ static STARTUP_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedStartup>>> = Lazy
 
 async fn daemon_connect() -> Result<crate::Startup> {
     let token = crate::auth::load_token();
-    let mut guard = STARTUP_CACHE.lock().await;
-    if let Some(c) = guard.as_ref() {
-        if c.token == token && c.at.elapsed() < Duration::from_secs(120) {
-            let mut models = c.models.clone();
-            crate::providers::extend(&mut models, c.remote.features.own_models);
-            crate::local::extend(&mut models, c.remote.local_models_allowed());
-            crate::subscriptions::extend(&mut models);
-            return Ok(crate::Startup {
-                api: c.api.clone(),
-                remote: c.remote.clone(),
-                models,
-                signed_in: c.signed_in,
-                offline_note: c.offline_note.clone(),
-            });
+    {
+        let guard = STARTUP_CACHE.lock().await;
+        if let Some(c) = guard.as_ref() {
+            if c.token == token && c.at.elapsed() < Duration::from_secs(120) {
+                let mut models = c.models.clone();
+                crate::providers::extend(&mut models, c.remote.features.own_models);
+                crate::local::extend(&mut models, c.remote.local_models_allowed());
+                crate::subscriptions::extend(&mut models);
+                return Ok(crate::Startup {
+                    api: c.api.clone(),
+                    remote: c.remote.clone(),
+                    models,
+                    signed_in: c.signed_in,
+                    offline_note: c.offline_note.clone(),
+                });
+            }
         }
     }
-    let fresh = crate::connect().await?;
+    // Never hold STARTUP_CACHE across network calls so concurrent sessions/crews never stall behind one another.
+    let fresh = crate::connect_fast().await?;
+    let mut guard = STARTUP_CACHE.lock().await;
     *guard = Some(CachedStartup {
         at: Instant::now(),
         token,
@@ -385,14 +416,27 @@ pub async fn new_session(sessions: &Sessions, cwd: PathBuf, settings: Settings) 
 /// task's own, so it is never listed as one of the user's.
 pub async fn new_session_with(sessions: &Sessions, cwd: PathBuf, settings: Settings, extras: agent::Extras) -> Result<Arc<Session>> {
     let startup = daemon_connect().await?;
+    let startup_meta = Arc::new(Mutex::new(AttachedStartup {
+        signed_in: startup.signed_in,
+        remote: startup.remote.clone(),
+        models: startup.models.clone(),
+        offline_note: startup.offline_note.clone(),
+    }));
     let robot = settings.seat.is_some() || extras.session.as_deref().is_some_and(crate::history::is_scheduled);
     let (handle, mut events) = agent::spawn_with(EngineConfig { api: startup.api, cwd: cwd.clone(), settings, remote: startup.remote, models: startup.models }, extras).map_err(|e| anyhow!(e))?;
     let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
     let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, current: Current::default() }));
-    let session = Arc::new(Session { id: id.clone(), robot, cwd, handle, shared: shared.clone() });
+    let session = Arc::new(Session { id: id.clone(), robot, cwd, handle, shared: shared.clone(), startup: startup_meta.clone() });
     sessions.lock().unwrap().insert(id, session.clone());
     tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
+            if let Event::Refreshed { models, own, local, .. } = &ev {
+                if let Ok(mut meta) = startup_meta.lock() {
+                    meta.models = models.clone();
+                    meta.remote.features.own_models = *own;
+                    meta.remote.features.local_models = Some(*local);
+                }
+            }
             let mut sh = shared.lock().unwrap();
             match &ev {
                 Event::TurnStarted => sh.busy = true,
@@ -562,7 +606,8 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
         log.extend(sh.current.all());
         (log, sh.pending)
     };
-    let mut ok = send_buffered(&mut write, &ToClient::Attached { session: session.id.clone(), cwd: session.cwd.display().to_string(), fresh }).await.is_ok();
+    let attached_startup = session.startup.lock().ok().map(|s| s.clone());
+    let mut ok = send_buffered(&mut write, &ToClient::Attached { session: session.id.clone(), cwd: session.cwd.display().to_string(), fresh, startup: attached_startup }).await.is_ok();
     for ev in history {
         if !ok {
             break;
@@ -731,13 +776,13 @@ async fn hand_over_when_replaced(sessions: Sessions, clients: Clients, lock: Loc
 /// `lscode daemon`: runs until stopped or idle.
 pub async fn serve() -> Result<()> {
     ensure_home()?;
-    // Which program this is, while its file is still the one it was started from.
-    crate::peer::note();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("could not open a local port")?;
     let port = listener.local_addr()?.port();
     let token = Arc::new(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
     let lock = Lock { port, token: token.to_string(), pid: std::process::id(), version: VERSION.to_string() };
     write_lock(&lock)?;
+    // Hash our own binary in the background AFTER binding the local port so CLI cold starts don't wait on a 25MB SHA-256.
+    tokio::task::spawn_blocking(crate::peer::note);
 
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
     let clients: Clients = Arc::default();
@@ -901,7 +946,9 @@ fn spawn_service(exe: &std::path::Path) -> Result<()> {
     {
         use std::os::windows::process::CommandExt;
         // No console of its own, and not in the terminal's process group, so closing the terminal leaves it running.
-        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+        // Do NOT combine DETACHED_PROCESS (0x08) with CREATE_NO_WINDOW (0x0800_0000): per Win32 docs,
+        // Windows ignores CREATE_NO_WINDOW when DETACHED_PROCESS is set, allowing child console tools to flash a window.
+        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
     #[cfg(unix)]
     {
@@ -1025,6 +1072,8 @@ pub struct Link {
     /// Set when the stream of events ended because the service handed over to a new copy of the
     /// program: the conversation is saved, and is opened again in the new service.
     pub moved: Arc<AtomicBool>,
+    /// Account, feature flags, and model list supplied by the daemon (avoids duplicate `connect()`).
+    pub startup: Option<AttachedStartup>,
 }
 
 /// Starts or attaches to a session in the background service.
@@ -1032,10 +1081,10 @@ pub async fn open(hello: Hello) -> Result<Link> {
     // Opening a session that is already inside the service must not replace the service under it.
     let (lock, kept) = ensure(matches!(hello, Hello::Attach { .. })).await?;
     let (mut lines, mut write) = dial(&lock, hello).await?;
-    // Creating a session signs in and connects MCP servers first, which can take a while.
-    let first = tokio::time::timeout(Duration::from_secs(90), lines.next_line()).await.map_err(|_| anyhow!("the background service did not answer"))??.ok_or_else(|| anyhow!("the background service closed the connection"))?;
-    let (session, cwd, fresh) = match serde_json::from_str::<ToClient>(&first)? {
-        ToClient::Attached { session, cwd, fresh } => (session, PathBuf::from(cwd), fresh),
+    // Creating a session connects quickly from cache or LessStrict without waiting on MCP servers.
+    let first = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await.map_err(|_| anyhow!("the background service did not answer"))??.ok_or_else(|| anyhow!("the background service closed the connection"))?;
+    let (session, cwd, fresh, startup) = match serde_json::from_str::<ToClient>(&first)? {
+        ToClient::Attached { session, cwd, fresh, startup } => (session, PathBuf::from(cwd), fresh, startup),
         ToClient::Error(e) => bail!(e),
         _ => bail!("unexpected answer from the background service"),
     };
@@ -1072,7 +1121,7 @@ pub async fn open(hello: Hello) -> Result<Link> {
             }
         }
     });
-    Ok(Link { handle: EngineHandle::remote(out_tx), events: evt_rx, session, cwd, fresh, kept, moved })
+    Ok(Link { handle: EngineHandle::remote(out_tx), events: evt_rx, session, cwd, fresh, kept, moved, startup })
 }
 
 pub async fn list() -> Result<Vec<SessionInfo>> {
@@ -1109,7 +1158,7 @@ mod tests {
 
     #[test]
     fn an_older_service_is_only_kept_while_it_is_in_the_middle_of_something() {
-        let s = |busy, waiting, attached| SessionInfo { id: "s".into(), cwd: ".".into(), title: String::new(), busy, waiting, attached, idle_secs: 60, robot: false, saved: String::new() };
+        let s = |busy, waiting, attached| SessionInfo { id: "s".into(), cwd: ".".into(), title: String::new(), busy, waiting, attached, idle_secs: 60, robot: false, saved: String::new(), repeating: false };
         assert!(!in_use(&[]), "nothing in it");
         assert!(!in_use(&[s(false, false, 0), s(false, false, 0)]), "sessions that only sit there are saved on disk");
         assert!(in_use(&[s(false, false, 0), s(true, false, 0)]), "a task is running");

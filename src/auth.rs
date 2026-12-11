@@ -5,6 +5,7 @@
 //! to a file only the current user can read.
 
 use std::path::PathBuf;
+use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -13,6 +14,16 @@ use crate::api::{Api, ApiError, base_url, into_anyhow};
 use crate::settings::{ensure_home, home_dir};
 
 const SERVICE: &str = "lscode";
+
+/// Process-local cache for the OS keychain token (keyed by `(home_dir, account)`) so repeated
+/// daemon/session checks avoid blocking Credential Manager / Secret Service IPC round-trips.
+static TOKEN_CACHE: LazyLock<RwLock<Option<((PathBuf, String), Option<String>)>>> = LazyLock::new(|| RwLock::new(None));
+
+fn invalidate_token_cache() {
+    if let Ok(mut w) = TOKEN_CACHE.write() {
+        *w = None;
+    }
+}
 
 /// Tokens for different servers (only possible in development builds) never mix.
 fn account() -> String {
@@ -34,20 +45,33 @@ pub fn load_token() -> Option<String> {
             return Some(t.trim().to_string());
         }
     }
-    if let Some(e) = entry() {
-        if let Ok(t) = e.get_password() {
-            if !t.is_empty() {
-                return Some(t);
+    let cache_key = (home_dir(), account());
+    if let Ok(r) = TOKEN_CACHE.read() {
+        if let Some((k, v)) = r.as_ref() {
+            if *k == cache_key {
+                return v.clone();
             }
         }
     }
-    let text = std::fs::read_to_string(fallback_path()).ok()?;
-    let want = account();
-    text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == want).map(|(_, v)| v.trim().to_string())).filter(|t| !t.is_empty())
+    let found = if let Some(t) = entry().and_then(|e| e.get_password().ok()).filter(|t| !t.is_empty()) {
+        Some(t)
+    } else {
+        std::fs::read_to_string(fallback_path()).ok().and_then(|text| {
+            let want = account();
+            text.lines()
+                .find_map(|l| l.split_once('=').filter(|(k, _)| *k == want).map(|(_, v)| v.trim().to_string()))
+                .filter(|t| !t.is_empty())
+        })
+    };
+    if let Ok(mut w) = TOKEN_CACHE.write() {
+        *w = Some((cache_key, found.clone()));
+    }
+    found
 }
 
 /// Returns where the token ended up, for the sign-in message.
 pub fn save_token(token: &str) -> Result<&'static str> {
+    invalidate_token_cache();
     if let Some(e) = entry() {
         if e.set_password(token).is_ok() && e.get_password().map(|t| t == token).unwrap_or(false) {
             let _ = remove_fallback();
@@ -64,6 +88,7 @@ pub fn save_token(token: &str) -> Result<&'static str> {
 }
 
 pub fn clear_token() -> Result<()> {
+    invalidate_token_cache();
     if let Some(e) = entry() {
         let _ = e.delete_credential();
     }

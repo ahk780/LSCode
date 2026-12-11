@@ -26,6 +26,7 @@ Multi-agent Crews · Live Git & Diff Inspector · Automatic GPU/RAM Unloading ·
   <a href="#connected-ai-subscriptions">Subscriptions</a> •
   <a href="#local-ai-models--gpu-memory-management">Local Models</a> •
   <a href="#bring-your-own-keys-byok">BYOK</a> •
+  <a href="#lessstrict-teams">Teams</a> •
   <a href="#autonomous-multi-agent-crews">Crews</a> •
   <a href="#commands--shortcuts">Commands</a> •
   <a href="#architecture">Architecture</a> •
@@ -186,14 +187,31 @@ Connect any supported provider with your own API key (or one-click OAuth for Ope
 | Anthropic | Native Messages API (with extended thinking) | Direct connection to Anthropic; billed by Anthropic |
 
 **Privacy by design:**
-- Every API key is stored exclusively in your **operating system keychain** (Windows Credential Manager, macOS Keychain, or Linux Secret Service) and pinned to its provider base URL.
-- Model requests travel **directly from your computer to your chosen provider**.
-- **Neither your BYOK API keys nor your BYOK/local conversation transcripts are ever uploaded to LessStrict.**
+- Every personal API key is stored exclusively in your **operating system keychain** (Windows Credential Manager, macOS Keychain, or Linux Secret Service) and pinned to its provider base URL.
+- Personal BYOK requests travel **directly from your computer to your chosen provider** — never sent to LessStrict.
+- **Opt-in Team API key sharing (paid plans):** If you are a paid-plan **LessStrict Team** owner/admin and explicitly accept the server-storage confirmation alert, you may optionally share an official API key (Anthropic, OpenAI, Google Gemini, OpenRouter, Z.AI GLM, etc.) with your team. The key is encrypted at rest (`AES-256-GCM`) on LessStrict servers and proxied under your team's budgets and usage logs without exposing the raw key to members, and can be revoked and deleted at any time.
 
 ```bash
 lscode providers add anthropic      # Prompts securely for API key (never passed as CLI arg)
 lscode providers login              # One-click OpenRouter OAuth sign-in
 lscode providers list               # Show connected providers and active models
+```
+
+---
+
+## LessStrict Teams
+
+Paid LessStrict plans include **Team workspaces** so engineering teams can collaborate cleanly inside LS Code and web chat:
+
+- **Shared plan & optional wallet fallback:** Invite teammates by email or one-time link (`OWNER`, `ADMIN`, `MEMBER`) and let members switch between **Personal** and **Team** workspaces from the Account menu, Settings → **Team & workspaces**, or `lscode team`.
+- **Granular model allowlists & hard caps:** Set team-wide default models or per-member overrides, plus daily USD, monthly USD, and monthly token ceilings enforced server-side before every request.
+- **Optional encrypted team API keys (explicit consent):** Paid-plan owners/admins can opt in to share official developer API keys (from **Your own models** or **Z.AI GLM Coding Plan**) after confirming a clear server-storage notice. Local CLI subscriptions (Claude Code, Antigravity, Gemini CLI, Codex, Kimi, Copilot, OpenCode) remain strictly on-device.
+- **Real-time analytics & audit logs:** Monitor per-member spend, token usage, model breakdowns, searchable request logs, governance audit events, and CSV exports on `https://lessstrict.com/dashboard/teams`.
+
+```bash
+lscode team                         # Show active workspace, team budgets, and joined teams
+lscode team use "Engineering"       # Switch active workspace to a team
+lscode team use personal            # Switch back to your Personal workspace
 ```
 
 ---
@@ -234,6 +252,7 @@ lscode crew                         # Inspect and manage autonomous Crews
 lscode subscriptions status         # Auto-detect and manage connected AI subscriptions
 lscode local hardware | scan        # Inspect GPU hardware and local models
 lscode providers add | list         # Manage local keychain BYOK providers
+lscode team [use <name|personal>]   # View budgets or switch LessStrict Team workspaces
 lscode acp                          # Start Agent Client Protocol server for editors
 lscode design-check [path | url]    # Run 39-rule UI craft & accessibility audit
 lscode update                       # Verified Ed25519-signed self-update
@@ -245,6 +264,8 @@ lscode update                       # Verified Ed25519-signed self-update
 |---|---|
 | `/model`, `/effort`, `/mode` | Switch active model, reasoning effort, or permission mode (`ask`, `auto-edit`, `plan`, `full`) |
 | `/goal <criteria>` | Run Goal Mode with an independent read-only judge |
+| `/repeat [prompt \| off]` | Automatically re-send a standing prompt whenever the AI finishes a turn |
+| `/short [on \| off]` | Toggle persistent concise summaries when work finishes |
 | `/review [branch \| PR]` | Second-look code review of uncommitted edits, a branch, or a pull request |
 | `/unload` | Immediately unload local models from GPU & system RAM |
 | `/compact`, `/rewind`, `/redo` | Summarize long context or undo/redo file checkpoints |

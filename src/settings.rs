@@ -129,6 +129,9 @@ pub struct Settings {
     /// Let the fast model take the tasks it judges simple, and keep the main model for the rest.
     #[serde(default)]
     pub auto_route: bool,
+    /// Keep final replies as short and scannable as possible after completing work (off by default).
+    #[serde(default)]
+    pub short_replies: bool,
     /// Skills the user switched off. They are not offered to the model.
     #[serde(default)]
     pub disabled_skills: Vec<String>,
@@ -809,5 +812,33 @@ mod tests {
         saved.servers.insert("issues".into(), server(false));
         session.pin_mcp(&saved);
         assert!(!session.mcp_is_off("browser", true) && !session.mcp_is_off("docs", true) && session.mcp_on.contains(&"issues".to_string()));
+    }
+
+    #[test]
+    fn short_replies_defaults_off_and_remembers_when_enabled_or_disabled() {
+        let dir = std::env::temp_dir().join(format!("lscode_short_replies_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.clone()));
+
+        // Off by default on fresh config.
+        let initial = Settings::for_new_session();
+        assert!(!initial.short_replies, "short_replies must default to off");
+
+        // Enabling it persists to disk and stays enabled for new sessions.
+        let mut enabled = initial.clone();
+        enabled.short_replies = true;
+        let held = Settings::remember_changes(&initial, &enabled).unwrap();
+        assert!(held.is_empty());
+        assert!(Settings::for_new_session().short_replies, "short_replies must stay enabled across new sessions");
+
+        // Disabling it persists to disk and stays disabled for new sessions.
+        let mut disabled = enabled.clone();
+        disabled.short_replies = false;
+        let held = Settings::remember_changes(&enabled, &disabled).unwrap();
+        assert!(held.is_empty());
+        assert!(!Settings::for_new_session().short_replies, "short_replies must stay disabled once turned off");
+
+        TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

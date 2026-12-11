@@ -100,6 +100,14 @@ pub fn system_prompt_with(cwd: &Path, mode: PermissionMode, today: &str, git: bo
     p
 }
 
+/// Appended to the user-facing system prompt whenever `short_replies` is enabled.
+/// Work quality stays unchanged; only the final answer after completing work is kept brief and easy to scan.
+pub const SHORT_REPLIES_NOTE: &str = "\n# Short replies (enabled by user)\n\
+- Do the work thoroughly as usual — never skip steps, verification, or fixes.\n\
+- When work is done, keep your final reply as short as possible so a human can understand it in seconds (aim for 1–4 short lines or tight bullets).\n\
+- State only what changed, what you found, or what needs the user's attention in plain, direct language.\n\
+- Skip long summaries, step-by-step walkthroughs, repeated context, filler intros/outros, and big code blocks unless the user explicitly asks for details.\n";
+
 /// Who writes the finish line for goal mode.
 pub const CRITERIA_SYSTEM: &str = "You define what \"finished\" means for a coding task in the project at {cwd}, before another agent starts working on it. You can read and search the project, but you cannot change anything. Your last message must be only the JSON array you are asked for.";
 

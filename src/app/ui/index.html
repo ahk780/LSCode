@@ -118,17 +118,71 @@
           <label>Limit $ <input id="goal-budget" type="number" min="0" step="0.5" placeholder="none" title="Stop when the goal has cost this much"></label>
           <button id="goal-off" aria-label="Turn goal off" title="Back to an ordinary message">×</button>
         </div>
+        <div id="repeat-bar" class="repeat-bar" hidden>
+          <span class="repeat-ico" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M12.5 5.2A5 5 0 0 0 3.7 5.6M3.5 10.8a5 5 0 0 0 8.8-.4"/><path d="M10.5 2.5h2.4v2.4M5.5 13.5H3.1v-2.4"/></svg></span>
+          <span class="repeat-badge">Repeat</span>
+          <span id="repeat-status" class="repeat-status"></span>
+          <button id="repeat-preview" class="repeat-preview" type="button" title="Edit repeat prompt"></button>
+          <button id="repeat-edit" class="repeat-act" type="button">Edit</button>
+          <button id="repeat-off" class="repeat-act danger" type="button" aria-label="Turn off repeat prompt" title="Turn off automatic repeat">Turn off</button>
+        </div>
         <div class="input-box">
           <textarea id="input" rows="1" placeholder="Describe a task and press Enter" aria-label="Message"></textarea>
           <div class="input-tools">
-            <button id="attach" class="icon-btn clip" aria-label="Attach files" title="Attach files (or drop them on the window)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 7.5l-5.2 5.2a3.2 3.2 0 0 1-4.5-4.5L8.6 2.9a2.1 2.1 0 0 1 3 3L6.4 11.1a1 1 0 0 1-1.5-1.5l4.6-4.6"/></svg></button>
-            <button id="goal-toggle" class="icon-btn clip" aria-pressed="false" aria-label="Goal" title="Goal: describe what should be true at the end, and the AI works until a judge confirms it"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.6"/></svg></button>
+            <div class="select up" id="tools-select">
+              <button id="tools-btn" class="select-btn tools-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Files, modes, and tools" title="Add files, Goal mode, Repeat prompt, Short replies &amp; tools">
+                <svg class="i-plus" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+                <i id="tools-dot" class="tools-dot" hidden aria-hidden="true"></i>
+              </button>
+              <div class="menu tools-menu" id="tools-menu" role="menu" hidden>
+                <div class="tools-pop-head">
+                  <span class="tools-pop-title">Composer tools</span>
+                  <span id="tools-active-badge" class="tools-pop-badge">Drop files anywhere</span>
+                </div>
+                <div class="tools-section" data-section="input">
+                  <div class="tools-quick-grid" id="tools-quick-grid">
+                    <button id="attach" class="tools-quick-card" type="button" role="menuitem">
+                      <span class="tools-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 7.5l-5.2 5.2a3.2 3.2 0 0 1-4.5-4.5L8.6 2.9a2.1 2.1 0 0 1 3 3L6.4 11.1a1 1 0 0 1-1.5-1.5l4.6-4.6"/></svg></span>
+                      <span class="tools-q-meta"><span class="n">Attach files</span><span class="d">Files &amp; images</span></span>
+                    </button>
+                  </div>
+                </div>
+                <div class="tools-section" data-section="modes">
+                  <div class="tools-heading">Modes &amp; automation</div>
+                  <button id="goal-toggle" class="tools-item" type="button" role="menuitemcheckbox" aria-pressed="false" aria-checked="false">
+                    <span class="tools-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><circle cx="8" cy="8" r="2.3"/></svg></span>
+                    <span class="tools-meta"><span class="n">Goal mode</span><span class="d">Work until a judge confirms it is done</span></span>
+                    <span class="tools-right"><span id="goal-menu-state" class="tools-switch" aria-hidden="true"><i></i></span></span>
+                  </button>
+                  <div class="tools-item-wrap" id="repeat-item-wrap">
+                    <button id="repeat-toggle" class="tools-item" type="button" role="menuitemcheckbox" aria-pressed="false" aria-checked="false">
+                      <span class="tools-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12.5 5.2A5 5 0 0 0 3.7 5.6M3.5 10.8a5 5 0 0 0 8.8-.4"/><path d="M10.5 2.5h2.4v2.4M5.5 13.5H3.1v-2.4"/></svg></span>
+                      <span class="tools-meta"><span class="n">Repeat prompt</span><span class="d" id="repeat-menu-desc">Auto re-send when AI finishes</span></span>
+                      <span class="tools-right"><span id="repeat-menu-state" class="tools-pill">Set up ›</span></span>
+                    </button>
+                    <button id="repeat-menu-off" class="tools-inline-off" type="button" hidden title="Turn off repeat prompt" aria-label="Turn off repeat prompt">Off</button>
+                  </div>
+                  <button id="short-toggle" class="tools-item" type="button" role="menuitemcheckbox" aria-pressed="false" aria-checked="false">
+                    <span class="tools-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h7.5M2.5 11.5h5"/></svg></span>
+                    <span class="tools-meta"><span class="n">Short replies</span><span class="d">Brief, easy-to-scan summary when done</span></span>
+                    <span class="tools-right"><span id="short-menu-state" class="tools-switch" aria-hidden="true"><i></i></span></span>
+                  </button>
+                </div>
+                <div class="tools-section" data-section="quick">
+                  <div class="tools-heading">Quick insert</div>
+                  <div class="tools-chips-row">
+                    <button id="tools-mention" class="tools-chip-btn" type="button" role="menuitem"><kbd>@</kbd><span>File</span></button>
+                    <button id="tools-slash" class="tools-chip-btn" type="button" role="menuitem"><kbd>/</kbd><span>Commands</span></button>
+                    <button id="tools-review" class="tools-chip-btn" type="button" role="menuitem"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span>Review diff</span></button>
+                  </div>
+                </div>
+              </div>
+            </div>
             <span class="rule" aria-hidden="true"></span>
-            <div class="select up" id="where"><button class="select-btn where-btn" aria-haspopup="listbox" aria-label="Project folder"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h6.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="v" id="where-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
-            <div class="select up" id="model-select"><button class="select-btn" aria-haspopup="listbox"><span class="v" id="model-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
-            <div class="select up" id="effort-select" hidden><button class="select-btn" aria-haspopup="listbox"><span class="k">Effort</span><span class="v" id="effort-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
+            <div class="select up" id="where"><button class="select-btn where-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="Project folder"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h6.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="v" id="where-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
+            <div class="select up" id="model-select"><button class="select-btn model-effort-btn" aria-haspopup="listbox" aria-expanded="false" title="Choose AI model and thinking effort"><span id="model-brand-dot" class="model-brand-dot" aria-hidden="true"></span><span class="v" id="model-name"></span><span class="model-effort-pill" id="model-effort-pill" hidden></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu model-effort-menu" role="listbox" hidden></div></div>
             <span class="grow"></span>
-            <div class="select up" id="mode-select"><button class="select-btn mode-btn" aria-haspopup="listbox" title="What the AI may do without asking"><i class="mode-dot" aria-hidden="true"></i><span class="v" id="mode-name">Ask</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" id="mode" role="radiogroup" aria-label="What may happen without asking" hidden>
+            <div class="select up" id="mode-select"><button class="select-btn mode-btn" aria-haspopup="listbox" aria-expanded="false" title="What the AI may do without asking"><i class="mode-dot" aria-hidden="true"></i><span class="v" id="mode-name">Ask</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" id="mode" role="radiogroup" aria-label="What may happen without asking" hidden>
               <button data-mode="ask" role="radio"><span class="n">Ask</span><span class="d">Asks before every file change and every command</span></button>
               <button data-mode="auto-edit" role="radio"><span class="n">Auto-edit</span><span class="d">Edits files in this project freely, asks before commands</span></button>
               <button data-mode="full" role="radio"><span class="n">Full</span><span class="d">Never asks. Only for machines you can afford to break</span></button>

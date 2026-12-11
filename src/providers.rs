@@ -184,18 +184,49 @@ fn secret_entry(id: &str) -> Option<keyring::Entry> {
 /// with the address it was saved for and is given out for that address only: the list of providers
 /// is an ordinary file, and whoever changes an address in it (a program, or an AI that was talked
 /// into it) must not get the key sent to a server of their choosing.
+/// Process-local cache of BYOK provider keys (keyed by `(home, id, base)`) so opening `/settings`,
+/// extending model lists, or attaching to the daemon never repeats blocking OS keychain IPC.
+static KEY_CACHE: std::sync::LazyLock<RwLock<HashMap<(std::path::PathBuf, String, String), Option<String>>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
+
 fn load_key(p: &Provider) -> Option<String> {
-    let kept: Value = serde_json::from_str(&secret_entry(&p.id)?.get_password().ok()?).ok()?;
-    (kept.get("base").and_then(Value::as_str) == Some(p.base.as_str())).then(|| kept.get("key").and_then(Value::as_str).unwrap_or("").to_string())
+    let cache_key = (crate::settings::home_dir(), p.id.clone(), p.base.clone());
+    if let Ok(r) = KEY_CACHE.read() {
+        if let Some(v) = r.get(&cache_key) {
+            return v.clone();
+        }
+    }
+    let found = (|| -> Option<String> {
+        let kept: Value = serde_json::from_str(&secret_entry(&p.id)?.get_password().ok()?).ok()?;
+        (kept.get("base").and_then(Value::as_str) == Some(p.base.as_str()))
+            .then(|| kept.get("key").and_then(Value::as_str).unwrap_or("").to_string())
+    })();
+    if let Ok(mut w) = KEY_CACHE.write() {
+        w.insert(cache_key, found.clone());
+    }
+    found
 }
 
 fn save_key(p: &Provider, key: &str) -> Result<(), String> {
-    secret_entry(&p.id).ok_or("the system keychain is not available")?.set_password(&json!({ "key": key, "base": p.base }).to_string()).map_err(|e| format!("could not save the key to the system keychain ({e})"))
+    secret_entry(&p.id)
+        .ok_or("the system keychain is not available")?
+        .set_password(&json!({ "key": key, "base": p.base }).to_string())
+        .map_err(|e| format!("could not save the key to the system keychain ({e})"))?;
+    if let Ok(mut w) = KEY_CACHE.write() {
+        let home = crate::settings::home_dir();
+        w.retain(|(h, id, _), _| !(h == &home && id == &p.id));
+        w.insert((home, p.id.clone(), p.base.clone()), Some(key.to_string()));
+    }
+    Ok(())
 }
 
 fn delete_key(id: &str) {
     if let Some(e) = secret_entry(id) {
         let _ = e.delete_credential();
+    }
+    if let Ok(mut w) = KEY_CACHE.write() {
+        let home = crate::settings::home_dir();
+        w.retain(|(h, pid, _), _| !(h == &home && pid == id));
     }
 }
 
@@ -400,6 +431,9 @@ fn as_info(p: &Provider, m: &OwnModel) -> ModelInfo {
         local_runtime: String::new(),
         local_size: String::new(),
         subscription: String::new(),
+        team_name: String::new(),
+        team_provider: String::new(),
+        team_provider_id: String::new(),
     }
 }
 
@@ -696,6 +730,77 @@ pub fn view() -> Value {
         })
         .collect();
     json!({ "providers": list, "presets": PRESETS.iter().map(|p| json!({ "id": p.id, "name": p.name, "keys_at": p.keys_at, "sign_in": p.id == "openrouter" })).collect::<Vec<_>>() })
+}
+
+/// Official API provider credentials & model metadata read from the local OS keychain strictly when
+/// a Team Owner/Admin explicitly accepts the server-storage consent alert to share a key with their team.
+pub struct TeamSharePayload {
+    pub slug: String,
+    pub name: String,
+    pub wire: &'static str,
+    pub base_url: String,
+    pub api_key: String,
+    pub allowed_models: Vec<String>,
+    pub models: Vec<Value>,
+}
+
+/// Builds the upload payload for an explicitly consented Team API key share from a local BYOK provider.
+pub fn team_share_payload(id: &str) -> Result<TeamSharePayload, String> {
+    let saved = load();
+    let p = saved
+        .providers
+        .into_iter()
+        .find(|x| x.id == id)
+        .ok_or_else(|| format!("Provider \"{id}\" was not found on this computer."))?;
+    let key = load_key(&p)
+        .map(|k| k.trim().to_string())
+        .filter(|k| k.len() >= 6)
+        .ok_or_else(|| format!("No saved API key found in your keychain for {}. Save a valid key first.", p.name))?;
+    let base = p.base.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("https://") {
+        return Err(format!(
+            "{} uses a non-HTTPS or local endpoint ({base}). Only public HTTPS provider APIs can be shared through LessStrict Teams.",
+            p.name
+        ));
+    }
+    let low = base.to_ascii_lowercase();
+    if low.contains("://localhost") || low.contains("://127.") || low.contains("://10.") || low.contains("://192.168.") {
+        return Err(format!("Local network endpoint ({base}) cannot be shared through LessStrict servers."));
+    }
+    let wire = match p.wire {
+        Wire::Anthropic => "ANTHROPIC",
+        Wire::OpenAi => "OPENAI_COMPATIBLE",
+    };
+    let visible: Vec<&OwnModel> = p.models.iter().filter(|m| shown(&p, m)).collect();
+    let allowed_models: Vec<String> = visible.iter().map(|m| m.id.clone()).take(200).collect();
+    let models: Vec<Value> = p
+        .models
+        .iter()
+        .take(200)
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": if m.name.is_empty() { &m.id } else { &m.name },
+                "context_length": if m.context >= 4096 { m.context } else { p.context.unwrap_or(USUAL_CONTEXT) },
+                "vision": m.vision,
+                "video": false,
+                "audio": false,
+                "reasoning": m.reasoning,
+                "tools": m.tools,
+                "input_per_1m": m.input_per_1m,
+                "output_per_1m": m.output_per_1m,
+            })
+        })
+        .collect();
+    Ok(TeamSharePayload {
+        slug: p.id,
+        name: p.name,
+        wire,
+        base_url: base,
+        api_key: key,
+        allowed_models,
+        models,
+    })
 }
 
 // ---- Asking a provider which models it has ----

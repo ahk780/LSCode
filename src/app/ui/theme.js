@@ -90,18 +90,13 @@ window.moreSettings = function (body) {
 };
 
 // ---------- Voice typing ----------
-// A microphone beside the paper clip. It starts Windows' own voice typing in the message box: what
-// is said appears there as text, to read over and send like anything typed.
+// Placed inside the unified "+" tools menu beside Attach files. It starts Windows' own voice
+// typing in the message box: what is said appears there as text, to read over and send like anything typed.
 (() => {
-  const mic = el("button", "icon-btn clip");
-  mic.id = "dictate";
-  mic.type = "button";
-  mic.setAttribute("aria-label", "Dictate");
-  mic.title = "Dictate: speak instead of typing (Windows voice typing, also Windows key + H)";
-  mic.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.8" y="1.8" width="4.4" height="7.4" rx="2.2"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2"/></svg>';
   const start = () => {
     // Never behind Settings, a dialog or the command list: the words would go where nobody is looking.
     if (!$("modal").hidden || !$("settings").hidden || !palette.hidden) return;
+    closeMenus();
     $("input").focus();
     post({ t: "dictate" });
     // Said once: where to look, and what to do when Windows shows nothing.
@@ -110,6 +105,27 @@ window.moreSettings = function (body) {
       toast("Windows voice typing opens near the top of the screen: speak, and your words appear in the message box. If nothing opens, switch it on in Windows Settings > Time & language > Speech, or press the Windows key and H yourself.", 14000);
     }
   };
+  let mic;
+  if (typeof window.registerComposerTool === "function") {
+    mic = window.registerComposerTool("input", {
+      id: "dictate",
+      label: "Voice typing",
+      desc: "Dictate · Win+H",
+      tag: "Win+H",
+      title: "Dictate: speak instead of typing (Windows voice typing, also Windows key + H)",
+      iconSvg: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.8" y="1.8" width="4.4" height="7.4" rx="2.2"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2"/></svg>',
+    });
+  }
+  if (!mic) {
+    mic = el("button", "icon-btn clip");
+    mic.id = "dictate";
+    mic.type = "button";
+    mic.setAttribute("aria-label", "Dictate");
+    mic.title = "Dictate: speak instead of typing (Windows voice typing, also Windows key + H)";
+    mic.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.8" y="1.8" width="4.4" height="7.4" rx="2.2"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2"/></svg>';
+    const clip = $("attach");
+    if (clip && clip.parentNode) clip.parentNode.insertBefore(mic, clip.nextSibling);
+  }
   // With the keyboard it starts when Enter is let go, not while it is held: a held Enter would land
   // in the message box and send what is written there.
   let held = false;
@@ -117,8 +133,6 @@ window.moreSettings = function (body) {
   mic.addEventListener("keyup", (e) => { if (e.key === "Enter" && held) { held = false; start(); } });
   mic.addEventListener("blur", () => { held = false; });
   mic.addEventListener("click", start);
-  const clip = $("attach");
-  if (clip && clip.parentNode) clip.parentNode.insertBefore(mic, clip.nextSibling);
 })();
 
 // ---------- Settings, a dialog and the command list hold the keyboard while they are open ----------

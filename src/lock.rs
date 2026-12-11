@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -39,6 +39,18 @@ fn derive(passphrase: &str, salt: &[u8]) -> [u8; 32] {
     key
 }
 
+static LOCK_CACHE: LazyLock<RwLock<Option<(String, Option<Lock>)>>> = LazyLock::new(|| RwLock::new(None));
+
+fn lock_scope() -> String {
+    std::env::var("LSCODE_HOME").unwrap_or_default()
+}
+
+fn invalidate_lock_cache() {
+    if let Ok(mut w) = LOCK_CACHE.write() {
+        *w = None;
+    }
+}
+
 /// Sets the lock from a passphrase.
 pub fn set(passphrase: &str) -> Result<(), String> {
     if passphrase.chars().count() < 8 {
@@ -48,21 +60,38 @@ pub fn set(passphrase: &str) -> Result<(), String> {
     SystemRandom::new().fill(&mut salt).map_err(|_| "could not get random bytes from the system".to_string())?;
     let key = derive(passphrase, &salt);
     let value = format!("{}:{}", B64.encode(salt), B64.encode(key));
-    entry().ok_or("the system keychain is not available")?.set_password(&value).map_err(|e| format!("could not save to the system keychain: {e}"))
+    entry().ok_or("the system keychain is not available")?.set_password(&value).map_err(|e| format!("could not save to the system keychain: {e}"))?;
+    invalidate_lock_cache();
+    Ok(())
 }
 
 pub fn clear() {
     if let Some(e) = entry() {
         let _ = e.delete_credential();
     }
+    invalidate_lock_cache();
 }
 
 pub fn load() -> Option<Lock> {
-    let value = entry()?.get_password().ok()?;
-    let (salt, key) = value.split_once(':')?;
-    let key: [u8; 32] = B64.decode(key).ok()?.try_into().ok()?;
-    B64.decode(salt).ok()?;
-    Some(Lock::from_key(salt.to_string(), &key))
+    let scope = lock_scope();
+    if let Ok(r) = LOCK_CACHE.read() {
+        if let Some((s, cached)) = r.as_ref() {
+            if *s == scope {
+                return cached.clone();
+            }
+        }
+    }
+    let found = (|| -> Option<Lock> {
+        let value = entry()?.get_password().ok()?;
+        let (salt, key) = value.split_once(':')?;
+        let key: [u8; 32] = B64.decode(key).ok()?.try_into().ok()?;
+        B64.decode(salt).ok()?;
+        Some(Lock::from_key(salt.to_string(), &key))
+    })();
+    if let Ok(mut w) = LOCK_CACHE.write() {
+        *w = Some((scope, found.clone()));
+    }
+    found
 }
 
 impl Lock {

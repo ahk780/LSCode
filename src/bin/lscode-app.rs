@@ -6,14 +6,20 @@
 //! `lscode` itself.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AllowSetForegroundWindow(process_id: u32) -> i32;
+}
 
 fn main() {
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let name = if cfg!(windows) { "lscode.exe" } else { "lscode" };
     let program = here.map(|d| d.join(name)).filter(|p| p.is_file()).unwrap_or_else(|| name.into());
     let mut cmd = Command::new(program);
-    cmd.arg("app");
+    cmd.arg("app").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // A folder given as the first argument (a shortcut's, or "Open with") is the project folder.
     if let Some(dir) = std::env::args_os().nth(1).map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
         cmd.current_dir(dir);
@@ -29,7 +35,13 @@ fn main() {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let _ = cmd.spawn();
+    if let Ok(_child) = cmd.spawn() {
+        #[cfg(windows)]
+        unsafe {
+            // Hand foreground permission to `lscode app` so its window activates cleanly when ready.
+            AllowSetForegroundWindow(_child.id());
+        }
+    }
 }
 
 fn home_dir() -> Option<std::path::PathBuf> {

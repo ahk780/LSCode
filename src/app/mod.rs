@@ -65,6 +65,8 @@ enum Ui {
     Theme { dark: bool, system: bool },
     /// Start Windows' own voice typing in the message box.
     Dictate,
+    /// The page has painted its first GPU frame and the window can be uncloaked cleanly with zero blank flash.
+    Reveal,
     /// The process that draws the page ended (the browser engine runs each page in a process of
     /// its own). `code` is what it ended with, as Windows numbers it.
     PageFailed { code: i32 },
@@ -141,6 +143,23 @@ mod dictate {
         unsafe { SendInput(up.len() as u32, up.as_ptr(), std::mem::size_of::<Input>() as i32) };
         false
     }
+}
+
+fn team_payload(startup: &crate::Startup) -> Value {
+    let teams_url = startup
+        .remote
+        .links
+        .teams
+        .clone()
+        .unwrap_or_else(|| format!("{}/dashboard/teams", crate::api::base_url()));
+    json!({
+        "signed_in": startup.signed_in,
+        "team": startup.remote.team,
+        "teams": startup.remote.teams,
+        "can_create_team": startup.remote.can_create_team,
+        "can_share_team_providers": startup.remote.can_share_team_providers,
+        "teams_url": teams_url,
+    })
 }
 
 /// The bridge's way of talking to the page.
@@ -339,14 +358,44 @@ mod placement {
         normal: Rect,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetWindowPlacement(window: *mut c_void, placement: *mut Placement) -> i32;
         fn SetWindowPlacement(window: *mut c_void, placement: *const Placement) -> i32;
+        fn SetWindowPos(window: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn MonitorFromRect(rect: *const Rect, flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+        fn SetClassLongPtrW(window: *mut c_void, index: i32, new_long: isize) -> usize;
+        fn SetForegroundWindow(window: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: u32) -> *mut c_void;
+        fn DeleteObject(obj: *mut c_void) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(window: *mut c_void, attr: u32, value: *const c_void, size: u32) -> i32;
     }
 
     const SHOW_NORMAL: u32 = 1;
     const SHOW_MAXIMIZED: u32 = 3;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const GCLP_HBRBACKGROUND: i32 = -10;
+    const DWMWA_CLOAK: u32 = 13;
 
     pub fn read(window: *mut c_void) -> Option<Place> {
         let mut p = Placement { length: std::mem::size_of::<Placement>() as u32, ..Default::default() };
@@ -356,6 +405,65 @@ mod placement {
         }
         let place = Place { l: p.normal.l, t: p.normal.t, r: p.normal.r, b: p.normal.b, max: p.show == SHOW_MAXIMIZED };
         place.sound().then_some(place)
+    }
+
+    /// Sizes and positions the hidden window before WebView2 attaches so the page lays out at its
+    /// final dimensions with zero reflow or white flash when revealed.
+    pub fn pre_size_hidden(window: *mut c_void, place: Place) {
+        let mut target = Rect { l: place.l, t: place.t, r: place.r, b: place.b };
+        if place.max {
+            // SAFETY: MonitorFromRect and GetMonitorInfoW receive initialized Win32 structs.
+            unsafe {
+                let mon = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+                if !mon.is_null() {
+                    let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, ..Default::default() };
+                    if GetMonitorInfoW(mon, &mut info) != 0 && (info.work.r - info.work.l) >= 400 && (info.work.b - info.work.t) >= 300 {
+                        target = info.work;
+                    }
+                }
+            }
+        }
+        let (w, h) = (target.r - target.l, target.b - target.t);
+        if w >= 400 && h >= 300 {
+            // SAFETY: SWP_NOZORDER | SWP_NOACTIVATE resizes the hidden window without showing it.
+            unsafe {
+                SetWindowPos(window, std::ptr::null_mut(), target.l, target.t, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    /// Cloaks or uncloaks the window in DWM. While cloaked, WebView2 composites its first GPU frame
+    /// normally at full frame rate while remaining completely invisible on screen.
+    pub fn set_cloak(window: *mut c_void, cloak: bool) {
+        let val: u32 = u32::from(cloak);
+        // SAFETY: DWMWA_CLOAK expects a 4-byte BOOL/u32.
+        unsafe {
+            DwmSetWindowAttribute(window, DWMWA_CLOAK, (&val as *const u32).cast(), std::mem::size_of::<u32>() as u32);
+        }
+    }
+
+    /// Sets the native Win32 class background brush to match the active theme backdrop so the
+    /// window never flashes pure white during creation or fast resize.
+    pub fn set_backdrop_brush(window: *mut c_void, (r, g, b, _): (u8, u8, u8, u8), owned: &mut Option<*mut c_void>) {
+        let colorref: u32 = u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16);
+        // SAFETY: CreateSolidBrush returns an HBRUSH owned by us; old owned brush is freed after swap.
+        unsafe {
+            let brush = CreateSolidBrush(colorref);
+            if !brush.is_null() {
+                SetClassLongPtrW(window, GCLP_HBRBACKGROUND, brush as isize);
+                if let Some(prev) = owned.replace(brush) {
+                    DeleteObject(prev);
+                }
+            }
+        }
+    }
+
+    /// Brings the newly uncloaked window to the foreground.
+    pub fn bring_to_front(window: *mut c_void) {
+        // SAFETY: valid HWND belonging to this thread.
+        unsafe {
+            SetForegroundWindow(window);
+        }
     }
 
     /// Puts the window where it was and shows it. Windows itself brings a place on a screen that is gone back into view.
@@ -433,12 +541,19 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     // The same icon on the taskbar and in the window's corner.
     use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
     let before = saved_place();
-    let window = window.with_taskbar_icon(icon()).with_inner_size(LogicalSize::new(1180.0, 800.0)).with_visible(before.is_none()).build(&event_loop).map_err(|e| anyhow!("The window could not be opened: {e}"))?;
+    // Always create the native window hidden first: showing it before WebView2 has initialized and
+    // painted its first frame flashes a blank pure-white Win32 window for ~500-1800ms.
+    let window = window.with_taskbar_icon(icon()).with_inner_size(LogicalSize::new(1180.0, 800.0)).with_visible(false).build(&event_loop).map_err(|e| anyhow!("The window could not be opened: {e}"))?;
     let hwnd = window.hwnd() as *mut std::ffi::c_void;
+    let dark_now = match look {
+        Some(l) if l.system => window.theme() == tao::window::Theme::Dark,
+        Some(l) => l.dark,
+        None => false,
+    };
+    let mut bg_brush: Option<*mut std::ffi::c_void> = None;
+    placement::set_backdrop_brush(hwnd, backdrop(dark_now), &mut bg_brush);
     if let Some(p) = before {
-        if !placement::apply(hwnd, p) {
-            window.set_visible(true);
-        }
+        placement::pre_size_hidden(hwnd, p);
     }
     // What was last written, and when the window last moved or changed size without it being written yet.
     let mut written: Option<Place> = before;
@@ -450,11 +565,6 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     let mut context = WebContext::new(Some(data));
     let ipc = to_bridge.clone();
     let ui = event_loop.create_proxy();
-    let dark_now = match look {
-        Some(l) if l.system => window.theme() == tao::window::Theme::Dark,
-        Some(l) => l.dark,
-        None => false,
-    };
     // The on-screen tests hand files over as a drop does; nothing else may. They run the build
     // made for testing: the one people use cannot be driven from outside, so that a press on one
     // of its buttons is always a person's (see below).
@@ -487,6 +597,9 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                     }
                     Some("dictate") => {
                         let _ = ui.send_event(Ui::Dictate);
+                    }
+                    Some("reveal") => {
+                        let _ = ui.send_event(Ui::Reveal);
                     }
                     // What the window itself tells the bridge is never taken from a page.
                     Some("closing") | Some("display_restarted") => {}
@@ -533,6 +646,19 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     }
     let webview = builder.build(&window).map_err(|e| anyhow!("The window's page could not be shown ({e}). LS Code's window needs Microsoft Edge WebView2, which comes with Windows 10 and 11; installing it from Microsoft fixes this. The terminal works without it: run lscode."))?;
 
+    // Cloak the window in DWM before showing it so WebView2's GPU compositor runs unthrottled and
+    // paints the first real frame completely out of sight, then uncloak cleanly in one frame.
+    placement::set_cloak(hwnd, true);
+    if let Some(p) = before {
+        if !placement::apply(hwnd, p) {
+            window.set_visible(true);
+        }
+    } else {
+        window.set_visible(true);
+    }
+    let mut revealed = false;
+    let reveal_deadline = Instant::now() + Duration::from_millis(900);
+
     // The engine tells the window when one of its processes ends. When it is the page's own, the
     // engine shows an error page of its own and everything on screen is gone; the window is told
     // here and starts the page again (see `Ui::PageFailed` below).
@@ -569,20 +695,40 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     });
 
     event_loop.run(move |event, _, flow| {
+        if !revealed && Instant::now() >= reveal_deadline {
+            revealed = true;
+            let hwnd = window.hwnd() as *mut std::ffi::c_void;
+            placement::set_cloak(hwnd, false);
+            placement::bring_to_front(hwnd);
+            window.set_focus();
+        }
         // The place is written a moment after the window stops moving, so it is kept even when
         // LS Code is ended some other way than by closing its window.
-        if changed.is_some_and(|at| at.elapsed() >= Duration::from_millis(400)) {
+        if revealed && changed.is_some_and(|at| at.elapsed() >= Duration::from_millis(400)) {
             changed = None;
             if let Some(p) = placement::read(window.hwnd() as *mut std::ffi::c_void).filter(|p| Some(*p) != written) {
                 save_place(p);
                 written = Some(p);
             }
         }
-        *flow = match changed {
-            Some(at) => ControlFlow::WaitUntil(at + Duration::from_millis(400)),
-            None => ControlFlow::Wait,
+        *flow = if !revealed {
+            ControlFlow::WaitUntil(reveal_deadline)
+        } else {
+            match changed {
+                Some(at) => ControlFlow::WaitUntil(at + Duration::from_millis(400)),
+                None => ControlFlow::Wait,
+            }
         };
         match event {
+            WinEvent::UserEvent(Ui::Reveal) => {
+                if !revealed {
+                    revealed = true;
+                    let hwnd = window.hwnd() as *mut std::ffi::c_void;
+                    placement::set_cloak(hwnd, false);
+                    placement::bring_to_front(hwnd);
+                    window.set_focus();
+                }
+            }
             WinEvent::UserEvent(Ui::Msg(json_text)) => {
                 use wry::WebViewExtWindows;
                 let h = windows_core::HSTRING::from(&json_text);
@@ -623,7 +769,9 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
             }
             WinEvent::UserEvent(Ui::Theme { dark, system }) => {
                 window.set_theme(if system { None } else { Some(if dark { tao::window::Theme::Dark } else { tao::window::Theme::Light }) });
-                let _ = webview.set_background_color(backdrop(dark));
+                let bg = backdrop(dark);
+                placement::set_backdrop_brush(window.hwnd() as *mut std::ffi::c_void, bg, &mut bg_brush);
+                let _ = webview.set_background_color(bg);
                 let now = Look { dark, system };
                 if look != Some(now) {
                     save_look(now);
@@ -633,16 +781,20 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
             WinEvent::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 // The session is told the window is going, and given a moment to let go properly:
                 // a task that is running carries on in the background service.
-                if let Some(p) = placement::read(window.hwnd() as *mut std::ffi::c_void) {
-                    save_place(p);
+                if revealed {
+                    if let Some(p) = placement::read(window.hwnd() as *mut std::ffi::c_void) {
+                        save_place(p);
+                    }
                 }
                 let _ = to_bridge.send(json!({ "t": "closing" }));
                 let _ = closed.recv_timeout(Duration::from_millis(1500));
                 *flow = ControlFlow::Exit;
             }
             WinEvent::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::Moved(_), .. } => {
-                changed = Some(Instant::now());
-                *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(400));
+                if revealed {
+                    changed = Some(Instant::now());
+                    *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(400));
+                }
             }
             _ => {}
         }
@@ -803,8 +955,8 @@ impl Projects {
 }
 
 /// The settings a page may change directly. Everything else has its own message, or is not for a page to set.
-const PAGE_SETTINGS: [&str; 21] = [
-    "browser_own", "browser_sensitive_off", "browser_pointer_off", "browser_windows", "sounds_off", "auto_update_off", "guard_off", "secrets_hidden", "auto_route", "compact_off", "temperature", "proxy_mode", "model_judge", "model_subagent", "effort_judge", "effort_subagent", "judge_max_steps", "judge_questions", "goal_max_rounds", "subagent_max_steps",
+const PAGE_SETTINGS: [&str; 22] = [
+    "browser_own", "browser_sensitive_off", "browser_pointer_off", "browser_windows", "sounds_off", "auto_update_off", "guard_off", "secrets_hidden", "auto_route", "short_replies", "compact_off", "temperature", "proxy_mode", "model_judge", "model_subagent", "effort_judge", "effort_subagent", "judge_max_steps", "judge_questions", "goal_max_rounds", "subagent_max_steps",
     "compact_at",
 ];
 
@@ -822,9 +974,9 @@ fn files_for_page(paths: Vec<PathBuf>) -> Value {
 
 /// Carries messages between the pages and the session, for as long as the window is open.
 async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::UnboundedReceiver<Value>, page: Page) {
-    // Always preconnect in parallel with WebView2 loading: signed-in users fetch LessStrict models,
-    // while guest users immediately auto-detect local subscriptions, local models, and BYOK keys.
-    let mut preconnect = Some(tokio::spawn(crate::connect()));
+    // Always preconnect in parallel with WebView2 loading using the fast startup cache (<5ms)
+    // while refreshing cloud config/models in the background, so the window opens straight into the UI.
+    let mut preconnect = Some(tokio::spawn(crate::connect_fast()));
     if wait_for(&mut from_page, "ready").await.is_none() {
         return;
     }
@@ -886,9 +1038,12 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             cwd = live.cwd.clone();
             *PROJECT.lock().unwrap() = Some(cwd.clone());
             page.send(json!({ "t": "reset" }));
+            let tp = team_payload(&startup);
             page.send(json!({
                 "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION,
                 "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+                "team": tp["team"], "teams": tp["teams"], "can_create_team": tp["can_create_team"],
+                "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"],
                 "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(),
                 "proxy": crate::settings::proxy_address().is_some(), "replaying": live.replaying, "store": crate::store::packaged(),
             }));
@@ -917,6 +1072,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             let (mut busy, mut began) = (false, Instant::now());
             let mut timers = false;
             let mut jobs = false;
+            let mut repeating = false;
             // The sound that called for the user, when it last played and how often.
             let mut waiting: Option<(Cue, Instant, u32)> = None;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -927,6 +1083,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             // Optional in-app LessStrict sign-in state (cancellable without leaving the workspace).
             let mut signin_cancel: Option<tokio_util::sync::CancellationToken> = None;
             let (signin_tx, mut signin_rx) = mpsc::unbounded_channel::<Result<(), String>>();
+            // Team config updates (active workspace switch / shared provider updates) pushed back into the loop.
+            let (team_tx, mut team_rx) = mpsc::unbounded_channel::<(crate::api::RemoteConfig, bool)>();
             let cue = |settings: &Settings, replaying: bool, c: Cue| {
                 if !settings.sounds_off && !replaying {
                     crate::sound::play(c);
@@ -935,12 +1093,21 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
 
             loop {
                 tokio::select! {
+                    Some((remote_cfg, refresh_models)) = team_rx.recv() => {
+                        startup.remote = remote_cfg;
+                        let tp = team_payload(&startup);
+                        page.send(json!({ "t": "team_state", "data": tp.clone() }));
+                        page.send(json!({ "t": "data", "what": "team", "data": tp }));
+                        if refresh_models {
+                            live.handle.send(Command::Refresh);
+                        }
+                    }
                     Some(res) = signin_rx.recv() => {
                         signin_cancel = None;
                         match res {
                             Ok(()) => {
                                 resume_across_account = Some(saved.clone()).filter(|id| !id.is_empty() && crate::history::stamp(id).is_some());
-                                live.handle.leave(!busy && !timers && !jobs);
+                                live.handle.leave(!busy && !timers && !jobs && !repeating);
                                 page.send(json!({ "t": "signin_done", "ok": true }));
                                 page.send(json!({ "t": "toast", "ms": 6000, "text": "Signed in to LessStrict — cloud models and free offers are now available." }));
                                 continue 'account;
@@ -959,7 +1126,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                         if dir.is_dir() {
                             let (from_s, to_s) = (cwd.display().to_string(), dir.display().to_string());
                             let _ = tokio::task::spawn_blocking(move || Projects::switch(&from_s, &to_s)).await;
-                            live.handle.leave(!busy && !timers && !jobs);
+                            live.handle.leave(!busy && !timers && !jobs && !repeating);
                             cwd = dir;
                             settings = Settings::for_new_session();
                             continue 'session;
@@ -1085,12 +1252,16 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     }
                                     timers = !s.timers.is_empty();
                                     jobs = !s.jobs.is_empty();
+                                    repeating = s.repeat.is_some();
                                     saved = s.session.clone();
                                     if !s.cwd.is_empty() {
                                         cwd = PathBuf::from(&s.cwd);
                                         *PROJECT.lock().unwrap() = Some(cwd.clone());
                                     }
                                     let _ = page.0.send_event(Ui::Title(if s.title.is_empty() { "LS Code".to_string() } else { format!("{} · LS Code", crate::tools::clip(&s.title, 60)) }));
+                                }
+                                Event::Repeat(r) => {
+                                    repeating = r.is_some();
                                 }
                                 _ => {}
                             }
@@ -1136,8 +1307,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                         };
                         match msg["t"].as_str().unwrap_or("") {
                             "closing" => {
-                                // A running task, timer or background job carries on in the background service; an idle session ends.
-                                let ending = !busy && !timers && !jobs;
+                                // A running task, repeat loop, timer or background job carries on in the background service; an idle session ends.
+                                let ending = !busy && !timers && !jobs && !repeating;
                                 live.handle.leave(ending);
                                 if ending {
                                     crate::local::stop_managed_server();
@@ -1147,7 +1318,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             }
                             "cmd" => match serde_json::from_value::<Command>(msg["cmd"].clone()) {
                                 // The page may give work, answer, and tidy the conversation. Nothing else comes from a page.
-                                Ok(c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::GoalDrop | Command::Clear | Command::Compact | Command::CompactWith(_) | Command::ShowSummary | Command::UnloadLocal | Command::Rename(_) | Command::Rewind(_) | Command::Redo | Command::Export(_) | Command::Jobs(_) | Command::Timers(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Update | Command::Refresh)) => live.handle.send(c),
+                                Ok(c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::GoalDrop | Command::RepeatSet { .. } | Command::RepeatStop | Command::Clear | Command::Compact | Command::CompactWith(_) | Command::ShowSummary | Command::UnloadLocal | Command::Rename(_) | Command::Rewind(_) | Command::Redo | Command::Export(_) | Command::Jobs(_) | Command::Timers(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Update | Command::Refresh)) => live.handle.send(c),
                                 Ok(c @ (Command::Permission { .. } | Command::Answer { .. })) => {
                                     waiting = None;
                                     live.handle.send(c);
@@ -1185,7 +1356,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 None => {
                                     *last_sessions.lock().unwrap() = None;
                                     *last_crews.lock().unwrap() = None;
-                                    page.send(json!({ "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
+                                    let tp = team_payload(&startup);
+                                    page.send(json!({ "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "team": tp["team"], "teams": tp["teams"], "can_create_team": tp["can_create_team"], "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"], "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
                                     if let Some(code) = restarted.take() {
                                         page.send(json!({ "t": "recovered", "code": code }));
                                     }
@@ -1272,7 +1444,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     let (disk_res, daemon_list) = tokio::join!(disk, crate::daemon::list());
                                     let (list, projects) = disk_res.unwrap_or_else(|_| (Vec::new(), Projects::default()));
                                     // Sessions still at work in the background service, other than the one on screen.
-                                    let running: Vec<Value> = daemon_list.unwrap_or_default().into_iter().filter(|s| Some(&s.id) != live_session.as_ref() && (s.busy || s.waiting)).map(|s| json!({ "id": s.id, "saved": s.saved, "cwd": s.cwd, "title": s.title, "busy": s.busy, "waiting": s.waiting })).collect();
+                                    let running: Vec<Value> = daemon_list.unwrap_or_default().into_iter().filter(|s| Some(&s.id) != live_session.as_ref() && (s.busy || s.waiting || s.repeating)).map(|s| json!({ "id": s.id, "saved": s.saved, "cwd": s.cwd, "title": s.title, "busy": s.busy || s.repeating, "waiting": s.waiting, "repeating": s.repeating })).collect();
                                     let serialized = json!({ "t": "sessions", "list": list, "running": running, "pinned": projects.pinned, "hidden": projects.hidden, "cwd": cwd_s }).to_string();
                                     let mut prev = cache.lock().unwrap();
                                     if prev.as_deref() == Some(serialized.as_str()) {
@@ -1285,8 +1457,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             }
                             "attach" => {
                                 if let Some(id) = msg["id"].as_str() {
-                                    // What is on screen carries on in the background if it is busy, and ends if it is idle.
-                                    live.handle.leave(!busy && !timers && !jobs);
+                                    // What is on screen carries on in the background if it is busy or repeating, and ends if it is idle.
+                                    live.handle.leave(!busy && !timers && !jobs && !repeating);
                                     attach = Some(id.to_string());
                                     continue 'session;
                                 }
@@ -1297,11 +1469,11 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     // it is that session which is opened, not a second copy of it beside it.
                                     let at_work = crate::daemon::list().await.unwrap_or_default().into_iter().find(|s| s.saved == id && Some(&s.id) != live.session.as_ref());
                                     if let Some(running) = at_work {
-                                        live.handle.leave(!busy && !timers && !jobs);
+                                        live.handle.leave(!busy && !timers && !jobs && !repeating);
                                         attach = Some(running.id);
                                         continue 'session;
                                     }
-                                    if busy || timers || jobs {
+                                    if busy || timers || jobs || repeating {
                                         // What is at work carries on in the background; the other conversation opens beside it.
                                         live.handle.leave(false);
                                         let id_owned = id.to_string();
@@ -1323,7 +1495,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         if dir.is_dir() {
                                             let (from_s, to_s) = (cwd.display().to_string(), dir.display().to_string());
                                             let _ = tokio::task::spawn_blocking(move || Projects::switch(&from_s, &to_s)).await;
-                                            live.handle.leave(!busy && !timers && !jobs);
+                                            live.handle.leave(!busy && !timers && !jobs && !repeating);
                                             cwd = dir;
                                             settings = Settings::for_new_session();
                                             continue 'session;
@@ -1538,6 +1710,20 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                             Err(e) => page_c.send(json!({ "t": "local_search_result", "query": query, "ok": false, "error": e, "results": [] })),
                                         }
                                     });
+                                    continue;
+                                }
+                                if what == "team" {
+                                    let cached = team_payload(&startup);
+                                    page.send(json!({ "t": "data", "what": "team", "data": cached }));
+                                    if startup.signed_in {
+                                        let api_c = startup.api.for_proxy(settings.proxy_mode);
+                                        let team_tx_c = team_tx.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(cfg) = api_c.config().await {
+                                                let _ = team_tx_c.send((cfg, false));
+                                            }
+                                        });
+                                    }
                                     continue;
                                 }
                                 tokio::spawn(async move {
@@ -2297,6 +2483,143 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                             _ => String::new(),
                                         })
                                     }
+                                    "team_open_dashboard" => {
+                                        let url = startup
+                                            .remote
+                                            .links
+                                            .teams
+                                            .clone()
+                                            .unwrap_or_else(|| format!("{}/dashboard/teams", crate::api::base_url()));
+                                        if open::that(&url).is_ok() {
+                                            Ok(String::new())
+                                        } else {
+                                            Ok(format!("Open this page in your browser: {url}"))
+                                        }
+                                    }
+                                    "team_switch" => {
+                                        if !startup.signed_in {
+                                            Err("Sign in to LessStrict first to switch between Personal and Team workspaces.".to_string())
+                                        } else {
+                                            let target = msg["team_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                                            let api_c = startup.api.for_proxy(settings.proxy_mode);
+                                            let page_c = page.clone();
+                                            let team_tx_c = team_tx.clone();
+                                            tokio::spawn(async move {
+                                                match api_c.set_active_team(target.as_deref()).await {
+                                                    Ok(_) => match api_c.config().await {
+                                                        Ok(cfg) => {
+                                                            let label = cfg
+                                                                .team
+                                                                .as_ref()
+                                                                .map(|t| format!("Switched workspace to Team: {}", t.name))
+                                                                .unwrap_or_else(|| "Switched back to your Personal workspace.".to_string());
+                                                            let _ = team_tx_c.send((cfg, true));
+                                                            page_c.send(json!({ "t": "toast", "text": label, "ms": 5000 }));
+                                                        }
+                                                        Err(e) => page_c.send(json!({ "t": "toast", "text": e.to_string(), "ms": 9000, "bad": true })),
+                                                    },
+                                                    Err(e) => page_c.send(json!({ "t": "toast", "text": e.to_string(), "ms": 9000, "bad": true })),
+                                                }
+                                            });
+                                            Ok(String::new())
+                                        }
+                                    }
+                                    "team_provider_share" => {
+                                        if !startup.signed_in {
+                                            Err("Sign in to LessStrict with a paid plan to share an API key with your team.".to_string())
+                                        } else if msg["consent_accepted"].as_bool() != Some(true) {
+                                            Err("You must confirm the server-storage consent notice before sending an API key to LessStrict.".to_string())
+                                        } else {
+                                            let source = msg["source"].as_str().unwrap_or("provider").to_string();
+                                            let provider_id = msg["provider_id"].as_str().unwrap_or("").trim().to_string();
+                                            let team_id = msg["team_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                                            let payload_res = if source == "zai" {
+                                                crate::subscriptions::zai_team_share_payload()
+                                            } else {
+                                                crate::providers::team_share_payload(&provider_id)
+                                            };
+                                            match payload_res {
+                                                Err(e) => Err(e),
+                                                Ok(p) => {
+                                                    let display_name = p.name.clone();
+                                                    let body = json!({
+                                                        "team_id": team_id,
+                                                        "slug": p.slug,
+                                                        "name": p.name,
+                                                        "wire": p.wire,
+                                                        "base_url": p.base_url,
+                                                        "api_key": p.api_key,
+                                                        "allowed_models": p.allowed_models,
+                                                        "models": p.models,
+                                                        "consent_accepted": true,
+                                                    });
+                                                    let api_c = startup.api.for_proxy(settings.proxy_mode);
+                                                    let page_c = page.clone();
+                                                    let team_tx_c = team_tx.clone();
+                                                    let display_name_c = display_name.clone();
+                                                    tokio::spawn(async move {
+                                                        match api_c.share_team_provider(&body).await {
+                                                            Ok(_) => {
+                                                                if let Ok(cfg) = api_c.config().await {
+                                                                    let _ = team_tx_c.send((cfg, true));
+                                                                }
+                                                                page_c.send(json!({
+                                                                    "t": "toast",
+                                                                    "text": format!("Shared {display_name_c} with your team (encrypted on LessStrict). Members can now use approved models without seeing your key."),
+                                                                    "ms": 8000,
+                                                                }));
+                                                            }
+                                                            Err(e) => page_c.send(json!({ "t": "toast", "text": e.to_string(), "ms": 10000, "bad": true })),
+                                                        }
+                                                    });
+                                                    Ok(format!("Encrypting and sharing {display_name} with your team…"))
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "team_provider_unshare" => {
+                                        if !startup.signed_in {
+                                            Err("Sign in to LessStrict first.".to_string())
+                                        } else {
+                                            let team_id = msg["team_id"]
+                                                .as_str()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .or_else(|| startup.remote.team.as_ref().map(|t| t.id.clone()))
+                                                .unwrap_or_default();
+                                            let slug_or_id = msg["slug"]
+                                                .as_str()
+                                                .or_else(|| msg["provider_id"].as_str())
+                                                .unwrap_or("")
+                                                .trim()
+                                                .to_string();
+                                            let display_name = msg["label"].as_str().unwrap_or(&slug_or_id).to_string();
+                                            if team_id.is_empty() || slug_or_id.is_empty() {
+                                                Err("Select a team and shared provider to remove.".to_string())
+                                            } else {
+                                                let api_c = startup.api.for_proxy(settings.proxy_mode);
+                                                let page_c = page.clone();
+                                                let team_tx_c = team_tx.clone();
+                                                tokio::spawn(async move {
+                                                    match api_c.unshare_team_provider(&team_id, &slug_or_id).await {
+                                                        Ok(_) => {
+                                                            if let Ok(cfg) = api_c.config().await {
+                                                                let _ = team_tx_c.send((cfg, true));
+                                                            }
+                                                            page_c.send(json!({
+                                                                "t": "toast",
+                                                                "text": format!("Stopped sharing {display_name} and deleted its encrypted key from LessStrict."),
+                                                                "ms": 7000,
+                                                            }));
+                                                        }
+                                                        Err(e) => page_c.send(json!({ "t": "toast", "text": e.to_string(), "ms": 9000, "bad": true })),
+                                                    }
+                                                });
+                                                Ok(String::new())
+                                            }
+                                        }
+                                    }
                                     "runbook_run" => match crate::runbooks::load(&cwd, &name) {
                                         Ok(task) => {
                                             live.handle.send(Command::Submit(task));
@@ -2348,7 +2671,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     Err(text) => page.send(json!({ "t": "toast", "text": text, "ms": 7000, "bad": true })),
                                 }
                                 let part = manage::part_of(&what);
-                                if !part.is_empty() {
+                                if !part.is_empty() && part != "team" {
                                     let part_s = part.to_string();
                                     let cwd_c = cwd.clone();
                                     let settings_c = settings.clone();

@@ -189,6 +189,31 @@
     };
     if (!isSignedIn) {
       addBtn("Sign in to LessStrict", "", "accent", () => { if (window.openSignIn) window.openSignIn(true); });
+    } else {
+      const teams = (S.boot && S.boot.teams) || [];
+      const curTeam = (S.boot && S.boot.team) || null;
+      if (teams.length > 0 || (S.boot && S.boot.can_create_team)) {
+        const ws = el("div", "acct-ws-section");
+        ws.appendChild(el("div", "acct-ws-label", "Workspace"));
+        const mkWs = (name, meta, active, teamId) => {
+          const b = el("button", `acct-ws-item${active ? " active" : ""}`);
+          b.type = "button";
+          const left = el("span", "acct-ws-name", name);
+          const right = el("span", "acct-ws-meta", active ? `Active${meta ? ` · ${meta}` : ""}` : meta);
+          b.append(left, right);
+          b.addEventListener("click", () => {
+            acctPop.hidden = true;
+            if (!active) post({ t: "do", what: "team_switch", team_id: teamId });
+          });
+          ws.appendChild(b);
+        };
+        mkWs("Personal", S.boot.plan || "", !curTeam, null);
+        for (const t of teams) {
+          mkWs(t.name, t.role ? t.role.toLowerCase() : "team", !!(curTeam && curTeam.id === t.id), t.id);
+        }
+        acctPop.appendChild(ws);
+      }
+      addBtn("Team & workspaces", "", "", () => { $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("team"); });
     }
     addBtn("Subscriptions", "", "", () => { $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("subscriptions"); });
     addBtn("Settings", "Ctrl ,", "", () => $("open-settings").click());
@@ -211,7 +236,7 @@
       acctPop.hidden = !willOpen;
     });
   }
-  document.addEventListener("click", (e) => {
+  document.addEventListener("mousedown", (e) => {
     if (!acctPop.hidden && !acctPop.contains(e.target) && e.target !== $("account") && !$("account")?.contains(e.target)) acctPop.hidden = true;
     const up = $("usage-pop");
     if (up && !up.hidden && !up.contains(e.target) && e.target !== $("usage") && !$("usage")?.contains(e.target)) up.hidden = true;
@@ -1228,13 +1253,14 @@
   // 7. SETTINGS SEARCH & GROUPED NAVIGATION
   // ========================================================================
   const SET_GROUPS = [
-    ["Workspace", ["Work", "Browser", "Sounds"]],
+    ["Workspace", ["Work", "team", "Browser", "Sounds"]],
     ["AI & Models", ["models", "subscriptions", "providers", "local", "skills", "custom", "memory"]],
     ["Integrations", ["mcp", "servers", "dbs", "channels", "schedules", "hooks"]],
     ["System", ["remote", "proxy", "About"]],
   ];
   const SET_KEYWORDS = {
     Work: "temperature guard safety mode permission budget secrets plain simple technical appearance theme",
+    team: "team workspace share invite limit budget spend cap members shared api key owner admin switch",
     Browser: "chrome edge playwright extensions pointer visual hold sensitive payment password",
     Sounds: "audio chime alert notification quiet mute",
     models: "judge subagent compact limit steps rounds effort auto context threshold",

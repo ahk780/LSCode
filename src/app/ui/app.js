@@ -572,6 +572,7 @@ function onEvent(ev) {
     case "UserMessage":
       if (!S.replaying && S.own[0] === v) { S.own.shift(); document.querySelectorAll(".msg-user.queued").forEach((m) => { if ((m.dataset.raw ?? m.firstChild?.textContent) === v) { m.classList.remove("queued"); m.querySelector(".when")?.remove(); } }); }
       else { endStream(); userMessage(v, false); }
+      if (v && !String(v).trim().startsWith("/")) S.lastUserPrompt = String(v).trim();
       // The conversation is called after the first thing that was asked in it, until the user names it.
       if (!S.asked) { S.asked = v.split(/\r?\n/)[0].slice(0, 80); drawTop(); }
       break;
@@ -657,17 +658,26 @@ function onEvent(ev) {
       // The conversation that was asked for says it is the one on screen now.
       if (S.opening && S.opening.fresh && S.opening.id && v.session === S.opening.id) { S.opening.arrived = true; Load.sure = true; }
       S.state = v;
+      if (v.repeat && v.repeat.prompt) S.lastRepeatPrompt = v.repeat.prompt;
       if (v.settings) S.settings = { ...S.settings, ...v.settings };
       if (v.cwd) S.cwd = v.cwd;
       drawTop(); if (!$("settings").hidden) drawSettings();
       if (window.drawActivity) window.drawActivity();
+      if (window.drawRepeatBar) window.drawRepeatBar();
+      if (window.syncToolsIndicator) window.syncToolsIndicator();
+      break;
+    case "Repeat":
+      if (!S.state) S.state = {};
+      S.state.repeat = v || null;
+      if (v && v.prompt) S.lastRepeatPrompt = v.prompt;
+      if (window.drawRepeatBar) window.drawRepeatBar();
       break;
     case "Cleared":
       // Either a new conversation, or a saved one that follows at once. Which of the two is known
       // a moment later, so the page is drawn then: an empty one is not flashed in between.
       // Its task list is its own: the one on screen goes, and comes back when its conversation does.
       beginLoad(null, true);
-      $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); endStream(); S.thinking = null; S.lastThink = null; S.asked = ""; forgetPlan(); drawTop();
+      $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); endStream(); S.thinking = null; S.lastThink = null; S.asked = ""; S.lastUserPrompt = ""; if (S.state) S.state.repeat = null; forgetPlan(); drawTop(); if (window.drawRepeatBar) window.drawRepeatBar();
       break;
     case "Replayed":
       S.replaying = false;
@@ -769,7 +779,119 @@ function answer(text) {
 }
 
 // ---------- The bar at the top and the meter ----------
-function closeMenus() { document.querySelectorAll(".menu").forEach((m) => (m.hidden = true)); }
+function closeMenus() {
+  document.querySelectorAll(".menu").forEach((m) => (m.hidden = true));
+  document.querySelectorAll(".select-btn[aria-expanded]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+}
+function modelBrand(m) {
+  const hay = `${(m && m.id) || ""} ${(m && m.name) || ""} ${(m && m.subscription) || ""} ${(m && m.provider) || ""}`.toLowerCase();
+  if (hay.includes("claude") || hay.includes("anthropic")) return { glyph: "C", cls: "b-claude" };
+  if (hay.includes("gpt") || hay.includes("openai") || hay.includes("codex") || /\bo[134]\b/.test(hay)) return { glyph: "O", cls: "b-openai" };
+  if (hay.includes("gemini") || hay.includes("google") || hay.includes("antigravity")) return { glyph: "G", cls: "b-google" };
+  if (hay.includes("deepseek")) return { glyph: "D", cls: "b-deepseek" };
+  if (hay.includes("kimi") || hay.includes("moonshot")) return { glyph: "K", cls: "b-kimi" };
+  if (hay.includes("qwen")) return { glyph: "Q", cls: "b-qwen" };
+  if (hay.includes("llama") || hay.includes("meta")) return { glyph: "L", cls: "b-meta" };
+  if (hay.includes("glm") || hay.includes("z.ai") || hay.includes("zai") || hay.includes("zhipu")) return { glyph: "Z", cls: "b-zai" };
+  if (hay.includes("copilot") || hay.includes("github")) return { glyph: "GH", cls: "b-gh" };
+  if (m && m.local) return { glyph: "L", cls: "b-local" };
+  const ch = (((m && (m.name || m.id)) || "M").trim()[0] || "M").toUpperCase();
+  return { glyph: ch, cls: "b-default" };
+}
+function modelSource(m) {
+  if (m.subscription) return "sub";
+  if (m.local) return "local";
+  if (m.team_name || m.team_provider) return "team";
+  if (m.provider) return "byok";
+  return "cloud";
+}
+function loadPinnedModels() {
+  try {
+    const arr = JSON.parse(localStorage.getItem("lscode:pinned_models") || "[]");
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+  } catch (_) { return new Set(); }
+}
+function savePinnedModels(set) {
+  try { localStorage.setItem("lscode:pinned_models", JSON.stringify([...set])); } catch (_) {}
+}
+const EFFORT_HINTS = {
+  default: "Balanced speed & depth",
+  low: "Fastest responses",
+  minimal: "Fastest responses",
+  medium: "Thorough everyday coding",
+  high: "Deep multi-step reasoning",
+  max: "Maximum thinking depth",
+  xhigh: "Maximum thinking depth",
+};
+function drawModelButtonEffort(model, st) {
+  const dot = $("model-brand-dot");
+  if (dot) {
+    if (model) {
+      const b = modelBrand(model);
+      dot.className = `model-brand-dot ${b.cls}`;
+      dot.hidden = false;
+    } else {
+      dot.hidden = true;
+    }
+  }
+  const pill = $("model-effort-pill");
+  if (!pill) return;
+  const levels = (model && model.effort_levels) || [];
+  if (!levels.length) {
+    pill.hidden = true;
+    pill.textContent = "";
+    pill.classList.remove("custom");
+    return;
+  }
+  const active = levels.find((l) => l.id === (st && st.effort));
+  pill.textContent = active ? active.name : "Default";
+  pill.classList.toggle("custom", !!active);
+  pill.hidden = false;
+}
+function drawModelEffortStrip(menu, model, st) {
+  if (!menu) return;
+  const host = menu.querySelector(".menu-effort");
+  if (!host) return;
+  const levels = (model && model.effort_levels) || [];
+  host.hidden = levels.length === 0;
+  if (!levels.length) {
+    host.dataset.sig = "";
+    host.textContent = "";
+    return;
+  }
+  const curEffort = (st && st.effort) || null;
+  const modelLabel = (model && (model.name || model.id)) || "";
+  const effortSig = JSON.stringify([modelLabel, curEffort, levels.map((l) => [l.id, l.name])]);
+  if (host.dataset.sig === effortSig) return;
+  host.dataset.sig = effortSig;
+  host.textContent = "";
+  const head = el("div", "menu-effort-head");
+  const left = el("span", "menu-effort-label");
+  left.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.2 3.6 3.6 1.2-3.6 1.2L8 11.8 6.8 8.2 3.2 7l3.6-1.2z"/></svg><span>Thinking effort</span>';
+  const hintKey = (curEffort || "default").toLowerCase();
+  const hint = el("span", "menu-effort-for", EFFORT_HINTS[hintKey] || modelLabel);
+  head.append(left, hint);
+  const seg = el("div", "menu-effort-seg");
+  seg.setAttribute("role", "radiogroup");
+  seg.setAttribute("aria-label", "Thinking effort");
+  for (const l of [{ id: null, name: "Default" }, ...levels]) {
+    const active = curEffort === l.id;
+    const b = el("button", "effort-opt" + (active ? " on" : ""), l.name);
+    b.type = "button";
+    b.setAttribute("role", "radio");
+    b.setAttribute("aria-checked", String(active));
+    b.title = EFFORT_HINTS[(l.id || "default").toLowerCase()] || l.name;
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (S.state) S.state.effort = l.id;
+      drawModelButtonEffort(model, S.state || st);
+      drawModelEffortStrip(menu, model, S.state || st);
+      post({ t: "effort", id: l.id });
+    });
+    seg.appendChild(b);
+  }
+  host.append(head, seg);
+}
 function drawTop() {
   const st = S.state;
   const t = $("title");
@@ -779,27 +901,13 @@ function drawTop() {
   if (t.tagName === "BUTTON" && !(S.opening && S.opening.key)) t.textContent = st.title || S.asked || "New conversation";
   const model = S.models.find((m) => m.id === st.model);
   $("model-name").textContent = model ? model.name || model.id : st.model || "Choose a model";
+  drawModelButtonEffort(model, st);
   drawWelcomeSetup();
   // The task list that stays in the panel is only the open conversation's own.
   if (S.planFor && st.session && S.planFor !== st.session) drawPlanOf(st.session);
-  drawModelMenu($("model-select").querySelector(".menu"), st);
-  const levels = (model && model.effort_levels) || [];
-  $("effort-select").hidden = levels.length === 0;
-  if (levels.length) {
-    $("effort-name").textContent = (levels.find((l) => l.id === st.effort) || { name: "Default" }).name;
-    const em = $("effort-select").querySelector(".menu");
-    const effortSig = JSON.stringify([st.effort || null, levels.map((l) => [l.id, l.name])]);
-    if (em.dataset.sig !== effortSig) {
-      em.dataset.sig = effortSig;
-      em.textContent = "";
-      for (const l of [{ id: null, name: "Default" }, ...levels]) {
-        const b = el("button", (st.effort || null) === l.id ? "on" : "");
-        b.appendChild(el("span", "n", l.name));
-        b.addEventListener("click", () => { post({ t: "effort", id: l.id }); closeMenus(); });
-        em.appendChild(b);
-      }
-    }
-  }
+  const modelMenu = $("model-select").querySelector(".menu");
+  drawModelMenu(modelMenu, st);
+  drawModelEffortStrip(modelMenu, model, st);
   document.querySelectorAll("#mode button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.mode === st.mode)));
   $("folder-name").textContent = S.cwd;
   $("folder-name").title = S.cwd;
@@ -813,29 +921,195 @@ function drawModelMenu(menu, st) {
   // Someone is typing in it or moving through it: leave it as it is.
   if (!menu.hidden && menu.contains(document.activeElement)) return;
   const all = S.models;
-  const sig = JSON.stringify([!!(S.boot && S.boot.signedIn), st.model, all.map((m) => [m.id, m.name, m.provider, m.local, m.local_runtime, m.local_size, m.subscription, m.free, m.free_until, m.context_length, m.capabilities?.vision, m.capabilities?.video, m.capabilities?.audio, m.capabilities?.reasoning, m.pricing?.input_per_1m, m.pricing?.output_per_1m])]);
+  const sig = JSON.stringify([!!(S.boot && S.boot.signedIn), S.boot && S.boot.team ? S.boot.team.id : "", st.model, all.map((m) => [m.id, m.name, m.provider, m.team_name, m.team_provider, m.local, m.local_runtime, m.local_size, m.subscription, m.free, m.free_until, m.context_length, m.capabilities?.vision, m.capabilities?.video, m.capabilities?.audio, m.capabilities?.reasoning, m.pricing?.input_per_1m, m.pricing?.output_per_1m])]);
   if (menu.dataset.sig === sig) return;
   menu.dataset.sig = sig;
   menu.textContent = "";
-  const own = all.some((m) => m.provider);
-  const hasLocal = all.some((m) => m.local);
-  const hasSub = all.some((m) => m.subscription);
-  const grouped = own || hasLocal || hasSub;
+
+  const counts = { cloud: 0, sub: 0, local: 0, team: 0, byok: 0 };
+  for (const m of all) counts[modelSource(m)]++;
+  const pinned = loadPinnedModels();
+  let activeTab = "all";
+  let typedQuery = "";
+
+  const headBox = el("div", "menu-find");
+  headBox.addEventListener("click", (e) => e.stopPropagation());
+  const searchWrap = el("div", "menu-search-wrap");
+  const searchIco = el("span", "menu-search-ico");
+  searchIco.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg>';
+  const find = el("input", "field menu-search-input");
+  find.type = "search";
+  find.placeholder = all.length ? `Search ${all.length} models, providers, or capabilities…` : "No models connected yet";
+  find.setAttribute("aria-label", "Find a model");
+  find.autocomplete = "off";
+  const countBadge = el("span", "menu-search-count", all.length ? String(all.length) : "");
+  searchWrap.append(searchIco, find, countBadge);
+  headBox.appendChild(searchWrap);
+
+  const tabsRow = el("div", "menu-tabs");
+  tabsRow.setAttribute("role", "tablist");
+  tabsRow.setAttribute("aria-label", "Filter models by source");
+  headBox.appendChild(tabsRow);
+  menu.appendChild(headBox);
+
   const list = el("div", "menu-list");
-  const fill = (typed) => {
+  const CAP_ICONS = {
+    reasoning: { title: "Reasoning / thinking", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.1 3.3 3.3 1.1-3.3 1.1L8 11l-1.1-3.3L3.6 6.6l3.3-1.1z"/></svg>' },
+    vision: { title: "Vision (sees images)", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></svg>' },
+    video: { title: "Video understanding", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="4" width="8.5" height="8" rx="1.5"/><path d="M10.5 6.8l3.5-2v6.4l-3.5-2z"/></svg>' },
+    audio: { title: "Audio understanding", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M5 5.5v5M11 5.5v5M2.4 7v2M13.6 7v2"/></svg>' },
+  };
+  const STAR_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4-3.6-1.9-3.6 1.9.7-4-2.9-2.8 4-.6z"/></svg>';
+  const CHECK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
+
+  const renderRow = (m) => {
+    const isCurrent = m.id === st.model;
+    const isPinned = pinned.has(m.id);
+    const brand = modelBrand(m);
+    const row = el("div", "m-row" + (isCurrent ? " on" : "") + (isPinned ? " pinned" : ""));
+
+    const pick = el("button", "m-pick");
+    pick.type = "button";
+    const badge = el("span", `m-brand ${brand.cls}`, brand.glyph);
+    badge.setAttribute("aria-hidden", "true");
+
+    const main = el("span", "m-main");
+    const top = el("span", "m-top");
+    top.appendChild(el("span", "n", m.name || m.id));
+    if (m.free) top.appendChild(el("span", "tag free", m.free_until ? `free ${m.free_until}` : "free"));
+    else if (m.team_provider) top.appendChild(el("span", "tag team", "team key"));
+    else if (m.team_name) top.appendChild(el("span", "tag team", "team"));
+    else if (m.subscription) top.appendChild(el("span", "tag sub", "sub"));
+    else if (m.local) top.appendChild(el("span", "tag local", m.local_runtime || "local"));
+
+    const priced = m.pricing && (m.pricing.input_per_1m || m.pricing.output_per_1m);
+    const price = m.subscription
+      ? `${m.subscription} · $0`
+      : m.local
+        ? [m.local_size, "local · $0"].filter(Boolean).join(" · ")
+        : m.team_provider
+          ? (priced ? `~$${+m.pricing.input_per_1m.toFixed(2)}/$${+m.pricing.output_per_1m.toFixed(2)} per 1M` : `via ${m.team_provider}`)
+          : m.provider
+            ? (priced ? `$${+m.pricing.input_per_1m.toFixed(2)}/$${+m.pricing.output_per_1m.toFixed(2)} per 1M` : `via ${m.provider}`)
+            : m.pricing
+              ? `$${m.pricing.input_per_1m}/$${m.pricing.output_per_1m} per 1M`
+              : "";
+    const holds = m.context_length >= 1e6 ? `${+(m.context_length / 1e6).toFixed(1)}M ctx` : m.context_length ? `${Math.round(m.context_length / 1000)}k ctx` : "";
+    const meta = el("span", "d", [holds, price].filter(Boolean).join(" · "));
+    main.append(top, meta);
+
+    const caps = el("span", "m-caps");
+    if (m.capabilities) {
+      for (const k of ["reasoning", "vision", "video", "audio"]) {
+        if (m.capabilities[k]) {
+          const ic = el("span", `m-cap c-${k}`);
+          ic.title = CAP_ICONS[k].title;
+          ic.innerHTML = CAP_ICONS[k].svg;
+          caps.appendChild(ic);
+        }
+      }
+    }
+
+    pick.append(badge, main);
+    if (caps.childNodes.length) pick.appendChild(caps);
+    const ck = el("span", "m-check" + (isCurrent ? " on" : ""));
+    ck.setAttribute("aria-hidden", "true");
+    if (isCurrent) ck.innerHTML = CHECK_SVG;
+    pick.appendChild(ck);
+    pick.addEventListener("click", () => { post({ t: "model", id: m.id }); closeMenus(); });
+
+    const pin = el("button", "m-pin" + (isPinned ? " on" : ""));
+    pin.type = "button";
+    pin.title = isPinned ? "Unpin model" : "Pin to top";
+    pin.setAttribute("aria-label", isPinned ? `Unpin ${m.name || m.id}` : `Pin ${m.name || m.id}`);
+    pin.innerHTML = STAR_SVG;
+    pin.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (pinned.has(m.id)) pinned.delete(m.id);
+      else pinned.add(m.id);
+      savePinnedModels(pinned);
+      renderTabs();
+      fill();
+    });
+
+    row.append(pick, pin);
+    return row;
+  };
+
+  const renderTabs = () => {
+    tabsRow.textContent = "";
+    const pinnedCount = all.filter((m) => pinned.has(m.id)).length;
+    const sourcesPresent = Object.values(counts).filter((n) => n > 0).length;
+    if (sourcesPresent < 2 && pinnedCount === 0) {
+      tabsRow.hidden = true;
+      activeTab = "all";
+      return;
+    }
+    tabsRow.hidden = false;
+    const defs = [{ id: "all", label: "All", n: all.length }];
+    if (pinnedCount > 0) defs.push({ id: "pinned", label: "★ Pinned", n: pinnedCount });
+    if (counts.cloud > 0) defs.push({ id: "cloud", label: "Cloud", n: counts.cloud });
+    if (counts.sub > 0) defs.push({ id: "sub", label: "Subscriptions", n: counts.sub });
+    if (counts.local > 0) defs.push({ id: "local", label: "Local", n: counts.local });
+    if (counts.team > 0) defs.push({ id: "team", label: "Team", n: counts.team });
+    if (counts.byok > 0) defs.push({ id: "byok", label: "API keys", n: counts.byok });
+    if (!defs.some((d) => d.id === activeTab)) activeTab = "all";
+    for (const d of defs) {
+      const b = el("button", "menu-tab" + (activeTab === d.id ? " on" : ""));
+      b.type = "button";
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(activeTab === d.id));
+      b.append(el("span", "", d.label), el("span", "menu-tab-n", String(d.n)));
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        activeTab = d.id;
+        renderTabs();
+        fill();
+      });
+      tabsRow.appendChild(b);
+    }
+  };
+
+  const fill = () => {
     list.textContent = "";
-    const want = typed.trim().toLowerCase();
-    const fits = (m) => !want || `${m.name || ""} ${m.id} ${m.subscription ? `subscription ${m.subscription}` : m.local ? `local ${m.local_runtime || ""}` : m.provider || "lessstrict"} ${m.capabilities?.reasoning ? "reasoning" : ""} ${m.capabilities?.vision ? "vision" : ""} ${m.capabilities?.video ? "video" : ""} ${m.capabilities?.audio ? "audio" : ""}`.toLowerCase().includes(want);
-    let group = null;
-    for (const m of all.filter(fits)) {
-      const g = m.subscription ? m.subscription : m.local ? "Local" : m.provider || (grouped ? "LessStrict" : "");
-      if (g && g !== group) {
-        group = g;
+    const want = typedQuery.trim().toLowerCase();
+    const fits = (m) => {
+      if (activeTab === "pinned" && !pinned.has(m.id)) return false;
+      if (activeTab !== "all" && activeTab !== "pinned" && modelSource(m) !== activeTab) return false;
+      if (!want) return true;
+      return `${m.name || ""} ${m.id} ${m.subscription ? `subscription ${m.subscription}` : m.local ? `local ${m.local_runtime || ""}` : m.team_provider ? `team ${m.team_name || ""} ${m.team_provider}` : m.provider || (m.team_name ? `team ${m.team_name} lessstrict` : "lessstrict cloud")} ${m.free ? "free" : ""} ${m.capabilities?.reasoning ? "reasoning thinking" : ""} ${m.capabilities?.vision ? "vision image pictures" : ""} ${m.capabilities?.video ? "video" : ""} ${m.capabilities?.audio ? "audio" : ""}`.toLowerCase().includes(want);
+    };
+    const matched = all.filter(fits);
+    countBadge.textContent = matched.length ? `${matched.length}` : "0";
+    const grouped = Object.values(counts).filter((n) => n > 0).length > 1 || counts.sub > 0 || counts.local > 0 || counts.byok > 0 || counts.team > 0;
+
+    // Show pinned favorites right at the top when viewing "All" without an active search query.
+    const showPinnedTop = activeTab === "all" && !want;
+    const pinnedList = showPinnedTop ? matched.filter((m) => pinned.has(m.id)) : [];
+    if (pinnedList.length) {
+      const ph = el("div", "menu-group", "Pinned");
+      ph.appendChild(el("span", "", "· quick access"));
+      list.appendChild(ph);
+      for (const m of pinnedList) list.appendChild(renderRow(m));
+    }
+
+    // Bucket remaining models by group name (preserving first-seen order) so models from the
+    // same source never split into duplicate headings.
+    const buckets = new Map();
+    for (const m of matched) {
+      if (showPinnedTop && pinned.has(m.id)) continue;
+      const g = m.subscription ? m.subscription : m.local ? "Local" : m.team_provider ? `Team · ${m.team_provider}` : m.provider ? m.provider : m.team_name ? `Team · ${m.team_name}` : (grouped ? "LessStrict Cloud" : "");
+      if (!buckets.has(g)) buckets.set(g, { first: m, items: [] });
+      buckets.get(g).items.push(m);
+    }
+    for (const [g, bucket] of buckets) {
+      const m = bucket.first;
+      if (g) {
         const h = el("div", "menu-group", g);
         if (m.subscription) {
-          h.appendChild(el("span", "", "· your subscription"));
+          h.appendChild(el("span", "", "· subscription"));
         } else if (m.local) {
-          h.appendChild(el("span", "", "· on this device"));
+          h.appendChild(el("span", "", "· on device"));
           const ej = el("button", "menu-group-btn", "Unload GPU");
           ej.type = "button";
           ej.title = "Unload loaded local models to free GPU & RAM";
@@ -846,56 +1120,46 @@ function drawModelMenu(menu, st) {
             post({ t: "do", what: "local_unload" });
           });
           h.appendChild(ej);
-        } else if (m.provider) h.appendChild(el("span", "", "· your key"));
+        } else if (m.team_provider) {
+          h.appendChild(el("span", "", `· ${m.team_name || "team"}`));
+        } else if (m.provider) {
+          h.appendChild(el("span", "", "· API key"));
+        } else if (m.team_name) {
+          h.appendChild(el("span", "", "· team plan"));
+        }
         list.appendChild(h);
       }
-      const b = el("button", m.id === st.model ? "on" : "");
-      const n = el("span", "n", m.name || m.id);
-      if (m.subscription) n.appendChild(el("span", "tag sub", "subscription"));
-      if (m.local) n.appendChild(el("span", "tag local", m.local_runtime || "local"));
-      if (m.free) n.appendChild(el("span", "tag free", m.free_until ? `free ${m.free_until}` : "free"));
-      if (m.capabilities && m.capabilities.reasoning) n.appendChild(el("span", "tag reason", "reasoning"));
-      if (m.capabilities && m.capabilities.video) n.appendChild(el("span", "tag video", "video"));
-      if (m.capabilities && m.capabilities.audio) n.appendChild(el("span", "tag audio", "audio"));
-      if (m.capabilities && m.capabilities.vision) n.appendChild(el("span", "tag eyes", "sees pictures"));
-      // A model of the user's own is billed by its provider: a price is shown only when the provider gave one.
-      const priced = m.pricing && (m.pricing.input_per_1m || m.pricing.output_per_1m);
-      const price = m.subscription ? "your subscription · $0" : m.local ? [m.local_size, "local · $0"].filter(Boolean).join(" · ") : m.provider ? (priced ? `about $${+m.pricing.input_per_1m.toFixed(2)} in · $${+m.pricing.output_per_1m.toFixed(2)} out per 1M` : `billed by ${m.provider}`) : m.pricing ? `$${m.pricing.input_per_1m} in · $${m.pricing.output_per_1m} out per 1M` : "";
-      const holds = m.context_length >= 1e6 ? `${+(m.context_length / 1e6).toFixed(1)}M context` : m.context_length ? `${Math.round(m.context_length / 1000)}k context` : "";
-      b.append(n, el("span", "d", [holds, price].filter(Boolean).join(" · ")));
-      b.addEventListener("click", () => { post({ t: "model", id: m.id }); closeMenus(); });
-      list.appendChild(b);
+      for (const item of bucket.items) list.appendChild(renderRow(item));
     }
-    if (!list.childNodes.length) list.appendChild(el("div", "menu-none", all.length ? "No model fits that." : "No models connected yet — pick a source below."));
+    if (!list.childNodes.length) {
+      list.appendChild(el("div", "menu-none", all.length ? "No models match your filter." : "No models connected yet — connect a source below."));
+    }
   };
-  if (all.length > 5) {
-    const box = el("div", "menu-find");
-    const find = el("input", "field");
-    find.type = "search";
-    find.placeholder = "Find a model";
-    find.setAttribute("aria-label", "Find a model");
-    find.autocomplete = "off";
-    find.addEventListener("click", (e) => e.stopPropagation());
-    find.addEventListener("input", () => fill(find.value));
-    // Enter takes the first one that fits; the arrow down goes into the list.
-    find.addEventListener("keydown", (e) => {
-      const first = list.querySelector("button:not(.menu-group-btn)");
-      if (e.key === "Enter" && first) { e.preventDefault(); first.click(); }
-      if (e.key === "ArrowDown" && first) { e.preventDefault(); first.focus(); }
-    });
-    box.appendChild(find);
-    menu.appendChild(box);
-  }
+
+  find.addEventListener("input", () => { typedQuery = find.value; fill(); });
+  find.addEventListener("keydown", (e) => {
+    const first = list.querySelector("button.m-pick");
+    if (e.key === "Enter" && first) { e.preventDefault(); first.click(); }
+    if (e.key === "ArrowDown" && first) { e.preventDefault(); first.focus(); }
+  });
   list.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const items = [...list.querySelectorAll("button:not(.menu-group-btn)")];
+    const items = [...list.querySelectorAll("button.m-pick")];
     const at = items.indexOf(document.activeElement);
     const next = items[at + (e.key === "ArrowDown" ? 1 : -1)];
-    if (next) next.focus(); else if (e.key === "ArrowUp") { const f = menu.querySelector(".menu-find input"); if (f) f.focus(); }
+    if (next) next.focus(); else if (e.key === "ArrowUp") find.focus();
   });
+
   menu.appendChild(list);
-  fill("");
+  renderTabs();
+  fill();
+
+  const effortHost = el("div", "menu-effort");
+  effortHost.hidden = true;
+  effortHost.addEventListener("click", (e) => e.stopPropagation());
+  menu.appendChild(effortHost);
+
   if (S.boot && !S.boot.signedIn) {
     const cloudBtn = el("button", "menu-cloud-cta");
     cloudBtn.type = "button";
@@ -903,17 +1167,23 @@ function drawModelMenu(menu, st) {
     cloudBtn.addEventListener("click", () => { closeMenus(); openSignIn(true); });
     menu.appendChild(cloudBtn);
   }
+
   const foot = el("div", "menu-more-row");
-  const subBtn = el("button", "menu-more-btn");
-  subBtn.textContent = hasSub ? "Subscriptions" : "Connect subscription";
-  subBtn.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("subscriptions"); });
-  const locBtn = el("button", "menu-more-btn");
-  locBtn.textContent = hasLocal ? "Local models" : "Local models";
-  locBtn.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("local"); });
-  const more = el("button", "menu-more menu-more-btn");
-  more.textContent = own ? "API keys" : "API keys";
-  more.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("providers"); });
-  foot.append(subBtn, locBtn, more);
+  const makeFootBtn = (label, count, svg, page, extraCls) => {
+    const b = el("button", "menu-more-btn" + (extraCls ? ` ${extraCls}` : ""));
+    b.type = "button";
+    const ic = el("span", "menu-foot-ico");
+    ic.innerHTML = svg;
+    b.append(ic, el("span", "", label));
+    if (count > 0) b.appendChild(el("span", "menu-foot-n", String(count)));
+    b.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage(page); });
+    return b;
+  };
+  foot.append(
+    makeFootBtn("Subscriptions", counts.sub, '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 1.8L3.6 9h4.2L6.8 14.2 12.4 7H8.2z"/></svg>', "subscriptions", ""),
+    makeFootBtn("Local", counts.local, '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="7.6" rx="1.5"/><path d="M5.5 13h5M8 10.6V13"/></svg>', "local", ""),
+    makeFootBtn("API keys", counts.byok, '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.6" cy="8" r="2.8"/><path d="M8.4 8h5.4M11.6 8v2.2M13.6 8v1.6"/></svg>', "providers", "menu-more")
+  );
   menu.appendChild(foot);
 }
 function drawUsage() {
@@ -1021,6 +1291,7 @@ function drawSettingsNow() {
   g1.appendChild(chips);
 
   const g2 = group("Work");
+  row(g2, "Short replies", "When work is done, keep replies as short and easy to scan as possible instead of long recaps. Off by default; stays on or off until you change it.", sw(!!s.short_replies, (on) => { set({ short_replies: on }); if (window.syncToolsIndicator) window.syncToolsIndicator(); }));
   row(g2, "Auto routing", "A faster, cheaper model takes the tasks it judges simple.", sw(s.auto_route, (on) => set({ auto_route: on })));
   row(g2, "Make room by itself", "Clears old output and, if needed, summarizes a long conversation before it stops fitting.", sw(!s.compact_off, (on) => set({ compact_off: !on })));
   const budget = el("input", "field");
@@ -1090,14 +1361,30 @@ function submit() {
     if (name === "review") { const typed = `/review${rest.trim() ? " " + rest.trim() : ""}`; userMessage(typed, S.busy); S.own.push(typed); return post({ t: "cmd", cmd: { Submit: typed } }); }
     if (name === "export") return post({ t: "cmd", cmd: { Export: rest.trim() } });
     if (name === "goal" && rest.trim()) { userMessage(text, false); S.own.push(`/goal ${rest.trim()}`); return post({ t: "cmd", cmd: { Goal: rest.trim() } }); }
+    if (name === "repeat") {
+      const arg = rest.trim();
+      const lower = arg.toLowerCase();
+      if (!arg) { if (window.openRepeatDialog) window.openRepeatDialog(); return; }
+      if (lower === "off" || lower === "stop" || lower === "cancel" || lower === "clear") {
+        return post({ t: "cmd", cmd: "RepeatStop" });
+      }
+      S.lastRepeatPrompt = arg;
+      return post({ t: "cmd", cmd: { RepeatSet: { prompt: arg, max_runs: null, start_now: !S.busy } } });
+    }
+    if (name === "short") {
+      const arg = rest.trim().toLowerCase();
+      const next = arg === "on" || arg === "true" || arg === "yes" ? true : arg === "off" || arg === "false" || arg === "no" ? false : !(S.settings && S.settings.short_replies);
+      if (window.setShortReplies) window.setShortReplies(next);
+      return;
+    }
     if (window.trySkill && window.trySkill(name, rest)) return;
-    return toast(`/${name} is a terminal command. Here you have /goal, /review, /redo, /export, /compact, /unload, /clear, /jobs, /timers, /sites, /summary and your own commands (type / to see them all); the rest is in the menu at the top right and in Settings.`, 7000);
+    return toast(`/${name} is a terminal command. Here you have /goal, /repeat, /short, /review, /redo, /export, /compact, /unload, /clear, /jobs, /timers, /sites, /summary and your own commands (type / to see them all); the rest is in the menu at the top right and in Settings.`, 7000);
   }
   userMessage(text, S.busy);
   S.own.push(text);
   post({ t: "cmd", cmd: { Submit: text } });
 }
-function grow() { const i = $("input"); i.style.height = "auto"; i.style.height = Math.min(200, i.scrollHeight) + "px"; drawSend(); }
+function grow() { const i = $("input"); i.style.height = "auto"; i.style.height = Math.min(200, i.scrollHeight) + "px"; i.style.overflowY = i.scrollHeight > 200 ? "auto" : "hidden"; drawSend(); }
 function drawAttached() {
   let box = document.querySelector(".attached");
   if (!S.attached.length) { if (box) box.remove(); return; }
@@ -1172,11 +1459,13 @@ window.ls = {
           $("folder-name").textContent = S.cwd;
           $("welcome-folder").textContent = short(S.cwd);
           drawWelcomeSetup();
+          if (window.syncToolsIndicator) window.syncToolsIndicator();
           post({ t: "sessions" });
           $("input").focus();
           // A session of this window's own has nothing to replay: it is here already.
           loadProgress();
         }
+        scheduleReveal();
         break;
       }
       case "events":
@@ -1220,12 +1509,25 @@ window.ls = {
       case "local_search_result": if (window.onLocalSearchResult) window.onLocalSearchResult(m); break;
       case "local_test_result": if (window.onLocalTestResult) window.onLocalTestResult(m.result); break;
       case "sub_test_result": if (window.onSubTestResult) window.onSubTestResult(m.result); break;
+      case "team_state": {
+        if (S.boot && m.data) {
+          S.boot.team = m.data.team || null;
+          S.boot.teams = m.data.teams || [];
+          S.boot.can_create_team = !!m.data.can_create_team;
+          S.boot.can_share_team_providers = !!m.data.can_share_team_providers;
+          if (m.data.teams_url) S.boot.teams_url = m.data.teams_url;
+          drawTop();
+          if (S.state) drawModelMenu($("model-select").querySelector(".menu"), S.state);
+          if (window.onTeamStateChanged) window.onTeamStateChanged(m.data);
+        }
+        break;
+      }
       case "data": if (m.what === "browser") { S.browserInfo = m.data || { extensions: [] }; if (!$("settings").hidden) drawSettings(); } if (window.onData) window.onData(m); break;
       case "files": for (const f of m.list) if (!S.attached.some((a) => a.path === f.path)) S.attached.push(f); drawAttached(); $("input").focus(); break;
       case "reset":
         // Another session takes the screen. What it holds follows, and is shown when it is all here.
         beginLoad(null, true);
-        S.asked = ""; $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); S.streaming = null; S.thinking = null; S.lastThink = null; S.question = null; S.permission = null; S.state = null; S.totals = null; drawUsage(); setBusy(false); forgetPlan(); drawSheet();
+        S.asked = ""; S.lastUserPrompt = ""; $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); S.streaming = null; S.thinking = null; S.lastThink = null; S.question = null; S.permission = null; S.state = null; S.totals = null; drawUsage(); setBusy(false); forgetPlan(); drawSheet(); if (window.drawRepeatBar) window.drawRepeatBar();
         break;
       default: if (window.onStudioMsg) window.onStudioMsg(m); break;
     }
@@ -1280,14 +1582,21 @@ $("scroll").addEventListener("scroll", () => {
 }, { passive: true });
 document.querySelectorAll(".idea").forEach((b) => b.addEventListener("click", () => { $("input").value = b.dataset.text; grow(); $("input").focus(); }));
 document.querySelectorAll("#mode button").forEach((b) => b.addEventListener("click", () => post({ t: "mode", mode: b.dataset.mode })));
-document.querySelectorAll(".select-btn").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); const m = b.parentElement.querySelector(".menu"); const was = m.hidden; closeMenus(); m.hidden = !was; }));
+document.querySelectorAll(".select-btn").forEach((b) => b.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const m = b.parentElement.querySelector(".menu");
+  const was = m.hidden;
+  closeMenus();
+  m.hidden = !was;
+  b.setAttribute("aria-expanded", String(!m.hidden));
+}));
 // The model list opens ready to be typed into, scrolled to the model in use.
 $("model-select").querySelector(".select-btn").addEventListener("click", () => {
   const menu = $("model-select").querySelector(".menu");
   if (menu.hidden) return;
   const find = menu.querySelector(".menu-find input");
   if (find) { find.value = ""; find.dispatchEvent(new Event("input")); find.focus(); }
-  const on = menu.querySelector("button.on");
+  const on = menu.querySelector(".menu-list .m-row.on");
   if (on) on.scrollIntoView({ block: "center" });
 });
 document.addEventListener("click", (e) => {
@@ -1354,8 +1663,23 @@ document.addEventListener("keydown", (e) => {
   }
   if (S.question && !S.permission && !typing && /^[1-9]$/.test(e.key)) { const o = S.question.options[Number(e.key) - 1]; if (o) { e.preventDefault(); answer(o); } }
 });
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", () => post({ t: "ready" }), { once: true });
-} else {
+let _revealed = false;
+let _revealTimer = 0;
+function scheduleReveal() {
+  if (_revealed) return;
+  _revealed = true;
+  clearTimeout(_revealTimer);
+  // Two animation frames ensure WebView2's GPU compositor commits the painted frame before uncloaking.
+  requestAnimationFrame(() => requestAnimationFrame(() => post({ t: "reveal" })));
+}
+function bootReady() {
   post({ t: "ready" });
+  // If boot arrives within 260ms (normal cached launch), we uncloak straight into the full workbench;
+  // otherwise we uncloak cleanly onto the dark splash screen with zero white flash.
+  _revealTimer = setTimeout(scheduleReveal, 260);
+}
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", bootReady, { once: true });
+} else {
+  bootReady();
 }

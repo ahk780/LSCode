@@ -71,13 +71,14 @@ window.afterLoad = () => { syncEmpty(); foldAllUsers(); };
 // ---------- Settings: sections, and a list to move between them ----------
 S.settingsPage = "Work";
 // The sections in the order a person looks for them, under the short names the list shows.
-const PAGE_ORDER = ["Work", "models", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "channels", "schedules", "hooks", "remote", "proxy", "About"];
-const PAGE_NAMES = { Work: "General", models: "Models and limits", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", channels: "Telegram and alerts", schedules: "Scheduled tasks", remote: "Remote control" };
+const PAGE_ORDER = ["Work", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "channels", "schedules", "hooks", "remote", "proxy", "About"];
+const PAGE_NAMES = { Work: "General", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", channels: "Telegram and alerts", schedules: "Scheduled tasks", remote: "Remote control" };
 const PAGE_ICONS = {
   Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13"/>',
   Sounds: '<path d="M3 6.5v3h2.5L9 12.5v-9L5.5 6.5zM11.5 6a3 3 0 0 1 0 4"/>',
   Work: '<path d="M8 2l5 2.5v3.5c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4.5z"/>',
   models: '<circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/>',
+  team: '<circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c0-2.2 1.8-3.6 4-3.6s4 1.4 4 3.6"/><circle cx="11.5" cy="6.2" r="1.7"/><path d="M11.5 9.5c1.6 0 3 1 3 2.8"/>',
   subscriptions: '<path d="M9.5 2 4 8.8h4.2L6.5 14 12 7.2H7.8z"/>',
   skills: '<path d="M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z"/>',
   custom: '<path d="M3 4.5L6.5 8 3 11.5M8 11.5h5"/>',
@@ -224,18 +225,20 @@ window.foldUserMessage = fold;
 function drawAccount() {
   const box = $("account");
   if (!S.boot) return;
-  const key = S.boot.signedIn ? `in:${S.boot.email}:${S.boot.plan}` : "guest";
+  const teamName = S.boot.signedIn && S.boot.team ? S.boot.team.name : "";
+  const key = S.boot.signedIn ? `in:${S.boot.email}:${S.boot.plan}:${teamName}` : "guest";
   if (box.dataset.for === key) return;
   box.dataset.for = key;
   box.textContent = "";
   if (S.boot.signedIn && S.boot.email) {
     const who = el("i", "avatar");
-    who.dataset.l = S.boot.email.slice(0, 1).toUpperCase();
-    who.style.setProperty("--h", hueOf(S.boot.email));
-    const text = el("span", "who", S.boot.email);
+    who.dataset.l = (teamName || S.boot.email).slice(0, 1).toUpperCase();
+    who.style.setProperty("--h", hueOf(teamName || S.boot.email));
+    const text = el("span", "who", teamName ? `${teamName}` : S.boot.email);
     box.append(who, text);
-    if (S.boot.plan) box.appendChild(el("span", "plan", S.boot.plan));
-    box.title = S.boot.email;
+    if (teamName) box.appendChild(el("span", "plan team-pill", "Team"));
+    else if (S.boot.plan) box.appendChild(el("span", "plan", S.boot.plan));
+    box.title = teamName ? `Active team: ${teamName} (${S.boot.email}) — click to switch workspace` : S.boot.email;
   } else {
     const who = el("i", "avatar guest");
     who.dataset.l = "L";
@@ -260,6 +263,9 @@ function paletteCommands() {
     { kind: "Do", name: "Open a folder", about: "Start a conversation in another project", run: () => post({ t: "new_in" }) },
     { kind: "Do", name: "Attach files", about: "Add files or pictures to your message", run: () => $("attach").click() },
     { kind: "Do", name: "Work towards a goal", about: "A judge checks the work until it is done", run: () => { if (!S.goalMode) $("goal-toggle").click(); } },
+    { kind: "Do", name: (S.state && S.state.repeat) ? "Edit repeat prompt" : "Repeat prompt", about: "Re-send a prompt automatically every time AI finishes", run: () => { if (window.openRepeatDialog) window.openRepeatDialog(); } },
+    ...((S.state && S.state.repeat) ? [{ kind: "Do", name: "Turn off repeat prompt", about: "Stop automatic repeat after the current turn", run: () => post({ t: "cmd", cmd: "RepeatStop" }) }] : []),
+    { kind: "Do", name: (S.settings && S.settings.short_replies) ? "Short replies: Turn off" : "Short replies: Turn on", about: "Keep final replies brief and easy to scan (remembered)", run: () => { if (window.setShortReplies) window.setShortReplies(!(S.settings && S.settings.short_replies)); } },
     { kind: "Do", name: "Stop the running task", about: "", run: () => { if (S.busy) stop(); else toast("Nothing is running."); } },
     mode("ask", "Ask before changes", "Asks before every file change and command"),
     mode("auto-edit", "Auto-edit", "Edits files freely, asks before commands"),
@@ -270,7 +276,7 @@ function paletteCommands() {
   if (S.boot && !S.boot.signedIn) {
     list.push({ kind: "Account", name: "Sign in to LessStrict", about: "Optional — cloud models, free offers, Remote Control, /deploy", run: () => { if (window.openSignIn) window.openSignIn(true); } });
   }
-  for (const [key, title] of [["Work", "General"], ["models", "Models and limits"], ["subscriptions", "Subscriptions"], ["providers", "Your own models"], ["local", "Local models"], ["Browser", "Browser"], ["Sounds", "Sounds"], ["skills", "Skills"], ["custom", "Commands & agents"], ["mcp", "MCP servers"], ["memory", "Memory"], ["servers", "Servers"], ["dbs", "Databases"], ["channels", "Telegram and alerts"], ["schedules", "Scheduled tasks"], ["hooks", "Hooks"], ["remote", "Remote control"], ["proxy", "Proxy"]]) {
+  for (const [key, title] of [["Work", "General"], ["models", "Models and limits"], ["team", "Team & workspaces"], ["subscriptions", "Subscriptions"], ["providers", "Your own models"], ["local", "Local models"], ["Browser", "Browser"], ["Sounds", "Sounds"], ["skills", "Skills"], ["custom", "Commands & agents"], ["mcp", "MCP servers"], ["memory", "Memory"], ["servers", "Servers"], ["dbs", "Databases"], ["channels", "Telegram and alerts"], ["schedules", "Scheduled tasks"], ["hooks", "Hooks"], ["remote", "Remote control"], ["proxy", "Proxy"]]) {
     list.push({ kind: "Settings", name: title, about: "", run: () => { $("open-settings").click(); showSettingsPage(key); } });
   }
   for (const [name, about, fn] of MORE) if (!list.some((x) => x.name === name)) list.push({ kind: "Do", name: name.replace(/…$/, ""), about, run: fn });

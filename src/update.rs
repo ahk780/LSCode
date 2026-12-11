@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::proc::Quiet;
+
 
 /// The public half of the key releases are signed with (Ed25519, 32 bytes, as hex). The private
 /// half is a secret of the release workflow; it is in no file of this project.
@@ -281,7 +283,7 @@ fn held_for_a_moment(e: &std::io::Error) -> bool {
 fn printed_by(path: &Path, arg: &str) -> Option<String> {
     let mut tries = 0;
     let out = loop {
-        match std::process::Command::new(path).arg(arg).stdin(std::process::Stdio::null()).output() {
+        match std::process::Command::new(path).arg(arg).stdin(std::process::Stdio::null()).quiet().output() {
             Ok(out) => break out,
             // Worth three seconds of patience before it counts as a program that does not start.
             Err(e) if held_for_a_moment(&e) && tries < 30 => {
@@ -311,6 +313,8 @@ fn install_command() -> &'static str {
 pub fn version_label(path: &Path) -> String {
     std::process::Command::new(path)
         .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .quiet()
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())

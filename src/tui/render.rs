@@ -675,6 +675,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         Some((_, crate::settings::ProxyMode::WhenNeeded)) => left.push(Span::styled("  ·  proxy when needed", theme::faint())),
         _ => {}
     }
+    if app.settings.short_replies {
+        left.push(Span::styled("  ·  short replies", theme::ok()));
+    }
     left.push(Span::styled("  ·  / commands", theme::faint()));
 
     let mut right = String::new();
@@ -749,6 +752,29 @@ pub fn tray_spans(app: &App, width: usize) -> Vec<Span<'static>> {
             spans.push(Span::styled(format!("  {}", cut(g.text.lines().next().unwrap_or(""), room)), theme::dim()));
         }
     }
+    if let Some(r) = &app.state.repeat {
+        if !spans.is_empty() {
+            spans.push(Span::styled("  · ", theme::faint()));
+        } else {
+            spans.push(Span::raw(" "));
+        }
+        let status = match (r.runs, r.max_runs) {
+            (0, Some(m)) => format!("armed (0/{m})"),
+            (0, None) => "armed".to_string(),
+            (n, Some(m)) => format!("round {n}/{m}"),
+            (n, None) => format!("round {n}"),
+        };
+        spans.push(Span::styled("↻ ", theme::info()));
+        spans.push(Span::styled("Repeat ", theme::bold()));
+        spans.push(Span::styled(status, theme::info().add_modifier(Modifier::BOLD)));
+        let used: usize = spans.iter().map(|s| s.content.width()).sum();
+        let suffix = " · /repeat off";
+        let room = width.saturating_sub(used + jobs_w + suffix.width() + 4);
+        if room >= 10 {
+            spans.push(Span::styled(format!("  {}", cut(r.prompt.lines().next().unwrap_or(""), room)), theme::dim()));
+        }
+        spans.push(Span::styled(suffix, theme::faint()));
+    }
     if !jobs.is_empty() {
         let used: usize = spans.iter().map(|s| s.content.width()).sum();
         if used == 0 {
@@ -764,7 +790,7 @@ pub fn tray_spans(app: &App, width: usize) -> Vec<Span<'static>> {
 }
 
 fn tray_height(app: &App) -> u16 {
-    if app.state.goal.is_some() || !app.state.jobs.is_empty() || !app.state.timers.is_empty() { 1 } else { 0 }
+    if app.state.goal.is_some() || app.state.repeat.is_some() || !app.state.jobs.is_empty() || !app.state.timers.is_empty() { 1 } else { 0 }
 }
 
 /// The input as visual rows of characters, and which row and column the cursor is on.
@@ -835,33 +861,118 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect, layout: (Vec<String>, usize,
 
 fn draw_menu(f: &mut Frame, app: &App, above: Rect) {
     let menu = app.menu();
-    if menu.is_empty() {
+    if menu.is_empty() || above.y < 3 {
         return;
     }
     let selected = app.menu_selected.min(menu.len() - 1);
-    let h = (menu.len() as u16 + 2).min(above.y.saturating_sub(1)).max(3);
+    let typed = app.input.strip_prefix('/').unwrap_or("").trim();
+
+    enum MenuRow<'a> {
+        Header(&'a str),
+        Item(usize, &'a super::MenuItem),
+    }
+
+    let mut display: Vec<MenuRow> = Vec::with_capacity(menu.len() + 6);
+    let mut last_group = "";
+    let mut sel_row = 0usize;
+    let grouped_headers = typed.is_empty();
+    for (i, item) in menu.iter().enumerate() {
+        if grouped_headers && !item.group.is_empty() && item.group != last_group {
+            last_group = item.group;
+            display.push(MenuRow::Header(item.group));
+        }
+        if i == selected {
+            sel_row = display.len();
+        }
+        display.push(MenuRow::Item(i, item));
+    }
+
+    let max_h = above.y.saturating_sub(1).min(28).max(3).min(above.y);
+    let h = (display.len() as u16 + 2).min(max_h);
     let w = above.width;
     let area = Rect::new(above.x, above.y.saturating_sub(h), w, h);
     f.render_widget(Clear, area);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(theme::faint());
+
+    let title = if typed.is_empty() {
+        " Commands · ↑↓ move · tab complete · enter run ".to_string()
+    } else {
+        format!(" Commands · /{typed} ({} match{}) ", menu.len(), if menu.len() == 1 { "" } else { "es" })
+    };
+    let rows = area.height.saturating_sub(2) as usize;
+    let first = if sel_row >= rows {
+        sel_row + 1 - rows
+    } else {
+        0
+    };
+    // Keep the group header directly above the selected item visible when scrolling upward.
+    let first = if first > 0 && matches!(display.get(first.saturating_sub(1)), Some(MenuRow::Header(_))) && sel_row == first {
+        first - 1
+    } else {
+        first
+    };
+    let more_above = first > 0;
+    let more_below = first + rows < display.len();
+    let footer = if more_above || more_below {
+        format!(
+            " {}{}/settings for all options · type to filter · esc close ",
+            if more_above { "↑ " } else { "" },
+            if more_below { "↓ more · " } else { "" },
+        )
+    } else {
+        " /settings for providers, MCP, skills, limits & all options · type to filter · esc close ".to_string()
+    };
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .title(Span::styled(title, theme::accent_bold()))
+        .title_bottom(Span::styled(footer, theme::faint()));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let rows = inner.height as usize;
-    let first = if selected >= rows { selected + 1 - rows } else { 0 };
-    let lines: Vec<Line> = menu
+
+    let col_w = menu.iter().map(|c| c.name.width()).max().unwrap_or(9).clamp(9, 18);
+    let inner_w = inner.width as usize;
+    let lines: Vec<Line> = display
         .iter()
-        .enumerate()
         .skip(first)
-        .take(rows)
-        .map(|(i, c)| {
-            // The chosen row carries a mark as well as a colour, so it shows in any terminal and for anyone who cannot tell the colours apart.
-            let name = format!("{}/{:<9}", if i == selected { "›" } else { " " }, c.name);
-            let about = cut(&c.about, (inner.width as usize).saturating_sub(name.width() + 2));
-            let pad = " ".repeat((inner.width as usize).saturating_sub(name.width() + about.width() + 1));
-            if i == selected {
-                Line::from(vec![Span::styled(name, theme::selected().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(format!(" {about}{pad}"), theme::selected())])
-            } else {
-                Line::from(vec![Span::styled(name, theme::accent()), Span::styled(format!(" {about}"), theme::dim())])
+        .take(inner.height as usize)
+        .map(|row| match row {
+            MenuRow::Header(g) => {
+                let prefix = format!("  {g}  ");
+                let rule_len = inner_w.saturating_sub(prefix.width() + 1);
+                let rule = "─".repeat(rule_len);
+                Line::from(vec![
+                    Span::styled(prefix, theme::accent_bold()),
+                    Span::styled(rule, theme::faint()),
+                ])
+            }
+            MenuRow::Item(i, c) => {
+                // Keep the explicit "›/" selection marker so selection is clear without color.
+                let name = format!("{}/{:<col_w$}", if *i == selected { "›" } else { " " }, cut(&c.name, col_w));
+                // When filtering, show each match's category cleanly on the right instead of repeating headers.
+                let tag = if !grouped_headers && !c.group.is_empty() && inner_w >= 48 {
+                    format!("  [{}] ", c.group)
+                } else {
+                    String::new()
+                };
+                let about_budget = inner_w.saturating_sub(name.width() + tag.width() + 2);
+                let about = cut(&c.about, about_budget);
+                let gap = " ".repeat(inner_w.saturating_sub(name.width() + about.width() + tag.width() + 1));
+                if *i == selected {
+                    Line::from(vec![
+                        Span::styled(name, theme::selected().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!(" {about}{gap}{tag}"), theme::selected()),
+                    ])
+                } else {
+                    let mut spans = vec![
+                        Span::styled(name, theme::accent()),
+                        Span::styled(format!(" {about}{gap}"), theme::dim()),
+                    ];
+                    if !tag.is_empty() {
+                        spans.push(Span::styled(tag, theme::faint()));
+                    }
+                    Line::from(spans)
+                }
             }
         })
         .collect();
@@ -934,7 +1045,27 @@ fn permission_height(app: &App, screen: Rect) -> u16 {
 fn draw_picker(f: &mut Frame, app: &App, above: Rect) {
     let Some(Overlay::Picker { title, items, selected, filter, kind }) = &app.overlay else { return };
     let visible: Vec<(usize, &super::PickItem)> = items.iter().enumerate().filter(|(_, i)| super::matches_filter(i, filter)).collect();
-    let h = (visible.len().max(1) as u16 + 3).min(above.y.saturating_sub(1)).max(4);
+
+    enum PickRow<'a> {
+        Header(&'a str),
+        Item(usize, &'a super::PickItem),
+    }
+
+    let show_sections = filter.is_empty();
+    let mut display: Vec<PickRow> = Vec::with_capacity(visible.len() + 6);
+    let mut sel_row = 0usize;
+    let sel_pos = visible.iter().position(|(n, _)| n == selected).unwrap_or(0);
+    for (pos, (_, item)) in visible.iter().enumerate() {
+        if show_sections && !item.section.is_empty() {
+            display.push(PickRow::Header(item.section));
+        }
+        if pos == sel_pos {
+            sel_row = display.len();
+        }
+        display.push(PickRow::Item(pos, item));
+    }
+
+    let h = (display.len().max(1) as u16 + 3).min(above.y.saturating_sub(1)).max(4);
     let w = above.width;
     let area = Rect::new(above.x, above.y.saturating_sub(h), w, h);
     f.render_widget(Clear, area);
@@ -947,22 +1078,39 @@ fn draw_picker(f: &mut Frame, app: &App, above: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let rows = inner.height as usize;
-    let sel_pos = visible.iter().position(|(n, _)| n == selected).unwrap_or(0);
-    let first = if sel_pos >= rows { sel_pos + 1 - rows } else { 0 };
+    let first = if sel_row >= rows { sel_row + 1 - rows } else { 0 };
+    let first = if first > 0 && matches!(display.get(first.saturating_sub(1)), Some(PickRow::Header(_))) && sel_row == first {
+        first - 1
+    } else {
+        first
+    };
     let label_w = visible.iter().map(|(_, i)| i.label.width()).max().unwrap_or(0).min((inner.width as usize).saturating_sub(24).clamp(12, 60));
+    let inner_w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     if visible.is_empty() {
         lines.push(plain(" Nothing matches", theme::faint()));
     }
-    for (pos, (_, item)) in visible.iter().enumerate().skip(first).take(rows) {
-        let mark = if item.current { "✓" } else { " " };
-        let label = format!("{}{mark} {:<label_w$}  ", if pos == sel_pos { "›" } else { " " }, cut(&item.label, label_w));
-        let hint = cut(&item.hint, (inner.width as usize).saturating_sub(label.width() + 1));
-        if pos == sel_pos {
-            let pad = " ".repeat((inner.width as usize).saturating_sub(label.width() + hint.width()));
-            lines.push(Line::from(vec![Span::styled(label, theme::selected().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(format!("{hint}{pad}"), theme::selected())]));
-        } else {
-            lines.push(Line::from(vec![Span::styled(label, theme::text()), Span::styled(hint, theme::faint())]));
+    for row in display.iter().skip(first).take(rows) {
+        match row {
+            PickRow::Header(sec) => {
+                let prefix = format!("  {sec}  ");
+                let rule_len = inner_w.saturating_sub(prefix.width() + 1);
+                lines.push(Line::from(vec![
+                    Span::styled(prefix, theme::accent_bold()),
+                    Span::styled("─".repeat(rule_len), theme::faint()),
+                ]));
+            }
+            PickRow::Item(pos, item) => {
+                let mark = if item.current { "✓" } else { " " };
+                let label = format!("{}{mark} {:<label_w$}  ", if *pos == sel_pos { "›" } else { " " }, cut(&item.label, label_w));
+                let hint = cut(&item.hint, inner_w.saturating_sub(label.width() + 1));
+                if *pos == sel_pos {
+                    let pad = " ".repeat(inner_w.saturating_sub(label.width() + hint.width()));
+                    lines.push(Line::from(vec![Span::styled(label, theme::selected().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(format!("{hint}{pad}"), theme::selected())]));
+                } else {
+                    lines.push(Line::from(vec![Span::styled(label, theme::text()), Span::styled(hint, theme::faint())]));
+                }
+            }
         }
     }
     f.render_widget(Paragraph::new(lines), inner);

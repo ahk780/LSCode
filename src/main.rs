@@ -119,6 +119,13 @@ enum Sub {
     Logout,
     /// Show which account is signed in.
     Whoami,
+    /// View or switch your active LessStrict Team workspace (`lscode team`, `lscode team use <name|personal>`).
+    Team {
+        /// Action: status (default) or use
+        action: Option<String>,
+        /// Team name, team ID, or "personal" when switching workspaces.
+        target: Option<String>,
+    },
     /// Install the newest version of LS Code.
     Update,
     /// List the sessions that are running in the background.
@@ -364,11 +371,79 @@ pub async fn connect_config() -> Result<(Api, RemoteConfig)> {
     Ok((api, remote))
 }
 
-/// Connects to LessStrict when signed in, or boots directly into local-first guest mode when not
-/// signed in (or offline) so connected subscriptions, local models, and BYOK API keys always work.
-pub async fn connect() -> Result<Startup> {
+/// Lightweight disk cache of account config & cloud models so CLI/daemon launches open in <20ms
+/// without blocking on LessStrict HTTPS round-trips or 20+ CLI subscription probes. Contains zero secrets.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StartupCacheDisk {
+    #[serde(default)]
+    token_hash: String,
+    #[serde(default)]
+    cached_at: u64,
+    #[serde(default)]
+    remote: RemoteConfig,
+    #[serde(default)]
+    models: Vec<ModelInfo>,
+}
+
+fn startup_cache_path() -> std::path::PathBuf {
+    settings::home_dir().join("startup-cache.json")
+}
+
+fn token_fingerprint(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(token.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn read_startup_cache(token: &str, max_age_secs: u64) -> Option<(RemoteConfig, Vec<ModelInfo>)> {
+    let raw = std::fs::read_to_string(startup_cache_path()).ok()?;
+    let disk: StartupCacheDisk = serde_json::from_str(&raw).ok()?;
+    if disk.token_hash != token_fingerprint(token) {
+        return None;
+    }
+    if now_epoch_secs().saturating_sub(disk.cached_at) > max_age_secs {
+        return None;
+    }
+    Some((disk.remote, disk.models))
+}
+
+fn write_startup_cache(token: &str, remote: &RemoteConfig, cloud_models: &[ModelInfo]) {
+    let path = startup_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let disk = StartupCacheDisk {
+        token_hash: token_fingerprint(token),
+        cached_at: now_epoch_secs(),
+        remote: remote.clone(),
+        models: cloud_models.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string(&disk) {
+        let tmp = path.with_extension("json.tmp");
+        let _ = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+    }
+}
+
+fn warm_subscriptions_in_background() {
+    let _ = subscriptions::load_cached_from_disk();
+    if !subscriptions::cache_is_fresh(300) {
+        tokio::spawn(async {
+            let _ = subscriptions::detect_all().await;
+        });
+    }
+}
+
+/// Fast startup variant used by interactive sessions (CLI daemon): serves fresh disk-cached
+/// LessStrict config/models in <5ms while refreshing live in the background, and never blocks
+/// startup on spawning external CLI subscription probes.
+pub async fn connect_fast() -> Result<Startup> {
+    warm_subscriptions_in_background();
     let Some(token) = auth::load_token() else {
-        let _ = subscriptions::detect_all().await;
         let api = Api::new(None)?;
         let remote = RemoteConfig::guest();
         let mut models = Vec::new();
@@ -378,11 +453,47 @@ pub async fn connect() -> Result<Startup> {
         return Ok(Startup { api, remote, models, signed_in: false, offline_note: None });
     };
 
-    let api = Api::new(Some(token))?;
-    let (remote, models, _) = tokio::join!(api.config(), api.models(), subscriptions::detect_all());
+    if let Some((remote, mut models)) = read_startup_cache(&token, 600) {
+        let api = Api::new(Some(token.clone()))?;
+        api::mark_free(&mut models, &remote);
+        providers::extend(&mut models, remote.features.own_models);
+        local::extend(&mut models, remote.local_models_allowed());
+        subscriptions::extend(&mut models);
+        // Refresh disk cache quietly in the background so subsequent opens stay up to date.
+        let api_bg = api.clone();
+        tokio::spawn(async move {
+            let (r, m) = tokio::join!(api_bg.config_fast(), api_bg.models_fast());
+            if let Ok(rc) = r {
+                write_startup_cache(&token, &rc, &m.unwrap_or_default());
+            }
+        });
+        return Ok(Startup { api, remote, models, signed_in: true, offline_note: None });
+    }
+
+    connect().await
+}
+
+/// Connects to LessStrict when signed in, or boots directly into local-first guest mode when not
+/// signed in (or offline) so connected subscriptions, local models, and BYOK API keys always work.
+pub async fn connect() -> Result<Startup> {
+    warm_subscriptions_in_background();
+    let Some(token) = auth::load_token() else {
+        let api = Api::new(None)?;
+        let remote = RemoteConfig::guest();
+        let mut models = Vec::new();
+        providers::extend(&mut models, true);
+        local::extend(&mut models, true);
+        subscriptions::extend(&mut models);
+        return Ok(Startup { api, remote, models, signed_in: false, offline_note: None });
+    };
+
+    let api = Api::new(Some(token.clone()))?;
+    let (remote, models) = tokio::join!(api.config_fast(), api.models_fast());
     match remote {
         Ok(remote) => {
-            let mut models = models.unwrap_or_default();
+            let cloud = models.unwrap_or_default();
+            write_startup_cache(&token, &remote, &cloud);
+            let mut models = cloud;
             api::mark_free(&mut models, &remote);
             providers::extend(&mut models, remote.features.own_models);
             local::extend(&mut models, remote.local_models_allowed());
@@ -390,6 +501,7 @@ pub async fn connect() -> Result<Startup> {
             Ok(Startup { api, remote, models, signed_in: true, offline_note: None })
         }
         Err(ApiError::Server { status: 401, .. }) => {
+            let _ = std::fs::remove_file(startup_cache_path());
             let remote = RemoteConfig::guest();
             let mut models = Vec::new();
             providers::extend(&mut models, true);
@@ -456,7 +568,9 @@ async fn run() -> Result<()> {
         let _ = e.print();
         std::process::exit(if e.use_stderr() { 1 } else { 0 });
     });
-    update::cleanup();
+    if !matches!(cli.command, Some(Sub::Daemon { .. })) {
+        tokio::task::spawn_blocking(update::cleanup);
+    }
     match cli.command {
         Some(Sub::Login) => return auth::login().await,
         Some(Sub::Logout) => {
@@ -920,7 +1034,70 @@ async fn run() -> Result<()> {
         }
         Some(Sub::Whoami) => {
             let (_, remote) = connect_config().await?;
-            println!("{} ({} plan) on {}", remote.account.email, remote.account.plan.map(|p| p.name).unwrap_or_else(|| "no".into()), base_url());
+            let team_note = remote.team.as_ref().map(|t| format!(" · team: {} ({})", t.name, t.role)).unwrap_or_default();
+            println!("{} ({} plan){} on {}", remote.account.email, remote.account.plan.map(|p| p.name).unwrap_or_else(|| "no".into()), team_note, base_url());
+            return Ok(());
+        }
+        Some(Sub::Team { action, target }) => {
+            let (api, remote) = connect_config().await?;
+            match action.as_deref().unwrap_or("status").to_ascii_lowercase().as_str() {
+                "status" | "list" | "ls" => {
+                    if let Some(t) = &remote.team {
+                        println!("Active workspace: Team \"{}\" ({}) · role: {}", t.name, t.id, t.role);
+                        if !t.owner_plan_active {
+                            println!("  Status: paused (team owner needs an active paid LessStrict plan)");
+                        } else if t.is_paused {
+                            println!("  Status: paused by team admin");
+                        }
+                        if let Some(d) = t.daily_limit_usd {
+                            println!("  Daily spend:   ${:.2} / ${:.2}", t.today_cost_usd, d);
+                        }
+                        if let Some(m) = t.monthly_limit_usd {
+                            println!("  Monthly spend: ${:.2} / ${:.2}", t.month_cost_usd, m);
+                        }
+                        if let Some(tok) = t.monthly_token_limit {
+                            println!("  Monthly tokens: {} / {}", t.month_tokens, tok);
+                        }
+                        if !t.shared_providers.is_empty() {
+                            let names = t.shared_providers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+                            println!("  Shared API keys: {names}");
+                        }
+                    } else {
+                        println!("Active workspace: Personal ({})", remote.account.email);
+                    }
+                    if remote.teams.is_empty() {
+                        println!("\nNo teams yet. Create or join a team at {}/dashboard/teams", base_url());
+                    } else {
+                        println!("\nYour teams:");
+                        let active_id = remote.team.as_ref().map(|t| t.id.as_str());
+                        for t in &remote.teams {
+                            let mark = if active_id == Some(t.id.as_str()) { "*" } else { " " };
+                            println!(" {mark} {}  ({})  role={}  members={}  shared_keys={}", t.name, t.id, t.role, t.member_count, t.provider_count);
+                        }
+                        println!("\nSwitch workspace: lscode team use <team-name-or-id | personal>");
+                    }
+                }
+                "use" | "switch" => {
+                    let wanted = target.as_deref().map(str::trim).unwrap_or("");
+                    if wanted.is_empty() {
+                        bail!("Specify a team name, team ID, or \"personal\". Example: lscode team use personal");
+                    }
+                    if matches!(wanted.to_ascii_lowercase().as_str(), "personal" | "none" | "off" | "me") {
+                        api.set_active_team(None).await.map_err(api::into_anyhow)?;
+                        println!("Switched to your Personal workspace.");
+                    } else {
+                        let low = wanted.to_ascii_lowercase();
+                        let picked = remote
+                            .teams
+                            .iter()
+                            .find(|t| t.id == wanted || t.name.eq_ignore_ascii_case(wanted) || t.name.to_ascii_lowercase().contains(&low))
+                            .ok_or_else(|| anyhow::anyhow!("No team matching \"{wanted}\". Run `lscode team` to list your teams."))?;
+                        api.set_active_team(Some(&picked.id)).await.map_err(api::into_anyhow)?;
+                        println!("Switched active workspace to Team \"{}\" ({}).", picked.name, picked.role);
+                    }
+                }
+                other => bail!("Unknown team action \"{other}\". Use: lscode team [status | use <name|id|personal>]"),
+            }
             return Ok(());
         }
         None => {}
@@ -964,6 +1141,9 @@ async fn run() -> Result<()> {
                 // A model of the user's own that was asked for by name and cannot be used: the run
                 // stops here, instead of quietly doing the work on a model LessStrict bills.
                 if let Some(m) = asked_model.as_deref().filter(|m| m.contains(':') && !s.models.iter().any(|x| x.id == *m)) {
+                    if api::is_team_model_id(m) {
+                        bail!("Team model {m} is not enabled in your active workspace. Run `lscode team` to check your active workspace.");
+                    }
                     if subscriptions::is_subscription_id(m) {
                         bail!("{}", subscriptions::gone(m));
                     }

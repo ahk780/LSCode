@@ -63,7 +63,7 @@ impl ApiError {
                     format!("Could not reach local model: {detail}")
                 }
             }
-            ApiError::Network(detail) if model.contains(':') => {
+            ApiError::Network(detail) if model.contains(':') && !is_team_model_id(model) => {
                 format!("Could not reach model provider: {detail}")
             }
             _ => self.to_string(),
@@ -219,10 +219,24 @@ pub struct ModelInfo {
     /// Connected subscription label ("Claude Code · Max 20x", "Google AI", "Antigravity"), when routed via an official CLI.
     #[serde(default)]
     pub subscription: String,
+    /// When using a LessStrict Team workspace: the active team's display name.
+    #[serde(default)]
+    pub team_name: String,
+    /// When this model is proxied through a team-shared official API key (`team:<providerId>/<modelId>`): the shared provider's name.
+    #[serde(default)]
+    pub team_provider: String,
+    /// TeamProvider ID backing a `team:<providerId>/<modelId>` model.
+    #[serde(default)]
+    pub team_provider_id: String,
+}
+
+/// True for a team-shared provider model proxied through LessStrict (`team:<providerId>/<upstreamModelId>`).
+pub fn is_team_model_id(id: &str) -> bool {
+    id.starts_with("team:")
 }
 
 /// A model the server offers free in LS Code for this account at the moment.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct FreeModel {
     pub id: String,
     #[serde(default)]
@@ -284,10 +298,98 @@ pub struct EffortLevel {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TeamSharedProvider {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TeamSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub owner_email: String,
+    #[serde(default)]
+    pub owner_plan_active: bool,
+    #[serde(default)]
+    pub is_paused: bool,
+    #[serde(default)]
+    pub can_manage: bool,
+    #[serde(default)]
+    pub share_owner_plan: bool,
+    #[serde(default)]
+    pub share_owner_wallet: bool,
+    #[serde(default)]
+    pub daily_limit_usd: Option<f64>,
+    #[serde(default)]
+    pub monthly_limit_usd: Option<f64>,
+    #[serde(default)]
+    pub monthly_token_limit: Option<u64>,
+    #[serde(default)]
+    pub today_cost_usd: f64,
+    #[serde(default)]
+    pub month_cost_usd: f64,
+    #[serde(default)]
+    pub month_tokens: u64,
+    #[serde(default)]
+    pub shared_providers: Vec<TeamSharedProvider>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TeamChoice {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub owner_email: String,
+    #[serde(default)]
+    pub owner_plan_active: bool,
+    #[serde(default)]
+    pub is_paused: bool,
+    #[serde(default)]
+    pub provider_count: u64,
+    #[serde(default)]
+    pub member_count: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RemoteLinks {
+    #[serde(default)]
+    pub billing: Option<String>,
+    #[serde(default)]
+    pub teams: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RemoteConfig {
     #[serde(default)]
     pub account: Account,
+    #[serde(default)]
+    pub team: Option<TeamSummary>,
+    #[serde(default)]
+    pub teams: Vec<TeamChoice>,
+    #[serde(default)]
+    pub can_create_team: bool,
+    #[serde(default)]
+    pub can_share_team_providers: bool,
+    #[serde(default)]
+    pub links: RemoteLinks,
     #[serde(default)]
     pub models: RoleModels,
     #[serde(default)]
@@ -304,7 +406,7 @@ pub struct RemoteConfig {
     pub download_base: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Account {
     #[serde(default)]
     pub email: String,
@@ -312,7 +414,7 @@ pub struct Account {
     pub plan: Option<PlanInfo>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PlanInfo {
     #[serde(default)]
     pub name: String,
@@ -348,7 +450,7 @@ impl RemoteConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RoleModels {
     #[serde(default)]
     pub main: Option<String>,
@@ -358,7 +460,7 @@ pub struct RoleModels {
     pub judge: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Limits {
     #[serde(default)]
     pub requests_per_minute: u32,
@@ -372,7 +474,7 @@ impl Default for Limits {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Features {
     #[serde(default)]
     pub web_search: bool,
@@ -549,6 +651,13 @@ impl Api {
         Ok(Api { http, base: base_url(), token, proxy_sig })
     }
 
+    #[cfg(test)]
+    pub fn new_with_base(base: String, token: Option<String>) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        Api { http, base, token, proxy_sig: None }
+    }
+
     /// The same account, over a connection that follows one session's choice about the proxy.
     pub fn for_proxy(&self, mode: crate::settings::ProxyMode) -> Api {
         let wanted = crate::settings::effective_http_proxy(mode);
@@ -574,7 +683,11 @@ impl Api {
     }
 
     async fn send_json<T: for<'de> Deserialize<'de>>(&self, r: reqwest::RequestBuilder) -> Result<T, ApiError> {
-        let res = r.timeout(Duration::from_secs(45)).send().await.map_err(|e| ApiError::Network(short_net_error(&e)))?;
+        self.send_json_timeout(r, Duration::from_secs(45)).await
+    }
+
+    async fn send_json_timeout<T: for<'de> Deserialize<'de>>(&self, r: reqwest::RequestBuilder, timeout: Duration) -> Result<T, ApiError> {
+        let res = r.timeout(timeout).send().await.map_err(|e| ApiError::Network(short_net_error(&e)))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| ApiError::Network(short_net_error(&e)))?;
         if !status.is_success() {
@@ -587,6 +700,11 @@ impl Api {
         self.send_json(self.request(reqwest::Method::GET, "/v1/lscode/config")).await
     }
 
+    /// Startup variant with a short timeout so offline or firewalled launches fall back to local mode quickly.
+    pub async fn config_fast(&self) -> Result<RemoteConfig, ApiError> {
+        self.send_json_timeout(self.request(reqwest::Method::GET, "/v1/lscode/config"), Duration::from_secs(6)).await
+    }
+
     pub async fn models(&self) -> Result<Vec<ModelInfo>, ApiError> {
         #[derive(Deserialize)]
         struct List {
@@ -594,6 +712,51 @@ impl Api {
         }
         let list: List = self.send_json(self.request(reqwest::Method::GET, "/v1/models")).await?;
         Ok(list.data)
+    }
+
+    /// Startup variant with a short timeout for snappy CLI/daemon boot.
+    pub async fn models_fast(&self) -> Result<Vec<ModelInfo>, ApiError> {
+        #[derive(Deserialize)]
+        struct List {
+            data: Vec<ModelInfo>,
+        }
+        let list: List = self.send_json_timeout(self.request(reqwest::Method::GET, "/v1/models"), Duration::from_secs(6)).await?;
+        Ok(list.data)
+    }
+
+    /// Switches the active LessStrict workspace for this account (`None` = Personal workspace).
+    pub async fn set_active_team(&self, team_id: Option<&str>) -> Result<Option<String>, ApiError> {
+        #[derive(Deserialize)]
+        struct Res {
+            #[serde(default)]
+            active_team_id: Option<String>,
+        }
+        let res: Res = self
+            .send_json(self.request(reqwest::Method::POST, "/v1/lscode/teams/active").json(&json!({ "team_id": team_id })))
+            .await?;
+        Ok(res.active_team_id)
+    }
+
+    /// Shares an official API key with a LessStrict Team (requires explicit `consent_accepted: true`).
+    pub async fn share_team_provider(&self, payload: &Value) -> Result<Value, ApiError> {
+        self.send_json(self.request(reqwest::Method::POST, "/v1/lscode/teams/providers").json(payload)).await
+    }
+
+    /// Revokes and deletes a team-shared provider key from LessStrict servers.
+    pub async fn unshare_team_provider(&self, team_id: &str, slug_or_id: &str) -> Result<Value, ApiError> {
+        let enc = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        };
+        let path = format!("/v1/lscode/teams/providers?team_id={}&slug={}", enc(team_id), enc(slug_or_id));
+        self.send_json(self.request(reqwest::Method::DELETE, &path)).await
     }
 
     pub async fn exchange_setup_code(&self, code: &str) -> Result<Exchanged, ApiError> {
@@ -697,9 +860,9 @@ impl Api {
         if let Some((route, model)) = crate::providers::route(req.model) {
             return crate::providers::chat(&self.http, &route, &model, &req, events, cancel).await;
         }
-        // An id with a colon is one of the user's own models (no LessStrict model has one). With its
-        // provider gone, LessStrict is not asked for a model it never had: the user is told at once.
-        if req.model.contains(':') {
+        // An id with a colon is one of the user's own models (no LessStrict hosted model has one),
+        // EXCEPT `team:<providerId>/<modelId>` which is proxied by LessStrict using the team's shared key.
+        if req.model.contains(':') && !is_team_model_id(req.model) {
             return Err(ApiError::Server { status: 400, code: "own_model_unavailable".to_string(), message: crate::providers::gone(req.model) });
         }
         let body = build_body(&req);
@@ -995,5 +1158,51 @@ mod body_tests {
         .unwrap();
         assert!(!admin_off.local_models_allowed());
         assert!(admin_off.local_models_reason().contains("switched off"));
+    }
+
+    #[test]
+    fn team_models_and_remote_config_deserialize_cleanly() {
+        assert!(is_team_model_id("team:prov_1/claude-sonnet-4-5"));
+        assert!(!is_team_model_id("openai:gpt-5"));
+        assert!(!is_team_model_id("ls-coder"));
+        // Network error on a team: model should still mention LessStrict (not third-party provider).
+        assert!(ApiError::Network("timeout".into()).display_for("team:prov_1/gpt-5").contains("LessStrict"));
+
+        let cfg: RemoteConfig = serde_json::from_value(json!({
+            "account": { "email": "dev@acme.io", "plan": { "slug": "pro", "name": "Pro", "is_free": false } },
+            "team": {
+                "id": "team_1",
+                "name": "Acme Eng",
+                "slug": "acme-eng",
+                "role": "OWNER",
+                "owner_email": "dev@acme.io",
+                "owner_plan_active": true,
+                "can_manage": true,
+                "daily_limit_usd": 10.0,
+                "today_cost_usd": 2.5,
+                "shared_providers": [{ "id": "p1", "slug": "anthropic", "name": "Anthropic", "is_enabled": true }]
+            },
+            "teams": [{ "id": "team_1", "name": "Acme Eng", "role": "OWNER", "owner_plan_active": true, "member_count": 4, "provider_count": 1 }],
+            "can_create_team": true,
+            "can_share_team_providers": true,
+            "links": { "teams": "https://lessstrict.com/dashboard/teams" }
+        }))
+        .unwrap();
+        assert_eq!(cfg.team.as_ref().unwrap().name, "Acme Eng");
+        assert_eq!(cfg.team.as_ref().unwrap().shared_providers.len(), 1);
+        assert!(cfg.can_create_team && cfg.can_share_team_providers);
+        assert_eq!(cfg.links.teams.as_deref(), Some("https://lessstrict.com/dashboard/teams"));
+
+        let m: ModelInfo = serde_json::from_value(json!({
+            "id": "team:p1/claude-sonnet-4-5",
+            "name": "Claude Sonnet 4.5",
+            "team_name": "Acme Eng",
+            "team_provider": "Anthropic",
+            "team_provider_id": "p1"
+        }))
+        .unwrap();
+        assert_eq!(m.team_name, "Acme Eng");
+        assert_eq!(m.team_provider, "Anthropic");
+        assert_eq!(m.team_provider_id, "p1");
     }
 }

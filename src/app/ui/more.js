@@ -68,7 +68,7 @@ const act = (what, more) => post({ t: "do", what, ...(more || {}) });
 const idle = (what) => { if (S.busy) { toast(`Stop the running task before you ${what}.`); return false; } return true; };
 
 // ---------- Attaching files ----------
-$("attach").addEventListener("click", () => post({ t: "pick_files" }));
+$("attach").addEventListener("click", () => { closeMenus(); post({ t: "pick_files" }); });
 window.addEventListener("dragover", (e) => e.preventDefault());
 window.addEventListener("drop", (e) => e.preventDefault());
 
@@ -234,6 +234,7 @@ window.onMoreEvent = function (kind, v) {
 // Each part opens on a click and is fetched then, so opening Settings stays instant.
 const PARTS = [
   ["models", "Judge, subagents and limits", null],
+  ["team", "Team & workspaces", "team"],
   ["subscriptions", "Subscriptions", "subscriptions"],
   ["providers", "Your own models", "providers"],
   ["local", "Local models", "local"],
@@ -271,6 +272,13 @@ window.onData = function (m) {
   if (m.what === "proxy" && S.boot) S.boot.proxy = !!(m.data && m.data.address);
   const part = document.querySelector(`.part[data-part="${m.what}"] .part-body`);
   if (part) drawPart(m.what, part);
+};
+window.onTeamStateChanged = function (d) {
+  S.data.team = d;
+  for (const k of ["team", "providers", "subscriptions"]) {
+    const p = document.querySelector(`.part[data-part="${k}"] .part-body`);
+    if (p && S.data[k] !== undefined) drawPart(k, p);
+  }
 };
 const line = (box, name, about, ...controls) => { const r = el("div", "row"); const d = el("div"); d.append(el("div", "n", name), el("div", "d", about || "")); const c = el("div", "chips"); for (const k of controls) if (k.getAttribute("role") === "switch") k.setAttribute("aria-label", name); c.append(...controls); r.append(d, c); box.appendChild(r); return r; };
 const button = (label, fn, cls) => { const b = el("button", "btn small " + (cls || ""), label); b.addEventListener("click", fn); return b; };
@@ -341,8 +349,12 @@ function providerCard(p, d) {
   acts.append(
     refresh,
     button(p.signed_in ? "Sign in again" : "Change key", () => (p.signed_in ? act("provider_login", { name: p.id }) : providerForm(d.presets.find((x) => x.id === p.preset) || { id: "custom", name: p.name }, p))),
-    button("Remove", () => act("provider_remove", { name: p.id })),
   );
+  if (p.has_key && p.base && p.base.startsWith("https://")) {
+    const teamBtn = makeTeamShareButton("provider", p.id, p.name);
+    if (teamBtn) acts.append(teamBtn);
+  }
+  acts.append(button("Remove", () => act("provider_remove", { name: p.id })));
   head.append(title, acts);
   card.appendChild(head);
   if (p.problem) card.appendChild(el("p", "byo-note", `${p.problem} Add a model by its id below.`));
@@ -495,6 +507,15 @@ let drawPart = function (key, box) {
       if (!(d[scope] || []).length) para(box, "Nothing yet.");
       box.appendChild(button("Add a fact…", () => form("Remember a fact", [{ key: "fact", label: "One sentence", placeholder: scope === "project" ? "Tests run with npm test" : "I prefer short answers" }], "Remember", (v) => { if (!v.fact.trim()) return false; act("memory_add", { scope, fact: v.fact.trim() }); })));
     }
+  } else if (key === "team") {
+    drawTeamSection(box, d || {
+      signed_in: !!(S.boot && S.boot.signed_in || S.boot && S.boot.signedIn),
+      team: S.boot ? S.boot.team : null,
+      teams: S.boot ? (S.boot.teams || []) : [],
+      can_create_team: !!(S.boot && S.boot.can_create_team),
+      can_share_team_providers: !!(S.boot && S.boot.can_share_team_providers),
+      teams_url: (S.boot && S.boot.teams_url) || "https://lessstrict.com/dashboard/teams",
+    });
   } else if (key === "subscriptions") {
     drawSubscriptionsSection(box, d || { auto_connect: true, connected: 0, installed: 0, items: [] });
   } else if (key === "providers") {
@@ -1757,7 +1778,10 @@ function drawSubscriptionsSection(box, d) {
           act("sub_test", { id: s.id });
         });
         testBtn.disabled = isTesting;
-        acts.append(testBtn, button("+ Add model", openAddModelForm), button("Update key", openZaiForm), button("Disconnect", () => act("sub_zai_disconnect")));
+        acts.append(testBtn, button("+ Add model", openAddModelForm), button("Update key", openZaiForm));
+        const zaiTeamBtn = makeTeamShareButton("zai", "zai", "Z.AI GLM Coding Plan");
+        if (zaiTeamBtn) acts.append(zaiTeamBtn);
+        acts.append(button("Disconnect", () => act("sub_zai_disconnect")));
       } else {
         acts.append(button("Connect Z.AI Plan", openZaiForm, "primary"));
         if (s.docs_url) acts.append(button("Get Coding Plan ↗", () => post({ t: "open", url: s.docs_url })));
@@ -1802,9 +1826,236 @@ function drawSubscriptionsSection(box, d) {
   const trust = el("div", "sub-trust");
   trust.append(
     el("strong", "", "Official CLI & keychain architecture"),
-    el("span", "", " — LS Code delegates turns directly to each official installed CLI and queries live model lists, capabilities, and flags dynamically. OAuth tokens stay inside each CLI (and Z.AI keys stay in your OS keychain) — never read, copied, or sent to LessStrict."),
+    el("span", "", " — LS Code delegates turns directly to each official installed CLI and queries live model lists, capabilities, and flags dynamically. CLI OAuth tokens stay strictly on your own computer and are never uploaded or team-shared. To share Claude, Gemini, OpenAI, or Z.AI models with a LessStrict Team, connect an official API key (in Your own models or Z.AI above) and opt in to Share with Team after explicit confirmation."),
   );
   box.append(trust);
+}
+
+// ---------- LessStrict Teams: workspaces, budgets & consented team API key sharing ----------
+function manageableTeams() {
+  const list = (S.boot && S.boot.teams) || [];
+  return list.filter((t) => (t.role === "OWNER" || t.role === "ADMIN") && t.owner_plan_active);
+}
+
+function activeSharedProvider(slug) {
+  const cur = S.boot && S.boot.team;
+  if (!cur || !Array.isArray(cur.shared_providers)) return null;
+  return cur.shared_providers.find((p) => p.slug === slug) || null;
+}
+
+function openTeamShareConsentDialog({ source, providerId, providerName }) {
+  const teams = manageableTeams();
+  if (!teams.length) {
+    return dialog("Share with a LessStrict Team", (body) => {
+      body.appendChild(el("p", "d", "Team API key sharing is available to Team Owners and Admins on a paid LessStrict plan. Create a team on your LessStrict dashboard first, then return here to share official API keys."));
+    }, [["Open Teams Dashboard ↗", "primary", () => { closeDialog(); act("team_open_dashboard"); }]]);
+  }
+  const activeId = S.boot && S.boot.team && teams.some((t) => t.id === S.boot.team.id) ? S.boot.team.id : teams[0].id;
+  let selectedTeamId = activeId;
+  let accepted = false;
+  let confirmBtn = null;
+
+  dialog(`Share ${providerName} with your team`, (body) => {
+    const warn = el("div", "team-consent-box");
+    warn.append(
+      el("div", "team-consent-title", "Important: Your API key will be sent to LessStrict's servers"),
+      el("p", "team-consent-body", `Enabling Team Share transmits your ${providerName} API key over HTTPS to LessStrict and stores it encrypted (AES-256-GCM) on LessStrict's servers. Team members will see approved models and run requests under your team's budgets and usage logs without ever seeing the raw key. You can revoke and permanently delete this key from LessStrict anytime.`),
+    );
+    body.appendChild(warn);
+
+    if (teams.length > 1) {
+      const wrap = el("label", "field-row");
+      wrap.appendChild(el("span", "lab", "Share with team"));
+      const sel = el("select", "field long");
+      for (const t of teams) {
+        const o = el("option", "", `${t.name} (${t.role})`);
+        o.value = t.id;
+        if (t.id === selectedTeamId) o.selected = true;
+        sel.appendChild(o);
+      }
+      sel.addEventListener("change", () => { selectedTeamId = sel.value; });
+      wrap.appendChild(sel);
+      body.appendChild(wrap);
+    } else {
+      body.appendChild(el("p", "d", `Target team: ${teams[0].name} (${teams[0].member_count} member${teams[0].member_count === 1 ? "" : "s"}).`));
+    }
+
+    const chkRow = el("label", "team-consent-check");
+    const chk = el("input");
+    chk.type = "checkbox";
+    chk.addEventListener("change", () => {
+      accepted = chk.checked;
+      if (confirmBtn) confirmBtn.disabled = !accepted;
+    });
+    chkRow.append(chk, el("span", "", `I understand my ${providerName} API key will be sent to and stored encrypted on LessStrict's servers for my team.`));
+    body.appendChild(chkRow);
+  }, [[
+    "Encrypt & share with team",
+    "primary",
+    () => {
+      if (!accepted) {
+        toast("Please check the confirmation box first.", 4000, true);
+        return;
+      }
+      closeDialog();
+      act("team_provider_share", {
+        source,
+        provider_id: providerId,
+        team_id: selectedTeamId,
+        consent_accepted: true,
+      });
+    },
+  ]]);
+
+  confirmBtn = $("modal-actions").querySelector(".btn.primary");
+  if (confirmBtn) confirmBtn.disabled = true;
+}
+
+function makeTeamShareButton(source, providerId, providerName) {
+  if (!S.boot || !S.boot.signedIn) return null;
+  const teams = manageableTeams();
+  if (!teams.length) return null;
+  const shared = activeSharedProvider(providerId);
+  if (shared && S.boot.team && S.boot.team.can_manage) {
+    const b = button("Shared · Stop", () => {
+      dialog(`Stop sharing ${providerName}?`, (body) => {
+        body.appendChild(el("p", "d", `This immediately deletes the encrypted ${providerName} API key from LessStrict's servers and removes its shared models from ${S.boot.team.name}. Your local key in this computer's keychain stays untouched.`));
+      }, [[
+        "Stop sharing & delete key",
+        "bad",
+        () => {
+          closeDialog();
+          act("team_provider_unshare", { team_id: S.boot.team.id, slug: shared.slug, label: providerName });
+        },
+      ]]);
+    }, "team-shared");
+    b.title = `Shared encrypted with ${S.boot.team.name} — click to revoke and delete from LessStrict`;
+    return b;
+  }
+  const b = button("Share with Team", () => openTeamShareConsentDialog({ source, providerId, providerName }));
+  b.title = "Send this official API key encrypted to LessStrict so your team can use approved models under team budgets";
+  return b;
+}
+
+function drawTeamSection(box, d) {
+  const signedIn = !!(d.signed_in || (S.boot && S.boot.signedIn));
+  const cur = d.team || null;
+  const teams = Array.isArray(d.teams) ? d.teams : [];
+
+  // Hero card
+  const hero = el("div", "team-hero");
+  const head = el("div", "team-hero-head");
+  const info = el("div");
+  info.append(
+    el("div", "loc-hw-kicker", "LESSSTRICT TEAMS"),
+    el("div", "sub-hero-title", cur ? `Active team: ${cur.name}` : signedIn ? "Personal workspace" : "Sign in to use LessStrict Teams"),
+    el("p", "d", cur
+      ? `Role: ${cur.role} · Owner: ${cur.owner_email}${!cur.owner_plan_active ? " · Paused (owner plan inactive)" : cur.is_paused ? " · Your access is paused" : ""}`
+      : signedIn
+        ? (teams.length ? "Switch into any team below to use shared models and budgets, or manage teams on lessstrict.com." : d.can_create_team ? "Your paid plan includes LessStrict Teams. Create a team on lessstrict.com to invite teammates, set limits, and share models." : "Upgrade to any paid LessStrict plan to create a Team, or accept an invite link from a teammate.")
+        : "Teams let paid-plan owners share their LessStrict plan, model allowlists, per-member spend/token caps, and optional encrypted API keys across teammates."),
+  );
+  const acts = el("div", "chips");
+  if (!signedIn) {
+    acts.append(button("Sign in to LessStrict", () => { $("settings").hidden = true; if (window.openSignIn) window.openSignIn(true); }, "primary"));
+  } else {
+    acts.append(
+      button("Open Teams Dashboard ↗", () => act("team_open_dashboard"), "primary"),
+      button("Refresh", () => post({ t: "q", what: "team" })),
+    );
+  }
+  head.append(info, acts);
+  hero.appendChild(head);
+  box.appendChild(hero);
+
+  if (!signedIn) return;
+
+  // Budget meters for active team
+  if (cur) {
+    const meters = el("div", "team-meters");
+    const addMeter = (label, used, limit, fmt) => {
+      const card = el("div", "team-meter");
+      const top = el("div", "team-meter-top");
+      top.append(el("span", "team-meter-lbl", label), el("span", "team-meter-val", limit != null ? `${fmt(used)} / ${fmt(limit)}` : `${fmt(used)} · no cap`));
+      card.appendChild(top);
+      if (limit != null && limit > 0) {
+        const pct = Math.min(100, Math.round((used / limit) * 100));
+        const bar = el("div", "team-meter-bar");
+        const fill = el("div", `team-meter-fill${pct >= 90 ? " warn" : ""}`);
+        fill.style.width = `${pct}%`;
+        bar.appendChild(fill);
+        card.appendChild(bar);
+      }
+      meters.appendChild(card);
+    };
+    const usd = (v) => `$${Number(v || 0).toFixed(2)}`;
+    const toks = (v) => (v >= 1e6 ? `${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `${Math.round(v / 1e3)}k` : String(v || 0));
+    addMeter("Today's spend", cur.today_cost_usd, cur.daily_limit_usd, usd);
+    addMeter("Monthly spend", cur.month_cost_usd, cur.monthly_limit_usd, usd);
+    addMeter("Monthly tokens", cur.month_tokens, cur.monthly_token_limit, toks);
+    box.appendChild(meters);
+  }
+
+  // Workspace switcher
+  box.appendChild(el("div", "sub", "Switch workspace"));
+  const wsList = el("div", "team-ws-list");
+  const addWs = (title, desc, active, teamId) => {
+    const r = el("div", `team-ws-row${active ? " active" : ""}`);
+    const left = el("div");
+    const nameRow = el("div", "team-ws-title");
+    nameRow.append(el("b", "", title));
+    if (active) nameRow.append(el("span", "tag team", "Active"));
+    left.append(nameRow, el("div", "d", desc));
+    const right = el("div", "chips");
+    if (!active) {
+      right.append(button("Switch", () => act("team_switch", { team_id: teamId }), "primary"));
+    }
+    r.append(left, right);
+    wsList.appendChild(r);
+  };
+  addWs("Personal", `${(S.boot && S.boot.email) || "Your account"}${S.boot && S.boot.plan ? ` · ${S.boot.plan} plan` : ""}`, !cur, null);
+  for (const t of teams) {
+    const statusNote = !t.owner_plan_active ? " · owner plan inactive" : t.is_paused ? " · paused" : "";
+    addWs(
+      t.name,
+      `${t.role} · ${t.member_count} member${t.member_count === 1 ? "" : "s"} · ${t.provider_count} shared key${t.provider_count === 1 ? "" : "s"}${statusNote}`,
+      !!(cur && cur.id === t.id),
+      t.id,
+    );
+  }
+  box.appendChild(wsList);
+
+  // Team-shared official API keys
+  if (cur) {
+    box.appendChild(el("div", "sub", `Shared API keys in ${cur.name}`));
+    const shared = Array.isArray(cur.shared_providers) ? cur.shared_providers : [];
+    if (shared.length) {
+      for (const p of shared) {
+        const controls = [];
+        if (cur.can_manage) {
+          controls.push(button("Revoke & delete", () => {
+            dialog(`Revoke ${p.name}?`, (b) => {
+              b.appendChild(el("p", "d", `This deletes the encrypted ${p.name} key from LessStrict and immediately revokes team access to its models.`));
+            }, [["Revoke & delete", "bad", () => { closeDialog(); act("team_provider_unshare", { team_id: cur.id, slug: p.slug, label: p.name }); }]]);
+          }, "bad"));
+        }
+        line(box, p.name, `${p.is_enabled ? "Active · encrypted on LessStrict" : "Paused"} · slug: ${p.slug}`, ...controls);
+      }
+    } else {
+      para(box, cur.can_manage
+        ? "No shared API keys yet. Open Your own models or Subscriptions (Z.AI) to share an official API key with explicit confirmation, or add one on the Teams Dashboard."
+        : "This team has no shared external API keys right now. You can use all LessStrict models enabled by your team admin.");
+    }
+    if (cur.can_manage) {
+      const quick = el("div", "chips team-quick-links");
+      quick.append(
+        button("Share from Your own models →", () => { if (typeof showSettingsPage === "function") showSettingsPage("providers"); }),
+        button("Share Z.AI Coding Plan →", () => { if (typeof showSettingsPage === "function") showSettingsPage("subscriptions"); }),
+        button("Invite members & analytics ↗", () => act("team_open_dashboard")),
+      );
+      box.appendChild(quick);
+    }
+  }
 }
 
 function renderHfResults(host, d) {
@@ -2410,22 +2661,108 @@ $("input").addEventListener("paste", (e) => {
   }
 });
 
-// ---------- Goal, switched on in the message box ----------
-// With it on, what is written is the goal: the AI works on it and a judge checks the result,
+// ---------- Goal & Repeat Prompt, switched on from the unified + tools menu ----------
+// With Goal on, what is written is the goal: the AI works on it and a judge checks the result,
 // sending it back until it is really done. Rounds and a spending limit sit right above.
 S.goalMode = false;
 const PLAIN = { busy: "Write to the AI while it works; it takes your message in at its next step", idle: "Describe a task and press Enter" };
+function syncToolsIndicator() {
+  const rep = S.state && S.state.repeat;
+  const gOn = !!S.goalMode;
+  const rOn = !!rep;
+  const sOn = !!(S.settings && S.settings.short_replies);
+  const gBtn = $("goal-toggle");
+  if (gBtn) {
+    gBtn.setAttribute("aria-pressed", String(gOn));
+    gBtn.setAttribute("aria-checked", String(gOn));
+    gBtn.classList.toggle("active", gOn);
+  }
+  const gState = $("goal-menu-state");
+  if (gState) gState.classList.toggle("on", gOn);
+
+  const rWrap = $("repeat-item-wrap");
+  if (rWrap) rWrap.classList.toggle("active", rOn);
+  const rBtn = $("repeat-toggle");
+  if (rBtn) {
+    rBtn.setAttribute("aria-pressed", String(rOn));
+    rBtn.setAttribute("aria-checked", String(rOn));
+    rBtn.classList.toggle("active", rOn);
+  }
+  const rState = $("repeat-menu-state");
+  if (rState) {
+    if (!rep) rState.textContent = "Set up ›";
+    else if (rep.runs > 0) rState.textContent = rep.max_runs ? `Round ${rep.runs}/${rep.max_runs}` : `Round ${rep.runs}`;
+    else rState.textContent = "Armed";
+    rState.classList.toggle("on", rOn);
+    rState.classList.toggle("repeat", rOn);
+  }
+  const rDesc = $("repeat-menu-desc");
+  if (rDesc) {
+    if (rep && rep.prompt) {
+      const line = String(rep.prompt).trim().split(/\r?\n/)[0];
+      rDesc.textContent = line.length > 48 ? line.slice(0, 47) + "…" : line;
+    } else {
+      rDesc.textContent = "Auto re-send when AI finishes";
+    }
+  }
+  const rOff = $("repeat-menu-off");
+  if (rOff) rOff.hidden = !rOn;
+
+  const sBtn = $("short-toggle");
+  if (sBtn) {
+    sBtn.setAttribute("aria-pressed", String(sOn));
+    sBtn.setAttribute("aria-checked", String(sOn));
+    sBtn.classList.toggle("active", sOn);
+  }
+  const sState = $("short-menu-state");
+  if (sState) {
+    sState.classList.toggle("on", sOn);
+    sState.classList.toggle("short", sOn);
+  }
+
+  const activeNames = [];
+  if (gOn) activeNames.push("Goal mode");
+  if (rOn) activeNames.push("Repeat prompt");
+  if (sOn) activeNames.push("Short replies");
+  const badge = $("tools-active-badge");
+  if (badge) {
+    badge.textContent = activeNames.length ? `${activeNames.length} active` : "Drop files anywhere";
+    badge.classList.toggle("on", activeNames.length > 0);
+  }
+
+  const dot = $("tools-dot");
+  if (dot) dot.hidden = activeNames.length === 0;
+  const tBtn = $("tools-btn");
+  if (tBtn) {
+    tBtn.classList.toggle("has-active", activeNames.length > 0);
+    tBtn.classList.toggle("has-short", sOn);
+    tBtn.classList.toggle("has-goal", gOn);
+    tBtn.classList.toggle("has-repeat", rOn);
+    tBtn.title = activeNames.length
+      ? `Active: ${activeNames.join(", ")} — click for tools & modes`
+      : "Add files, Goal mode, Repeat prompt, Short replies & tools";
+  }
+}
+window.syncToolsIndicator = syncToolsIndicator;
+window.setShortReplies = function (on) {
+  const next = !!on;
+  S.settings = { ...(S.settings || {}), short_replies: next };
+  post({ t: "set", patch: { short_replies: next } });
+  syncToolsIndicator();
+  if (!$("settings").hidden) drawSettings();
+  toast(next ? "Short replies enabled — final answers will stay brief and easy to scan." : "Short replies off — back to normal detailed replies.");
+};
 function setGoalMode(on) {
   if (on && S.busy) { toast("A goal can be started when the running task has finished or been stopped."); return; }
   S.goalMode = on;
   $("goal-bar").hidden = !on;
-  $("goal-toggle").setAttribute("aria-pressed", String(on));
   $("composer").classList.toggle("goal", on);
   if (on && !$("goal-budget").value && S.state && S.state.budget_usd) $("goal-budget").value = S.state.budget_usd;
   $("input").placeholder = on ? "Describe the goal: what should be true when it is finished?" : S.busy ? PLAIN.busy : PLAIN.idle;
+  syncToolsIndicator();
   $("input").focus();
 }
-$("goal-toggle").addEventListener("click", () => setGoalMode(!S.goalMode));
+$("goal-toggle").addEventListener("click", () => { closeMenus(); setGoalMode(!S.goalMode); });
 $("goal-off").addEventListener("click", () => setGoalMode(false));
 window.sendGoal = function (text) {
   if (!text.trim()) return;
@@ -2437,11 +2774,220 @@ window.sendGoal = function (text) {
   post({ t: "cmd", cmd: { GoalStart: { text, rounds } } });
   setGoalMode(false);
 };
+
+// ---------- Repeat Prompt: automatically re-send a prompt whenever AI finishes ----------
+window.drawRepeatBar = function () {
+  const bar = $("repeat-bar");
+  if (!bar) return;
+  const rep = S.state && S.state.repeat;
+  const on = !!rep;
+  bar.hidden = !on;
+  bar.classList.toggle("working", on && !!S.busy);
+  $("composer").classList.toggle("repeat-on", on);
+  if (rep) {
+    const status = $("repeat-status");
+    if (status) {
+      if (rep.runs > 0) {
+        status.textContent = rep.max_runs ? `Round ${rep.runs} / ${rep.max_runs}` : `Round ${rep.runs}`;
+      } else if (S.busy) {
+        status.textContent = rep.max_runs ? `Armed · 0/${rep.max_runs} · next after turn` : "Armed · next after turn";
+      } else {
+        status.textContent = rep.max_runs ? `Armed · up to ${rep.max_runs} rounds` : "Armed · runs after next turn";
+      }
+    }
+    const prev = $("repeat-preview");
+    if (prev) {
+      const firstLine = String(rep.prompt || "").trim().split(/\r?\n/)[0];
+      prev.textContent = firstLine.length > 90 ? firstLine.slice(0, 89) + "…" : firstLine;
+      prev.title = rep.prompt || "Edit repeat prompt";
+    }
+  }
+  syncToolsIndicator();
+};
+window.openRepeatDialog = function () {
+  closeMenus();
+  const rep = S.state && S.state.repeat;
+  const draft = $("input").value.trim();
+  const useDraft = !rep && !!draft;
+  const initialPrompt = rep ? rep.prompt : (draft || S.lastRepeatPrompt || "");
+  const initialMax = rep && rep.max_runs ? String(rep.max_runs) : "";
+  const busy = !!S.busy;
+  let ta = null, maxInput = null, startCheck = null;
+  const submitRepeat = () => {
+    const prompt = (ta ? ta.value : "").trim();
+    if (!prompt) { toast("Enter a prompt to repeat."); if (ta) ta.focus(); return false; }
+    let maxRuns = null;
+    const rawMax = maxInput ? maxInput.value.trim() : "";
+    if (rawMax) {
+      const n = Number(rawMax);
+      if (!Number.isInteger(n) || n < 1 || n > 1000) {
+        toast("Max rounds must be a whole number from 1 to 1000 (or leave blank for unlimited).");
+        if (maxInput) maxInput.focus();
+        return false;
+      }
+      maxRuns = n;
+    }
+    const startNow = rep ? false : (!busy && (!startCheck || startCheck.checked));
+    S.lastRepeatPrompt = prompt;
+    if (useDraft && $("input").value.trim() === draft) {
+      $("input").value = "";
+      clearTimeout(Kept.timer);
+      Kept.set("draft", "");
+      grow();
+    }
+    post({ t: "cmd", cmd: { RepeatSet: { prompt, max_runs: maxRuns, start_now: startNow } } });
+    closeDialog();
+    return true;
+  };
+  const actions = [];
+  if (rep) {
+    actions.push(["Turn off repeat", "danger", () => { post({ t: "cmd", cmd: "RepeatStop" }); closeDialog(); }]);
+  }
+  actions.push(["Cancel", "", closeDialog]);
+  actions.push([rep ? "Save changes" : (busy ? "Arm repeat" : "Start repeating"), "primary", submitRepeat]);
+  dialog(rep ? "Edit repeat prompt" : "Repeat prompt", (body) => {
+    const lead = el("p", "d repeat-lead", busy
+      ? "The AI is currently working. Arming a repeat prompt sends this prompt automatically the moment the current turn finishes — and keeps repeating after every finished turn until you turn it off."
+      : "Every time the AI finishes a turn in this session, LS Code automatically sends this prompt back so it keeps working until you turn it off.");
+    body.appendChild(lead);
+    const promptWrap = el("div", "field-wrap");
+    const headRow = el("div", "repeat-field-head");
+    headRow.appendChild(el("label", "", "Prompt to repeat"));
+    if (S.lastUserPrompt && S.lastUserPrompt !== initialPrompt) {
+      const reuse = el("button", "repeat-reuse-btn", "Use last message");
+      reuse.type = "button";
+      reuse.title = S.lastUserPrompt.slice(0, 140);
+      reuse.addEventListener("click", () => {
+        if (!ta) return;
+        ta.value = S.lastUserPrompt;
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      });
+      headRow.appendChild(reuse);
+    }
+    ta = el("textarea", "field repeat-ta");
+    ta.rows = 5;
+    ta.placeholder = "e.g. Check the remaining TODOs, test your changes, fix any bugs or edge cases, and keep improving the implementation.";
+    ta.value = initialPrompt;
+    ta.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); submitRepeat(); }
+    });
+    promptWrap.append(headRow, ta);
+    body.appendChild(promptWrap);
+
+    const optRow = el("div", "repeat-opts-row");
+    const maxWrap = el("div", "field-wrap repeat-max-wrap");
+    maxWrap.appendChild(el("label", "", "Max rounds (optional)"));
+    maxInput = el("input", "field");
+    maxInput.type = "number";
+    maxInput.min = "1";
+    maxInput.max = "1000";
+    maxInput.placeholder = "Unlimited";
+    maxInput.value = initialMax;
+    maxWrap.append(maxInput, el("div", "hint", "Leave blank to keep repeating until you click Turn off."));
+    optRow.appendChild(maxWrap);
+    body.appendChild(optRow);
+
+    if (!rep && !busy) {
+      const chkRow = el("label", "repeat-check");
+      startCheck = el("input");
+      startCheck.type = "checkbox";
+      startCheck.checked = true;
+      chkRow.append(startCheck, el("span", "", "Start round 1 immediately"));
+      body.appendChild(chkRow);
+    }
+    setTimeout(() => { if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }, 0);
+  }, actions);
+};
+
+// Extensible registry so future composer tools/modes can plug cleanly into the single "+" menu.
+window.registerComposerTool = function (sectionKey, opts) {
+  const menu = $("tools-menu");
+  if (!menu || !opts || !opts.id) return null;
+  if ($(opts.id)) return $(opts.id);
+  const quickGrid = sectionKey === "input" ? $("tools-quick-grid") : null;
+  if (quickGrid) {
+    const btn = el("button", "tools-quick-card");
+    btn.id = opts.id;
+    btn.type = "button";
+    btn.setAttribute("role", opts.role || "menuitem");
+    if (opts.title) btn.title = opts.title;
+    const ico = el("span", "tools-ico");
+    if (opts.iconSvg) ico.innerHTML = opts.iconSvg;
+    const meta = el("span", "tools-q-meta");
+    meta.append(el("span", "n", opts.label || opts.id), el("span", "d", opts.desc || opts.tag || ""));
+    btn.append(ico, meta);
+    if (opts.onClick) btn.addEventListener("click", (e) => { closeMenus(); opts.onClick(e, btn); });
+    quickGrid.appendChild(btn);
+    return btn;
+  }
+  let sec = menu.querySelector(`.tools-section[data-section="${sectionKey}"]`);
+  if (!sec) {
+    sec = el("div", "tools-section");
+    sec.dataset.section = sectionKey;
+    if (opts.sectionTitle) sec.appendChild(el("div", "tools-heading", opts.sectionTitle));
+    menu.appendChild(sec);
+  }
+  const btn = el("button", "tools-item");
+  btn.id = opts.id;
+  btn.type = "button";
+  btn.setAttribute("role", opts.role || "menuitem");
+  if (opts.title) btn.title = opts.title;
+  const ico = el("span", "tools-ico");
+  if (opts.iconSvg) ico.innerHTML = opts.iconSvg;
+  const meta = el("span", "tools-meta");
+  meta.append(el("span", "n", opts.label || opts.id), el("span", "d", opts.desc || ""));
+  btn.append(ico, meta);
+  if (opts.tag) btn.appendChild(el("span", "tools-tag", opts.tag));
+  if (opts.onClick) btn.addEventListener("click", (e) => { closeMenus(); opts.onClick(e, btn); });
+  sec.appendChild(btn);
+  return btn;
+};
+
+if ($("repeat-toggle")) $("repeat-toggle").addEventListener("click", () => window.openRepeatDialog());
+if ($("repeat-menu-off")) $("repeat-menu-off").addEventListener("click", (e) => { e.stopPropagation(); closeMenus(); post({ t: "cmd", cmd: "RepeatStop" }); });
+if ($("short-toggle")) $("short-toggle").addEventListener("click", (e) => { e.stopPropagation(); window.setShortReplies(!(S.settings && S.settings.short_replies)); });
+if ($("tools-mention")) $("tools-mention").addEventListener("click", () => {
+  closeMenus();
+  const inp = $("input");
+  const v = inp.value;
+  const sep = v && !/\s$/.test(v) ? " " : "";
+  inp.value = `${v}${sep}@`;
+  grow();
+  inp.focus();
+  inp.setSelectionRange(inp.value.length, inp.value.length);
+  inp.dispatchEvent(new Event("input", { bubbles: true }));
+});
+if ($("tools-slash")) $("tools-slash").addEventListener("click", () => {
+  closeMenus();
+  const inp = $("input");
+  inp.value = "/";
+  grow();
+  inp.focus();
+  inp.setSelectionRange(1, 1);
+  inp.dispatchEvent(new Event("input", { bubbles: true }));
+});
+if ($("tools-review")) $("tools-review").addEventListener("click", () => {
+  closeMenus();
+  if (S.busy) return toast("Wait for the current task to finish first.");
+  const inp = $("input");
+  inp.value = "/review";
+  submit();
+});
+if ($("repeat-edit")) $("repeat-edit").addEventListener("click", () => window.openRepeatDialog());
+if ($("repeat-preview")) $("repeat-preview").addEventListener("click", () => window.openRepeatDialog());
+if ($("repeat-off")) $("repeat-off").addEventListener("click", () => post({ t: "cmd", cmd: "RepeatStop" }));
+
 // The menu's entry switches the same thing on.
 MORE[0][2] = () => setGoalMode(true);
 MORE[0][0] = "Work towards a goal";
 const setBusyGoal = setBusy;
-setBusy = function (on) { setBusyGoal(on); if (S.goalMode) $("input").placeholder = "Describe the goal: what should be true when it is finished?"; };
+setBusy = function (on) {
+  setBusyGoal(on);
+  if (S.goalMode) $("input").placeholder = "Describe the goal: what should be true when it is finished?";
+  if (window.drawRepeatBar) window.drawRepeatBar();
+};
+syncToolsIndicator();
 
 // ---------- Background commands and timers, shown in a window of their own ----------
 // "Show" asks the engine; its answer is put where the user is looking, not at the end of the conversation.
@@ -2510,18 +3056,20 @@ window.onNotice = function (text, node) {
 // The window's own commands first, then the user's commands and skills, each with what it does.
 // Up and Down move, Enter or Tab writes the name in, Esc puts the list away.
 const SLASH = [
-  ["goal", "Work on a goal until a judge confirms it is really done", "<what should be true at the end>"],
-  ["review", "A second look at your changes that are not committed yet, or at what you name", "[what to review]"],
-  ["redo", "Take the last undo back", ""],
-  ["export", "Save this conversation as a file you can read or send", "[file name]"],
-  ["compact", "Shorten a long conversation to make room", ""],
-  ["unload", "Unload loaded local AI models to free GPU and system memory", ""],
-  ["clear", "Start a new conversation", ""],
-  ["summary", "What has been recorded so far: files changed, commands run", ""],
-  ["jobs", "Commands the AI left running", ""],
-  ["timers", "Timers the AI set to wake itself later", ""],
-  ["sites", "Your published sites", ""],
-  ["settings", "Open Settings", ""],
+  ["goal", "Work on a goal until a judge confirms it is really done", "<what should be true at the end>", "Work & verify"],
+  ["repeat", "Re-send a prompt automatically every time AI finishes (/repeat off to stop)", "<prompt or off>", "Work & verify"],
+  ["short", "Keep final replies short and easy to scan (/short on or off)", "[on | off]", "Work & verify"],
+  ["review", "A second look at your changes that are not committed yet, or at what you name", "[what to review]", "Work & verify"],
+  ["sites", "Your published sites", "", "Work & verify"],
+  ["compact", "Shorten a long conversation to make room", "", "Session"],
+  ["export", "Save this conversation as a file you can read or send", "[file name]", "Session"],
+  ["redo", "Take the last undo back", "", "Session"],
+  ["summary", "What has been recorded so far: files changed, commands run", "", "Session"],
+  ["clear", "Start a new conversation", "", "Session"],
+  ["unload", "Unload loaded local AI models to free GPU and system memory", "", "Workspace"],
+  ["jobs", "Commands the AI left running", "", "Workspace"],
+  ["timers", "Timers the AI set to wake itself later", "", "Workspace"],
+  ["settings", "Open Settings (models, subscriptions, providers, MCP, skills & more)", "", "Workspace"],
 ];
 const slashBox = el("div", "slash");
 slashBox.id = "slash";
@@ -2533,12 +3081,12 @@ $("input").setAttribute("aria-controls", "slash");
 let slashAt = 0, slashItems = [], slashShut = null;
 function slashList(typed) {
   const t = typed.toLowerCase();
-  const all = SLASH.map(([name, about, hint]) => ({ name, about, hint, kind: "" }));
-  for (const k of S.skills) if (!all.some((c) => c.name === String(k[0]).toLowerCase())) all.push({ name: k[0], about: k[1] || "", hint: "", kind: k[2] === "command" ? "your command" : "skill" });
+  const all = SLASH.map(([name, about, hint, group]) => ({ name, about, hint, group, kind: "" }));
+  for (const k of S.skills) if (!all.some((c) => c.name === String(k[0]).toLowerCase())) all.push({ name: k[0], about: k[1] || "", hint: "", group: "Skills & custom", kind: k[2] === "command" ? "your command" : "skill" });
   const starts = all.filter((c) => c.name.toLowerCase().startsWith(t));
   const has = all.filter((c) => !c.name.toLowerCase().startsWith(t) && c.name.toLowerCase().includes(t));
   // What was typed in full comes first, so Enter sends it.
-  starts.sort((a, b) => (b.name.toLowerCase() === t) - (a.name.toLowerCase() === t));
+  if (t) starts.sort((a, b) => (b.name.toLowerCase() === t) - (a.name.toLowerCase() === t));
   return [...starts, ...has].slice(0, 40);
 }
 function closeSlash() {
@@ -2555,7 +3103,12 @@ function drawSlash() {
   if (!slashItems.length) return closeSlash();
   slashAt = Math.max(0, Math.min(slashAt, slashItems.length - 1));
   slashBox.textContent = "";
+  let lastGroup = "";
   slashItems.forEach((c, i) => {
+    if (c.group && c.group !== lastGroup) {
+      lastGroup = c.group;
+      slashBox.appendChild(el("div", "slash-group", c.group));
+    }
     const row = el("div", "slash-item" + (i === slashAt ? " on" : ""));
     row.id = `slash-${i}`;
     row.setAttribute("role", "option");
@@ -2571,9 +3124,9 @@ function drawSlash() {
   });
   slashBox.hidden = false;
   input.setAttribute("aria-activedescendant", `slash-${slashAt}`);
-  const on = slashBox.children[slashAt];
-  if (on.offsetTop < slashBox.scrollTop) slashBox.scrollTop = on.offsetTop;
-  else if (on.offsetTop + on.offsetHeight > slashBox.scrollTop + slashBox.clientHeight) slashBox.scrollTop = on.offsetTop + on.offsetHeight - slashBox.clientHeight;
+  const on = $(`slash-${slashAt}`);
+  if (on && on.offsetTop < slashBox.scrollTop) slashBox.scrollTop = on.offsetTop;
+  else if (on && on.offsetTop + on.offsetHeight > slashBox.scrollTop + slashBox.clientHeight) slashBox.scrollTop = on.offsetTop + on.offsetHeight - slashBox.clientHeight;
 }
 function pickSlash(i) {
   const c = slashItems[i];
@@ -2591,10 +3144,10 @@ $("input").addEventListener("blur", closeSlash);
 function moveSlash(delta) {
   const n = slashItems.length;
   if (!n) return;
-  const prev = slashBox.children[slashAt];
+  const prev = $(`slash-${slashAt}`);
   if (prev) { prev.classList.remove("on"); prev.setAttribute("aria-selected", "false"); }
   slashAt = (slashAt + delta + n) % n;
-  const on = slashBox.children[slashAt];
+  const on = $(`slash-${slashAt}`);
   if (on) {
     on.classList.add("on");
     on.setAttribute("aria-selected", "true");

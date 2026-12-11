@@ -121,6 +121,7 @@ pub fn part_of(action: &str) -> &'static str {
         "provider" => "providers",
         "local" => "local",
         "sub" => "subscriptions",
+        "team" => "team",
         _ => "",
     }
 }

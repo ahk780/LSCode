@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{Api, ApiError, ChatRequest, Completion, Features, ModelInfo, Msg, RemoteConfig, StreamEvent, ToolCall, ToolDef, Usage};
 use crate::mcp::{McpConfig, McpManager, ServerInfo};
-use crate::prompt::{CRITERIA_PROMPT, CRITERIA_SYSTEM, JUDGE_PROMPT, READ_PROMPT, SUBAGENT_PROMPT, system_prompt_with};
+use crate::prompt::{CRITERIA_PROMPT, CRITERIA_SYSTEM, JUDGE_PROMPT, READ_PROMPT, SHORT_REPLIES_NOTE, SUBAGENT_PROMPT, system_prompt_with};
 use crate::servers::{self, Policy, Vault};
 use crate::compact;
 use crate::skills::{self, Skill};
@@ -48,6 +48,19 @@ pub enum Command {
     GoalResume,
     /// Forget the goal that is paused or finished.
     GoalDrop,
+    /// Enable or update a repeat prompt that automatically re-runs after every finished turn.
+    RepeatSet {
+        prompt: String,
+        #[serde(default)]
+        max_runs: Option<u32>,
+        #[serde(default)]
+        start_now: bool,
+    },
+    /// Turn off the active repeat prompt loop on this session.
+    RepeatStop,
+    /// Internal sync from the immediate command side-task after updating the shared repeat slot.
+    #[serde(skip)]
+    RepeatSync { seq: u64, start_now: bool, was_active: bool },
     Permission { id: u64, decision: Decision },
     SetModel(String),
     SetEffort(Option<String>),
@@ -118,7 +131,7 @@ pub enum Command {
 
 /// What starts a turn of the model's own work, at somebody's word.
 pub fn starts_work(c: &Command) -> bool {
-    matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Deploy { .. } | Command::Race { .. })
+    matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::RepeatSet { start_now: true, .. } | Command::Deploy { .. } | Command::Race { .. })
 }
 
 /// Said to a model that works with nobody there. A task written weeks ago ("restart the crew if it
@@ -175,7 +188,7 @@ pub struct Totals {
     pub context_window: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum TurnEnd {
     Done,
     Cancelled,
@@ -244,6 +257,8 @@ pub enum Event {
     TurnFinished(TurnEnd),
     /// Model, effort, mode or budget changed.
     State(State),
+    /// Repeat prompt loop was armed, updated, advanced a round, or turned off (sent immediately, even mid-turn).
+    Repeat(Option<RepeatState>),
     Cleared,
     /// The points this session can be rewound to, oldest first.
     Checkpoints(Vec<CheckpointInfo>),
@@ -373,6 +388,31 @@ impl ActiveGoal {
     }
 }
 
+/// Active repeat-prompt loop on a session: whenever a turn finishes cleanly (`TurnEnd::Done`),
+/// the engine feeds `prompt` back into the session and starts another turn until turned off
+/// (or `max_runs` is reached, if set).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepeatState {
+    pub prompt: String,
+    /// How many repeat turns have started so far.
+    #[serde(default)]
+    pub runs: u32,
+    /// Optional cap on repeat turns (`None` = unlimited until turned off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
+}
+
+/// Shared slot for immediate Repeat Prompt updates even while the engine is mid-stream or running a tool.
+#[derive(Default)]
+struct RepeatSlot {
+    state: Option<RepeatState>,
+    seq: u64,
+}
+
+/// Pause between finished turn and the next automatic repeat turn so the UI settles cleanly
+/// and a late stop/cancel can interrupt before the next round starts.
+const REPEAT_DELAY: Duration = Duration::from_millis(750);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     /// Which saved conversation this is.
@@ -388,6 +428,9 @@ pub struct State {
     /// The goal being worked on, paused or just finished.
     #[serde(default)]
     pub goal: Option<GoalState>,
+    /// Active repeat prompt configured for this session (None = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<RepeatState>,
     /// Commands running in the background right now.
     #[serde(default)]
     pub jobs: Vec<String>,
@@ -576,6 +619,12 @@ struct Engine {
     /// When the turn under way began: the moment of the user's last word in this conversation.
     turn_at: u64,
     goal: Option<ActiveGoal>,
+    /// Shared repeat-prompt slot updated immediately by the command side-task and consumed by the engine loop.
+    repeat: Arc<Mutex<RepeatSlot>>,
+    /// When the next automatic repeat turn should fire (idle beat after a clean `TurnEnd::Done`).
+    repeat_due: Option<std::time::Instant>,
+    /// Delay between repeat rounds (defaults to `REPEAT_DELAY`).
+    repeat_delay: Duration,
     /// Images the model asked to see during the current round of tool calls: (name, data address).
     pending_images: Vec<(String, String)>,
     /// The name the user gave the session, or else the first thing they asked. Used to list it.
@@ -621,10 +670,12 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
     let (to_engine, cmd_rx) = mpsc::unbounded_channel();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
     // Looking at the background commands, or stopping one, is answered at once: also while the
-    // engine is in the middle of a long step and not taking commands. Everything else goes on to it.
+    // engine is in the middle of a long step and not taking commands. Repeat Prompt arm/edit/stop
+    // also updates immediately so the UI reacts with zero lag even mid-stream. Everything else goes on to it.
     let jobs = crate::background::Jobs::default();
+    let repeat: Arc<Mutex<RepeatSlot>> = Arc::new(Mutex::new(RepeatSlot::default()));
     {
-        let (jobs, events) = (jobs.clone(), evt_tx.clone());
+        let (jobs, repeat, events) = (jobs.clone(), repeat.clone(), evt_tx.clone());
         tokio::spawn(async move {
             while let Some(c) = asked.recv().await {
                 match c {
@@ -633,6 +684,41 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
                         tokio::spawn(async move {
                             let _ = events.send(Event::Notice(jobs_text(&jobs, arg.trim()).await));
                         });
+                    }
+                    Command::RepeatSet { prompt, max_runs, start_now } => {
+                        let clean = prompt.trim().to_string();
+                        if clean.is_empty() {
+                            let _ = events.send(Event::Notice("Enter a prompt to repeat.".to_string()));
+                            continue;
+                        }
+                        let max_runs = max_runs.filter(|&n| n > 0);
+                        let (seq, was_active, st) = {
+                            let mut slot = repeat.lock().unwrap();
+                            slot.seq += 1;
+                            let was = slot.state.is_some();
+                            let prev_runs = slot.state.as_ref().map(|r| r.runs).unwrap_or(0);
+                            let runs = if was && max_runs.is_none_or(|m| prev_runs < m) { prev_runs } else { 0 };
+                            let st = RepeatState { prompt: clean, runs, max_runs };
+                            slot.state = Some(st.clone());
+                            (slot.seq, was, st)
+                        };
+                        let _ = events.send(Event::Repeat(Some(st)));
+                        if to_engine.send(Command::RepeatSync { seq, start_now, was_active }).is_err() {
+                            break;
+                        }
+                    }
+                    Command::RepeatStop => {
+                        let had = {
+                            let mut slot = repeat.lock().unwrap();
+                            slot.seq += 1;
+                            slot.state.take().is_some()
+                        };
+                        if had {
+                            let _ = events.send(Event::Repeat(None));
+                            if to_engine.send(Command::RepeatStop).is_err() {
+                                break;
+                            }
+                        }
                     }
                     other => {
                         if to_engine.send(other).is_err() {
@@ -706,6 +792,9 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         unproven: false,
         turn_at: 0,
         goal: None,
+        repeat,
+        repeat_due: None,
+        repeat_delay: REPEAT_DELAY,
         pending_images: Vec::new(),
         title: String::new(),
         named: false,
@@ -988,7 +1077,7 @@ fn plain_io(e: &std::io::Error) -> &'static str {
 pub fn reserved_commands() -> &'static [&'static str] {
     static NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         let mut names: Vec<&'static str> = crate::tui::COMMANDS.iter().map(|c| c.name).collect();
-        names.extend(["review", "help", "quit", "exit", "clear", "new", "detach", "settings", "compact", "jobs", "timers", "sites", "summary", "redo", "export", "commands", "agents", "unload"]);
+        names.extend(["review", "repeat", "short", "help", "quit", "exit", "clear", "new", "detach", "settings", "compact", "jobs", "timers", "sites", "summary", "redo", "export", "commands", "agents", "unload"]);
         names.sort_unstable();
         names.dedup();
         names
@@ -1758,6 +1847,7 @@ impl Engine {
         self.checkpoints.clear();
         self.undone = None;
         self.queued.clear();
+        self.clear_repeat_slot();
         self.allow_edits = false;
         self.allowed_commands.clear();
         self.allowed_mcp.clear();
@@ -1832,6 +1922,7 @@ impl Engine {
                 }));
             }
             old.secrets_hidden = self.settings.secrets_hidden;
+            old.short_replies = self.settings.short_replies;
             // Whether the proxy is used is the session's own choice and comes back with it. When that
             // differs from what this terminal had, the user is told, so traffic never changes its
             // route unseen.
@@ -2114,6 +2205,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             mode: self.mode,
             budget_usd: self.budget_usd,
             goal: self.goal.as_ref().map(|g| GoalState { text: g.text.clone(), phase: g.phase, round: g.round, rounds: g.rounds }),
+            repeat: self.repeat.lock().unwrap().state.clone(),
             jobs: self.running_jobs(),
             timers: self.timers.all().iter().map(|t| (t.due, tools::clip(t.note.lines().next().unwrap_or(""), 80))).collect(),
             settings: Some(Box::new(self.session_settings())),
@@ -2262,15 +2354,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         self.tidy_browser().await;
         self.finished(&end, began.elapsed());
         self.end_turn(end);
+        self.after_turn(&end);
     }
 
-    /// Connects to the saved MCP servers, dropping the old connections first.
-    async fn reload_mcp(&mut self) {
+    /// Resolves the enabled MCP server config and returns `(wanted_count, config)`.
+    fn prepare_mcp_config(&mut self) -> Option<(usize, McpConfig)> {
         // Non-Full crew robots (look / edit) cannot use MCP tools, so skip spawning MCP servers for them.
         if self.settings.seat.is_some() && self.mode != PermissionMode::Full {
-            self.mcp.shutdown().await;
-            self.mcp = McpManager::default();
-            return;
+            return None;
         }
         // A worker uses the tools it is given; it does not set up the user's servers.
         if !self.settings.worker {
@@ -2299,12 +2390,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             config.servers.insert(name.clone(), server.clone());
         }
         let wanted = config.servers.values().filter(|s| !s.disabled).count();
+        Some((wanted, config))
+    }
+
+    async fn finish_mcp_connect(&mut self, wanted: usize, mgr: McpManager) {
         self.mcp.shutdown().await;
-        self.mcp = McpManager::default();
-        if wanted > 0 {
-            self.emit(Event::Notice(format!("Connecting to {wanted} MCP server{}...", if wanted == 1 { "" } else { "s" })));
-        }
-        self.mcp = McpManager::start(&config, self.settings.proxy_mode, &self.cwd).await;
+        self.mcp = mgr;
         for s in self.mcp.info() {
             if let Err(why) = &s.state {
                 if why != "turned off" {
@@ -2318,6 +2409,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::Notice(if ok.is_empty() { "MCP servers: none connected. See /mcp.".to_string() } else { format!("MCP servers connected: {}.", ok.join(", ")) }));
         }
         self.emit(Event::Mcp(self.mcp.info()));
+    }
+
+    /// Connects to the saved MCP servers, dropping the old connections first.
+    async fn reload_mcp(&mut self) {
+        let Some((wanted, config)) = self.prepare_mcp_config() else {
+            self.mcp.shutdown().await;
+            self.mcp = McpManager::default();
+            return;
+        };
+        self.mcp.shutdown().await;
+        self.mcp = McpManager::default();
+        if wanted > 0 {
+            self.emit(Event::Notice(format!("Connecting to {wanted} MCP server{}...", if wanted == 1 { "" } else { "s" })));
+        }
+        let mgr = McpManager::start(&config, self.settings.proxy_mode, &self.cwd).await;
+        self.finish_mcp_connect(wanted, mgr).await;
     }
 
     /// The skill named in a message of the form "Use the <name> skill." or "Use the <name> skill: ..."
@@ -2422,6 +2529,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         s.push_str(&self.memory_text);
         s.push_str(&self.mcp.prompt_section());
+        if self.settings.short_replies && !self.settings.worker && self.settings.seat.is_none() {
+            s.push_str(SHORT_REPLIES_NOTE);
+        }
         if self.settings.one_shot || self.settings.worker || self.settings.seat.is_some() {
             s.push_str(ALONE_NOTE);
         }
@@ -2472,6 +2582,72 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
     }
 
+    /// Clears the repeat-prompt slot and any pending next-round timer without emitting a notice.
+    fn clear_repeat_slot(&mut self) -> bool {
+        self.repeat_due = None;
+        let mut slot = self.repeat.lock().unwrap();
+        slot.seq += 1;
+        slot.state.take().is_some()
+    }
+
+    /// Coordinates the per-session repeat-prompt loop right after a turn completes.
+    /// Drains any late `RepeatStop` / `RepeatSync` commands first so turning repeat off mid-turn
+    /// never triggers an unwanted extra round.
+    fn after_turn(&mut self, end: &TurnEnd) {
+        self.pump();
+        match end {
+            TurnEnd::Done => {
+                if self.settings.worker || self.settings.one_shot || self.settings.seat.is_some() {
+                    return;
+                }
+                let action = {
+                    let mut slot = self.repeat.lock().unwrap();
+                    match &slot.state {
+                        Some(r) if r.max_runs.is_some_and(|m| r.runs >= m) => {
+                            let done_n = r.runs;
+                            slot.seq += 1;
+                            slot.state = None;
+                            Some(Ok(done_n))
+                        }
+                        Some(_) => Some(Err(())),
+                        None => None,
+                    }
+                };
+                match action {
+                    Some(Ok(done_n)) => {
+                        self.repeat_due = None;
+                        self.emit(Event::Repeat(None));
+                        self.emit(Event::State(self.state()));
+                        self.emit(Event::Notice(format!(
+                            "Repeat prompt completed ({done_n} round{}).",
+                            if done_n == 1 { "" } else { "s" }
+                        )));
+                    }
+                    Some(Err(())) => {
+                        if self.queued.is_empty() {
+                            let _ = self.fresh_cancel();
+                            self.repeat_due = Some(std::time::Instant::now() + self.repeat_delay);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            TurnEnd::Cancelled | TurnEnd::Failed | TurnEnd::BudgetReached => {
+                if self.clear_repeat_slot() {
+                    self.emit(Event::Repeat(None));
+                    self.emit(Event::State(self.state()));
+                    let why = match end {
+                        TurnEnd::Cancelled => "Repeat prompt stopped.",
+                        TurnEnd::Failed => "Repeat prompt stopped because the last turn failed.",
+                        TurnEnd::BudgetReached => "Repeat prompt stopped because the session spending limit was reached.",
+                        TurnEnd::Done => unreachable!(),
+                    };
+                    self.emit(Event::Notice(why.to_string()));
+                }
+            }
+        }
+    }
+
     /// Runs the user's on_finish hooks for a task that just ended, and saves the session.
     fn finished(&mut self, end: &TurnEnd, took: Duration) {
         self.save();
@@ -2511,7 +2687,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // The model this session was to start on is one of the user's own and cannot be used. It
         // starts on another, and says so: that one is billed by LessStrict, which they should know.
         if let Some(m) = self.settings.model_main.clone().filter(|m| m.contains(':') && *m != self.model && !self.models.iter().any(|x| &x.id == m)) {
-            let reason = if crate::subscriptions::is_subscription_id(&m) {
+            let reason = if crate::api::is_team_model_id(&m) {
+                "this team-shared model is not enabled in your active workspace".to_string()
+            } else if crate::subscriptions::is_subscription_id(&m) {
                 crate::subscriptions::why_gone(&m)
             } else if crate::local::is_local_id(&m) {
                 crate::local::why_gone(&m)
@@ -2527,13 +2705,44 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         self.emit_skills();
         self.update_itself();
-        self.reload_mcp().await;
+        // Start MCP servers in the background for interactive sessions so `--continue`, `/model`,
+        // and early user input are never blocked for 30-80s waiting on remote or stdio MCP startups.
+        let mut pending_mcp: Option<tokio::sync::oneshot::Receiver<(usize, McpManager)>> = None;
+        if self.settings.one_shot {
+            self.reload_mcp().await;
+        } else if let Some((wanted, config)) = self.prepare_mcp_config() {
+            if wanted > 0 {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let proxy = self.settings.proxy_mode;
+                let cwd = self.cwd.clone();
+                tokio::spawn(async move {
+                    let mgr = McpManager::start(&config, proxy, &cwd).await;
+                    let _ = tx.send((wanted, mgr));
+                });
+                pending_mcp = Some(rx);
+            } else {
+                self.emit(Event::Mcp(Vec::new()));
+            }
+        }
         loop {
             let next = match self.queued.pop_front() {
                 Some(c) => c,
-                // While idle, a background job that ends is noticed within a couple of seconds.
+                // While idle, a background job that ends is noticed within a couple of seconds,
+                // and an armed repeat prompt fires its next round after its short beat (unless cancelled).
                 None => loop {
+                    let repeat_cancel = self.repeat_due.map(|_| self.cancel_slot.lock().unwrap().clone());
                     tokio::select! {
+                        mcp_done = async {
+                            match pending_mcp.as_mut() {
+                                Some(rx) => rx.await.ok(),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            pending_mcp = None;
+                            if let Some((wanted, mgr)) = mcp_done {
+                                self.finish_mcp_connect(wanted, mgr).await;
+                            }
+                        }
                         c = self.commands.recv() => match c {
                             Some(c) => break c,
                             // The session is over: the programs started for its MCP servers, and whatever
@@ -2543,6 +2752,59 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 return;
                             }
                         },
+                        _ = async {
+                            match repeat_cancel.as_ref() {
+                                Some(tok) => tok.cancelled().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if self.clear_repeat_slot() {
+                                let _ = self.fresh_cancel();
+                                self.emit(Event::Repeat(None));
+                                self.emit(Event::State(self.state()));
+                                self.emit(Event::Notice("Repeat prompt stopped.".to_string()));
+                            }
+                        }
+                        _ = async {
+                            match self.repeat_due {
+                                Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            self.repeat_due = None;
+                            let next_round = {
+                                let mut slot = self.repeat.lock().unwrap();
+                                match slot.state.as_mut() {
+                                    Some(r) if r.max_runs.is_some_and(|m| r.runs >= m) => {
+                                        let done_n = r.runs;
+                                        slot.seq += 1;
+                                        slot.state = None;
+                                        Some(Err(done_n))
+                                    }
+                                    Some(r) => {
+                                        r.runs += 1;
+                                        Some(Ok((r.prompt.clone(), r.clone())))
+                                    }
+                                    None => None,
+                                }
+                            };
+                            match next_round {
+                                Some(Ok((prompt, st))) => {
+                                    self.emit(Event::Repeat(Some(st)));
+                                    self.emit(Event::State(self.state()));
+                                    break Command::Submit(prompt);
+                                }
+                                Some(Err(done_n)) => {
+                                    self.emit(Event::Repeat(None));
+                                    self.emit(Event::State(self.state()));
+                                    self.emit(Event::Notice(format!(
+                                        "Repeat prompt completed ({done_n} round{}).",
+                                        if done_n == 1 { "" } else { "s" }
+                                    )));
+                                }
+                                None => {}
+                            }
+                        }
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {
                             self.sync_jobs();
                             // A timer that went off, or a job that ended unseen, starts the next piece of work.
@@ -2587,6 +2849,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.tidy_browser().await;
                     self.finished(&end, began.elapsed());
                     self.end_turn(end);
+                    self.after_turn(&end);
                 }
                 Command::Timers(arg) => self.timers_cmd(arg.trim()),
                 Command::Submit(text) => {
@@ -2649,6 +2912,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         self.reviewing = false;
                         self.task_model = None;
                         self.end_turn(TurnEnd::Failed);
+                        self.after_turn(&TurnEnd::Failed);
                         continue;
                     }
                     let (videos, audios) = crate::subscriptions::mentioned_media(&self.cwd, &user_prompt);
@@ -2679,6 +2943,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.tidy_browser().await;
                     self.finished(&end, began.elapsed());
                     self.end_turn(end);
+                    self.after_turn(&end);
                 }
                 Command::Goal(text) => self.goal_task(text, None).await,
                 Command::GoalStart { text, rounds } => self.goal_task(text, rounds).await,
@@ -2691,6 +2956,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     let end = self.goal_resume(&cancel).await;
                     self.finished(&end, began.elapsed());
                     self.end_turn(end);
+                    self.after_turn(&end);
                 }
                 c @ (Command::Compact | Command::CompactWith(_)) => {
                     let focus = match c {
@@ -2806,7 +3072,6 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.emit_skills();
                 }
                 Command::ReloadProviders => {
-                    let _ = crate::subscriptions::detect_all().await;
                     crate::providers::extend(&mut self.models, self.remote.features.own_models);
                     crate::local::extend(&mut self.models, self.remote.local_models_allowed());
                     crate::subscriptions::extend(&mut self.models);
@@ -3157,6 +3422,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.ledger = compact::Ledger::default();
                 self.warned_full = false;
                 self.drop_goal();
+                self.clear_repeat_slot();
                 // Timers and background jobs belonged to the conversation that is gone.
                 let timers = self.timers.clear();
                 let stopped_jobs = self.jobs.clear_and_stop();
@@ -3195,6 +3461,77 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     // Saved at once, so it does not come back when the session is resumed.
                     self.save_metadata();
                 }
+            }
+            // Direct RepeatSet (e.g., unwrapped from Command::Unproven) updates the shared slot directly.
+            Command::RepeatSet { prompt, max_runs, start_now } => {
+                let clean = prompt.trim().to_string();
+                if clean.is_empty() {
+                    self.emit(Event::Notice("Enter a prompt to repeat.".to_string()));
+                    return;
+                }
+                let max_runs = max_runs.filter(|&n| n > 0);
+                let (was_active, st) = {
+                    let mut slot = self.repeat.lock().unwrap();
+                    slot.seq += 1;
+                    let was = slot.state.is_some();
+                    let prev_runs = slot.state.as_ref().map(|r| r.runs).unwrap_or(0);
+                    let runs = if was && max_runs.is_none_or(|m| prev_runs < m) { prev_runs } else { 0 };
+                    let st = RepeatState { prompt: clean, runs, max_runs };
+                    slot.state = Some(st.clone());
+                    (was, st)
+                };
+                self.emit(Event::Repeat(Some(st)));
+                self.emit(Event::State(self.state()));
+                if self.in_task {
+                    self.emit(Event::Notice(if was_active {
+                        "Repeat prompt updated — applies on the next round.".to_string()
+                    } else {
+                        "Repeat prompt armed — will run automatically when this turn finishes.".to_string()
+                    }));
+                } else if start_now {
+                    let _ = self.fresh_cancel();
+                    self.repeat_due = Some(std::time::Instant::now());
+                } else {
+                    self.emit(Event::Notice("Repeat prompt armed — it will re-run automatically after your next turn finishes.".to_string()));
+                }
+            }
+            Command::RepeatSync { seq, start_now, was_active } => {
+                let current = {
+                    let slot = self.repeat.lock().unwrap();
+                    slot.seq == seq && slot.state.is_some()
+                };
+                if !current {
+                    return;
+                }
+                self.emit(Event::State(self.state()));
+                if self.in_task {
+                    self.emit(Event::Notice(if was_active {
+                        "Repeat prompt updated — applies on the next round.".to_string()
+                    } else {
+                        "Repeat prompt armed — will run automatically when this turn finishes.".to_string()
+                    }));
+                } else if start_now {
+                    let _ = self.fresh_cancel();
+                    self.repeat_due = Some(std::time::Instant::now());
+                } else {
+                    self.emit(Event::Notice("Repeat prompt armed — it will re-run automatically after your next turn finishes.".to_string()));
+                }
+            }
+            Command::RepeatStop => {
+                self.repeat_due = None;
+                let had_leftover = {
+                    let mut slot = self.repeat.lock().unwrap();
+                    slot.state.take().is_some()
+                };
+                if had_leftover {
+                    self.emit(Event::Repeat(None));
+                }
+                self.emit(Event::State(self.state()));
+                self.emit(Event::Notice(if self.in_task {
+                    "Repeat prompt turned off — the current turn will finish, then stop.".to_string()
+                } else {
+                    "Repeat prompt turned off.".to_string()
+                }));
             }
             c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::ReloadMcp | Command::McpLogin(_) | Command::McpLogout(_) | Command::TestServer(_) | Command::Update | Command::Resume(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Refresh | Command::ReloadSkills | Command::ReloadProviders) => self.queued.push_back(c),
             // Looking at or stopping a background job is allowed while a task runs.
@@ -3490,11 +3827,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // Persist immediately at turn start just like run_loop so the prompt survives an abrupt close.
         self.save();
         let resume_id = self.external_sessions.get(kind.id()).cloned();
-        let full_prompt = if resume_id.is_none() && self.messages.len() > 1 {
+        let mut full_prompt = if resume_id.is_none() && self.messages.len() > 1 {
             crate::subscriptions::prior_context_prompt(&self.messages[..self.messages.len() - 1], prompt)
         } else {
             prompt.to_string()
         };
+        if self.settings.short_replies {
+            full_prompt.push_str("\n\n[Reply style: Short replies enabled. Do the work thoroughly, then keep your final reply as short and easy for a human to scan as possible (1-4 brief lines or tight bullets; plain language, no long recap unless asked).]");
+        }
         let (events, transcript) = (&self.events, &self.transcript);
         let outcome = crate::subscriptions::run_turn(
             &self.model,
@@ -6431,5 +6771,241 @@ mod tests {
 
         let ids: Vec<String> = crate::history::conversations().into_iter().map(|s| s.id).collect();
         assert_eq!(ids, vec!["s_old_b".to_string(), "s_old_a".to_string()]);
+    }
+
+    /// Tiny mock SSE chat endpoint so Repeat Prompt tests exercise the real Engine turn loop end to end.
+    async fn start_mock_chat(delay_per_turn_ms: u64) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_c = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let c = count_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if delay_per_turn_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_per_turn_ms)).await;
+                    }
+                    let body = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Done round {n}.\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), count)
+    }
+
+    fn test_model_info(id: &str) -> ModelInfo {
+        serde_json::from_value(json!({
+            "id": id,
+            "name": "Test Model",
+            "context_length": 128_000,
+            "capabilities": { "tools": true }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn repeat_prompt_runs_multiple_rounds_and_stops_at_max_runs() {
+        let (base, hits) = start_mock_chat(15).await;
+        let tmp = std::env::temp_dir().join(format!("lscode_repeat_cap_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(base, Some("tok".into())),
+            cwd: tmp.clone(),
+            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, ..Settings::default() },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        handle.send(Command::RepeatSet { prompt: "keep improving".into(), max_runs: Some(2), start_now: true });
+
+        let mut user_msgs = Vec::new();
+        let mut repeat_rounds = Vec::new();
+        let mut cleared_at_end = false;
+        let mut completed_notice = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+                Ok(Some(Event::UserMessage(m))) => user_msgs.push(m),
+                Ok(Some(Event::Repeat(Some(r)))) => repeat_rounds.push((r.runs, r.max_runs, r.prompt)),
+                Ok(Some(Event::Repeat(None))) => {
+                    cleared_at_end = true;
+                }
+                Ok(Some(Event::Notice(n))) if n.contains("Repeat prompt completed (2 rounds)") => {
+                    completed_notice = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(user_msgs, vec!["keep improving".to_string(), "keep improving".to_string()]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(repeat_rounds.iter().any(|(runs, max, _)| *runs == 1 && *max == Some(2)));
+        assert!(repeat_rounds.iter().any(|(runs, max, _)| *runs == 2 && *max == Some(2)));
+        assert!(cleared_at_end, "repeat state must clear once max_runs completes");
+        assert!(completed_notice, "completion notice must be emitted");
+    }
+
+    #[tokio::test]
+    async fn repeat_prompt_can_be_armed_mid_turn_and_turned_off_anytime() {
+        let (base, hits) = start_mock_chat(220).await;
+        let tmp = std::env::temp_dir().join(format!("lscode_repeat_mid_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(base, Some("tok".into())),
+            cwd: tmp.clone(),
+            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, ..Settings::default() },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        // Start an ordinary turn first so the session is actively running.
+        handle.send(Command::Submit("initial task".into()));
+        let mut saw_turn_start = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+            if matches!(ev, Event::TurnStarted) {
+                saw_turn_start = true;
+                break;
+            }
+        }
+        assert!(saw_turn_start);
+
+        // Arm Repeat Prompt WHILE the initial turn is still running — must emit Event::Repeat immediately!
+        handle.send(Command::RepeatSet { prompt: "check next bug".into(), max_runs: None, start_now: false });
+        let mut armed_before_finish = false;
+        let mut saw_repeat_round_1 = false;
+        let mut stopped_immediately = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+                Ok(Some(Event::Repeat(Some(r)))) if r.runs == 0 && r.prompt == "check next bug" => {
+                    armed_before_finish = true;
+                }
+                Ok(Some(Event::UserMessage(m))) if m == "check next bug" => {
+                    saw_repeat_round_1 = true;
+                    // Turn repeat off right in the middle of Round 1 — must clear immediately and NOT start Round 2!
+                    handle.send(Command::RepeatStop);
+                }
+                Ok(Some(Event::Repeat(None))) if saw_repeat_round_1 => {
+                    stopped_immediately = true;
+                }
+                Ok(Some(Event::TurnFinished(TurnEnd::Done))) if stopped_immediately => {
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        // Wait past REPEAT_DELAY to confirm no second repeat round fires after RepeatStop.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(armed_before_finish, "repeat must arm immediately while a turn is running");
+        assert!(saw_repeat_round_1, "armed repeat prompt must auto-start after initial turn finishes");
+        assert!(stopped_immediately, "RepeatStop must immediately clear active repeat state");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "only initial turn + round 1 should have run");
+    }
+
+    #[tokio::test]
+    async fn short_replies_injects_prompt_instruction_only_when_enabled_and_survives_resume() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen_bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen_c = seen_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(Duration::from_millis(80), sock.read(&mut chunk)).await {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(h_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&buf[..h_end]);
+                                    let want = head
+                                        .lines()
+                                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                        .unwrap_or(0);
+                                    if buf.len() >= h_end + 4 + want {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    seen_c.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Fixed.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("lscode_short_eng_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(base, Some("tok".into())),
+            cwd: tmp.clone(),
+            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, short_replies: false, ..Settings::default() },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        // Turn 1 with short_replies = false (default)
+        handle.send(Command::Submit("hello 1".into()));
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+            if matches!(ev, Event::TurnFinished(TurnEnd::Done)) {
+                break;
+            }
+        }
+        // Enable short_replies live via Command::Settings
+        handle.send(Command::Settings {
+            rev: 1,
+            settings: Box::new(Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, short_replies: true, ..Settings::default() }),
+        });
+        handle.send(Command::Submit("hello 2".into()));
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+            if matches!(ev, Event::TurnFinished(TurnEnd::Done)) {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(!bodies[0].contains("Short replies (enabled by user)"), "must NOT inject short replies note when off");
+        assert!(bodies[1].contains("Short replies (enabled by user)"), "must inject short replies note immediately when enabled");
     }
 }

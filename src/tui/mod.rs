@@ -14,82 +14,95 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
-use futures_util::{FutureExt, StreamExt};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::text::Line;
 
 use crate::agent::{self, CheckpointInfo, Command, Decision, EngineConfig, EngineHandle, Event, GoalPhase, State, Totals, TurnEnd, command_key};
-use crate::api::{ModelInfo, RemoteConfig, VERSION};
+use crate::api::{ModelInfo, VERSION};
 use crate::mcp::{self, ServerInfo};
 use crate::servers::{self, NewServer, Policy, Vault};
 use crate::settings::{PermissionMode, Settings};
 use crate::tools::Access;
-use crate::{auth, connect};
+use crate::auth;
 
 pub struct SlashCommand {
     pub name: &'static str,
     pub about: &'static str,
+    /// Visual group label shown in the "/" menu and `/help`.
+    pub group: &'static str,
+    /// True for primary daily commands shown on bare "/". False for setup/settings commands that
+    /// live under `/settings` (still runnable directly and shown as soon as you filter after "/").
+    pub in_root: bool,
 }
 
 /// One row of the menu that opens on "/": a built-in command, one of the user's own, or a skill.
 pub struct MenuItem {
     pub name: String,
     pub about: String,
+    pub group: &'static str,
 }
 
 pub const COMMANDS: &[SlashCommand] = &[
-    SlashCommand { name: "goal", about: "Work until a judge confirms it is done; pause and resume any time" },
-    SlashCommand { name: "model", about: "Choose the model that does the work" },
-    SlashCommand { name: "effort", about: "Set how hard the model thinks" },
-    SlashCommand { name: "mode", about: "Choose what may happen without asking" },
-    SlashCommand { name: "providers", about: "Add models from OpenAI, Anthropic, Google and others with your own API key" },
-    SlashCommand { name: "subscriptions", about: "Connect Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, or OpenCode" },
-    SlashCommand { name: "local", about: "Detect, search, download, and run local AI models on your computer" },
-    SlashCommand { name: "unload", about: "Unload loaded local AI models to free GPU and system memory" },
-    SlashCommand { name: "server", about: "Save servers the AI can use without seeing their login" },
-    SlashCommand { name: "db", about: "Save databases the AI can query without seeing their login" },
-    SlashCommand { name: "mcp", about: "Add and manage MCP servers (extra tools)" },
-    SlashCommand { name: "agents", about: "Your own agents: helpers with their own instructions" },
-    SlashCommand { name: "commands", about: "Your own commands: prompts you send by name" },
-    SlashCommand { name: "skills", about: "Show the skills available here" },
-    SlashCommand { name: "memory", about: "See and edit what LS Code remembers" },
-    SlashCommand { name: "run", about: "Run a saved task (a runbook), or save one" },
-    SlashCommand { name: "schedule", about: "Tasks LS Code starts by itself, daily or every so often" },
-    SlashCommand { name: "crew", about: "Robots that keep working by themselves and hand work to each other" },
-    SlashCommand { name: "secrets", about: "Keep keys and passwords hidden from the AI" },
-    SlashCommand { name: "hooks", about: "Your own commands that run after edits and tasks" },
-    SlashCommand { name: "proxy", about: "Send LS Code's traffic through a proxy" },
-    SlashCommand { name: "browser", about: "Let the AI work in your Chrome, or in a browser window of its own" },
-    SlashCommand { name: "sound", about: "Sounds when the AI asks, needs a yes, or finishes: /sound on, off or test" },
-    SlashCommand { name: "jobs", about: "Commands left running in the background (dev servers, watchers)" },
-    SlashCommand { name: "timers", about: "Timers the AI set to wake itself later in this session" },
-    SlashCommand { name: "race", about: "Give one task to two models and keep the better result" },
-    SlashCommand { name: "route", about: "Let a faster, cheaper model take the simple tasks" },
-    SlashCommand { name: "budget", about: "Set a dollar limit for each task" },
-    SlashCommand { name: "temperature", about: "Set how freely the model picks its words (0 to 2)" },
-    SlashCommand { name: "judge", about: "Choose the model that checks a goal's work (/judge effort sets how hard it thinks)" },
-    SlashCommand { name: "subagent", about: "Choose the model subagents run on (/subagent effort sets how hard they think)" },
-    SlashCommand { name: "cost", about: "Show what this session has cost" },
-    SlashCommand { name: "resume", about: "Go back to an earlier session in this folder" },
-    SlashCommand { name: "rename", about: "Give this session a name, so it is easy to find under /resume" },
-    SlashCommand { name: "review", about: "Review your uncommitted changes, a pull request (/review 12) or anything you name" },
-    SlashCommand { name: "rewind", about: "Undo file changes back to before an earlier task" },
-    SlashCommand { name: "redo", about: "Take the last rewind back" },
-    SlashCommand { name: "export", about: "Save this conversation as a file you can read or send" },
-    SlashCommand { name: "compact", about: "Summarize the older conversation to free up room. You can say what to keep: /compact keep the API design" },
-    SlashCommand { name: "summary", about: "Show the summary so far and what LS Code has recorded: files changed, commands run" },
-    SlashCommand { name: "clear", about: "Start a new conversation" },
-    SlashCommand { name: "remote", about: "Control sessions here from your LessStrict dashboard" },
-    SlashCommand { name: "detach", about: "Leave this session running and close the screen" },
-    SlashCommand { name: "channel", about: "Use LS Code from Telegram; get notified on Slack or Discord" },
-    SlashCommand { name: "deploy", about: "Put a folder of static files online at a lessstrict.app address" },
-    SlashCommand { name: "sites", about: "List or delete your published sites" },
-    SlashCommand { name: "settings", about: "Everything you can switch on, off or change, in one list" },
-    SlashCommand { name: "refresh", about: "Pick up new models and settings without restarting" },
-    SlashCommand { name: "update", about: "Install the newest version of LS Code" },
-    SlashCommand { name: "help", about: "Show commands and keys" },
-    SlashCommand { name: "logout", about: "Sign this computer out" },
-    SlashCommand { name: "quit", about: "Leave LS Code" },
+    // --- Primary root "/" commands (clean, curated, grouped) ---
+    SlashCommand { name: "model", about: "Choose the model that does the work", group: "Models & mode", in_root: true },
+    SlashCommand { name: "effort", about: "Set how hard the model thinks", group: "Models & mode", in_root: true },
+    SlashCommand { name: "mode", about: "Choose what may happen without asking", group: "Models & mode", in_root: true },
+    SlashCommand { name: "unload", about: "Unload loaded local AI models to free GPU and system memory", group: "Models & mode", in_root: true },
+
+    SlashCommand { name: "goal", about: "Work until a judge confirms it is done; pause and resume any time", group: "Work & verify", in_root: true },
+    SlashCommand { name: "repeat", about: "Automatically re-send a prompt every time the AI finishes (/repeat off to stop)", group: "Work & verify", in_root: true },
+    SlashCommand { name: "review", about: "Review your uncommitted changes, a pull request (/review 12) or anything you name", group: "Work & verify", in_root: true },
+    SlashCommand { name: "race", about: "Give one task to two models and keep the better result", group: "Work & verify", in_root: true },
+    SlashCommand { name: "run", about: "Run a saved task (a runbook), or save one", group: "Work & verify", in_root: true },
+    SlashCommand { name: "deploy", about: "Put a folder of static files online at a lessstrict.app address", group: "Work & verify", in_root: true },
+
+    SlashCommand { name: "resume", about: "Go back to an earlier session in this folder", group: "Session", in_root: true },
+    SlashCommand { name: "rewind", about: "Undo file changes back to before an earlier task", group: "Session", in_root: true },
+    SlashCommand { name: "redo", about: "Take the last rewind back", group: "Session", in_root: true },
+    SlashCommand { name: "compact", about: "Summarize the older conversation to free up room", group: "Session", in_root: true },
+    SlashCommand { name: "export", about: "Save this conversation as a file you can read or send", group: "Session", in_root: true },
+    SlashCommand { name: "cost", about: "Show what this session has cost", group: "Session", in_root: true },
+    SlashCommand { name: "clear", about: "Start a new conversation", group: "Session", in_root: true },
+
+    SlashCommand { name: "settings", about: "Providers, subscriptions, local models, MCP, skills, limits & all options", group: "Workspace", in_root: true },
+    SlashCommand { name: "jobs", about: "Commands left running in the background (dev servers, watchers)", group: "Workspace", in_root: true },
+    SlashCommand { name: "help", about: "Show all commands and keyboard shortcuts", group: "Workspace", in_root: true },
+    SlashCommand { name: "quit", about: "Leave LS Code (or /detach to keep running in background)", group: "Workspace", in_root: true },
+
+    // --- Settings, connections & advanced shortcuts (grouped under /settings; still searchable after "/") ---
+    SlashCommand { name: "subscriptions", about: "Connect Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, or OpenCode", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "providers", about: "Add models from OpenAI, Anthropic, Google and others with your own API key", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "local", about: "Detect, search, download, and run local AI models on your computer", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "skills", about: "Show and toggle the skills available here", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "mcp", about: "Add and manage MCP servers (extra tools)", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "agents", about: "Your own agents: helpers with their own instructions", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "commands", about: "Your own commands: prompts you send by name", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "memory", about: "See and edit what LS Code remembers", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "server", about: "Save servers the AI can use without seeing their login", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "db", about: "Save databases the AI can query without seeing their login", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "schedule", about: "Tasks LS Code starts by itself, daily or every so often", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "crew", about: "Robots that keep working by themselves and hand work to each other", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "hooks", about: "Your own commands that run after edits and tasks", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "secrets", about: "Keep keys and passwords hidden from the AI", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "proxy", about: "Send LS Code's traffic through a proxy", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "browser", about: "Let the AI work in your Chrome, or in a browser window of its own", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "sound", about: "Sounds when the AI asks, needs a yes, or finishes: /sound on, off or test", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "route", about: "Let a faster, cheaper model take the simple tasks", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "short", about: "Keep final replies short and easy to scan (/short on or off; remembered)", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "budget", about: "Set a dollar limit for each task", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "temperature", about: "Set how freely the model picks its words (0 to 2)", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "judge", about: "Choose the model that checks a goal's work (/judge effort sets how hard it thinks)", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "subagent", about: "Choose the model subagents run on (/subagent effort sets how hard they think)", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "remote", about: "Control sessions here from your LessStrict dashboard", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "channel", about: "Use LS Code from Telegram; get notified on Slack or Discord", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "rename", about: "Give this session a name, so it is easy to find under /resume", group: "Session", in_root: false },
+    SlashCommand { name: "summary", about: "Show the summary so far and what LS Code has recorded", group: "Session", in_root: false },
+    SlashCommand { name: "timers", about: "Timers the AI set to wake itself later in this session", group: "Workspace", in_root: false },
+    SlashCommand { name: "detach", about: "Leave this session running and close the screen", group: "Workspace", in_root: false },
+    SlashCommand { name: "sites", about: "List or delete your published sites", group: "Work & verify", in_root: false },
+    SlashCommand { name: "refresh", about: "Pick up new models and settings without restarting", group: "Workspace", in_root: false },
+    SlashCommand { name: "update", about: "Install the newest version of LS Code", group: "Workspace", in_root: false },
+    SlashCommand { name: "logout", about: "Sign this computer out", group: "Workspace", in_root: false },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,6 +186,7 @@ pub enum PromptKind {
 
 /// Titles of the forms that ask for what a command needs. The title also says what to do on enter.
 pub const FORM_GOAL: &str = "New goal";
+pub const FORM_REPEAT: &str = "Repeat prompt";
 pub const FORM_PROVIDER: &str = "Connect a provider";
 pub const FORM_PROVIDER_OTHER: &str = "Add custom provider";
 pub const FORM_PROVIDER_MODEL: &str = "Add a model";
@@ -218,6 +232,8 @@ pub struct PickItem {
     pub hint: String,
     pub value: String,
     pub current: bool,
+    /// Optional visual section header drawn above this item when the picker filter is empty.
+    pub section: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -239,6 +255,8 @@ pub enum PickKind {
     Settings,
     /// What to do with the goal: pause, carry on, drop, start another.
     Goal,
+    /// What to do with an active repeat prompt: edit or turn off.
+    Repeat,
 }
 
 /// What `lscode` opens with.
@@ -377,21 +395,38 @@ fn matches_filter(item: &PickItem, filter: &str) -> bool {
 }
 
 impl App {
-    /// Commands matching what is typed after "/", best matches first. Empty when the menu is closed.
-    /// The built-in commands first, then the user's own commands and skills (which a built-in of the
-    /// same name hides, as it does when typed).
+    /// Commands matching what is typed after "/", grouped cleanly. Empty when the menu is closed.
+    /// On bare "/", only curated primary daily commands (+ user skills/custom commands) are shown,
+    /// while settings/setup commands live under `/settings`. Typing any filter after "/" searches
+    /// ALL built-in commands (including settings shortcuts) plus skills so power users can jump directly.
     pub fn menu(&self) -> Vec<MenuItem> {
         if self.overlay.is_some() || !self.input.starts_with('/') || self.input.contains(char::is_whitespace) {
             return Vec::new();
         }
         let typed = self.input[1..].to_lowercase();
+        if typed.is_empty() {
+            let mut items: Vec<MenuItem> = COMMANDS
+                .iter()
+                .filter(|c| c.in_root)
+                .map(|c| MenuItem { name: c.name.to_string(), about: c.about.to_string(), group: c.group })
+                .collect();
+            for (name, about, origin) in &self.skills {
+                if COMMANDS.iter().any(|c| c.name == name) {
+                    continue;
+                }
+                let kind = if origin == "command" { "Your command" } else { "Skill" };
+                let about = if about.trim().is_empty() { kind.to_string() } else { format!("{kind}: {}", about.trim()) };
+                items.push(MenuItem { name: name.clone(), about, group: "Skills & custom" });
+            }
+            return items;
+        }
         let mut hits = Vec::new();
         let mut rest = Vec::new();
         for c in COMMANDS {
             if c.name.starts_with(&typed) {
-                hits.push(MenuItem { name: c.name.to_string(), about: c.about.to_string() });
-            } else if c.name.contains(&typed) {
-                rest.push(MenuItem { name: c.name.to_string(), about: c.about.to_string() });
+                hits.push(MenuItem { name: c.name.to_string(), about: c.about.to_string(), group: c.group });
+            } else if c.name.contains(&typed) || c.about.to_lowercase().contains(&typed) {
+                rest.push(MenuItem { name: c.name.to_string(), about: c.about.to_string(), group: c.group });
             }
         }
         for (name, about, origin) in &self.skills {
@@ -404,7 +439,7 @@ impl App {
             }
             let kind = if origin == "command" { "Your command" } else { "Skill" };
             let about = if about.trim().is_empty() { kind.to_string() } else { format!("{kind}: {}", about.trim()) };
-            let item = MenuItem { name: name.clone(), about };
+            let item = MenuItem { name: name.clone(), about, group: "Skills & custom" };
             if starts { hits.push(item); } else { rest.push(item); }
         }
         hits.extend(rest);
@@ -874,6 +909,9 @@ impl App {
                 }
                 self.state = s;
             }
+            Event::Repeat(r) => {
+                self.state.repeat = r;
+            }
             Event::Checkpoints(c) => self.checkpoints = c,
             Event::Mcp(m) => self.mcp = m,
             Event::Skills(s) => self.skills = s,
@@ -908,8 +946,8 @@ impl App {
                 self.end_thinking();
                 self.call_user(crate::sound::Cue::Question);
                 // Each answer has a number, so one key picks it whatever the arrow keys do in this terminal.
-                let mut items: Vec<PickItem> = options.iter().enumerate().map(|(n, o)| PickItem { label: format!("{}. {o}", n + 1), hint: String::new(), value: o.clone(), current: false }).collect();
-                items.push(PickItem { label: "Something else".to_string(), hint: "type your own answer".to_string(), value: OWN_ANSWER.to_string(), current: false });
+                let mut items: Vec<PickItem> = options.iter().enumerate().map(|(n, o)| PickItem { label: format!("{}. {o}", n + 1), hint: String::new(), value: o.clone(), current: false, section: "" }).collect();
+                items.push(PickItem { label: "Something else".to_string(), hint: "type your own answer".to_string(), value: OWN_ANSWER.to_string(), current: false, section: "" });
                 // The whole question goes into the conversation; the box above the input only has room for its start.
                 self.push(Kind::Notice(format!("The AI asks: {question}")));
                 self.overlay = Some(Overlay::Picker { title: crate::tools::clip(&question, 70), kind: PickKind::Answer, items, selected: 0, filter: String::new() });
@@ -969,9 +1007,13 @@ impl App {
             self.history.push(text.clone());
         }
         if let Some(rest) = text.strip_prefix('/') {
-            let name = rest.split_whitespace().next().unwrap_or("").to_lowercase();
-            let arg = rest[name.len().min(rest.len())..].trim().to_string();
-            self.run_slash(&name, &arg);
+            let rest = rest.trim_start();
+            let (raw_name, raw_arg) = match rest.split_once(char::is_whitespace) {
+                Some((n, a)) => (n, a.trim()),
+                None => (rest, ""),
+            };
+            let name = raw_name.to_lowercase();
+            self.run_slash(&name, raw_arg);
             return;
         }
         // While the AI waits on a question, what is typed is the answer to it.
@@ -1025,6 +1067,50 @@ impl App {
                     }
                 }
             }
+            "repeat" => {
+                match arg.trim().to_lowercase().as_str() {
+                    "" => {
+                        if self.state.repeat.is_some() {
+                            self.open_repeat_menu();
+                        } else {
+                            self.open_repeat_form();
+                        }
+                    }
+                    "off" | "stop" | "cancel" | "clear" => {
+                        if self.state.repeat.is_some() {
+                            self.handle.send(Command::RepeatStop);
+                        } else {
+                            self.flash("Repeat prompt is already off");
+                        }
+                    }
+                    "edit" | "set" => self.open_repeat_form(),
+                    _ => {
+                        self.handle.send(Command::RepeatSet {
+                            prompt: arg.trim().to_string(),
+                            max_runs: None,
+                            start_now: !self.busy,
+                        });
+                    }
+                }
+            }
+            "short" => {
+                let next = match arg.trim().to_lowercase().as_str() {
+                    "" => !self.settings.short_replies,
+                    "on" | "true" | "yes" | "1" => true,
+                    "off" | "false" | "no" | "0" => false,
+                    _ => {
+                        self.flash("Use /short, /short on, or /short off");
+                        return;
+                    }
+                };
+                self.settings.short_replies = next;
+                self.save_settings();
+                self.push(Kind::Notice(if next {
+                    "Short replies enabled — final answers will stay brief and easy to scan. Remembered across sessions until you run /short off.".to_string()
+                } else {
+                    "Short replies turned off — back to normal detailed replies.".to_string()
+                }));
+            }
             "model" => {
                 if !arg.is_empty() {
                     return self.choose(PickKind::Model, arg.to_string());
@@ -1037,6 +1123,7 @@ impl App {
                         hint: model_hint(m),
                         value: m.id.clone(),
                         current: m.id == self.state.model,
+                        section: "",
                     })
                     .collect();
                 if items.is_empty() {
@@ -1055,12 +1142,13 @@ impl App {
                     return self.choose(PickKind::Subagent, arg.to_string());
                 }
                 let chosen = self.settings.model_subagent.clone().filter(|id| self.models.iter().any(|m| &m.id == id));
-                let mut items = vec![PickItem { label: "Default".to_string(), hint: "LS Code chooses: the fast model for research, the model you are working with for coding workers. On a free model, both stay on it".to_string(), value: "default".to_string(), current: chosen.is_none() }];
+                let mut items = vec![PickItem { label: "Default".to_string(), hint: "LS Code chooses: the fast model for research, the model you are working with for coding workers. On a free model, both stay on it".to_string(), value: "default".to_string(), current: chosen.is_none(), section: "" }];
                 items.extend(self.models.iter().filter(|m| m.capabilities.tools).map(|m| PickItem {
                     label: if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
                     hint: model_hint(m),
                     value: m.id.clone(),
                     current: chosen.as_deref() == Some(m.id.as_str()),
+                    section: "",
                 }));
                 let selected = items.iter().position(|i| i.current).unwrap_or(0);
                 self.overlay = Some(Overlay::Picker { title: "Subagent model (research subagents and coding workers)".to_string(), kind: PickKind::Subagent, items, selected, filter: String::new() });
@@ -1073,12 +1161,13 @@ impl App {
                     return self.choose(PickKind::Judge, arg.to_string());
                 }
                 let chosen = self.settings.model_judge.clone().filter(|id| self.models.iter().any(|m| &m.id == id));
-                let mut items = vec![PickItem { label: "Default".to_string(), hint: "LS Code chooses: the judge model set for your account, or else the model you are working with. On a free model, that one".to_string(), value: "default".to_string(), current: chosen.is_none() }];
+                let mut items = vec![PickItem { label: "Default".to_string(), hint: "LS Code chooses: the judge model set for your account, or else the model you are working with. On a free model, that one".to_string(), value: "default".to_string(), current: chosen.is_none(), section: "" }];
                 items.extend(self.models.iter().filter(|m| m.capabilities.tools).map(|m| PickItem {
                     label: if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
                     hint: model_hint(m),
                     value: m.id.clone(),
                     current: chosen.as_deref() == Some(m.id.as_str()),
+                    section: "",
                 }));
                 let selected = items.iter().position(|i| i.current).unwrap_or(0);
                 self.overlay = Some(Overlay::Picker { title: "Judge model (checks a goal's work before it counts as finished)".to_string(), kind: PickKind::Judge, items, selected, filter: String::new() });
@@ -1091,12 +1180,13 @@ impl App {
                 if !arg.is_empty() {
                     return self.choose(PickKind::Effort, arg.to_lowercase());
                 }
-                let mut items = vec![PickItem { label: "Default".to_string(), hint: "The model's own default".to_string(), value: String::new(), current: self.state.effort.is_none() }];
+                let mut items = vec![PickItem { label: "Default".to_string(), hint: "The model's own default".to_string(), value: String::new(), current: self.state.effort.is_none(), section: "" }];
                 items.extend(levels.iter().map(|l| PickItem {
                     label: if l.name.is_empty() { l.id.clone() } else { l.name.clone() },
                     hint: l.id.clone(),
                     value: l.id.clone(),
                     current: self.state.effort.as_deref() == Some(l.id.as_str()),
+                    section: "",
                 }));
                 let selected = items.iter().position(|i| i.current).unwrap_or(0);
                 self.overlay = Some(Overlay::Picker { title: "Effort".to_string(), kind: PickKind::Effort, items, selected, filter: String::new() });
@@ -1104,7 +1194,7 @@ impl App {
             "mode" => {
                 let items: Vec<PickItem> = PermissionMode::ALL
                     .iter()
-                    .map(|m| PickItem { label: m.label().to_string(), hint: m.describe().to_string(), value: m.label().to_string(), current: *m == self.state.mode })
+                    .map(|m| PickItem { label: m.label().to_string(), hint: m.describe().to_string(), value: m.label().to_string(), current: *m == self.state.mode, section: "" })
                     .collect();
                 let selected = items.iter().position(|i| i.current).unwrap_or(0);
                 self.overlay = Some(Overlay::Picker { title: "Mode".to_string(), kind: PickKind::Mode, items, selected, filter: String::new() });
@@ -1222,6 +1312,7 @@ impl App {
                     hint: format!("{}{} · {} task{}{}", if s.named { "named · " } else { "" }, crate::history::ago(s.updated), s.tasks, if s.tasks == 1 { "" } else { "s" }, if other { format!(" · in {}", crate::history::short_folder(&s.cwd, 40)) } else { String::new() }),
                     value: s.id.clone(),
                     current: false,
+                    section: "",
                 };
                 let items: Vec<PickItem> = here.iter().take(60).map(|s| row(s, false)).chain(elsewhere.iter().take(60).map(|s| row(s, true))).collect();
                 let title = if here.is_empty() { "No session is saved for this folder. These are from other folders (opening one moves LS Code there)" } else { "Resume a session (type to search; this folder's come first; /rename names the one you are in)" };
@@ -1263,6 +1354,7 @@ impl App {
                         },
                         value: c.id.to_string(),
                         current: false,
+                        section: "",
                     })
                     .collect();
                 self.overlay = Some(Overlay::Picker { title: "Rewind files and conversation to".to_string(), kind: PickKind::Rewind, items, selected: 0, filter: String::new() });
@@ -2498,7 +2590,7 @@ impl App {
     /// What can be done with the goal there is: shown by /goal while one is running, paused or stopped.
     fn open_goal_menu(&mut self) {
         let Some(g) = self.state.goal.clone() else { return };
-        let item = |label: &str, hint: &str, value: &str| PickItem { label: label.to_string(), hint: hint.to_string(), value: value.to_string(), current: false };
+        let item = |label: &str, hint: &str, value: &str| PickItem { label: label.to_string(), hint: hint.to_string(), value: value.to_string(), current: false, section: "" };
         let items = if g.phase.active() {
             vec![
                 item("Pause the goal", "Stops the work now. Everything done so far is kept and you can carry on later.", "pause"),
@@ -2513,6 +2605,81 @@ impl App {
             vec![item("Carry on with the goal", &carry, "resume"), item("Start a different goal", "Replaces this one.", "new"), item("Drop the goal", "Forget it. Files stay as they are now.", "drop")]
         };
         self.overlay = Some(Overlay::Picker { title: format!("Goal: {}", crate::tools::clip(g.text.lines().next().unwrap_or(""), 60)), kind: PickKind::Goal, items, selected: 0, filter: String::new() });
+    }
+
+    fn open_repeat_form(&mut self) {
+        let existing = self.state.repeat.clone();
+        let prefill_prompt = existing
+            .as_ref()
+            .map(|r| r.prompt.clone())
+            .or_else(|| self.history.iter().rev().find(|h| !h.trim_start().starts_with('/')).cloned())
+            .unwrap_or_default();
+        let prefill_max = existing.as_ref().and_then(|r| r.max_runs).map(|n| n.to_string()).unwrap_or_default();
+        self.overlay = Some(Overlay::Form {
+            title: FORM_REPEAT.to_string(),
+            fields: vec![
+                FormField {
+                    label: "Prompt",
+                    hint: if self.busy {
+                        "Prompt to send automatically as soon as the current turn finishes, and again after every completed turn until you turn it off (/repeat off).".to_string()
+                    } else {
+                        "Prompt to send now and automatically re-send every time the AI finishes a turn, until you turn it off (/repeat off).".to_string()
+                    },
+                    value: prefill_prompt,
+                    secret: false,
+                },
+                FormField {
+                    label: "Max rounds",
+                    hint: "Optional. Stop automatically after this many repeat rounds (blank = unlimited until you turn it off).".to_string(),
+                    value: prefill_max,
+                    secret: false,
+                },
+            ],
+            index: 0,
+        });
+    }
+
+    fn start_repeat_form(&mut self, values: Vec<String>) {
+        let prompt = values.first().map(|v| v.trim().to_string()).unwrap_or_default();
+        if prompt.is_empty() {
+            return self.flash("No prompt was typed");
+        }
+        let max_runs = match values.get(1).map(|v| v.trim()).unwrap_or("") {
+            "" => None,
+            raw => match raw.parse::<u32>() {
+                Ok(n) if (1..=1000).contains(&n) => Some(n),
+                _ => return self.push(Kind::Error("Max rounds must be a whole number from 1 to 1000 (or blank for unlimited).".to_string())),
+            },
+        };
+        let was_active = self.state.repeat.is_some();
+        self.handle.send(Command::RepeatSet {
+            prompt,
+            max_runs,
+            start_now: !self.busy && !was_active,
+        });
+    }
+
+    fn open_repeat_menu(&mut self) {
+        let Some(r) = self.state.repeat.clone() else { return };
+        let item = |label: &str, hint: &str, value: &str| PickItem { label: label.to_string(), hint: hint.to_string(), value: value.to_string(), current: false, section: "" };
+        let round_note = match (r.runs, r.max_runs) {
+            (0, Some(m)) => format!("Armed · up to {m} rounds"),
+            (0, None) => "Armed · runs automatically after this turn".to_string(),
+            (n, Some(m)) => format!("Round {n} of {m}"),
+            (n, None) => format!("Round {n} · unlimited"),
+        };
+        let items = vec![
+            item("Turn off repeat", if self.busy { "Stops repeating after the current turn finishes." } else { "Turns off automatic repeat immediately." }, "stop"),
+            item("Edit repeat prompt", &format!("{round_note}. Change the prompt or round limit live."), "edit"),
+            item("Keep repeating", "Close this menu and keep running.", "close"),
+        ];
+        self.overlay = Some(Overlay::Picker {
+            title: format!("Repeat: {}", crate::tools::clip(r.prompt.lines().next().unwrap_or(""), 58)),
+            kind: PickKind::Repeat,
+            items,
+            selected: 0,
+            filter: String::new(),
+        });
     }
 
     fn resume_goal(&mut self) {
@@ -2569,7 +2736,8 @@ impl App {
         use crate::settings::{ProxyMode, mask_proxy};
         // The proxy's address is one for the computer; another terminal may have changed it.
         self.settings.proxy = Settings::load().proxy;
-        let row = |label: &str, hint: String, value: &str, on: bool| PickItem { label: label.to_string(), hint, value: value.to_string(), current: on };
+        let row = |label: &str, hint: String, value: &str, on: bool| PickItem { label: label.to_string(), hint, value: value.to_string(), current: on, section: "" };
+        let sec = |section: &'static str, label: &str, hint: String, value: &str, on: bool| PickItem { label: label.to_string(), hint, value: value.to_string(), current: on, section };
         let onoff = |b: bool| if b { "on".to_string() } else { "off".to_string() };
         let mut items: Vec<PickItem> = Vec::new();
         let mut back = "main";
@@ -2772,6 +2940,33 @@ impl App {
                 }
                 "Settings · Remote control"
             }
+            "subscriptions" => {
+                let subs = crate::subscriptions::cached();
+                items.push(row("Scan installed CLIs now", "Detect Claude Code, Antigravity, Kimi, Codex, Gemini, Z.AI, Copilot & OpenCode".to_string(), "sub_scan:", false));
+                if subs.is_empty() {
+                    items.push(row("No subscriptions scanned yet", "Choose Scan installed CLIs now above, or run /subscriptions".to_string(), "noop:", false));
+                } else {
+                    for s in &subs {
+                        let status = if s.enabled && s.installed {
+                            format!("connected · {} model{}", s.models.len(), if s.models.len() == 1 { "" } else { "s" })
+                        } else if s.installed {
+                            format!("installed ({}) · press Enter to enable", s.status)
+                        } else {
+                            "not detected on this computer".to_string()
+                        };
+                        let action = if s.installed { format!("sub_toggle:{}", s.id) } else { "noop:".to_string() };
+                        items.push(row(&s.name, status, &action, s.enabled && s.installed));
+                    }
+                }
+                "Settings · Subscriptions"
+            }
+            "custom" => {
+                let cmds = crate::custom::commands(&self.cwd);
+                let ags = crate::custom::agents(&self.cwd);
+                items.push(row("Custom commands", format!("{} found (.lscode, .claude, .opencode)", cmds.len()), "run:commands", false));
+                items.push(row("Custom agents", format!("{} found (specialized subagents)", ags.len()), "run:agents", false));
+                "Settings · Commands & agents"
+            }
             _ => {
                 let s = &self.settings;
                 let proxy = match (s.proxy.as_deref().filter(|p| !p.trim().is_empty()), s.proxy_mode) {
@@ -2783,45 +2978,55 @@ impl App {
                 let (all_skills, skills_on) = (found_skills.len(), found_skills.iter().filter(|k| crate::skills::is_on(k, s)).count());
                 let servers = mcp::McpConfig::load();
                 let active = servers.servers.iter().filter(|(name, x)| !s.mcp_is_off(name, x.disabled)).count();
+                let subs_on = crate::subscriptions::cached().iter().filter(|x| x.enabled && x.installed).count();
+                let local_on = crate::local::load_config().enabled.len();
                 let differs = s.differs_from_default();
-                items.push(row("Model", self.state.model.clone(), "run:model", false));
+
+                // Group 1: Models & AI (indices 0, 1, 2 remain Model, Thinking effort, Temperature)
+                items.push(sec("Models & AI", "Model", self.state.model.clone(), "run:model", false));
                 items.push(row("Thinking effort", self.state.effort.clone().unwrap_or_else(|| "the model's default".to_string()), "run:effort", false));
                 items.push(row("Temperature", s.temperature().map(|t| t.to_string()).unwrap_or_else(|| "the model's default".to_string()), "run:temperature", false));
                 items.push(row("Judge model", s.model_judge.clone().filter(|id| self.models.iter().any(|m| &m.id == id)).unwrap_or_else(|| "default".to_string()), "run:judge", false));
                 items.push(row("Judge effort", s.effort_judge.clone().unwrap_or_else(|| "the model's default".to_string()), "run:judge-effort", false));
                 items.push(row("Subagent model", s.model_subagent.clone().filter(|id| self.models.iter().any(|m| &m.id == id)).unwrap_or_else(|| "default (fast model for research, your model for workers)".to_string()), "run:subagent", false));
                 items.push(row("Subagent effort", s.effort_subagent.clone().unwrap_or_else(|| "the model's default".to_string()), "run:subagent-effort", false));
-                items.push(row("Permission mode", self.state.mode.label().to_string(), "run:mode", false));
-                items.push(row("Task budget", self.state.budget_usd.map(|b| format!("${b:.2} per task")).unwrap_or_else(|| "no limit".to_string()), "run:budget", false));
-                items.push(row("Limits", format!("judge {} steps, {} questions  ·  goal {} rounds  ·  research {} steps  ·  make room at {}%", s.limit("judge"), s.limit("questions"), s.limit("rounds"), s.limit("research"), s.limit("compact")), "page:limits", false));
-                items.push(row("Proxy", format!("{proxy}  ·  open sessions keep their own choice"), "page:proxy", false));
+                items.push(row("Auto routing", format!("{}  ·  a faster model takes the simple tasks", onoff(s.auto_route)), "toggle:route", s.auto_route));
+
+                // Group 2: Connections & tools
+                items.push(sec("Connections & tools", "Subscriptions", format!("{subs_on} connected  ·  Claude Code, Antigravity, Kimi, Codex, Gemini, Z.AI, Copilot, OpenCode"), "page:subscriptions", subs_on > 0));
+                items.push(row("Your own models", format!("{} connected  ·  OpenAI, Anthropic, Google and others, with your own API key", crate::providers::load().providers.len()), "page:providers", false));
+                items.push(row("Local models", format!("{local_on} enabled  ·  LM Studio, Ollama & GGUF models on your device"), "page:local", false));
                 items.push(row("Skills", format!("{skills_on} on, {} off", all_skills.saturating_sub(skills_on)), "page:skills", false));
                 items.push(row("MCP servers", format!("{active} on  ·  extra tools such as library docs, a browser, GitHub"), "page:mcp", false));
-                items.push(row("Auto routing", format!("{}  ·  a faster model takes the simple tasks", onoff(s.auto_route)), "toggle:route", s.auto_route));
+                items.push(row("Proxy", format!("{proxy}  ·  open sessions keep their own choice"), "page:proxy", false));
+                items.push(row("Remote control", format!("{}{}  ·  shared by every session", onoff(s.remote_enabled), if crate::lock::load().is_some() { "  ·  locked with a passphrase" } else { "" }), "page:remote", s.remote_enabled));
+
+                // Group 3: Safety & browser
+                items.push(sec("Safety & browser", "Permission mode", self.state.mode.label().to_string(), "run:mode", false));
+                items.push(row("Task budget", self.state.budget_usd.map(|b| format!("${b:.2} per task")).unwrap_or_else(|| "no limit".to_string()), "run:budget", false));
+                items.push(row("Limits", format!("judge {} steps, {} questions  ·  goal {} rounds  ·  research {} steps  ·  make room at {}%", s.limit("judge"), s.limit("questions"), s.limit("rounds"), s.limit("research"), s.limit("compact")), "page:limits", false));
+                items.push(row("Guard", format!("{}  ·  in ask and auto-edit, asks before anything that can do real damage (deleting outside the project, dropping data, rewriting git history). Full access asks nothing", onoff(!s.guard_off)), "toggle:guard", !s.guard_off));
+                items.push(row("Secret firewall", format!("{}  ·  hides keys and passwords from the AI", onoff(s.secrets_hidden)), "toggle:secrets", s.secrets_hidden));
                 items.push(row("Browser", format!("{}  ·  where the AI does browser work", if s.browser_own { "LS Code's own window" } else { "your own Chrome" }), "toggle:browser", false));
                 items.push(row("Browser pointer", format!("{}  ·  shows where the AI clicks and scrolls, {POINTER_WHERE}", onoff(!s.browser_pointer_off)), "toggle:pointer", !s.browser_pointer_off));
                 items.push(row("Browser windows", format!("{}  ·  a window for each AI, to watch several side by side", if s.browser_windows { "one for each AI" } else { "one, shared" }), "toggle:windows", s.browser_windows));
-                items.push(row("Sounds", format!("{}  ·  when the AI asks, needs a yes, or finishes", onoff(!s.sounds_off)), "toggle:sounds", !s.sounds_off));
-                items.push(row("Guard", format!("{}  ·  in ask and auto-edit, asks before anything that can do real damage (deleting outside the project, dropping data, rewriting git history). Full access asks nothing", onoff(!s.guard_off)), "toggle:guard", !s.guard_off));
                 items.push(row("Sensitive browser steps", format!("{}  ·  passwords, one-time codes, card details and buttons that pay or close an account. Full access asks nothing", if s.browser_sensitive_off { "run without asking" } else { "held for your yes" }), "toggle:sensitive", !s.browser_sensitive_off));
-                items.push(row("Secret firewall", format!("{}  ·  hides keys and passwords from the AI", onoff(s.secrets_hidden)), "toggle:secrets", s.secrets_hidden));
+
+                // Group 4: Workspace & automation
+                items.push(sec("Workspace & automation", "Scheduled tasks", "work that starts by itself".to_string(), "run:schedule", false));
+                items.push(row("Crews", "robots that keep working and hand work to each other".to_string(), "run:crew", false));
+                items.push(row("Hooks", "your own commands after edits and tasks".to_string(), "run:hooks", false));
+                items.push(row("Memory", "what LS Code remembers between sessions".to_string(), "run:memory", false));
+                items.push(row("Commands & agents", "your own slash commands and specialized subagents".to_string(), "page:custom", false));
+                items.push(row("Servers", format!("{} saved  ·  the AI can work on them by nickname", Vault::load().servers.len()), "page:servers", false));
+                items.push(row("Databases", format!("{} saved  ·  the AI can query them by nickname", crate::dbs::Vault::load().dbs.len()), "page:dbs", false));
+                items.push(row("Channels", "Telegram, and notifications to Slack or Discord".to_string(), "page:channels", false));
+                items.push(row("Sounds", format!("{}  ·  when the AI asks, needs a yes, or finishes", onoff(!s.sounds_off)), "toggle:sounds", !s.sounds_off));
+                items.push(row("Short replies", format!("{}  ·  keep final replies as short and easy to scan as possible", onoff(s.short_replies)), "toggle:short", s.short_replies));
+                items.push(row("Make room by itself", format!("{}  ·  at {}% of the model's limit: clears old output, then summarizes if needed", onoff(!s.compact_off), s.limit("compact")), "toggle:compact", !s.compact_off));
                 if !crate::store::packaged() {
                     items.push(row("Update automatically", format!("{}  ·  a newer LS Code is fetched when you start it, and used from the next start", onoff(!s.auto_update_off)), "toggle:autoupdate", !s.auto_update_off));
                 }
-                items.push(row("Make room by itself", format!("{}  ·  at {}% of the model's limit: clears old output, then summarizes if needed", onoff(!s.compact_off), s.limit("compact")), "toggle:compact", !s.compact_off));
-                items.push(row("Remote control", format!("{}{}  ·  shared by every session", onoff(s.remote_enabled), if crate::lock::load().is_some() { "  ·  locked with a passphrase" } else { "" }), "page:remote", s.remote_enabled));
-                items.push(row("Memory", "what LS Code remembers between sessions".to_string(), "run:memory", false));
-                items.push(row("Databases", format!("{} saved  ·  the AI can query them by nickname", crate::dbs::Vault::load().dbs.len()), "page:dbs", false));
-                items.push(row("Your own models", format!("{} connected  ·  OpenAI, Anthropic, Google and others, with your own API key", crate::providers::load().providers.len()), "page:providers", false));
-                let local_on = crate::local::load_config().enabled.len();
-                items.push(row("Local models", format!("{local_on} enabled  ·  LM Studio, Ollama & GGUF models on your device"), "page:local", false));
-                items.push(row("Servers", format!("{} saved  ·  the AI can work on them by nickname", Vault::load().servers.len()), "page:servers", false));
-                items.push(row("Channels", "Telegram, and notifications to Slack or Discord".to_string(), "page:channels", false));
-                items.push(row("Scheduled tasks", "work that starts by itself".to_string(), "run:schedule", false));
-                items.push(row("Crews", "robots that keep working and hand work to each other".to_string(), "run:crew", false));
-                items.push(row("Hooks", "your own commands after edits and tasks".to_string(), "run:hooks", false));
-                // What is changed here is also where new sessions start. A session can still differ from that:
-                // one that was resumed, or one given full access, which is never carried over by itself.
                 if differs {
                     items.push(row("Use these for new sessions", "new sessions will start with all of this session's settings; sessions already open are not changed".to_string(), "defaults:save", false));
                     items.push(row("Back to the usual settings", "put this session back to what new sessions start with".to_string(), "defaults:load", false));
@@ -2886,6 +3091,22 @@ impl App {
         }
         match (what, arg) {
             ("noop", _) => return self.open_settings(&page, &value),
+            ("sub_scan", _) => {
+                self.overlay = None;
+                self.run_subscriptions("scan");
+                return;
+            }
+            ("sub_toggle", id) => {
+                let on = !crate::subscriptions::cached().iter().any(|s| s.id == id && s.enabled);
+                match crate::subscriptions::set_enabled(id, on) {
+                    Ok(msg) => {
+                        self.flash(&msg);
+                        self.handle.send(Command::ReloadProviders);
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+                return self.open_settings("subscriptions", &value);
+            }
             ("local_scan", _) => {
                 if !self.local_allowed {
                     self.push(Kind::Notice("Local models are switched off at LessStrict.".to_string()));
@@ -2948,6 +3169,10 @@ impl App {
             }
             ("toggle", "route") => {
                 self.settings.auto_route = !self.settings.auto_route;
+                self.save_settings();
+            }
+            ("toggle", "short") => {
+                self.settings.short_replies = !self.settings.short_replies;
                 self.save_settings();
             }
             ("toggle", "browser") => {
@@ -3078,6 +3303,11 @@ impl App {
                 "resume" => self.resume_goal(),
                 "new" => self.run_slash("goal", "new"),
                 "drop" => self.run_slash("goal", "drop"),
+                _ => {}
+            },
+            PickKind::Repeat => match value.as_str() {
+                "stop" => self.run_slash("repeat", "off"),
+                "edit" => self.open_repeat_form(),
                 _ => {}
             },
             PickKind::Settings => self.settings_action(value),
@@ -3218,8 +3448,8 @@ impl App {
                 None => "None of your models has effort levels to choose from.".to_string(),
             }));
         }
-        let mut items = vec![PickItem { label: "Default".to_string(), hint: "The model's own default".to_string(), value: String::new(), current: current.is_none() }];
-        items.extend(levels.iter().map(|(id, name)| PickItem { label: name.clone(), hint: id.clone(), value: id.clone(), current: current.as_deref() == Some(id.as_str()) }));
+        let mut items = vec![PickItem { label: "Default".to_string(), hint: "The model's own default".to_string(), value: String::new(), current: current.is_none(), section: "" }];
+        items.extend(levels.iter().map(|(id, name)| PickItem { label: name.clone(), hint: id.clone(), value: id.clone(), current: current.as_deref() == Some(id.as_str()), section: "" }));
         let selected = items.iter().position(|i| i.current).unwrap_or(0);
         let title = match model {
             Some(m) => format!("{} effort (on {m})", if judge { "Judge" } else { "Subagent" }),
@@ -3484,6 +3714,7 @@ impl App {
             SaveDb(Vec<String>),
             SaveProvider(Vec<String>),
             StartGoal(Vec<String>),
+            StartRepeat(Vec<String>),
             /// A form that fills in a command: its name and what was typed.
             Slash(&'static str, Vec<String>),
         }
@@ -3581,7 +3812,7 @@ impl App {
                 KeyCode::Esc => Act::Close,
                 KeyCode::Enter | KeyCode::Down | KeyCode::Tab => {
                     // The first question of these forms has to be answered before going on.
-                    let needs_first = matches!(title.as_str(), FORM_GOAL | FORM_DEPLOY);
+                    let needs_first = matches!(title.as_str(), FORM_GOAL | FORM_REPEAT | FORM_DEPLOY);
                     if needs_first && *index == 0 && fields[0].value.trim().is_empty() {
                         Act::None
                     } else if *index + 1 < fields.len() {
@@ -3593,6 +3824,7 @@ impl App {
                             "Save a database" => Act::SaveDb(values),
                             FORM_PROVIDER | FORM_PROVIDER_OTHER | FORM_PROVIDER_MODEL => Act::SaveProvider(values),
                             FORM_GOAL => Act::StartGoal(values),
+                            FORM_REPEAT => Act::StartRepeat(values),
                             FORM_DEPLOY => Act::Slash("deploy", values),
                             FORM_RACE => Act::Slash("race", values),
                             _ => Act::SaveServer(values),
@@ -3707,6 +3939,10 @@ impl App {
             Act::StartGoal(values) => {
                 self.overlay = None;
                 self.start_goal_form(values);
+            }
+            Act::StartRepeat(values) => {
+                self.overlay = None;
+                self.start_repeat_form(values);
             }
             Act::Slash(name, values) => {
                 self.overlay = None;
@@ -3849,7 +4085,7 @@ const LONG_FIELD: usize = 60_000;
 
 /// The lines of a form that take a whole brief, line breaks and all, rather than a short answer.
 fn long_field(title: &str, label: &str) -> bool {
-    (title == FORM_GOAL && label == "Goal") || (title == FORM_RACE && label == "Task")
+    (title == FORM_GOAL && label == "Goal") || (title == FORM_REPEAT && label == "Prompt") || (title == FORM_RACE && label == "Task")
 }
 
 /// The character a key press stands for when it is part of pasted text: a letter, or enter for a line break.
@@ -3870,8 +4106,16 @@ fn pasted_char(ev: &TermEvent) -> Option<char> {
 
 fn help_text() -> String {
     let mut s = String::from("Commands\n");
-    for c in COMMANDS {
-        s.push_str(&format!("  /{:<9} {}\n", c.name, c.about));
+    let groups = ["Models & mode", "Work & verify", "Session", "Workspace", "Settings & setup"];
+    for g in groups {
+        let list: Vec<&SlashCommand> = COMMANDS.iter().filter(|c| c.group == g).collect();
+        if list.is_empty() {
+            continue;
+        }
+        s.push_str(&format!("\n{g}\n"));
+        for c in list {
+            s.push_str(&format!("  /{:<14} {}\n", c.name, c.about));
+        }
     }
     s.push_str(
         "\nKeys\n  enter            send\n  shift+enter      new line (or end a line with \\ and press enter)\n  esc esc          stop the current task, or pause a goal (one esc alone does nothing; ctrl+c also stops it)\n  shift+tab        switch mode (ask, auto-edit, full access, plan)\n  mouse wheel      scroll the conversation; spin it faster to move faster\n  drag the mouse   select text; letting go copies it (ctrl+c copies too). Hold it at the top or bottom edge,\n                   or turn the wheel while holding, to select more than one screen\n  page up / down   one screen up or down (shift+up / down: one line)\n  end              straight back to the newest line (ctrl+end while typing)\n  home             straight to the start (ctrl+home while typing)\n  alt+up / down    jump to your previous or next message (also ctrl+up / down)\n  ctrl+o           show or hide the AI's thinking\n  alt+v            paste a picture from the clipboard (or name an image file in your message)\n  up / down        earlier messages you sent\n  ctrl+c twice     quit",
@@ -3890,22 +4134,25 @@ impl Drop for TerminalGuard {
 
 /// `attach`: None starts a new session here; Some(id) opens a background session again (Some(None) = the latest).
 pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>>, open: Open, asked_model: Option<String>) -> Result<()> {
-    let startup = connect().await?;
-    let remote: RemoteConfig = startup.remote.clone();
-    let models = startup.models.clone();
-    let mut start_note = startup.offline_note.clone();
-    if !startup.signed_in && models.is_empty() && start_note.is_none() {
-        start_note = Some("Running in local mode (no LessStrict account required). Connect a subscription with /subscriptions, enable a local model with /local, add an API key with /providers, or sign in with `lscode login`.".to_string());
-    }
     let attaching = attach.is_some();
     let hello = match attach {
         Some(session) => crate::daemon::Hello::Attach { session },
         None => crate::daemon::Hello::New { cwd: cwd.clone(), settings: settings.clone() },
     };
-    // Sessions live in the background service so they survive this window. If it cannot be started,
-    // a new session still works, inside this process.
-    let (handle, mut engine_events, cwd) = match crate::daemon::open(hello).await {
+    // Sessions live in the background service so they survive this window. Open the daemon FIRST so
+    // we reuse its cached startup metadata instead of running a duplicate connect() in the CLI.
+    let mut start_note;
+    let (handle, mut engine_events, cwd, signed_in, remote, models) = match crate::daemon::open(hello).await {
         Ok(link) => {
+            let (signed_in, remote, models, offline_note) = match link.startup {
+                Some(meta) => (meta.signed_in, meta.remote, meta.models, meta.offline_note),
+                None => {
+                    // Older daemon build that did not return startup metadata: load fast locally.
+                    let s = crate::connect_fast().await?;
+                    (s.signed_in, s.remote, s.models, s.offline_note)
+                }
+            };
+            start_note = offline_note;
             if !link.fresh {
                 start_note = Some(format!("Opened session {} again. What happened while you were away is above.", link.session));
             }
@@ -3915,23 +4162,28 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
                     None => note.clone(),
                 });
             }
-            (link.handle, link.events, link.cwd)
+            (link.handle, link.events, link.cwd, signed_in, remote, models)
         }
         Err(e) if attaching => return Err(e),
         Err(e) => {
+            let startup = crate::connect_fast().await?;
             start_note = Some(format!("The background service could not be started ({e}), so this session ends when you close this window."));
+            let (signed_in, remote, models) = (startup.signed_in, startup.remote.clone(), startup.models.clone());
             let (h, ev) = agent::spawn(EngineConfig { api: startup.api, cwd: cwd.clone(), settings: settings.clone(), remote: startup.remote, models: startup.models }).map_err(|e| anyhow!(e))?;
-            (h, ev, cwd)
+            (h, ev, cwd, signed_in, remote, models)
         }
     };
+    if !signed_in && models.is_empty() && start_note.is_none() {
+        start_note = Some("Running in local mode (no LessStrict account required). Open /settings for Subscriptions, Local models, or Your own models, or run `lscode login`.".to_string());
+    }
 
     let handle_is_remote = handle.is_remote();
     let (notes_tx, mut notes_rx) = tokio::sync::mpsc::unbounded_channel::<Kind>();
     let (paste_tx, mut paste_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App {
         cwd,
-        email: if startup.signed_in { remote.account.email.clone() } else { "Local mode".to_string() },
-        plan: if startup.signed_in { remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default() } else { String::new() },
+        email: if signed_in { remote.account.email.clone() } else { "Local mode".to_string() },
+        plan: if signed_in { remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default() } else { String::new() },
         models,
         settings: settings.clone(),
         settings_seen: settings.clone(),
@@ -3958,7 +4210,7 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         copy_wanted: false,
         turn_started: Instant::now(),
         frame: 0,
-        state: State { session: String::new(), title: String::new(), model: String::new(), effort: settings.effort.clone(), mode: settings.permission_mode, budget_usd: settings.task_budget_usd, goal: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() },
+        state: State { session: String::new(), title: String::new(), model: String::new(), effort: settings.effort.clone(), mode: settings.permission_mode, budget_usd: settings.task_budget_usd, goal: None, repeat: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() },
         totals: Totals::default(),
         checkpoints: Vec::new(),
         mcp: Vec::new(),
@@ -4015,7 +4267,45 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
     // The wheel is taken over so it scrolls the conversation; without this the terminal turns it into
     // up/down keys, which walk through earlier messages instead.
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
-    let mut term_events = EventStream::new();
+    // Dedicated terminal input reader thread instead of crossterm::EventStream: calling
+    // `.now_or_never()` on EventStream registers a dummy no-op waker on the background thread
+    // and silently drops Tokio's real waker, permanently freezing the TUI on idle keypresses.
+    let term_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (term_tx, mut term_rx) = tokio::sync::mpsc::unbounded_channel::<TermEvent>();
+    let term_reader = {
+        let stop = term_stop.clone();
+        std::thread::Builder::new()
+            .name("lscode-tui-input".to_string())
+            .spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match crossterm::event::poll(Duration::from_millis(25)) {
+                        Ok(true) => {
+                            if let Ok(ev) = crossterm::event::read() {
+                                if term_tx.send(ev).is_err() {
+                                    break;
+                                }
+                                // Drain any already-buffered paste/mouse burst without waiting.
+                                let mut burst = 0usize;
+                                while burst < 4096 && crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+                                    match crossterm::event::read() {
+                                        Ok(ev) => {
+                                            if term_tx.send(ev).is_err() {
+                                                return;
+                                            }
+                                            burst += 1;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()
+    };
     let mut tick = tokio::time::interval(Duration::from_millis(90));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     const FRAME_MIN: Duration = Duration::from_millis(20);
@@ -4047,20 +4337,19 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
             } => {
                 immediate_draw = true;
             }
-            ev = term_events.next() => match ev {
-                Some(Ok(ev)) => {
+            ev = term_rx.recv() => match ev {
+                Some(ev) => {
                     // Take everything that is already waiting: pasted text is told from typing by arriving all at once.
                     let mut batch = vec![ev];
                     while batch.len() < 100_000 {
-                        match term_events.next().now_or_never() {
-                            Some(Some(Ok(ev))) => batch.push(ev),
-                            _ => break,
+                        match term_rx.try_recv() {
+                            Ok(ev) => batch.push(ev),
+                            Err(_) => break,
                         }
                     }
                     app.on_terminal_batch(batch);
                     immediate_draw = true;
                 }
-                Some(Err(_)) => {}
                 None => break,
             },
             ev = engine_events.recv() => match ev {
@@ -4130,19 +4419,27 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
     let signed_out = app.signed_out;
     if app.farewell.is_none() && !stopped_under_us {
         // Leaving in the middle of a task keeps it running in the background, and so does leaving while
-        // the AI has a timer set (it would never go off otherwise); leaving when idle ends the session.
-        let waiting = !app.state.timers.is_empty();
+        // the AI has a repeat prompt or timer set; leaving when idle ends the session.
+        let waiting = !app.state.timers.is_empty() || app.state.repeat.is_some();
         let keep = app.handle.is_remote() && (app.busy || waiting) && !signed_out;
         app.handle.leave(!keep);
         if keep {
             app.farewell = Some(if app.busy {
                 "The task is still running in the background. See it with: lscode sessions   Open it with: lscode attach".to_string()
+            } else if app.state.repeat.is_some() {
+                "Repeat prompt is still active in the background. Open it with: lscode attach   (Turn off anytime with /repeat off.)".to_string()
             } else {
                 "The AI has a timer set, so the session stays in the background and carries on when it goes off. Open it with: lscode attach   (To end it instead: open it, /timers clear, then quit.)".to_string()
             });
         }
     }
     let farewell = app.farewell.clone();
+    // Stop the terminal reader thread cleanly before restoring cooked console mode.
+    term_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(term_rx);
+    if let Some(h) = term_reader {
+        let _ = h.join();
+    }
     // Give the goodbye a moment to reach the background service before this process exits.
     tokio::time::sleep(Duration::from_millis(120)).await;
     drop(guard);

@@ -1,6 +1,6 @@
 [package]
 name = "lscode"
-version = "0.51.0"
+version = "0.52.0"
 edition = "2024"
 description = "LS Code: an open-source AI coding agent for your desktop window and terminal, written in Rust"
 license = "Apache-2.0"

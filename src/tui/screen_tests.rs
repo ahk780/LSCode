@@ -36,6 +36,9 @@ fn model(id: &str, name: &str, tools: bool) -> ModelInfo {
         local_runtime: String::new(),
         local_size: String::new(),
         subscription: String::new(),
+        team_name: String::new(),
+        team_provider: String::new(),
+        team_provider_id: String::new(),
     }
 }
 
@@ -79,7 +82,7 @@ fn app() -> (App, UnboundedReceiver<Command>) {
         copy_wanted: false,
         turn_started: Instant::now(),
         frame: 0,
-        state: State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() },
+        state: State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: None, repeat: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() },
         totals: Totals::default(),
         checkpoints: Vec::new(),
         mcp: Vec::new(),
@@ -196,16 +199,38 @@ fn screen_welcome_and_slash_menu() {
     assert!(s.contains("LS Code") && s.contains("sam@example.com · Pro plan") && s.contains("What should I do?"));
     assert!(s.contains("ask") && s.contains("ls-coder"));
 
+    // Pressing "/" opens the clean, grouped menu of primary daily commands (settings-only options live in /settings).
     type_text(&mut app, "/");
-    let s = screen(&mut app, 100, 60);
-    for c in super::COMMANDS {
-        assert!(s.contains(&format!("/{}", c.name)), "menu lists /{}", c.name);
+    let s = screen(&mut app, 100, 34);
+    for group in ["Models & mode", "Work & verify", "Session", "Workspace"] {
+        assert!(s.contains(group), "slash menu shows group header {group}\n{s}");
     }
+    for c in super::COMMANDS.iter().filter(|c| c.in_root) {
+        assert!(s.contains(&format!("/{}", c.name)), "root slash menu lists /{}", c.name);
+    }
+    assert!(!s.contains("/proxy"), "settings-only /proxy stays out of the clean root / menu");
+    assert!(!s.contains("/temperature"), "settings-only /temperature stays out of the clean root / menu");
     assert!(s.contains("Choose the model that does the work"));
 
+    // Filtering after "/" searches ALL commands (including settings shortcuts) cleanly.
     type_text(&mut app, "mo");
     let s = screen(&mut app, 100, 24);
     assert!(s.contains("/model") && s.contains("/mode") && !s.contains("/budget"));
+
+    key(&mut app, KeyCode::Backspace);
+    key(&mut app, KeyCode::Backspace);
+    type_text(&mut app, "pr");
+    let s = screen(&mut app, 100, 24);
+    assert!(s.contains("/providers") && s.contains("/proxy") && s.contains("Settings & setup"), "filtering surfaces settings commands under Settings & setup:\n{s}");
+
+    // Non-ASCII case-expanding slash input and leading spaces after "/" must never panic.
+    key(&mut app, KeyCode::Esc);
+    type_text(&mut app, "/İa");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/  cost");
+    key(&mut app, KeyCode::Enter);
+    let s = screen(&mut app, 100, 24);
+    assert!(s.contains("This session:"), "leading-space /  cost parsed cleanly:\n{s}");
 }
 
 #[test]
@@ -646,7 +671,7 @@ fn skills_and_mcp_tools_show_what_they_are_doing() {
 }
 
 fn goal_state(phase: crate::agent::GoalPhase, round: u32) -> State {
-    State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: Some(crate::agent::GoalState { text: "make every test pass".into(), phase, round, rounds: 8 }), jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() }
+    State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: Some(crate::agent::GoalState { text: "make every test pass".into(), phase, round, rounds: 8 }), repeat: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() }
 }
 
 #[test]
@@ -1076,6 +1101,7 @@ fn a_change_of_settings_goes_to_this_session_and_an_older_state_does_not_undo_it
         mode: PermissionMode::Ask,
         budget_usd: None,
         goal: None,
+        repeat: None,
         jobs: Vec::new(),
         timers: Vec::new(),
         settings: Some(Box::new(Settings { temperature, auto_route: true, ..Settings::default() })),
@@ -1276,6 +1302,7 @@ fn a_mode_chosen_while_a_task_runs_shows_at_once_and_an_older_state_does_not_und
         mode,
         budget_usd: None,
         goal: None,
+        repeat: None,
         jobs: Vec::new(),
         timers: Vec::new(),
         settings: Some(Box::new(Settings { permission_mode: mode, ..Settings::default() })),
@@ -1349,7 +1376,7 @@ fn a_session_opened_from_another_folder_moves_the_screen_there() {
     let (mut app, _rx) = app();
     let other = std::env::temp_dir();
     assert!(!crate::history::same_folder(&other.display().to_string(), &app.cwd));
-    app.on_engine(Event::State(State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: other.display().to_string() }));
+    app.on_engine(Event::State(State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: None, repeat: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: other.display().to_string() }));
     assert!(crate::history::same_folder(&other.display().to_string(), &app.cwd));
 }
 
@@ -1408,7 +1435,7 @@ fn what_is_changed_in_a_session_is_where_new_sessions_start_and_open_ones_keep_t
     theirs.auto_route = false;
     theirs.set_mcp("docs", true);
     let rev = app.settings_rev + 1;
-    app.on_engine(Event::State(State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: None, jobs: Vec::new(), timers: Vec::new(), settings: Some(Box::new(theirs)), settings_rev: rev, cwd: String::new() }));
+    app.on_engine(Event::State(State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: None, repeat: None, jobs: Vec::new(), timers: Vec::new(), settings: Some(Box::new(theirs)), settings_rev: rev, cwd: String::new() }));
     assert_eq!(app.settings.temperature, Some(1.5), "the screen shows the resumed session's own settings");
     assert!(app.settings.mcp_is_off("docs", false), "with its own word on each server");
     let usual = Settings::for_new_session();
@@ -1628,4 +1655,71 @@ fn screen_a_providers_models_are_shown_hidden_and_added_one_by_one() {
     pick(&mut app, "Remove provider");
     assert!(matches!(recv(&mut rx), Ok(Command::ReloadProviders)));
     assert_eq!(crate::providers::load().providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["openrouter"]);
+}
+
+#[test]
+fn screen_repeat_command_menu_form_and_tray() {
+    let (mut app, mut rx) = app();
+    // 1. Bare "/" lists /repeat under Work & verify.
+    key(&mut app, KeyCode::Char('/'));
+    let s = screen(&mut app, 110, 32);
+    assert!(s.contains("/repeat") && s.contains("Work & verify"), "{s}");
+    key(&mut app, KeyCode::Esc);
+
+    // 2. Typing "/repeat keep auditing" sends Command::RepeatSet with start_now = true when idle.
+    type_text(&mut app, "/repeat keep auditing");
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(recv(&mut rx), Ok(Command::RepeatSet { ref prompt, max_runs: None, start_now: true }) if prompt == "keep auditing"),
+        "expected RepeatSet command"
+    );
+
+    // 3. Engine broadcasts Event::Repeat -> tray immediately renders round status & /repeat off hint.
+    app.on_engine(Event::Repeat(Some(crate::agent::RepeatState {
+        prompt: "keep auditing".into(),
+        runs: 2,
+        max_runs: Some(5),
+    })));
+    let s = screen(&mut app, 110, 24);
+    assert!(s.contains("Repeat") && s.contains("round 2/5") && s.contains("keep auditing") && s.contains("/repeat off"), "{s}");
+
+    // 4. Running "/repeat" while active opens the picker with Turn off / Edit actions.
+    type_text(&mut app, "/repeat");
+    key(&mut app, KeyCode::Enter);
+    let s = screen(&mut app, 110, 24);
+    assert!(s.contains("Turn off repeat") && s.contains("Edit repeat prompt"), "{s}");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(recv(&mut rx), Ok(Command::RepeatStop)));
+
+    // 5. Event::Repeat(None) clears the tray cleanly.
+    app.on_engine(Event::Repeat(None));
+    let s = screen(&mut app, 110, 24);
+    assert!(!s.contains("round 2/5"), "{s}");
+}
+
+#[test]
+fn screen_short_replies_toggle_persists_and_shows_in_footer() {
+    let (mut app, mut rx) = app();
+    assert!(!app.settings.short_replies, "short replies starts off by default");
+    assert!(!screen(&mut app, 110, 24).contains("short replies"));
+
+    // Turning on via /short on persists to settings.json and shows in the footer.
+    type_text(&mut app, "/short on");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.settings.short_replies);
+    assert!(Settings::load().short_replies, "short_replies=true must persist to settings.json");
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, Command::Settings { settings, .. } if settings.short_replies)),
+        "must sync short_replies=true to engine"
+    );
+    let s = screen(&mut app, 110, 24);
+    assert!(s.contains("short replies"), "{s}");
+
+    // Turning off via /short off persists false and clears the footer pill.
+    type_text(&mut app, "/short off");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.settings.short_replies);
+    assert!(!Settings::load().short_replies, "short_replies=false must persist to settings.json");
+    let s = screen(&mut app, 110, 24);
+    assert!(!s.contains("short replies"), "{s}");
 }
