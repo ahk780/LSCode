@@ -822,70 +822,45 @@ fn files_for_page(paths: Vec<PathBuf>) -> Value {
 
 /// Carries messages between the pages and the session, for as long as the window is open.
 async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::UnboundedReceiver<Value>, page: Page) {
-    // Start connecting to LessStrict while WebView2 loads the UI assets, shaving 1-2s off cold launch.
-    let mut preconnect = if crate::auth::load_token().is_some() {
-        Some(tokio::spawn(crate::connect()))
-    } else {
-        None
-    };
+    // Always preconnect in parallel with WebView2 loading: signed-in users fetch LessStrict models,
+    // while guest users immediately auto-detect local subscriptions, local models, and BYOK keys.
+    let mut preconnect = Some(tokio::spawn(crate::connect()));
     if wait_for(&mut from_page, "ready").await.is_none() {
         return;
     }
+    // Preserved across an in-app sign-in so the user's open conversation stays right where they left it.
+    let mut resume_across_account: Option<String> = None;
     'account: loop {
-        // Signed in, and the account reachable, before anything else.
-        let (mut problem, mut shown): (Option<String>, bool) = (None, false);
-        let mut startup = loop {
-            if let Some(handle) = preconnect.take() {
-                match handle.await {
-                    Ok(Ok(s)) => break s,
-                    Ok(Err(e)) => problem = Some(format!("{e:#}")),
-                    Err(e) => problem = Some(format!("{e}")),
-                }
-            } else if crate::auth::load_token().is_some() {
-                match crate::connect().await {
-                    Ok(s) => break s,
-                    Err(e) => problem = Some(format!("{e:#}")),
-                }
-            }
-            if !shown {
-                page.send(json!({ "t": "boot", "signedIn": false, "version": VERSION }));
-                shown = true;
-            }
-            if let Some(p) = problem.take() {
-                // When LessStrict cannot be reached and a proxy is in the way, the proxy is the first thing
-                // to look at: the page names it and offers to connect without it.
-                let unreachable = p.contains("Could not reach LessStrict");
-                let proxy = crate::settings::proxy_with(Settings::load().proxy_mode).filter(|_| unreachable).map(|(address, _)| crate::settings::mask_proxy(&address));
-                page.send(json!({ "t": "signin_error", "text": p, "signedIn": crate::auth::load_token().is_some(), "unreachable": unreachable, "proxy": proxy }));
-            }
-            // One press of a button: it signs in, tries the account again, or tries without the proxy.
-            loop {
-                let Some(msg) = from_page.recv().await else { return };
-                match msg["t"].as_str() {
-                    Some("signin") => break,
-                    Some("proxy_off") => {
-                        // The address stays saved; it is only no longer used until it is switched on again in Settings.
-                        let _ = Settings::update_file(|f| f.proxy_mode = crate::settings::ProxyMode::Off);
-                        settings.proxy_mode = crate::settings::ProxyMode::Off;
-                        break;
-                    }
-                    Some("closing") => return,
-                    // A page loaded afresh is shown the sign-in screen again.
-                    Some("ready") => page.send(json!({ "t": "boot", "signedIn": false, "version": VERSION })),
-                    _ => {}
-                }
-            }
-            if crate::auth::load_token().is_none() {
-                if let Err(e) = sign_in(&page).await {
-                    problem = Some(e.to_string());
-                }
-            }
+        let mut startup = match preconnect.take() {
+            Some(handle) => match handle.await {
+                Ok(Ok(s)) => s,
+                _ => match crate::connect().await {
+                    Ok(s) => s,
+                    Err(_) => crate::Startup {
+                        api: Api::new(None).unwrap_or_else(|_| panic!("TLS init failed")),
+                        remote: crate::api::RemoteConfig::guest(),
+                        models: Vec::new(),
+                        signed_in: false,
+                        offline_note: Some("Working in local mode.".to_string()),
+                    },
+                },
+            },
+            None => match crate::connect().await {
+                Ok(s) => s,
+                Err(_) => crate::Startup {
+                    api: Api::new(None).unwrap_or_else(|_| panic!("TLS init failed")),
+                    remote: crate::api::RemoteConfig::guest(),
+                    models: Vec::new(),
+                    signed_in: false,
+                    offline_note: Some("Working in local mode.".to_string()),
+                },
+            },
         };
 
         // A session running in the background that the user chose to open, instead of starting a new one.
         let mut attach: Option<String> = None;
         // A saved conversation to open in the session that is started next.
-        let mut resume_next: Option<String> = None;
+        let mut resume_next: Option<String> = resume_across_account.take();
         // The window opens its conversation again by itself when the background service hands over
         // to a new copy of the program, so the service need not wait for the window to be closed.
         crate::daemon::follows_a_move();
@@ -903,15 +878,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                     continue 'session;
                 }
                 Err(e) => {
-                    loop {
-                        page.send(json!({ "t": "boot", "signedIn": false, "version": VERSION }));
-                        page.send(json!({ "t": "signin_error", "text": format!("A session could not be started: {e:#}") }));
-                        match wait_or_reload(&mut from_page, "signin").await {
-                            Waited::Closed => return,
-                            Waited::Reloaded => continue,
-                            Waited::Got => break,
-                        }
-                    }
+                    page.toast(format!("A session could not be started: {e:#}"));
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue 'session;
                 }
             };
@@ -919,11 +887,14 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             *PROJECT.lock().unwrap() = Some(cwd.clone());
             page.send(json!({ "t": "reset" }));
             page.send(json!({
-                "t": "boot", "signedIn": true, "version": VERSION,
+                "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION,
                 "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
                 "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(),
                 "proxy": crate::settings::proxy_address().is_some(), "replaying": live.replaying, "store": crate::store::packaged(),
             }));
+            if let Some(note) = startup.offline_note.take() {
+                page.send(json!({ "t": "toast", "ms": 7000, "text": note }));
+            }
 
             if let Some(id) = resume_next.take() {
                 live.handle.send(Command::Resume(id));
@@ -953,6 +924,9 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             let last_sessions: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
             let last_crews: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
             let (folder_tx, mut folder_rx) = mpsc::unbounded_channel::<PathBuf>();
+            // Optional in-app LessStrict sign-in state (cancellable without leaving the workspace).
+            let mut signin_cancel: Option<tokio_util::sync::CancellationToken> = None;
+            let (signin_tx, mut signin_rx) = mpsc::unbounded_channel::<Result<(), String>>();
             let cue = |settings: &Settings, replaying: bool, c: Cue| {
                 if !settings.sounds_off && !replaying {
                     crate::sound::play(c);
@@ -961,6 +935,26 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
 
             loop {
                 tokio::select! {
+                    Some(res) = signin_rx.recv() => {
+                        signin_cancel = None;
+                        match res {
+                            Ok(()) => {
+                                resume_across_account = Some(saved.clone()).filter(|id| !id.is_empty() && crate::history::stamp(id).is_some());
+                                live.handle.leave(!busy && !timers && !jobs);
+                                page.send(json!({ "t": "signin_done", "ok": true }));
+                                page.send(json!({ "t": "toast", "ms": 6000, "text": "Signed in to LessStrict — cloud models and free offers are now available." }));
+                                continue 'account;
+                            }
+                            Err(e) if e == "cancelled" => {
+                                page.send(json!({ "t": "signin_done", "ok": false }));
+                            }
+                            Err(e) => {
+                                let unreachable = e.contains("Could not reach LessStrict");
+                                let proxy = crate::settings::proxy_with(Settings::load().proxy_mode).filter(|_| unreachable).map(|(address, _)| crate::settings::mask_proxy(&address));
+                                page.send(json!({ "t": "signin_error", "text": e, "signedIn": crate::auth::load_token().is_some(), "unreachable": unreachable, "proxy": proxy }));
+                            }
+                        }
+                    }
                     Some(dir) = folder_rx.recv() => {
                         if dir.is_dir() {
                             let (from_s, to_s) = (cwd.display().to_string(), dir.display().to_string());
@@ -1191,7 +1185,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 None => {
                                     *last_sessions.lock().unwrap() = None;
                                     *last_crews.lock().unwrap() = None;
-                                    page.send(json!({ "t": "boot", "signedIn": true, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
+                                    page.send(json!({ "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
                                     if let Some(code) = restarted.take() {
                                         page.send(json!({ "t": "recovered", "code": code }));
                                     }
@@ -1271,7 +1265,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let cache = last_sessions.clone();
                                 tokio::spawn(async move {
                                     let disk = tokio::task::spawn_blocking(|| {
-                                        let list: Vec<Value> = crate::history::conversations().into_iter().take(120).map(|s| json!({ "id": s.id, "cwd": s.cwd, "title": s.title, "updated": s.updated, "tasks": s.tasks })).collect();
+                                        let list: Vec<Value> = crate::history::conversations().into_iter().take(160).map(|s| json!({ "id": s.id, "cwd": s.cwd, "title": s.title, "updated": s.updated, "tasks": s.tasks })).collect();
                                         let projects = Projects::load();
                                         (list, projects)
                                     });
@@ -1298,7 +1292,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 }
                             }
                             "resume" => {
-                                if let Some(id) = msg["id"].as_str() {
+                                if let Some(id) = msg["id"].as_str().filter(|id| !id.is_empty()) {
                                     // The conversation asked for may be at work in the background right now. Then
                                     // it is that session which is opened, not a second copy of it beside it.
                                     let at_work = crate::daemon::list().await.unwrap_or_default().into_iter().find(|s| s.saved == id && Some(&s.id) != live.session.as_ref());
@@ -1529,6 +1523,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let is_remote = live.handle.is_remote();
                                 let usual = if what == "crews" { Some(usual_model(&startup)) } else { None };
                                 let page_c = page.clone();
+                                let handle_c = live.handle.clone();
                                 let crews_cache = (what == "crews").then(|| last_crews.clone());
                                 if what == "local_search" {
                                     let query = msg_c["query"].as_str().unwrap_or("").trim().to_string();
@@ -1547,6 +1542,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 }
                                 tokio::spawn(async move {
                                     let is_local = what == "local";
+                                    let is_subs = what == "subscriptions";
                                     let res = tokio::task::spawn_blocking({
                                         let what = what.clone();
                                         let local_reason = local_reason.clone();
@@ -1555,6 +1551,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                                 manage::providers(own_models)
                                             } else if what == "local" {
                                                 manage::local(local_ok, &local_reason)
+                                            } else if what == "subscriptions" {
+                                                manage::subscriptions()
                                             } else if what == "skill_detail" {
                                                 let sname = msg_c["name"].as_str().unwrap_or("");
                                                 let part = msg_c["part"].as_str().filter(|p| !p.trim().is_empty());
@@ -1584,11 +1582,21 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         }
                                         page_c.send_json(serialized);
                                     }
-                                    // Follow up immediately with a fresh async scan (LM Studio / Ollama / GGUFs) for paid users.
+                                    // Follow up immediately with a fresh async scan (LM Studio / Ollama / GGUFs) for signed-in users.
                                     if is_local && local_ok {
                                         let scan = crate::local::scan_device().await;
                                         let fresh = crate::local::view_with_scan(true, "", scan);
                                         page_c.send(json!({ "t": "data", "what": "local", "data": fresh }));
+                                    }
+                                    // Follow up immediately with a fresh CLI probe so newly installed or signed-in CLIs auto-connect live.
+                                    if is_subs {
+                                        let before: Vec<(String, bool)> = crate::subscriptions::cached().into_iter().map(|s| (s.id, s.enabled)).collect();
+                                        let after_list = crate::subscriptions::detect_all().await;
+                                        let after: Vec<(String, bool)> = after_list.into_iter().map(|s| (s.id, s.enabled)).collect();
+                                        page_c.send(json!({ "t": "data", "what": "subscriptions", "data": crate::subscriptions::view() }));
+                                        if before != after {
+                                            handle_c.send(Command::ReloadProviders);
+                                        }
                                     }
                                 });
                             }
@@ -2064,6 +2072,193 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         let _ = std::fs::create_dir_all(&dir);
                                         open::that(&dir).map(|()| format!("Opened {}", dir.display())).map_err(|e| format!("Could not open folder: {e}"))
                                     }
+                                    // Connected AI subscriptions (Claude Code, Google AI / Gemini CLI, Antigravity CLI).
+                                    "sub_scan" => {
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        tokio::spawn(async move {
+                                            let list = crate::subscriptions::detect_all().await;
+                                            let connected = list.iter().filter(|s| s.enabled && s.installed).count();
+                                            let installed = list.iter().filter(|s| s.installed).count();
+                                            let msg = if connected > 0 {
+                                                format!("Scan complete: {connected} subscription{} connected.", if connected == 1 { "" } else { "s" })
+                                            } else if installed > 0 {
+                                                format!("Found {installed} installed CLI{} — click Sign in to connect.", if installed == 1 { "" } else { "s" })
+                                            } else {
+                                                "No Claude Code, Gemini CLI, or Antigravity CLI detected yet.".to_string()
+                                            };
+                                            page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                            page.send(json!({ "t": "toast", "text": msg, "ms": 4500 }));
+                                            handle.send(Command::ReloadProviders);
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "sub_toggle" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let on = msg["on"].as_bool().unwrap_or(true);
+                                        let r = crate::subscriptions::set_enabled(id, on);
+                                        if r.is_ok() {
+                                            crate::subscriptions::extend(&mut startup.models);
+                                            page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                            live.handle.send(Command::ReloadProviders);
+                                        }
+                                        r
+                                    }
+                                    "sub_auto_connect" => {
+                                        let on = msg["on"].as_bool().unwrap_or(true);
+                                        let r = crate::subscriptions::set_auto_connect(on);
+                                        if r.is_ok() {
+                                            crate::subscriptions::extend(&mut startup.models);
+                                            page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                            live.handle.send(Command::ReloadProviders);
+                                        }
+                                        r
+                                    }
+                                    "sub_login" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        crate::subscriptions::launch_login(id)
+                                    }
+                                    "sub_test" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        tokio::spawn(async move {
+                                            let res = crate::subscriptions::test_connection(&id).await;
+                                            let toast_txt = if res.ok {
+                                                format!("{} connected ({}, {} ms).", res.name, res.model, res.ttft_ms)
+                                            } else {
+                                                format!("{} test failed: {}", res.name, res.error.as_deref().unwrap_or("unknown error"))
+                                            };
+                                            let bad = !res.ok;
+                                            page.send(json!({ "t": "sub_test_result", "result": res }));
+                                            page.send(json!({ "t": "data", "what": "subscriptions", "ok": !bad, "data": crate::subscriptions::view() }));
+                                            page.send(json!({ "t": "toast", "text": toast_txt, "ms": if bad { 9000 } else { 5500 }, "bad": bad }));
+                                            if !bad {
+                                                handle.send(Command::ReloadProviders);
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "sub_set_path" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let path = msg["path"].as_str().unwrap_or("").trim().to_string();
+                                        let r = crate::subscriptions::set_custom_path(&id, &path);
+                                        if r.is_ok() {
+                                            let (page, handle) = (page.clone(), live.handle.clone());
+                                            tokio::spawn(async move {
+                                                let _ = crate::subscriptions::detect_all().await;
+                                                page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                                handle.send(Command::ReloadProviders);
+                                            });
+                                        }
+                                        r
+                                    }
+                                    "sub_pick_path" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        let start = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                                        tokio::spawn(async move {
+                                            if let Ok(Some(file)) = tokio::task::spawn_blocking(move || {
+                                                rfd::FileDialog::new()
+                                                    .set_title("Locate CLI executable (claude, gemini, or agy)")
+                                                    .set_directory(start)
+                                                    .pick_file()
+                                            })
+                                            .await
+                                            {
+                                                let path = file.display().to_string();
+                                                match crate::subscriptions::set_custom_path(&id, &path) {
+                                                    Ok(text) => {
+                                                        page.send(json!({ "t": "toast", "text": text, "ms": 4500 }));
+                                                        let _ = crate::subscriptions::detect_all().await;
+                                                        page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                                        handle.send(Command::ReloadProviders);
+                                                    }
+                                                    Err(e) => page.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
+                                                }
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "sub_use" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                        let model_id = msg["model"].as_str().unwrap_or("").trim().to_string();
+                                        let kind = crate::subscriptions::SubKind::from_id(&id)
+                                            .or_else(|| crate::subscriptions::kind_of_model(&model_id));
+                                        if let Some(kind) = kind {
+                                            let target_model = if crate::subscriptions::is_subscription_id(&model_id) {
+                                                model_id
+                                            } else {
+                                                crate::subscriptions::cached()
+                                                    .into_iter()
+                                                    .find(|s| s.id == kind.id())
+                                                    .map(|s| s.default_model_id)
+                                                    .unwrap_or_else(|| kind.default_model_id())
+                                            };
+                                            let r = crate::subscriptions::set_enabled(kind.id(), true);
+                                            if r.is_ok() {
+                                                crate::subscriptions::extend(&mut startup.models);
+                                                page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                                live.handle.send(Command::ReloadProviders);
+                                                live.handle.send(Command::SetModel(target_model.clone()));
+                                                settings.model_main = Some(target_model);
+                                                let _ = Settings::update_file(|f| f.model_main = settings.model_main.clone());
+                                            }
+                                            r.map(|_| format!("Switched to {}.", kind.name()))
+                                        } else {
+                                            Err(format!("Unknown subscription \"{id}\"."))
+                                        }
+                                    }
+                                    "sub_model_add" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let model = msg["model"].as_str().unwrap_or("").trim();
+                                        let r = crate::subscriptions::add_custom_model(id, model);
+                                        if r.is_ok() {
+                                            crate::subscriptions::extend(&mut startup.models);
+                                            page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                            live.handle.send(Command::ReloadProviders);
+                                        }
+                                        r
+                                    }
+                                    "sub_model_remove" => {
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let model = msg["model"].as_str().unwrap_or("").trim();
+                                        let r = crate::subscriptions::remove_custom_model(id, model);
+                                        if r.is_ok() {
+                                            crate::subscriptions::extend(&mut startup.models);
+                                            page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                            live.handle.send(Command::ReloadProviders);
+                                        }
+                                        r
+                                    }
+                                    "sub_zai_connect" => {
+                                        let key = msg["key"].as_str().unwrap_or("").trim().to_string();
+                                        let region = msg["region"].as_str().unwrap_or("global").trim().to_string();
+                                        let (page, handle) = (page.clone(), live.handle.clone());
+                                        tokio::spawn(async move {
+                                            match crate::subscriptions::connect_zai(&key, &region).await {
+                                                Ok(text) => {
+                                                    page.send(json!({ "t": "toast", "text": text, "ms": 6500 }));
+                                                    page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                                    handle.send(Command::ReloadProviders);
+                                                }
+                                                Err(err) => {
+                                                    page.send(json!({ "t": "toast", "text": err, "ms": 10000, "bad": true }));
+                                                }
+                                            }
+                                        });
+                                        Ok("Connecting Z.AI GLM Coding Plan…".to_string())
+                                    }
+                                    "sub_zai_disconnect" => {
+                                        let r = crate::subscriptions::disconnect_zai();
+                                        if r.is_ok() {
+                                            let (page, handle) = (page.clone(), live.handle.clone());
+                                            tokio::spawn(async move {
+                                                let _ = crate::subscriptions::detect_all().await;
+                                                page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
+                                                handle.send(Command::ReloadProviders);
+                                            });
+                                        }
+                                        r
+                                    }
                                     // The user's own providers. These three reach out to the provider (or wait for a
                                     // sign-in in the browser), so they run beside the window and report when done.
                                     "provider_add" | "provider_refresh" | "provider_login" if !startup.remote.features.own_models => Err("Your own AI providers are switched off at LessStrict.".to_string()),
@@ -2113,6 +2308,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         let on = msg["on"].as_bool().unwrap_or(false);
                                         if !live.handle.is_remote() {
                                             Err("Remote control needs the background service, which could not be started for this session.".to_string())
+                                        } else if on && !startup.signed_in {
+                                            Err("Remote control requires a LessStrict account. Click Sign in to LessStrict in the bottom-left sidebar.".to_string())
                                         } else if on && !startup.remote.features.remote {
                                             Err("Remote control is not switched on at LessStrict yet.".to_string())
                                         } else {
@@ -2190,9 +2387,50 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     });
                                 }
                             }
+                            "signin" => {
+                                if let Some(prev) = signin_cancel.take() {
+                                    prev.cancel();
+                                }
+                                let cancel = tokio_util::sync::CancellationToken::new();
+                                signin_cancel = Some(cancel.clone());
+                                let page_c = page.clone();
+                                let tx = signin_tx.clone();
+                                tokio::spawn(async move {
+                                    // If a token already exists (e.g. came back online after offline fallback), verify it first.
+                                    if let Some(tok) = crate::auth::load_token() {
+                                        if let Ok(api) = Api::new(Some(tok)) {
+                                            if api.config().await.is_ok() {
+                                                let _ = tx.send(Ok(()));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    let res = tokio::select! {
+                                        _ = cancel.cancelled() => Err("cancelled".to_string()),
+                                        r = sign_in(&page_c) => r.map_err(|e| e.to_string()),
+                                    };
+                                    let _ = tx.send(res);
+                                });
+                            }
+                            "signin_cancel" => {
+                                if let Some(c) = signin_cancel.take() {
+                                    c.cancel();
+                                }
+                                page.send(json!({ "t": "signin_done", "ok": false }));
+                            }
+                            "proxy_off" => {
+                                let _ = Settings::update_file(|f| f.proxy_mode = crate::settings::ProxyMode::Off);
+                                settings.proxy_mode = crate::settings::ProxyMode::Off;
+                                apply(&mut settings, &mut seen, &mut rev, &live);
+                                page.toast("Proxy turned off for this session. Try signing in again.");
+                            }
                             "signout" => {
+                                if let Some(c) = signin_cancel.take() {
+                                    c.cancel();
+                                }
                                 live.handle.leave(true);
                                 let _ = crate::auth::sign_out().await;
+                                page.send(json!({ "t": "toast", "ms": 5000, "text": "Signed out of LessStrict. Continuing in local mode." }));
                                 continue 'account;
                             }
                             _ => {}

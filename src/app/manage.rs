@@ -120,6 +120,7 @@ pub fn part_of(action: &str) -> &'static str {
         "mcp" => "mcp",
         "provider" => "providers",
         "local" => "local",
+        "sub" => "subscriptions",
         _ => "",
     }
 }
@@ -134,6 +135,11 @@ pub fn providers(allowed: bool) -> Value {
 /// Local AI models on this device (LM Studio, Ollama, GGUF / llama.cpp).
 pub fn local(allowed: bool, reason: &str) -> Value {
     crate::local::view(allowed, reason)
+}
+
+/// Connected AI subscriptions (Claude Code, Google AI / Gemini CLI, Antigravity CLI).
+pub fn subscriptions() -> Value {
+    crate::subscriptions::view()
 }
 
 /// Adds a provider with what the page sent, then the models named with it (for a provider whose

@@ -234,6 +234,7 @@ window.onMoreEvent = function (kind, v) {
 // Each part opens on a click and is fetched then, so opening Settings stays instant.
 const PARTS = [
   ["models", "Judge, subagents and limits", null],
+  ["subscriptions", "Subscriptions", "subscriptions"],
   ["providers", "Your own models", "providers"],
   ["local", "Local models", "local"],
   ["skills", "Skills", "skills"],
@@ -263,6 +264,7 @@ window.moreSettings = function (body) {
 };
 window.onData = function (m) {
   S.data[m.what] = m.data;
+  if (m.what === "subscriptions") SUB_UI.scanning = false;
   if (m.what === "runbooks" && S.dialog === "runbooks") runbookDialog(m.data || []);
   if (m.what === "skill_detail" && S.dialog === "skill_detail") renderSkillDetailModal(m.data);
   if (m.what === "mcp_import_scan" && S.dialog === "mcp_import") renderMcpImportModal(m.data || []);
@@ -493,6 +495,8 @@ let drawPart = function (key, box) {
       if (!(d[scope] || []).length) para(box, "Nothing yet.");
       box.appendChild(button("Add a fact…", () => form("Remember a fact", [{ key: "fact", label: "One sentence", placeholder: scope === "project" ? "Tests run with npm test" : "I prefer short answers" }], "Remember", (v) => { if (!v.fact.trim()) return false; act("memory_add", { scope, fact: v.fact.trim() }); })));
     }
+  } else if (key === "subscriptions") {
+    drawSubscriptionsSection(box, d || { auto_connect: true, connected: 0, installed: 0, items: [] });
   } else if (key === "providers") {
     drawProviders(box, d);
   } else if (key === "local") {
@@ -1496,6 +1500,312 @@ window.onLocalTestResult = function (res) {
   const box = document.querySelector('.part[data-part="local"] .part-body');
   if (box && S.data.local) drawLocalSection(box, S.data.local);
 };
+
+// ---------- Connected AI Subscriptions (Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, OpenCode) ----------
+const SUB_UI = {
+  testing: new Set(),
+  results: new Map(),
+  scanning: false,
+  filter: "all",
+};
+
+window.onSubTestResult = function (res) {
+  if (!res || !res.id) return;
+  SUB_UI.testing.delete(res.id);
+  SUB_UI.results.set(res.id, res);
+  const box = document.querySelector('.part[data-part="subscriptions"] .part-body');
+  if (box && S.data.subscriptions) drawSubscriptionsSection(box, S.data.subscriptions);
+};
+
+function drawSubscriptionsSection(box, d) {
+  box.textContent = "";
+  const rawItems = Array.isArray(d.items) ? d.items : [];
+  const rank = (s) => (s.status === "connected" ? 0 : s.status === "needs_login" || s.status === "desktop_only" ? 1 : s.status === "disabled" ? 2 : 3);
+  const items = [...rawItems].sort((a, b) => rank(a) - rank(b));
+  const connected = typeof d.connected === "number" ? d.connected : items.filter((s) => s.enabled && s.installed).length;
+  const autoOn = d.auto_connect !== false;
+
+  // Hero summary bar
+  const hero = el("div", "sub-hero");
+  const heroTop = el("div", "sub-hero-top");
+  const heroText = el("div", "sub-hero-text");
+  heroText.append(
+    el("div", "loc-hw-kicker", "CONNECTED SUBSCRIPTIONS"),
+    el("div", "sub-hero-title", connected > 0 ? `${connected} subscription${connected === 1 ? "" : "s"} connected` : "Use your existing AI subscriptions in LS Code"),
+    el("div", "d", "Auto-detects Claude Code, Google Antigravity, Kimi Code (with video), ChatGPT Codex, Gemini CLI, Z.AI GLM Coding Plan, GitHub Copilot, and OpenCode. Discovers models, efforts, and capabilities dynamically with $0 LessStrict billing."),
+  );
+
+  const heroActs = el("div", "sub-hero-acts");
+  const autoWrap = el("div", "sub-auto-ctl");
+  autoWrap.append(el("span", "loc-mem-lbl", "Auto-connect"));
+  const autoSw = toggle(autoOn, (v) => act("sub_auto_connect", { on: v }));
+  autoSw.setAttribute("aria-label", "Auto-connect installed and signed-in subscriptions");
+  autoWrap.append(autoSw);
+  const scanBtn = button(SUB_UI.scanning ? "Scanning…" : "Scan now", () => {
+    SUB_UI.scanning = true;
+    drawSubscriptionsSection(box, d);
+    act("sub_scan");
+    setTimeout(() => {
+      if (SUB_UI.scanning) {
+        SUB_UI.scanning = false;
+        const cur = document.querySelector('.part[data-part="subscriptions"] .part-body');
+        if (cur && S.data.subscriptions) drawSubscriptionsSection(cur, S.data.subscriptions);
+      }
+    }, 5000);
+  }, "primary");
+  scanBtn.disabled = SUB_UI.scanning;
+  heroActs.append(autoWrap, scanBtn);
+  heroTop.append(heroText, heroActs);
+  hero.append(heroTop);
+  box.append(hero);
+
+  // Compact filter strip so users can focus on Connected or browse all 8 providers
+  const fbar = el("div", "sub-filter-bar");
+  const filters = [
+    ["all", `All (${items.length})`],
+    ["connected", `Connected (${connected})`],
+    ["available", `Not connected (${items.length - connected})`],
+  ];
+  for (const [fk, flabel] of filters) {
+    const fb = el("button", `sub-filter-btn${SUB_UI.filter === fk ? " on" : ""}`, flabel);
+    fb.type = "button";
+    fb.addEventListener("click", () => { SUB_UI.filter = fk; drawSubscriptionsSection(box, d); });
+    fbar.append(fb);
+  }
+  box.append(fbar);
+
+  const visible = items.filter((s) => {
+    if (SUB_UI.filter === "connected") return s.enabled && s.installed;
+    if (SUB_UI.filter === "available") return !(s.enabled && s.installed);
+    return true;
+  });
+
+  // Cards for each subscription
+  const grid = el("div", "sub-grid");
+  const MARKS = { claude: "CC", agy: "AG", kimi: "KM", codex: "CX", gemini: "GM", zai: "Z.", copilot: "CP", opencode: "OC" };
+  const SUB_DESC = {
+    claude: "Anthropic Claude Pro, Max, or Team subscription via the official claude CLI.",
+    agy: "Google Antigravity account via the official agy CLI (live model list, efforts, video & quota).",
+    kimi: "Moonshot Kimi Code subscription via the official kimi CLI (live video, vision & thinking discovery).",
+    codex: "OpenAI ChatGPT Plus, Pro, or Team subscription via the official codex CLI with reasoning efforts.",
+    gemini: "Google AI / Gemini Code Assist subscription via the official @google/gemini-cli (video & audio).",
+    zai: "Z.AI / Zhipu GLM Coding Plan (Global or China endpoint, dynamic model list, OS keychain storage).",
+    copilot: "GitHub Copilot Pro, Business, or Enterprise subscription via the official copilot CLI.",
+    opencode: "Multi-provider OpenCode CLI with dynamic model discovery and reasoning variants.",
+  };
+
+  if (!visible.length) {
+    grid.append(el("p", "d ms-empty", SUB_UI.filter === "connected" ? "No subscriptions are connected yet. Switch to All to connect one." : "Every supported subscription is already connected!"));
+  }
+
+  for (const s of visible) {
+    const card = el("div", `sub-card is-${s.status || "not_installed"}`);
+    const isApiPlan = s.transport === "api_plan" || s.id === "zai";
+
+    // Header: vendor mark, name, version, capability badges, status pill, enable switch
+    const head = el("div", "sub-card-head");
+    const left = el("div", "sub-card-id");
+    left.append(el("div", `sub-mark sub-mark-${s.id}`, MARKS[s.id] || "AI"));
+    const titleWrap = el("div", "sub-title-wrap");
+    const titleRow = el("div", "sub-title-row");
+    titleRow.append(el("span", "sub-name", s.name || s.id));
+    if (s.vendor) titleRow.append(el("span", "sk-badge", s.vendor));
+    if (s.version) titleRow.append(el("span", "sk-badge", `v${s.version}`));
+
+    let pillCls = "sub-pill off";
+    let pillText = isApiPlan ? "Not connected" : "Not installed";
+    if (s.status === "connected") {
+      pillCls = "sub-pill ok";
+      pillText = s.plan_label ? `Connected · ${s.plan_label}` : "Connected";
+    } else if (s.status === "needs_login") {
+      pillCls = "sub-pill warn";
+      pillText = "Sign in needed";
+    } else if (s.status === "desktop_only") {
+      pillCls = "sub-pill warn";
+      pillText = "Desktop app detected";
+    } else if (s.status === "disabled") {
+      pillCls = "sub-pill muted";
+      pillText = s.signed_in ? "Signed in · Off" : "Turned off";
+    }
+    titleRow.append(el("span", pillCls, pillText));
+    if (s.supports_video) titleRow.append(el("span", "sub-cap-pill video", "Video"));
+    if (s.supports_audio) titleRow.append(el("span", "sub-cap-pill audio", "Audio"));
+    if (s.supports_efforts) titleRow.append(el("span", "sub-cap-pill effort", "Efforts"));
+
+    titleWrap.append(titleRow, el("div", "d", SUB_DESC[s.id] || s.note || ""));
+    left.append(titleWrap);
+    head.append(left);
+
+    if (s.installed) {
+      const sw = toggle(!!s.enabled, (v) => act("sub_toggle", { id: s.id, on: v }));
+      sw.setAttribute("aria-label", `Enable ${s.name}`);
+      head.append(sw);
+    }
+    card.append(head);
+
+    // Status metadata line + detected path/desktop path + live test result
+    const meta = el("div", "sub-meta");
+    if (s.note) meta.append(el("div", "sub-note", s.note));
+    if (s.binary_path) meta.append(el("div", "sub-path", s.binary_path));
+    else if (s.desktop_detected && s.desktop_path) meta.append(el("div", "sub-path", `App: ${s.desktop_path}`));
+    const tr = SUB_UI.results.get(s.id);
+    if (tr) {
+      meta.append(el("div", tr.ok ? "loc-bench ok" : "loc-bench bad", tr.ok ? `✓ Verified · ${tr.model} · ${tr.ttft_ms} ms` : `✕ ${tr.error || "Test failed"}`));
+    }
+    if (meta.childNodes.length) card.append(meta);
+
+    // Clickable discovered + custom model pills
+    const models = Array.isArray(s.models) ? s.models : [];
+    if (models.length) {
+      const mRow = el("div", "sub-models");
+      mRow.append(el("span", "sub-models-lbl", s.enabled ? `Models (${models.length}) — click to switch:` : "Models:"));
+      for (const m of models) {
+        const isCurrent = S.state && S.state.model === m.id;
+        const capsHint = [
+          m.context_length ? `${tokens(m.context_length)} context` : "",
+          m.video ? "video" : "",
+          m.audio ? "audio" : "",
+          Array.isArray(m.efforts) && m.efforts.length ? `efforts: ${m.efforts.join("/")}` : "",
+        ].filter(Boolean).join(" · ");
+        const suffix = m.video ? " · video" : "";
+
+        if (s.installed && s.enabled) {
+          const wrap = el("span", "sub-chip-wrap");
+          const chip = el("button", `sub-chip active${isCurrent ? " current" : ""}`, `${isCurrent ? "● " : ""}${m.name}${suffix}`);
+          chip.type = "button";
+          chip.title = `Switch chat to ${m.name}${capsHint ? ` (${capsHint})` : ""}`;
+          chip.addEventListener("click", () => {
+            act("sub_use", { id: s.id, model: m.id });
+            $("settings").hidden = true;
+          });
+          wrap.append(chip);
+          if (m.custom) {
+            const rm = el("button", "sub-chip-rm", "×");
+            rm.type = "button";
+            rm.title = `Remove custom model ${m.name}`;
+            rm.addEventListener("click", (e) => {
+              e.stopPropagation();
+              act("sub_model_remove", { id: s.id, model: m.cli_model || m.id });
+            });
+            wrap.append(rm);
+          }
+          mRow.append(wrap);
+        } else {
+          const chip = el("span", "sub-chip", `${m.name}${suffix}`);
+          if (capsHint) chip.title = capsHint;
+          mRow.append(chip);
+        }
+      }
+      card.append(mRow);
+    }
+
+    // Install helper when CLI is not detected (skip for API plan like Z.AI)
+    if (!s.installed && !isApiPlan && s.install_cmd) {
+      const inst = el("div", "sub-install");
+      inst.append(el("code", "sub-install-cmd", s.install_cmd));
+      inst.append(button("Copy", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(s.install_cmd).then(() => toast("Copied. Run in your terminal (or open the link), then click Scan now.")).catch(() => toast(s.install_cmd));
+        } else {
+          toast(s.install_cmd);
+        }
+      }));
+      card.append(inst);
+    }
+
+    // Action buttons
+    const acts = el("div", "sub-actions");
+    const openAddModelForm = () => {
+      form(`Pin a model on ${s.name}`, [
+        { key: "model", label: "Model ID / alias", placeholder: s.id === "zai" ? "glm-5.4" : s.id === "codex" ? "gpt-5.3-codex" : s.id === "gemini" ? "gemini-3-pro" : "latest-model-id", hint: "Passed directly to the CLI or Coding Plan endpoint — works even for brand-new releases." },
+      ], "Add model", (v) => {
+        if (!v.model.trim()) return false;
+        act("sub_model_add", { id: s.id, model: v.model.trim() });
+      });
+    };
+    const openZaiForm = () => {
+      form("Connect Z.AI GLM Coding Plan", [
+        { key: "region", label: "Platform region", type: "select", value: d.zai_region || "global", options: [["global", "Global — api.z.ai/api/coding/paas/v4"], ["china", "China Mainland — open.bigmodel.cn/api/coding/paas/v4"]] },
+        { key: "key", label: "GLM Coding Plan API key", type: "password", placeholder: "Paste your Z.AI Coding Plan key", hint: "Stored securely in your system keychain — never written to disk in plaintext or uploaded to LessStrict." },
+      ], "Connect", (v) => {
+        if (!v.key.trim()) { toast("Paste your Z.AI GLM Coding Plan API key."); return false; }
+        act("sub_zai_connect", { region: v.region, key: v.key.trim() });
+      }, "LS Code fetches your latest GLM Coding Plan models dynamically from Z.AI's official Coding Plan endpoint.");
+    };
+    const openPathForm = () => {
+      form(`Custom path for ${s.name}`, [
+        { key: "path", label: `Path to ${s.cli_name} executable`, value: s.custom_path || s.binary_path || "", placeholder: "C:\\Users\\you\\.local\\bin\\claude.exe", hint: "Leave empty to restore automatic PATH detection." },
+      ], "Save path", (v) => {
+        act("sub_set_path", { id: s.id, path: v.path.trim() });
+      });
+    };
+
+    if (isApiPlan) {
+      if (s.installed) {
+        if (s.enabled) {
+          acts.append(button("Use in chat", () => {
+            act("sub_use", { id: s.id, model: s.default_model_id });
+            $("settings").hidden = true;
+          }, "primary"));
+        } else {
+          acts.append(button("Connect", () => act("sub_toggle", { id: s.id, on: true }), "primary"));
+        }
+        const isTesting = SUB_UI.testing.has(s.id);
+        const testBtn = button(isTesting ? "Testing…" : "Test connection", () => {
+          SUB_UI.testing.add(s.id);
+          drawSubscriptionsSection(box, d);
+          act("sub_test", { id: s.id });
+        });
+        testBtn.disabled = isTesting;
+        acts.append(testBtn, button("+ Add model", openAddModelForm), button("Update key", openZaiForm), button("Disconnect", () => act("sub_zai_disconnect")));
+      } else {
+        acts.append(button("Connect Z.AI Plan", openZaiForm, "primary"));
+        if (s.docs_url) acts.append(button("Get Coding Plan ↗", () => post({ t: "open", url: s.docs_url })));
+      }
+    } else if (s.installed) {
+      if (s.enabled) {
+        acts.append(button("Use in chat", () => {
+          act("sub_use", { id: s.id, model: s.default_model_id });
+          $("settings").hidden = true;
+        }, "primary"));
+      } else if (!s.signed_in) {
+        acts.append(button("Sign in", () => act("sub_login", { id: s.id }), "primary"));
+        acts.append(button("Connect anyway", () => act("sub_toggle", { id: s.id, on: true })));
+      } else {
+        acts.append(button("Connect", () => act("sub_toggle", { id: s.id, on: true }), "primary"));
+      }
+
+      const isTesting = SUB_UI.testing.has(s.id);
+      const testBtn = button(isTesting ? "Testing…" : "Test connection", () => {
+        SUB_UI.testing.add(s.id);
+        drawSubscriptionsSection(box, d);
+        act("sub_test", { id: s.id });
+      });
+      testBtn.disabled = isTesting;
+      acts.append(testBtn);
+      acts.append(button("+ Add model", openAddModelForm));
+      if (s.signed_in || s.enabled) {
+        acts.append(button("Sign in / switch account", () => act("sub_login", { id: s.id })));
+      }
+      acts.append(button("Set path…", openPathForm));
+    } else {
+      acts.append(button("Locate executable…", () => act("sub_pick_path", { id: s.id }), "primary"));
+      acts.append(button("Enter path…", openPathForm));
+      if (s.docs_url) acts.append(button("Install guide ↗", () => post({ t: "open", url: s.docs_url })));
+    }
+    card.append(acts);
+    grid.append(card);
+  }
+  box.append(grid);
+
+  // Privacy & compliance note
+  const trust = el("div", "sub-trust");
+  trust.append(
+    el("strong", "", "Official CLI & keychain architecture"),
+    el("span", "", " — LS Code delegates turns directly to each official installed CLI and queries live model lists, capabilities, and flags dynamically. OAuth tokens stay inside each CLI (and Z.AI keys stay in your OS keychain) — never read, copied, or sent to LessStrict."),
+  );
+  box.append(trust);
+}
 
 function renderHfResults(host, d) {
   host.textContent = "";

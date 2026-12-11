@@ -515,6 +515,12 @@ struct Engine {
     /// The time on this session's saved file when this engine last wrote (or opened) it. Another
     /// time on disk means another window has carried on with the same conversation.
     stamp: Option<std::time::SystemTime>,
+    /// Seconds since 1970 when this conversation last had real activity (turn, rewind/redo, compact,
+    /// or fired timer). Preserved across read-only switches and metadata/settings tweaks so merely
+    /// opening or leaving a past conversation never stamps it "just now" and jumps it to the top.
+    updated: u64,
+    /// True when this session has unsaved state changes since it was last loaded or written to disk.
+    dirty: bool,
     /// When the session was last written to disk. While a task runs it is written periodically when dirty.
     saved_at: std::time::Instant,
     /// Snapshot of (messages.len, transcript.len) at the last save, to skip redundant periodic disk writes.
@@ -594,6 +600,8 @@ struct Engine {
     /// See `Extras`.
     extra_mcp: std::collections::BTreeMap<String, crate::mcp::ServerConfig>,
     tell_edits: Option<mpsc::UnboundedSender<(String, tools::FileEdit)>>,
+    /// Native session IDs for connected subscription CLIs (claude, gemini, agy) for `--resume` continuity.
+    external_sessions: HashMap<String, String>,
 }
 
 /// The model to start with: the user's saved choice, else what the server suggests.
@@ -607,7 +615,8 @@ pub fn spawn(cfg: EngineConfig) -> Result<(EngineHandle, mpsc::UnboundedReceiver
 }
 
 pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mpsc::UnboundedReceiver<Event>), String> {
-    let model =starting_model(&cfg.settings, &cfg.remote, &cfg.models).ok_or_else(|| "No model is available on your account for LS Code. Check your plan on the dashboard.".to_string())?;
+    // Allow launching cleanly in guest/local mode even before the user has connected their first model.
+    let model = starting_model(&cfg.settings, &cfg.remote, &cfg.models).unwrap_or_default();
     let (cmd_tx, mut asked) = mpsc::unbounded_channel::<Command>();
     let (to_engine, cmd_rx) = mpsc::unbounded_channel();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
@@ -663,6 +672,8 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         settings_rev: 0,
         session: session_id,
         stamp: session_stamp,
+        updated: 0,
+        dirty: false,
         saved_at: std::time::Instant::now(),
         saved_sig: (0, 0),
         prompt_today,
@@ -711,6 +722,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         cancel_slot: cancel_slot.clone(),
         extra_mcp: extras.mcp,
         tell_edits: extras.edits,
+        external_sessions: HashMap::new(),
     };
     engine.fix_effort();
     engine.totals.context_window = engine.model_info().map(|m| m.context_length).unwrap_or(0);
@@ -1151,6 +1163,7 @@ async fn chat_retry(
                 if e.retryable()
                     && started.elapsed() < RETRY_FOR
                     && !(crate::local::is_local_id(model) && attempt >= 2)
+                    && !(crate::subscriptions::is_subscription_id(model) && attempt >= 1)
                     && !(e.status() == 520 && attempt >= if e.code() == "empty_response" { 2 } else { 6 }) =>
             {
                 let wait = retry_wait(attempt);
@@ -1566,9 +1579,30 @@ impl Engine {
         self.save();
     }
 
-    /// Writes the session to disk so it can be resumed. Called after every task, periodically
-    /// while one runs, and whenever something about the session changes.
+    /// Writes the session to disk after real conversation activity, bumping its `updated` timestamp
+    /// to now so it rises to the top of the conversation list.
     fn save(&mut self) {
+        self.write_to_disk(true);
+    }
+
+    /// Writes metadata/settings changes (model, mode, effort, budget, title, settings, timers, goal
+    /// drop) to disk while preserving the conversation's existing `updated` timestamp so old
+    /// conversations do not jump to the top as "just now" when inspected or adjusted.
+    fn save_metadata(&mut self) {
+        self.write_to_disk(false);
+    }
+
+    /// Flushes unsaved state before switching to another conversation or clearing, skipping disk
+    /// writes entirely when nothing changed and preserving the original `updated` timestamp.
+    fn save_if_dirty(&mut self) {
+        if self.dirty || (!self.messages.is_empty() && self.stamp.is_none()) {
+            self.write_to_disk(false);
+        }
+    }
+
+    /// Core session persistence helper. When `touch_updated` is true (or the session has never been
+    /// stamped yet), `updated` is refreshed to the current wall clock; otherwise it is preserved.
+    fn write_to_disk(&mut self, touch_updated: bool) {
         // A robot's turn is not one of the user's conversations: what it did is on its crew's board.
         if self.messages.is_empty() || self.settings.seat.is_some() {
             return;
@@ -1587,6 +1621,9 @@ impl Engine {
             self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
             let _ = self.events.send(Event::Notice("This conversation was also opened in another window, and that one has carried on with it. What happens here from now on is kept as a session of its own, so neither overwrites the other. Both are listed under /resume.".to_string()));
         }
+        if touch_updated || self.updated == 0 {
+            self.updated = crate::history::now();
+        }
         self.saved_at = std::time::Instant::now();
         let transcript = self.transcript.lock().unwrap().clone();
         self.saved_sig = (self.messages.len(), transcript.len());
@@ -1595,7 +1632,7 @@ impl Engine {
             cwd: self.cwd.display().to_string(),
             title: self.title.clone(),
             named: self.named,
-            updated: crate::history::now(),
+            updated: self.updated,
             model: self.model.clone(),
             messages: self.messages.clone(),
             transcript,
@@ -1605,9 +1642,12 @@ impl Engine {
             summary: self.summary.clone(),
             ledger: self.ledger.clone(),
             timers: self.timers.clone(),
+            external_sessions: self.external_sessions.clone(),
         };
         if let Err(e) = crate::history::save(&saved) {
             let _ = self.events.send(Event::Error(format!("This session could not be saved for later: {e}")));
+        } else {
+            self.dirty = false;
         }
         self.stamp = crate::history::stamp(&self.session);
     }
@@ -1666,7 +1706,7 @@ impl Engine {
             self.named = true;
             self.emit(Event::Notice(format!("This session is now called \"{name}\". Find it under /resume.")));
         }
-        self.save();
+        self.save_metadata();
         self.emit(Event::State(self.state()));
     }
 
@@ -1676,10 +1716,13 @@ impl Engine {
             Ok(s) => s,
             Err(e) => return self.emit(Event::Error(e)),
         };
-        // Whatever was open is kept on disk before it is replaced.
-        self.save();
+        // Only flush the outgoing conversation if it actually has unsaved changes; never rewrite
+        // a clean session or overwrite its original `updated` timestamp just because we switched away.
+        self.save_if_dirty();
         self.session = saved.id;
         self.stamp = crate::history::stamp(&self.session);
+        self.updated = saved.updated;
+        self.dirty = false;
         self.title = saved.title;
         self.named = saved.named;
         self.messages = saved.messages;
@@ -1696,6 +1739,7 @@ impl Engine {
         };
         self.summary = saved.summary;
         self.ledger = saved.ledger;
+        self.external_sessions = saved.external_sessions;
         // Background jobs from the previous conversation do not carry over into the resumed one.
         let stopped_jobs = self.jobs.clear_and_stop();
         self.jobs_seen.clear();
@@ -1803,6 +1847,8 @@ impl Engine {
         }
         // The goal the session had comes back with it, paused, with its finish line and rounds as they were.
         self.goal = saved.goal.filter(|g| g.phase.resumable() && !g.criteria.is_empty());
+        self.saved_sig = (self.messages.len(), self.transcript.lock().unwrap().len());
+        self.dirty = false;
         self.emit(Event::State(self.state()));
         if !self.timers.is_empty() {
             let n = self.timers.len();
@@ -1830,9 +1876,50 @@ impl Engine {
     /// version) and on this computer (skills, memory, hooks) without restarting.
     async fn refresh(&mut self) {
         self.emit(Event::TurnStarted);
-        // A proxy address saved since this session started is picked up here.
-        self.api = self.api.for_proxy(self.settings.proxy_mode);
-        let (remote, models) = tokio::join!(self.api.config(), self.api.models());
+        // Guest / local mode: refresh subscriptions, local models, BYOK providers, skills, memory, and hooks
+        // without requiring a LessStrict sign-in.
+        let token = crate::auth::load_token();
+        if token.is_none() {
+            let _ = crate::subscriptions::detect_all().await;
+            self.remote = RemoteConfig::guest();
+            self.models.clear();
+            crate::providers::extend(&mut self.models, true);
+            crate::local::extend(&mut self.models, true);
+            crate::subscriptions::extend(&mut self.models);
+            if !self.models.is_empty() && (self.model.is_empty() || !self.models.iter().any(|m| m.id == self.model)) {
+                if let Some(next) = starting_model(&self.settings, &self.remote, &self.models) {
+                    self.model = next;
+                }
+            }
+            self.fix_effort();
+            self.totals.context_window = self.model_info().map(|m| m.context_length).unwrap_or(0);
+            self.refresh_prompt_env();
+            self.skills = skills::discover(&self.cwd, &self.settings);
+            self.agents = crate::custom::agents(&self.cwd);
+            self.memory_text = crate::memory::prompt_section_for(&self.cwd, self.allow_remember());
+            let own = self.models.iter().filter(|m| !m.provider.is_empty()).count();
+            let local_cnt = self.models.iter().filter(|m| m.local).count();
+            let sub_cnt = self.models.iter().filter(|m| !m.subscription.is_empty()).count();
+            let mut notes = vec!["local mode".to_string()];
+            if sub_cnt > 0 { notes.push(format!("{sub_cnt} subscription model{}", if sub_cnt == 1 { "" } else { "s" })); }
+            if local_cnt > 0 { notes.push(format!("{local_cnt} local model{}", if local_cnt == 1 { "" } else { "s" })); }
+            if own > 0 { notes.push(format!("{own} BYOK model{}", if own == 1 { "" } else { "s" })); }
+            notes.push(format!("{} skills", self.skills.len()));
+            self.emit(Event::Refreshed { models: self.models.clone(), plan: String::new(), remote: false, latest_version: None, own: true, local: true });
+            self.emit_skills();
+            self.emit(Event::State(self.state()));
+            self.emit(Event::Usage(self.totals.clone()));
+            self.emit(Event::Notice(format!("Refreshed ({}).", notes.join("; "))));
+            self.emit(Event::TurnFinished(TurnEnd::Done));
+            return;
+        }
+        // A proxy address or fresh sign-in saved since this session started is picked up here.
+        if let Ok(fresh) = Api::new(token) {
+            self.api = fresh.for_proxy(self.settings.proxy_mode);
+        } else {
+            self.api = self.api.for_proxy(self.settings.proxy_mode);
+        }
+        let (remote, models, _) = tokio::join!(self.api.config(), self.api.models(), crate::subscriptions::detect_all());
         match (remote, models) {
             (Ok(remote), Ok(models)) => {
                 let before: Vec<String> = self.models.iter().map(|m| m.id.clone()).collect();
@@ -1842,12 +1929,13 @@ impl Engine {
                 self.remote = remote;
                 self.models = models;
                 crate::api::mark_free(&mut self.models, &self.remote);
-                // The user's own providers are read again as well. Their models are counted apart:
-                // they were not asked for at LessStrict, so they are neither new nor gone here.
+                // The user's own providers, local models, and connected subscription CLIs are read again as well.
                 crate::providers::extend(&mut self.models, self.remote.features.own_models);
                 crate::local::extend(&mut self.models, self.remote.local_models_allowed());
+                crate::subscriptions::extend(&mut self.models);
                 let own = self.models.iter().filter(|m| !m.provider.is_empty()).count();
                 let local_cnt = self.models.iter().filter(|m| m.local).count();
+                let sub_cnt = self.models.iter().filter(|m| !m.subscription.is_empty()).count();
                 let gone: Vec<&String> = gone.into_iter().filter(|m| !m.contains(':') || !self.models.iter().any(|x| &x.id == *m)).collect();
                 // A long list of names is cut short: nobody reads forty model ids in a notice.
                 let some = |list: &[&String]| if list.len() > 6 { format!("{} and {} more", list[..6].iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "), list.len() - 6) } else { list.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ") };
@@ -1866,6 +1954,9 @@ impl Engine {
                 }
                 if local_cnt > 0 {
                     notes.push(format!("{local_cnt} local model{}", if local_cnt == 1 { "" } else { "s" }));
+                }
+                if sub_cnt > 0 {
+                    notes.push(format!("{sub_cnt} connected subscription model{}", if sub_cnt == 1 { "" } else { "s" }));
                 }
                 // The model in use may have been withdrawn: move to the one the account starts with.
                 if !self.models.is_empty() && !self.models.iter().any(|m| m.id == self.model) {
@@ -2125,6 +2216,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// `/timers`, `/timers cancel <n>`, `/timers clear`.
     fn timers_cmd(&mut self, arg: &str) {
         let now = crate::history::now();
+        let mut changed = false;
         let text = match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
             [] => format!(
                 "{}\n\n  /timers cancel <number>   ·   /timers clear\nThe AI sets a timer to wake itself in this session later: to check on something, or to carry on at a time you named. It goes off while the session is open or left running in the background. For work at a time when nothing is open, ask for a scheduled task (/schedule).",
@@ -2132,18 +2224,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             ),
             ["clear"] => match self.timers.clear() {
                 0 => "No timers are set.".to_string(),
-                1 => "The timer is cancelled.".to_string(),
-                n => format!("All {n} timers are cancelled."),
+                1 => {
+                    changed = true;
+                    "The timer is cancelled.".to_string()
+                }
+                n => {
+                    changed = true;
+                    format!("All {n} timers are cancelled.")
+                }
             },
             ["cancel", n] => match n.parse::<u32>().map_err(|_| "Say which timer: /timers cancel <number>".to_string()).and_then(|id| self.timers.cancel(id)) {
-                Ok(t) => format!("Timer {} is cancelled: {}", t.id, tools::clip(t.note.lines().next().unwrap_or(""), 100)),
+                Ok(t) => {
+                    changed = true;
+                    format!("Timer {} is cancelled: {}", t.id, tools::clip(t.note.lines().next().unwrap_or(""), 100))
+                }
                 Err(e) => e,
             },
             _ => "Use /timers, /timers cancel <number> or /timers clear.".to_string(),
         };
         self.emit(Event::Notice(text));
         self.emit(Event::State(self.state()));
-        self.save();
+        if changed {
+            self.save_metadata();
+        }
     }
 
     /// One goal from start to finish (or to where it pauses).
@@ -2408,7 +2511,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // The model this session was to start on is one of the user's own and cannot be used. It
         // starts on another, and says so: that one is billed by LessStrict, which they should know.
         if let Some(m) = self.settings.model_main.clone().filter(|m| m.contains(':') && *m != self.model && !self.models.iter().any(|x| &x.id == m)) {
-            let reason = if crate::local::is_local_id(&m) { crate::local::why_gone(&m) } else { crate::providers::why_gone(&m) };
+            let reason = if crate::subscriptions::is_subscription_id(&m) {
+                crate::subscriptions::why_gone(&m)
+            } else if crate::local::is_local_id(&m) {
+                crate::local::why_gone(&m)
+            } else {
+                crate::providers::why_gone(&m)
+            };
             self.emit(Event::Notice(format!("Your model {m} cannot be used: {reason}. This session uses {} instead, which LessStrict bills as usual.", self.model)));
         }
         self.skills = skills::discover(&self.cwd, &self.settings); self.agents = crate::custom::agents(&self.cwd);
@@ -2531,10 +2640,40 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         },
                     };
                     let message = self.with_images(sent);
-                    self.last_user_ask = Some(tools::clip_middle(match &message { Msg::User { content } | Msg::Images { content, .. } => content, _ => "" }, 8_000));
+                    let user_prompt = match &message {
+                        Msg::User { content } | Msg::Images { content, .. } => content.clone(),
+                        _ => String::new(),
+                    };
+                    if self.model.trim().is_empty() {
+                        self.emit(Event::Error("No AI model connected yet. Open Settings → Subscriptions (Claude Code, Antigravity, Kimi, Codex…), Local models, Your own models (API keys), or click Sign in to LessStrict.".to_string()));
+                        self.reviewing = false;
+                        self.task_model = None;
+                        self.end_turn(TurnEnd::Failed);
+                        continue;
+                    }
+                    let (videos, audios) = crate::subscriptions::mentioned_media(&self.cwd, &user_prompt);
+                    if !videos.is_empty() {
+                        let names: Vec<String> = videos.iter().map(|p| tools::display_path(&self.cwd, p)).collect();
+                        if self.model_info().is_some_and(|m| m.capabilities.video) {
+                            self.emit(Event::Notice(format!("Attached video: {}.", names.join(", "))));
+                        } else {
+                            self.emit(Event::Notice(format!("Note: {} does not advertise video input ({}). Switch to a video-capable model (marked \"video\" in /model, such as Kimi Code or Google Antigravity/Gemini) for direct video analysis.", self.model, names.join(", "))));
+                        }
+                    }
+                    if !audios.is_empty() {
+                        let names: Vec<String> = audios.iter().map(|p| tools::display_path(&self.cwd, p)).collect();
+                        if self.model_info().is_some_and(|m| m.capabilities.audio) {
+                            self.emit(Event::Notice(format!("Attached audio: {}.", names.join(", "))));
+                        }
+                    }
+                    self.last_user_ask = Some(tools::clip_middle(&user_prompt, 8_000));
                     self.messages.push(message);
                     let began = std::time::Instant::now();
-                    let end = self.run_loop(&cancel).await;
+                    let end = if crate::subscriptions::uses_cli(&self.model) {
+                        self.run_subscription_turn(&user_prompt, &cancel).await
+                    } else {
+                        self.run_loop(&cancel).await
+                    };
                     self.reviewing = false;
                     self.task_model = None;
                     self.tidy_browser().await;
@@ -2667,12 +2806,17 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.emit_skills();
                 }
                 Command::ReloadProviders => {
+                    let _ = crate::subscriptions::detect_all().await;
                     crate::providers::extend(&mut self.models, self.remote.features.own_models);
                     crate::local::extend(&mut self.models, self.remote.local_models_allowed());
-                    // The model in use may have been one of a provider or local model that was just removed.
-                    if !self.models.is_empty() && !self.models.iter().any(|m| m.id == self.model) {
+                    crate::subscriptions::extend(&mut self.models);
+                    // Auto-select a model if none was active yet (e.g. first connection in guest mode)
+                    // or if the previously active model was removed.
+                    if !self.models.is_empty() && (self.model.is_empty() || !self.models.iter().any(|m| m.id == self.model)) {
                         if let Some(next) = starting_model(&self.settings, &self.remote, &self.models) {
-                            self.emit(Event::Notice(format!("{} is no longer among your models, so this session now uses {next}.", self.model)));
+                            if !self.model.is_empty() {
+                                self.emit(Event::Notice(format!("{} is no longer among your models, so this session now uses {next}.", self.model)));
+                            }
                             self.model = next;
                         }
                     }
@@ -2825,6 +2969,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             }
         }
+        self.external_sessions.clear();
         if summarized || messages_len > self.messages.len() {
             // The exact earlier conversation is gone; keep what there is and tell the model what happened.
             self.messages.push(Msg::User {
@@ -2915,8 +3060,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 if m.contains(':') && !self.models.iter().any(|x| x.id == m) {
                     crate::providers::extend(&mut self.models, self.remote.features.own_models);
                     crate::local::extend(&mut self.models, self.remote.local_models_allowed());
+                    crate::subscriptions::extend(&mut self.models);
                 }
                 let prev = self.model.clone();
+                let prev_effort = self.effort.clone();
                 self.model = m;
                 crate::local::on_model_switched(&prev, &self.model);
                 self.task_model = None;
@@ -2924,24 +3071,36 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.totals.context_window = self.model_info().map(|m| m.context_length).unwrap_or(0);
                 self.emit(Event::State(self.state()));
                 self.emit(Event::Usage(self.totals.clone()));
-                // Saved at once: a choice made after the last task must still be there when the session is resumed.
-                self.save();
+                // Saved at once without bumping `updated`: choosing a model on a past session persists
+                // the choice without moving that conversation to the top as "just now".
+                if self.model != prev || self.effort != prev_effort {
+                    self.save_metadata();
+                }
             }
             Command::SetEffort(e) => {
+                let prev = self.effort.clone();
                 self.effort = e;
                 self.fix_effort();
                 self.emit(Event::State(self.state()));
-                self.save();
+                if self.effort != prev {
+                    self.save_metadata();
+                }
             }
             Command::SetMode(m) => {
+                let prev = self.mode;
                 self.mode = m;
                 self.emit(Event::State(self.state()));
-                self.save();
+                if self.mode != prev {
+                    self.save_metadata();
+                }
             }
             Command::SetBudget(b) => {
+                let prev = self.budget_usd;
                 self.budget_usd = b.filter(|v| *v > 0.0);
                 self.emit(Event::State(self.state()));
-                self.save();
+                if self.budget_usd != prev {
+                    self.save_metadata();
+                }
             }
             Command::ShowSummary => {
                 let _ = self.events.send(Event::Notice(self.summary_text()));
@@ -2961,9 +3120,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
             Command::Settings { rev, settings } => {
                 // The model, effort, mode and budget are changed by their own commands and stay as they are here.
+                let before = serde_json::to_value(self.session_settings()).ok();
                 self.settings_rev = self.settings_rev.max(rev);
                 self.take_settings(*settings, true);
-                self.save();
+                let after = serde_json::to_value(self.session_settings()).ok();
+                if before != after {
+                    self.save_metadata();
+                }
             }
             // Not in the middle of a task: the conversation would change under the step that is
             // running. Both wait for it to end (the screen stops it first).
@@ -2974,8 +3137,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             Command::Redo => self.redo(),
             Command::Export(place) => self.export(&place),
             Command::Clear => {
-                // The conversation being cleared stays resumable.
-                self.save();
+                // Keep any unsaved changes from the outgoing conversation without touching clean
+                // sessions or overwriting their original `updated` timestamp.
+                self.save_if_dirty();
                 self.messages.clear();
                 self.transcript.lock().unwrap().clear();
                 self.title.clear();
@@ -2985,8 +3149,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.emit_checkpoints();
                 self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
                 self.stamp = None;
+                self.updated = 0;
+                self.dirty = false;
                 self.summary = None;
                 self.last_user_ask = None;
+                self.external_sessions.clear();
                 self.ledger = compact::Ledger::default();
                 self.warned_full = false;
                 self.drop_goal();
@@ -3026,7 +3193,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.drop_goal();
                     self.emit(Event::Notice("Goal dropped.".to_string()));
                     // Saved at once, so it does not come back when the session is resumed.
-                    self.save();
+                    self.save_metadata();
                 }
             }
             c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::ReloadMcp | Command::McpLogin(_) | Command::McpLogout(_) | Command::TestServer(_) | Command::Update | Command::Resume(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Refresh | Command::ReloadSkills | Command::ReloadProviders) => self.queued.push_back(c),
@@ -3086,7 +3253,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         // A model of the user's own answered. Said once in a session, so nobody looks for its cost
         // in the figure at the foot of the window: that one counts what LessStrict bills.
-        if u.billed_via == "local" && !self.own_told {
+        if u.billed_via == "subscription" && !self.own_told {
+            self.own_told = true;
+            let who = self.model_info().map(|m| m.subscription.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "connected subscription".to_string());
+            self.emit(Event::Notice(format!("Running via your {who} subscription — $0.00 LessStrict cost.")));
+        } else if u.billed_via == "local" && !self.own_told {
             self.own_told = true;
             let rt = self.model_info().map(|m| m.local_runtime.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "your device".to_string());
             self.emit(Event::Notice(format!("Running locally via {rt} — $0.00 API cost (requests stay on this computer).")));
@@ -3309,6 +3480,81 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     /// The model/tool loop for the main conversation, until the model stops calling tools.
+    /// Runs one interactive turn via a connected official subscription CLI (Claude Code, Gemini CLI,
+    /// or Antigravity CLI), streaming tokens, thinking, and tool calls natively into LS Code.
+    async fn run_subscription_turn(&mut self, prompt: &str, cancel: &CancellationToken) -> TurnEnd {
+        let Some(kind) = crate::subscriptions::kind_of_model(&self.model) else {
+            self.emit(Event::Error(crate::subscriptions::gone(&self.model)));
+            return TurnEnd::Failed;
+        };
+        // Persist immediately at turn start just like run_loop so the prompt survives an abrupt close.
+        self.save();
+        let resume_id = self.external_sessions.get(kind.id()).cloned();
+        let full_prompt = if resume_id.is_none() && self.messages.len() > 1 {
+            crate::subscriptions::prior_context_prompt(&self.messages[..self.messages.len() - 1], prompt)
+        } else {
+            prompt.to_string()
+        };
+        let (events, transcript) = (&self.events, &self.transcript);
+        let outcome = crate::subscriptions::run_turn(
+            &self.model,
+            &full_prompt,
+            &self.cwd,
+            self.mode,
+            self.effort.as_deref(),
+            resume_id.as_deref(),
+            false,
+            cancel,
+            |ev| match ev {
+                crate::subscriptions::SubEvent::Text(t) => tell(events, transcript, Event::Text(t)),
+                crate::subscriptions::SubEvent::Reasoning(r) => {
+                    let _ = events.send(Event::Reasoning(r));
+                }
+                crate::subscriptions::SubEvent::ToolStarted { id, summary, detail, access } => {
+                    tell(events, transcript, Event::ToolStarted { id, summary, detail, access });
+                }
+                crate::subscriptions::SubEvent::ToolFinished { id, ok, output } => {
+                    tell(events, transcript, Event::ToolFinished { id, ok, output });
+                }
+            },
+        )
+        .await;
+
+        match outcome {
+            Ok(res) => {
+                if let Some(sid) = res.session_id.filter(|s| !s.is_empty()) {
+                    self.external_sessions.insert(kind.id().to_string(), sid);
+                }
+                if !res.text.is_empty() {
+                    self.messages.push(Msg::Assistant {
+                        content: res.text,
+                        tool_calls: Vec::new(),
+                        reasoning_details: Vec::new(),
+                    });
+                }
+                if res.context_window > 0 {
+                    self.totals.context_window = res.context_window;
+                }
+                self.add_usage(&res.usage, true);
+                if res.permission_denials > 0 {
+                    let n = res.permission_denials;
+                    self.emit(Event::Notice(format!(
+                        "{} skipped {n} edit/command action{} in {} mode. Switch LS Code to Auto-edit or Full access to allow file edits and commands.",
+                        kind.name(),
+                        if n == 1 { "" } else { "s" },
+                        self.mode.label()
+                    )));
+                }
+                TurnEnd::Done
+            }
+            Err(ApiError::Cancelled) => TurnEnd::Cancelled,
+            Err(e) => {
+                self.emit(Event::Error(e.display_for(&self.model)));
+                TurnEnd::Failed
+            }
+        }
+    }
+
     async fn run_loop(&mut self, cancel: &CancellationToken) -> TurnEnd {
         // After the older part was summarized for having too many messages, that is not done again
         // until the conversation has grown well past where the summary left it.
@@ -4517,6 +4763,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// A command on one of the user's saved servers. The model names the server; the vault does the rest.
     /// Publishes a folder and returns the sentence that says where it went.
     async fn publish(&self, folder: &str, name: Option<&str>, cancel: &CancellationToken) -> Result<String, String> {
+        if crate::auth::load_token().is_none() {
+            return Err("Publishing sites to lessstrict.app requires a LessStrict account. Click Sign in to LessStrict (or run `lscode login`) to deploy.".to_string());
+        }
         if !self.remote.features.sites {
             return Err("Publishing sites is not available right now.".to_string());
         }
@@ -4535,6 +4784,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     async fn manage_sites(&self, arg: &str) -> Result<String, String> {
+        if crate::auth::load_token().is_none() {
+            return Err("Managing published sites on lessstrict.app requires a LessStrict account. Sign in to LessStrict (or run `lscode login`) first.".to_string());
+        }
         if let Some(name) = arg.strip_prefix("delete").map(str::trim) {
             if name.is_empty() {
                 return Err("Say which site: /sites delete <name>".to_string());
@@ -6074,5 +6326,110 @@ mod tests {
         let (clean2, errs2) = sanitize_tool_calls(&calls, "tool_calls");
         assert_eq!(clean2[1].arguments, "{}");
         assert!(errs2[1].as_deref().unwrap().contains("invalid JSON"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn switching_or_adjusting_old_sessions_preserves_updated_timestamp_and_order() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir().join(format!("lscode_resume_ts_{}", uuid::Uuid::new_v4().simple()));
+        let home = tmp.join("home");
+        let proj_a = tmp.join("proj_alpha");
+        let proj_b = tmp.join("proj_beta");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        struct HomeGuard(PathBuf);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _guard = HomeGuard(tmp.clone());
+
+        let make_saved = |id: &str, cwd: &std::path::Path, title: &str, updated: u64| crate::history::Saved {
+            id: id.to_string(),
+            cwd: cwd.display().to_string(),
+            title: title.to_string(),
+            named: false,
+            updated,
+            model: String::new(),
+            messages: vec![
+                Msg::User { content: title.to_string() },
+                Msg::Assistant { content: "Done.".to_string(), tool_calls: Vec::new(), reasoning_details: Vec::new() },
+            ],
+            transcript: vec![Event::UserMessage(title.to_string()), Event::Text("Done.".to_string())],
+            totals: Totals::default(),
+            goal: None,
+            settings: Some(Settings::default()),
+            summary: None,
+            ledger: compact::Ledger::default(),
+            timers: crate::wake::Timers::default(),
+            external_sessions: HashMap::new(),
+        };
+        crate::history::save(&make_saved("s_old_a", &proj_a, "Alpha chat", 1_700_000_100)).unwrap();
+        crate::history::save(&make_saved("s_old_b", &proj_b, "Beta chat", 1_700_000_200)).unwrap();
+
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new(None).unwrap(),
+            cwd: proj_a.clone(),
+            settings: Settings::default(),
+            remote: RemoteConfig::guest(),
+            models: Vec::new(),
+        })
+        .unwrap();
+
+        async fn wait_state(events: &mut mpsc::UnboundedReceiver<Event>, pred: impl Fn(&State) -> bool) -> State {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match events.recv().await {
+                        Some(Event::State(s)) if pred(&s) => return s,
+                        Some(_) => {}
+                        None => panic!("engine event stream ended unexpectedly"),
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for expected Engine state")
+        }
+
+        let _init = wait_state(&mut events, |_| true).await;
+
+        // Open A, then switch to B, then switch back to A, then back to B — timestamps must never jump to "now".
+        handle.send(Command::Resume("s_old_a".into()));
+        let _ = wait_state(&mut events, |s| s.session == "s_old_a").await;
+
+        handle.send(Command::Resume("s_old_b".into()));
+        let _ = wait_state(&mut events, |s| s.session == "s_old_b").await;
+
+        handle.send(Command::Resume("s_old_a".into()));
+        let _ = wait_state(&mut events, |s| s.session == "s_old_a").await;
+
+        handle.send(Command::Resume("s_old_b".into()));
+        let _ = wait_state(&mut events, |s| s.session == "s_old_b").await;
+
+        assert_eq!(crate::history::load("s_old_a").unwrap().updated, 1_700_000_100);
+        assert_eq!(crate::history::load("s_old_b").unwrap().updated, 1_700_000_200);
+
+        // Adjusting mode or renaming an old conversation persists those metadata changes without stamping "just now".
+        handle.send(Command::SetMode(PermissionMode::Plan));
+        let _ = wait_state(&mut events, |s| s.session == "s_old_b" && s.mode == PermissionMode::Plan).await;
+        handle.send(Command::Rename("Renamed Beta".into()));
+        let _ = wait_state(&mut events, |s| s.session == "s_old_b" && s.title == "Renamed Beta").await;
+
+        let saved_b = crate::history::load("s_old_b").unwrap();
+        assert_eq!(saved_b.updated, 1_700_000_200);
+        assert_eq!(saved_b.title, "Renamed Beta");
+        assert_eq!(saved_b.settings.unwrap().permission_mode, PermissionMode::Plan);
+
+        // Starting a new conversation (Clear) must also leave the previous conversation's timestamp intact.
+        handle.send(Command::Clear);
+        let _ = wait_state(&mut events, |s| s.session != "s_old_b").await;
+        assert_eq!(crate::history::load("s_old_b").unwrap().updated, 1_700_000_200);
+
+        let ids: Vec<String> = crate::history::conversations().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec!["s_old_b".to_string(), "s_old_a".to_string()]);
     }
 }

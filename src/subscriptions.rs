@@ -1,0 +1,3855 @@
+//! Connected AI subscriptions via official CLIs and official coding plan endpoints:
+//! - Claude Code (Anthropic Pro / Max / Team — `claude`)
+//! - Google Antigravity (Google AI — `agy` CLI + Antigravity Desktop detection)
+//! - Kimi Code (Moonshot AI — `kimi`, including native video & effort discovery)
+//! - ChatGPT / OpenAI Codex (OpenAI Plus / Pro / Team — `codex`)
+//! - Google AI / Gemini CLI (Google AI / Code Assist — `gemini`, video & audio capable)
+//! - Z.AI GLM Coding Plan (Z.AI / Zhipu — official Coding Plan endpoint, OS keychain storage)
+//! - GitHub Copilot (GitHub Copilot Pro / Business / Enterprise — `copilot`)
+//! - OpenCode (multi-subscription CLI — `opencode`)
+//!
+//! Zero-hardcoding design:
+//! - Discovers installed binaries, desktop apps, live model lists (`agy models`,
+//!   `kimi provider list --json`, `opencode models`, Z.AI `GET /models`), capabilities
+//!   (`vision`, `video`, `audio`, `reasoning`, `tools`), context windows, quotas (`agy usage`),
+//!   and CLI flags (`--help` introspection) dynamically at runtime.
+//! - Users can also pin any custom model slug on any subscription without waiting for an update.
+//! - Authentication, OAuth token refresh, and billing remain 100% inside each official CLI
+//!   (or the OS system keychain for Z.AI Coding Plan). LS Code never reads, extracts, or
+//!   transmits private OAuth tokens from any CLI or desktop app.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::api::{ApiError, Capabilities, ChatRequest, Completion, EffortLevel, ModelInfo, Msg, Pricing, StreamEvent, Usage};
+use crate::providers::Wire;
+use crate::settings::PermissionMode;
+use crate::tools::{self, Access};
+
+pub const PREFIX: &str = "sub:";
+
+pub const ZAI_GLOBAL_BASE: &str = "https://api.z.ai/api/coding/paas/v4";
+pub const ZAI_CHINA_BASE: &str = "https://open.bigmodel.cn/api/coding/paas/v4";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Supported AI subscription backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubKind {
+    Claude,
+    Antigravity,
+    Kimi,
+    Codex,
+    Gemini,
+    Zai,
+    Copilot,
+    OpenCode,
+}
+
+pub const ALL_KINDS: [SubKind; 8] = [
+    SubKind::Claude,
+    SubKind::Antigravity,
+    SubKind::Kimi,
+    SubKind::Codex,
+    SubKind::Gemini,
+    SubKind::Zai,
+    SubKind::Copilot,
+    SubKind::OpenCode,
+];
+
+impl SubKind {
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" | "claudecode" | "anthropic" => Some(Self::Claude),
+            "agy" | "antigravity" | "google-antigravity" => Some(Self::Antigravity),
+            "kimi" | "kimi-code" | "kimicode" | "moonshot" => Some(Self::Kimi),
+            "codex" | "chatgpt" | "openai" | "openai-codex" => Some(Self::Codex),
+            "gemini" | "gemini-cli" | "google" | "google-ai" => Some(Self::Gemini),
+            "zai" | "z.ai" | "z-ai" | "zhipu" | "glm" | "bigmodel" => Some(Self::Zai),
+            "copilot" | "github-copilot" | "gh-copilot" | "github" => Some(Self::Copilot),
+            "opencode" | "open-code" => Some(Self::OpenCode),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "agy",
+            Self::Kimi => "kimi",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Zai => "zai",
+            Self::Copilot => "copilot",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Antigravity => "Google Antigravity",
+            Self::Kimi => "Kimi Code",
+            Self::Codex => "ChatGPT Codex",
+            Self::Gemini => "Google AI (Gemini CLI)",
+            Self::Zai => "Z.AI (GLM Coding Plan)",
+            Self::Copilot => "GitHub Copilot",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Antigravity => "Antigravity",
+            Self::Kimi => "Kimi Code",
+            Self::Codex => "ChatGPT Codex",
+            Self::Gemini => "Google AI",
+            Self::Zai => "Z.AI GLM",
+            Self::Copilot => "GitHub Copilot",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Self::Claude => "Anthropic",
+            Self::Antigravity => "Google",
+            Self::Kimi => "Moonshot AI",
+            Self::Codex => "OpenAI",
+            Self::Gemini => "Google",
+            Self::Zai => "Z.AI",
+            Self::Copilot => "GitHub",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "agy",
+            Self::Kimi => "kimi",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Zai => "z.ai",
+            Self::Copilot => "copilot",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    /// True when this backend delegates interactive turns to an external CLI binary;
+    /// false when it streams directly via an official Coding Plan HTTP endpoint (Z.AI).
+    pub fn is_cli(self) -> bool {
+        self != Self::Zai
+    }
+
+    pub fn install_cmd(self) -> &'static str {
+        match self {
+            Self::Claude => {
+                if cfg!(windows) {
+                    "irm https://claude.ai/install.ps1 | iex"
+                } else {
+                    "curl -fsSL https://claude.ai/install.sh | bash"
+                }
+            }
+            Self::Antigravity => "https://antigravity.google/download",
+            Self::Kimi => "npm install -g @moonshot-ai/kimi-code",
+            Self::Codex => "npm install -g @openai/codex",
+            Self::Gemini => "npm install -g @google/gemini-cli",
+            Self::Zai => "https://z.ai/subscribe",
+            Self::Copilot => "npm install -g @github/copilot",
+            Self::OpenCode => "npm install -g opencode-ai",
+        }
+    }
+
+    pub fn docs_url(self) -> &'static str {
+        match self {
+            Self::Claude => "https://docs.anthropic.com/en/docs/claude-code/overview",
+            Self::Antigravity => "https://antigravity.google/docs/cli",
+            Self::Kimi => "https://moonshotai.github.io/kimi-code/",
+            Self::Codex => "https://developers.openai.com/codex/cli/",
+            Self::Gemini => "https://github.com/google-gemini/gemini-cli",
+            Self::Zai => "https://docs.z.ai/devpack/overview",
+            Self::Copilot => "https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli",
+            Self::OpenCode => "https://opencode.ai/docs/cli/",
+        }
+    }
+
+    pub fn default_model_id(self) -> String {
+        format!("{PREFIX}{}/default", self.id())
+    }
+}
+
+/// Dynamic flags discovered by inspecting `<cli> --help` so LS Code adapts automatically to CLI updates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CliCaps {
+    #[serde(default)]
+    pub supports_effort: bool,
+    #[serde(default)]
+    pub effort_choices: Vec<String>,
+    #[serde(default)]
+    pub supports_variant: bool,
+    #[serde(default)]
+    pub supports_stream_json: bool,
+    #[serde(default)]
+    pub supports_json: bool,
+    #[serde(default)]
+    pub supports_resume: bool,
+}
+
+/// One dynamically discovered (or user-pinned) model exposed by a connected subscription.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    /// Raw model identifier passed to CLI `--model` or API `model` (empty = CLI's own active default).
+    pub cli_model: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub context_length: u64,
+    #[serde(default)]
+    pub max_output_tokens: u64,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    /// Optional per-effort CLI model override (e.g. Antigravity maps `high` -> `gemini-4-neon-high`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effort_models: BTreeMap<String, String>,
+    /// True when manually added by the user so they can remove it cleanly.
+    #[serde(default)]
+    pub custom: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Persisted user preferences in `~/.lscode/subscriptions.json` (never contains secrets/tokens).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubConfig {
+    /// Auto-connect any detected installed & signed-in subscription CLI / coding plan (default: true).
+    #[serde(default = "yes")]
+    pub auto_connect: bool,
+    /// Subscription IDs explicitly switched off by the user.
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    /// Subscription IDs explicitly switched on by the user even when auth status could not be confirmed automatically.
+    #[serde(default)]
+    pub force_enabled: Vec<String>,
+    /// Optional custom executable paths keyed by subscription ID ("claude", "agy", "kimi", "codex", ...).
+    #[serde(default)]
+    pub custom_paths: BTreeMap<String, String>,
+    /// User-pinned custom model slugs per subscription ID so brand-new vendor models work immediately.
+    #[serde(default)]
+    pub custom_models: BTreeMap<String, Vec<String>>,
+    /// Z.AI Coding Plan region ("global" -> api.z.ai, "china" -> open.bigmodel.cn).
+    #[serde(default)]
+    pub zai_region: String,
+    /// Live context windows observed from CLI `modelUsage` responses, keyed by model ID.
+    #[serde(default)]
+    pub learned_context: BTreeMap<String, u64>,
+}
+
+impl Default for SubConfig {
+    fn default() -> Self {
+        Self {
+            auto_connect: true,
+            disabled: Vec::new(),
+            force_enabled: Vec::new(),
+            custom_paths: BTreeMap::new(),
+            custom_models: BTreeMap::new(),
+            zai_region: "global".to_string(),
+            learned_context: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedSub {
+    pub id: String,
+    pub name: String,
+    pub short_label: String,
+    pub vendor: String,
+    pub cli_name: String,
+    /// "cli" | "api_plan"
+    pub transport: String,
+    pub installed: bool,
+    /// True when a desktop UI app (e.g. Antigravity Desktop) is detected on disk.
+    pub desktop_detected: bool,
+    pub desktop_path: String,
+    pub binary_path: String,
+    pub custom_path: String,
+    pub version: String,
+    pub signed_in: bool,
+    pub auth_method: String,
+    pub account_label: String,
+    pub plan_label: String,
+    /// Concise live quota summary when available (e.g. from `agy usage`).
+    pub quota_summary: String,
+    pub enabled: bool,
+    pub auto_connected: bool,
+    /// "connected" | "disabled" | "needs_login" | "desktop_only" | "not_installed"
+    pub status: String,
+    pub note: String,
+    pub install_cmd: String,
+    pub docs_url: String,
+    pub default_model_id: String,
+    pub supports_video: bool,
+    pub supports_audio: bool,
+    pub supports_vision: bool,
+    pub supports_efforts: bool,
+    pub cli_caps: CliCaps,
+    pub models: Vec<DiscoveredModel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubTestResult {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub ttft_ms: u64,
+    pub model: String,
+    pub reply: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubRoute {
+    pub kind: SubKind,
+    pub model: DiscoveredModel,
+    pub binary: Option<PathBuf>,
+    pub cli_caps: CliCaps,
+}
+
+/// Live events emitted while a subscription CLI executes a turn.
+#[derive(Debug, Clone)]
+pub enum SubEvent {
+    Text(String),
+    Reasoning(String),
+    ToolStarted { id: String, summary: String, detail: Option<String>, access: Access },
+    ToolFinished { id: String, ok: bool, output: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubTurnResult {
+    pub text: String,
+    pub session_id: Option<String>,
+    pub usage: Usage,
+    pub context_window: u64,
+    pub permission_denials: usize,
+}
+
+static DETECTED: LazyLock<RwLock<Vec<DetectedSub>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+
+fn config_path() -> PathBuf {
+    crate::settings::home_dir().join("subscriptions.json")
+}
+
+pub fn load_config() -> SubConfig {
+    std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_config(cfg: &SubConfig) -> Result<(), String> {
+    let p = config_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| format!("Could not save subscription settings ({e})"))
+}
+
+// ---- Secure OS Keychain storage for Z.AI GLM Coding Plan (never stored in plaintext) ----
+
+fn zai_secret_entry() -> Option<keyring::Entry> {
+    #[cfg(test)]
+    let home = format!("@test:{}", crate::settings::home_dir().display());
+    #[cfg(not(test))]
+    let home = std::env::var("LSCODE_HOME").map(|h| format!("@{h}")).unwrap_or_default();
+    keyring::Entry::new("lscode", &format!("subscription:zai{home}")).ok()
+}
+
+fn load_zai_key() -> Option<(String, String)> {
+    // 1. Saved in OS system keychain
+    if let Some(raw) = zai_secret_entry().and_then(|e| e.get_password().ok()) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            let key = v.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let base = v.get("base").and_then(Value::as_str).unwrap_or(ZAI_GLOBAL_BASE).trim().to_string();
+            if !key.is_empty() {
+                return Some((key, if base.is_empty() { ZAI_GLOBAL_BASE.to_string() } else { base }));
+            }
+        }
+    }
+    // 2. Auto-detect documented Z.AI / Zhipu environment variables
+    for env_name in ["ZAI_API_KEY", "Z_AI_API_KEY", "ZHIPU_API_KEY"] {
+        if let Ok(k) = std::env::var(env_name) {
+            let k = k.trim().to_string();
+            if !k.is_empty() {
+                let base = std::env::var("ZAI_BASE_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| zai_base_for_region(&load_config().zai_region).to_string());
+                return Some((k, base));
+            }
+        }
+    }
+    // 3. Auto-detect Claude Code / Anthropic-env redirected to api.z.ai or open.bigmodel.cn
+    if let Ok(base) = std::env::var("ANTHROPIC_BASE_URL") {
+        let low = base.to_ascii_lowercase();
+        if low.contains("api.z.ai") || low.contains("open.bigmodel.cn") {
+            let key = std::env::var("ANTHROPIC_AUTH_TOKEN")
+                .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
+                .unwrap_or_default();
+            let key = key.trim().to_string();
+            if !key.is_empty() {
+                let coding_base = if low.contains("bigmodel.cn") { ZAI_CHINA_BASE } else { ZAI_GLOBAL_BASE };
+                return Some((key, coding_base.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn zai_base_for_region(region: &str) -> &'static str {
+    if region.eq_ignore_ascii_case("china") || region.eq_ignore_ascii_case("cn") || region.contains("bigmodel") {
+        ZAI_CHINA_BASE
+    } else {
+        ZAI_GLOBAL_BASE
+    }
+}
+
+/// Saves the user's Z.AI GLM Coding Plan key into the OS keychain, validates it live against
+/// Z.AI's official Coding Plan endpoint, discovers models, and enables Z.AI in LS Code.
+pub async fn connect_zai(api_key: &str, region: &str) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Paste your Z.AI GLM Coding Plan API key.".to_string());
+    }
+    let norm_region = if region.eq_ignore_ascii_case("china") || region.eq_ignore_ascii_case("cn") { "china" } else { "global" };
+    let base = zai_base_for_region(norm_region);
+
+    // Live verify & dynamically fetch available GLM models from Z.AI's Coding Plan endpoint.
+    let models = fetch_zai_models(base, key).await?;
+    zai_secret_entry()
+        .ok_or("The system keychain is not available on this computer.")?
+        .set_password(&json!({ "key": key, "base": base, "region": norm_region }).to_string())
+        .map_err(|e| format!("Could not save Z.AI key to your system keychain ({e})."))?;
+
+    let mut cfg = load_config();
+    cfg.zai_region = norm_region.to_string();
+    cfg.disabled.retain(|x| x != "zai");
+    if !cfg.force_enabled.iter().any(|x| x == "zai") {
+        cfg.force_enabled.push("zai".to_string());
+    }
+    save_config(&cfg)?;
+    let _ = detect_all().await;
+
+    let n = models.len();
+    Ok(format!(
+        "Connected Z.AI GLM Coding Plan ({norm_region}) — discovered {n} model{}. Key saved securely in your system keychain.",
+        if n == 1 { "" } else { "s" }
+    ))
+}
+
+/// Removes the saved Z.AI Coding Plan key from the OS keychain and disconnects Z.AI.
+pub fn disconnect_zai() -> Result<String, String> {
+    if let Some(entry) = zai_secret_entry() {
+        let _ = entry.delete_credential();
+    }
+    let mut cfg = load_config();
+    cfg.force_enabled.retain(|x| x != "zai");
+    if !cfg.disabled.iter().any(|x| x == "zai") {
+        cfg.disabled.push("zai".to_string());
+    }
+    save_config(&cfg)?;
+    recompute_cached_flags(&cfg);
+    Ok("Disconnected Z.AI GLM Coding Plan and removed its key from your system keychain.".to_string())
+}
+
+pub fn is_subscription_id(model_id: &str) -> bool {
+    model_id.starts_with(PREFIX)
+}
+
+/// True when this subscription model runs through an external official CLI (`claude`, `agy`,
+/// `kimi`, `codex`, `gemini`, `copilot`, `opencode`); false for API-backed plans (`zai`) or normal models.
+pub fn uses_cli(model_id: &str) -> bool {
+    kind_of_model(model_id).is_some_and(SubKind::is_cli)
+}
+
+pub fn kind_of_model(model_id: &str) -> Option<SubKind> {
+    let rest = model_id.strip_prefix(PREFIX)?;
+    let (kind_id, _) = rest.split_once('/')?;
+    SubKind::from_id(kind_id)
+}
+
+pub fn cached() -> Vec<DetectedSub> {
+    DETECTED.read().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// Resolves an active subscription model into its live route (CLI binary or Z.AI API plan + model metadata).
+pub fn route(model_id: &str) -> Option<SubRoute> {
+    let rest = model_id.strip_prefix(PREFIX)?;
+    let (kind_id, raw_slug) = rest.split_once('/')?;
+    let kind = SubKind::from_id(kind_id)?;
+    let cfg = load_config();
+    if cfg.disabled.iter().any(|x| x == kind.id()) {
+        return None;
+    }
+
+    let list = cached();
+    if let Some(mut d) = list.into_iter().find(|s| s.id == kind.id()) {
+        apply_config_state(&mut d, kind, &cfg);
+        if !d.enabled || !d.installed {
+            return None;
+        }
+        let binary = if kind.is_cli() {
+            find_binary(kind, cfg.custom_paths.get(kind.id()).map(String::as_str))
+                .or_else(|| (!d.binary_path.is_empty()).then(|| PathBuf::from(&d.binary_path)))
+        } else {
+            None
+        };
+        if kind.is_cli() && binary.is_none() {
+            return None;
+        }
+        let model = d
+            .models
+            .into_iter()
+            .find(|m| m.id == model_id)
+            .unwrap_or_else(|| fallback_discovered_model(kind, raw_slug, &d.cli_caps));
+        return Some(SubRoute { kind, model, binary, cli_caps: d.cli_caps });
+    }
+
+    // Fallback when cache hasn't been populated yet (e.g. headless subcommand).
+    if kind.is_cli() {
+        let binary = find_binary(kind, cfg.custom_paths.get(kind.id()).map(String::as_str))?;
+        let model = fallback_discovered_model(kind, raw_slug, &CliCaps::default());
+        return Some(SubRoute { kind, model, binary: Some(binary), cli_caps: CliCaps::default() });
+    }
+    if load_zai_key().is_some() {
+        let model = fallback_discovered_model(kind, raw_slug, &CliCaps::default());
+        return Some(SubRoute { kind, model, binary: None, cli_caps: CliCaps::default() });
+    }
+    None
+}
+
+fn fallback_discovered_model(kind: SubKind, raw_slug: &str, caps: &CliCaps) -> DiscoveredModel {
+    let is_default = raw_slug.is_empty() || raw_slug == "default";
+    let cli_model = if is_default { String::new() } else { raw_slug.to_string() };
+    let name = if is_default {
+        format!("{} · Default", kind.short_label())
+    } else {
+        prettify_model_name(raw_slug)
+    };
+    let (vision, video, audio, reasoning, ctx) = infer_capabilities(kind, raw_slug);
+    let efforts = if !caps.effort_choices.is_empty() {
+        caps.effort_choices.clone()
+    } else {
+        default_efforts_for(kind)
+    };
+    DiscoveredModel {
+        id: format!("{PREFIX}{}/{}", kind.id(), if is_default { "default" } else { raw_slug }),
+        cli_model,
+        name,
+        description: format!("Runs via your connected {} subscription.", kind.name()),
+        context_length: ctx,
+        max_output_tokens: 64_000,
+        vision,
+        video,
+        audio,
+        reasoning,
+        efforts,
+        default_effort: default_effort_for(kind),
+        effort_models: BTreeMap::new(),
+        custom: false,
+    }
+}
+
+pub fn why_gone(model_id: &str) -> String {
+    let Some(kind) = kind_of_model(model_id) else {
+        return "that subscription model is not recognized".to_string();
+    };
+    let cfg = load_config();
+    if cfg.disabled.iter().any(|x| x == kind.id()) {
+        return format!("{} is turned off in Settings → Subscriptions", kind.name());
+    }
+    if let Some(d) = cached().into_iter().find(|s| s.id == kind.id()) {
+        if !d.installed {
+            if d.desktop_detected {
+                return format!("{} Desktop was detected, but the `{}` CLI is not installed yet", kind.name(), kind.cli_name());
+            }
+            if !kind.is_cli() {
+                return format!("{} is not connected yet — open Settings → Subscriptions to connect", kind.name());
+            }
+            return format!("{} CLI ({}) is not installed on this computer", kind.name(), kind.cli_name());
+        }
+        if !d.signed_in && !cfg.force_enabled.iter().any(|x| x == kind.id()) {
+            return format!("{} is not signed in yet — open Settings → Subscriptions and click Sign in", kind.name());
+        }
+    }
+    format!("{} is not connected right now — open Settings → Subscriptions to reconnect", kind.name())
+}
+
+pub fn gone(model_id: &str) -> String {
+    format!("Cannot use {model_id}: {}.", why_gone(model_id))
+}
+
+/// Appends models from all active (auto-connected or manually enabled) subscriptions to `models`.
+/// Removes stale `sub:*` entries first and reconciles with `~/.lscode/subscriptions.json`.
+pub fn extend(models: &mut Vec<ModelInfo>) {
+    models.retain(|m| !is_subscription_id(&m.id));
+    let cfg = load_config();
+    let detected = cached();
+    for mut sub in detected {
+        let Some(kind) = SubKind::from_id(&sub.id) else { continue };
+        apply_config_state(&mut sub, kind, &cfg);
+        if !sub.enabled || !sub.installed {
+            continue;
+        }
+        let sub_label = if sub.plan_label.is_empty() || sub.plan_label.eq_ignore_ascii_case(kind.short_label()) {
+            kind.short_label().to_string()
+        } else {
+            format!("{} · {}", kind.short_label(), sub.plan_label)
+        };
+        let mut combined = sub.models.clone();
+        append_custom_models(&mut combined, kind, &cfg, &sub.cli_caps);
+        for m in combined {
+            let ctx = cfg.learned_context.get(&m.id).copied().filter(|&c| c > m.context_length).unwrap_or(m.context_length);
+            let effort_levels = m
+                .efforts
+                .iter()
+                .map(|e| EffortLevel { id: e.clone(), name: effort_label(e) })
+                .collect();
+            models.push(ModelInfo {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                description: (!m.description.is_empty()).then_some(m.description.clone()),
+                context_length: ctx,
+                max_output_tokens: m.max_output_tokens,
+                pricing: Pricing { input_per_1m: 0.0, output_per_1m: 0.0 },
+                capabilities: Capabilities {
+                    tools: true,
+                    vision: m.vision,
+                    video: m.video,
+                    audio: m.audio,
+                    reasoning: m.reasoning,
+                },
+                effort_levels,
+                default_effort: m.default_effort.clone(),
+                free: false,
+                free_until: String::new(),
+                provider: String::new(),
+                local: false,
+                local_runtime: String::new(),
+                local_size: String::new(),
+                subscription: sub_label.clone(),
+            });
+        }
+    }
+}
+
+/// JSON payload for Desktop Studio's `Settings → Subscriptions` page.
+pub fn view() -> Value {
+    let cfg = load_config();
+    let list = cached();
+    let mut items: Vec<DetectedSub> = if list.is_empty() {
+        ALL_KINDS.iter().map(|k| placeholder_sub(*k, &cfg)).collect()
+    } else {
+        list
+    };
+    for s in items.iter_mut() {
+        if let Some(kind) = SubKind::from_id(&s.id) {
+            apply_config_state(s, kind, &cfg);
+            append_custom_models(&mut s.models, kind, &cfg, &s.cli_caps);
+            refresh_sub_cap_flags(s);
+        }
+    }
+    let connected = items.iter().filter(|s| s.enabled && s.installed).count();
+    let installed = items.iter().filter(|s| s.installed || s.desktop_detected).count();
+    json!({
+        "auto_connect": cfg.auto_connect,
+        "connected": connected,
+        "installed": installed,
+        "zai_region": cfg.zai_region,
+        "items": items,
+    })
+}
+
+fn append_custom_models(models: &mut Vec<DiscoveredModel>, kind: SubKind, cfg: &SubConfig, cli_caps: &CliCaps) {
+    let Some(customs) = cfg.custom_models.get(kind.id()) else { return };
+    for raw in customs {
+        let slug = raw.trim();
+        if slug.is_empty() {
+            continue;
+        }
+        let id = format!("{PREFIX}{}/{slug}", kind.id());
+        if models.iter().any(|m| m.id == id || m.cli_model == slug) {
+            continue;
+        }
+        let mut m = fallback_discovered_model(kind, slug, cli_caps);
+        m.custom = true;
+        models.push(m);
+    }
+}
+
+fn refresh_sub_cap_flags(s: &mut DetectedSub) {
+    s.supports_video = s.models.iter().any(|m| m.video);
+    s.supports_audio = s.models.iter().any(|m| m.audio);
+    s.supports_vision = s.models.iter().any(|m| m.vision);
+    s.supports_efforts = s.models.iter().any(|m| !m.efforts.is_empty()) || s.cli_caps.supports_effort || s.cli_caps.supports_variant;
+}
+
+fn placeholder_sub(kind: SubKind, cfg: &SubConfig) -> DetectedSub {
+    let custom_path = cfg.custom_paths.get(kind.id()).cloned().unwrap_or_default();
+    let mut sub = DetectedSub {
+        id: kind.id().to_string(),
+        name: kind.name().to_string(),
+        short_label: kind.short_label().to_string(),
+        vendor: kind.vendor().to_string(),
+        cli_name: kind.cli_name().to_string(),
+        transport: if kind.is_cli() { "cli".to_string() } else { "api_plan".to_string() },
+        installed: false,
+        desktop_detected: false,
+        desktop_path: String::new(),
+        binary_path: String::new(),
+        custom_path,
+        version: String::new(),
+        signed_in: false,
+        auth_method: String::new(),
+        account_label: String::new(),
+        plan_label: String::new(),
+        quota_summary: String::new(),
+        enabled: false,
+        auto_connected: false,
+        status: "not_installed".to_string(),
+        note: if kind.is_cli() {
+            format!("Checking for {} CLI…", kind.cli_name())
+        } else {
+            "Checking for Z.AI GLM Coding Plan…".to_string()
+        },
+        install_cmd: kind.install_cmd().to_string(),
+        docs_url: kind.docs_url().to_string(),
+        default_model_id: kind.default_model_id(),
+        supports_video: false,
+        supports_audio: false,
+        supports_vision: true,
+        supports_efforts: false,
+        cli_caps: CliCaps::default(),
+        models: default_models_for(kind, &CliCaps::default()),
+    };
+    refresh_sub_cap_flags(&mut sub);
+    sub
+}
+
+fn default_efforts_for(kind: SubKind) -> Vec<String> {
+    match kind {
+        SubKind::Claude => vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        SubKind::Antigravity => vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
+        SubKind::Codex => vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        SubKind::Copilot => vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        SubKind::Kimi => vec!["low".into(), "high".into(), "max".into()],
+        SubKind::OpenCode => vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        SubKind::Gemini | SubKind::Zai => Vec::new(),
+    }
+}
+
+fn default_effort_for(kind: SubKind) -> Option<String> {
+    match kind {
+        SubKind::Claude | SubKind::Codex | SubKind::Copilot | SubKind::OpenCode => Some("medium".into()),
+        SubKind::Antigravity => Some("high".into()),
+        SubKind::Kimi => Some("high".into()),
+        SubKind::Gemini | SubKind::Zai => None,
+    }
+}
+
+fn default_models_for(kind: SubKind, caps: &CliCaps) -> Vec<DiscoveredModel> {
+    let efforts = if !caps.effort_choices.is_empty() {
+        caps.effort_choices.clone()
+    } else {
+        default_efforts_for(kind)
+    };
+    match kind {
+        SubKind::Claude => vec![
+            DiscoveredModel {
+                id: "sub:claude/default".into(),
+                cli_model: String::new(),
+                name: "Claude Code · Default".into(),
+                description: "Follows your Claude Code CLI's active default model automatically.".into(),
+                context_length: 200_000,
+                max_output_tokens: 64_000,
+                vision: true,
+                video: false,
+                audio: false,
+                reasoning: true,
+                efforts: efforts.clone(),
+                default_effort: Some("medium".into()),
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+            DiscoveredModel {
+                id: "sub:claude/sonnet".into(),
+                cli_model: "sonnet".into(),
+                name: "Claude Sonnet".into(),
+                description: "Evergreen Anthropic Sonnet alias via your Claude Code subscription.".into(),
+                context_length: 200_000,
+                max_output_tokens: 64_000,
+                vision: true,
+                video: false,
+                audio: false,
+                reasoning: true,
+                efforts: efforts.clone(),
+                default_effort: Some("medium".into()),
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+            DiscoveredModel {
+                id: "sub:claude/opus".into(),
+                cli_model: "opus".into(),
+                name: "Claude Opus".into(),
+                description: "Evergreen Anthropic Opus alias via your Claude Code subscription.".into(),
+                context_length: 200_000,
+                max_output_tokens: 64_000,
+                vision: true,
+                video: false,
+                audio: false,
+                reasoning: true,
+                efforts: efforts.clone(),
+                default_effort: Some("high".into()),
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+            DiscoveredModel {
+                id: "sub:claude/haiku".into(),
+                cli_model: "haiku".into(),
+                name: "Claude Haiku".into(),
+                description: "Fast evergreen Anthropic Haiku alias via your Claude Code subscription.".into(),
+                context_length: 200_000,
+                max_output_tokens: 64_000,
+                vision: true,
+                video: false,
+                audio: false,
+                reasoning: true,
+                efforts: efforts.iter().filter(|e| e.as_str() != "max").cloned().collect(),
+                default_effort: Some("low".into()),
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+        ],
+        SubKind::Antigravity => vec![DiscoveredModel {
+            id: "sub:agy/default".into(),
+            cli_model: String::new(),
+            name: "Antigravity · Default".into(),
+            description: "Uses your Google Antigravity account's active default model.".into(),
+            context_length: 1_000_000,
+            max_output_tokens: 65_536,
+            vision: true,
+            video: true,
+            audio: true,
+            reasoning: true,
+            efforts,
+            default_effort: Some("high".into()),
+            effort_models: BTreeMap::new(),
+            custom: false,
+        }],
+        SubKind::Kimi => vec![DiscoveredModel {
+            id: "sub:kimi/default".into(),
+            cli_model: String::new(),
+            name: "Kimi Code · Default".into(),
+            description: "Uses your Kimi Code CLI's active default model (supports video & vision).".into(),
+            context_length: 256_000,
+            max_output_tokens: 64_000,
+            vision: true,
+            video: true,
+            audio: false,
+            reasoning: true,
+            efforts,
+            default_effort: Some("high".into()),
+            effort_models: BTreeMap::new(),
+            custom: false,
+        }],
+        SubKind::Codex => vec![DiscoveredModel {
+            id: "sub:codex/default".into(),
+            cli_model: String::new(),
+            name: "ChatGPT Codex · Default".into(),
+            description: "Uses your OpenAI ChatGPT / Codex CLI's latest active model.".into(),
+            context_length: 256_000,
+            max_output_tokens: 64_000,
+            vision: true,
+            video: false,
+            audio: false,
+            reasoning: true,
+            efforts,
+            default_effort: Some("medium".into()),
+            effort_models: BTreeMap::new(),
+            custom: false,
+        }],
+        SubKind::Gemini => vec![
+            DiscoveredModel {
+                id: "sub:gemini/default".into(),
+                cli_model: String::new(),
+                name: "Gemini CLI · Auto".into(),
+                description: "Tracks Google Gemini CLI's latest default model automatically (video, audio & vision).".into(),
+                context_length: 1_000_000,
+                max_output_tokens: 65_536,
+                vision: true,
+                video: true,
+                audio: true,
+                reasoning: true,
+                efforts: efforts.clone(),
+                default_effort: None,
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+            DiscoveredModel {
+                id: "sub:gemini/pro".into(),
+                cli_model: "pro".into(),
+                name: "Gemini Pro (Auto)".into(),
+                description: "Evergreen Gemini Pro alias via your Google AI subscription.".into(),
+                context_length: 1_000_000,
+                max_output_tokens: 65_536,
+                vision: true,
+                video: true,
+                audio: true,
+                reasoning: true,
+                efforts: efforts.clone(),
+                default_effort: None,
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+            DiscoveredModel {
+                id: "sub:gemini/flash".into(),
+                cli_model: "flash".into(),
+                name: "Gemini Flash (Auto)".into(),
+                description: "Fast evergreen Gemini Flash alias via your Google AI subscription.".into(),
+                context_length: 1_000_000,
+                max_output_tokens: 65_536,
+                vision: true,
+                video: true,
+                audio: true,
+                reasoning: true,
+                efforts,
+                default_effort: None,
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+        ],
+        SubKind::Zai => Vec::new(),
+        SubKind::Copilot => vec![DiscoveredModel {
+            id: "sub:copilot/default".into(),
+            cli_model: String::new(),
+            name: "GitHub Copilot · Default".into(),
+            description: "Uses your GitHub Copilot subscription's active default model.".into(),
+            context_length: 200_000,
+            max_output_tokens: 64_000,
+            vision: true,
+            video: false,
+            audio: false,
+            reasoning: true,
+            efforts,
+            default_effort: Some("medium".into()),
+            effort_models: BTreeMap::new(),
+            custom: false,
+        }],
+        SubKind::OpenCode => vec![DiscoveredModel {
+            id: "sub:opencode/default".into(),
+            cli_model: String::new(),
+            name: "OpenCode · Default".into(),
+            description: "Uses your OpenCode CLI's active default provider and model.".into(),
+            context_length: 200_000,
+            max_output_tokens: 64_000,
+            vision: true,
+            video: false,
+            audio: false,
+            reasoning: true,
+            efforts,
+            default_effort: Some("medium".into()),
+            effort_models: BTreeMap::new(),
+            custom: false,
+        }],
+    }
+}
+
+/// Infers capabilities dynamically from backend + model slug when the upstream CLI doesn't emit a capability list.
+fn infer_capabilities(kind: SubKind, slug: &str) -> (bool, bool, bool, bool, u64) {
+    let low = slug.to_ascii_lowercase();
+    let is_gemini = kind == SubKind::Gemini || low.contains("gemini") || low.contains("orchestrator");
+    let is_kimi = kind == SubKind::Kimi || low.contains("kimi");
+    let is_glm_vision = low.contains("glm") && (low.ends_with('v') || low.contains("-v") || low.contains("vision"));
+
+    let vision = true;
+    let video = is_gemini || is_kimi || is_glm_vision;
+    let audio = is_gemini;
+    let reasoning = true;
+    let ctx = if is_gemini {
+        1_000_000
+    } else if is_kimi {
+        256_000
+    } else {
+        200_000
+    };
+    (vision, video, audio, reasoning, ctx)
+}
+
+/// Enables or disables a subscription backend in `~/.lscode/subscriptions.json` and updates cache.
+pub fn set_enabled(id: &str, on: bool) -> Result<String, String> {
+    let kind = SubKind::from_id(id).ok_or_else(|| format!("Unknown subscription \"{id}\"."))?;
+    let mut cfg = load_config();
+    if on {
+        cfg.disabled.retain(|x| x != kind.id());
+        if !cfg.force_enabled.iter().any(|x| x == kind.id()) {
+            cfg.force_enabled.push(kind.id().to_string());
+        }
+    } else {
+        cfg.force_enabled.retain(|x| x != kind.id());
+        if !cfg.disabled.iter().any(|x| x == kind.id()) {
+            cfg.disabled.push(kind.id().to_string());
+        }
+    }
+    save_config(&cfg)?;
+    recompute_cached_flags(&cfg);
+    Ok(if on {
+        format!("{} is connected. Pick its models from the model picker.", kind.name())
+    } else {
+        format!("{} is disconnected from LS Code.", kind.name())
+    })
+}
+
+/// Toggles global auto-connect for installed & signed-in subscription CLIs.
+pub fn set_auto_connect(on: bool) -> Result<String, String> {
+    let mut cfg = load_config();
+    cfg.auto_connect = on;
+    save_config(&cfg)?;
+    recompute_cached_flags(&cfg);
+    Ok(if on {
+        "Auto-connect enabled: installed & signed-in subscriptions connect automatically.".to_string()
+    } else {
+        "Auto-connect paused: enable subscriptions manually whenever you want them.".to_string()
+    })
+}
+
+/// Sets or clears a custom binary path for a CLI subscription.
+pub fn set_custom_path(id: &str, raw_path: &str) -> Result<String, String> {
+    let kind = SubKind::from_id(id).ok_or_else(|| format!("Unknown subscription \"{id}\"."))?;
+    let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
+    let mut cfg = load_config();
+    if trimmed.is_empty() {
+        cfg.custom_paths.remove(kind.id());
+        save_config(&cfg)?;
+        return Ok(format!("Cleared custom path for {} (using automatic detection).", kind.name()));
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.is_file() {
+        return Err(format!("File not found: {}", p.display()));
+    }
+    cfg.custom_paths.insert(kind.id().to_string(), p.display().to_string());
+    save_config(&cfg)?;
+    Ok(format!("Saved custom {} path: {}", kind.name(), p.display()))
+}
+
+/// Pins a custom model slug onto any subscription (future-proof when a vendor ships a new model).
+pub fn add_custom_model(id: &str, raw_model: &str) -> Result<String, String> {
+    let kind = SubKind::from_id(id).ok_or_else(|| format!("Unknown subscription \"{id}\"."))?;
+    let slug = raw_model.trim();
+    if slug.is_empty() {
+        return Err("Enter a model ID (for example: sonnet, gemini-3-pro, glm-5.4, or gpt-5.3-codex).".to_string());
+    }
+    let mut cfg = load_config();
+    let entry = cfg.custom_models.entry(kind.id().to_string()).or_default();
+    if !entry.iter().any(|x| x == slug) {
+        entry.push(slug.to_string());
+    }
+    save_config(&cfg)?;
+    recompute_cached_flags(&cfg);
+    Ok(format!("Added custom model {slug} under {}.", kind.name()))
+}
+
+/// Removes a custom model slug from a subscription.
+pub fn remove_custom_model(id: &str, raw_model: &str) -> Result<String, String> {
+    let kind = SubKind::from_id(id).ok_or_else(|| format!("Unknown subscription \"{id}\"."))?;
+    let slug = raw_model.trim().strip_prefix(&format!("{PREFIX}{}/", kind.id())).unwrap_or(raw_model.trim());
+    let mut cfg = load_config();
+    if let Some(entry) = cfg.custom_models.get_mut(kind.id()) {
+        entry.retain(|x| x != slug);
+    }
+    save_config(&cfg)?;
+    if let Ok(mut list) = DETECTED.write() {
+        if let Some(sub) = list.iter_mut().find(|s| s.id == kind.id()) {
+            sub.models.retain(|m| !(m.custom && m.cli_model == slug));
+        }
+    }
+    recompute_cached_flags(&cfg);
+    Ok(format!("Removed custom model {slug} from {}.", kind.name()))
+}
+
+fn record_learned_context(model_id: &str, ctx: u64) {
+    if ctx < 32_000 {
+        return;
+    }
+    let mut cfg = load_config();
+    let prev = cfg.learned_context.get(model_id).copied().unwrap_or(0);
+    if ctx > prev {
+        cfg.learned_context.insert(model_id.to_string(), ctx);
+        let _ = save_config(&cfg);
+    }
+}
+
+fn recompute_cached_flags(cfg: &SubConfig) {
+    if let Ok(mut list) = DETECTED.write() {
+        for sub in list.iter_mut() {
+            let Some(kind) = SubKind::from_id(&sub.id) else { continue };
+            sub.custom_path = cfg.custom_paths.get(kind.id()).cloned().unwrap_or_default();
+            apply_config_state(sub, kind, cfg);
+            refresh_sub_cap_flags(sub);
+        }
+    }
+}
+
+fn apply_config_state(sub: &mut DetectedSub, kind: SubKind, cfg: &SubConfig) {
+    let explicitly_disabled = cfg.disabled.iter().any(|x| x == kind.id());
+    let explicitly_forced = cfg.force_enabled.iter().any(|x| x == kind.id());
+
+    if !sub.installed {
+        sub.enabled = false;
+        sub.auto_connected = false;
+        if sub.desktop_detected {
+            sub.status = "desktop_only".to_string();
+            sub.note = format!("{} Desktop app detected — install or enable the {} CLI to connect.", kind.name(), kind.cli_name());
+        } else {
+            sub.status = "not_installed".to_string();
+            sub.note = if kind.is_cli() {
+                format!("{} CLI not found on this machine.", kind.cli_name())
+            } else {
+                "Not connected yet — connect your Z.AI GLM Coding Plan key or set ZAI_API_KEY.".to_string()
+            };
+        }
+        return;
+    }
+
+    let auto_ready = sub.signed_in && cfg.auto_connect && !explicitly_disabled;
+    let manual_ready = explicitly_forced && !explicitly_disabled;
+    sub.enabled = auto_ready || manual_ready;
+    sub.auto_connected = auto_ready && !explicitly_forced;
+
+    if sub.enabled {
+        sub.status = "connected".to_string();
+        if !sub.signed_in && manual_ready {
+            sub.note = format!("Connected manually via {} — click Test to verify sign-in.", kind.cli_name());
+        } else {
+            let who = match (sub.plan_label.is_empty(), sub.account_label.is_empty()) {
+                (false, false) => format!("{} ({})", sub.plan_label, sub.account_label),
+                (false, true) => sub.plan_label.clone(),
+                (true, false) => sub.account_label.clone(),
+                (true, true) => {
+                    if sub.auth_method.is_empty() {
+                        "Signed in".to_string()
+                    } else {
+                        sub.auth_method.clone()
+                    }
+                }
+            };
+            let prefix = if sub.auto_connected { "Auto-connected" } else { "Connected" };
+            sub.note = if sub.quota_summary.is_empty() {
+                format!("{prefix} · {who}")
+            } else {
+                format!("{prefix} · {who} · {}", sub.quota_summary)
+            };
+        }
+    } else if explicitly_disabled {
+        sub.status = "disabled".to_string();
+        sub.note = if sub.signed_in {
+            "Signed in, but turned off in LS Code.".to_string()
+        } else {
+            "Turned off in LS Code.".to_string()
+        };
+    } else if !sub.signed_in {
+        sub.status = "needs_login".to_string();
+        sub.note = format!("Installed ({}) — sign in to connect.", kind.cli_name());
+    } else {
+        sub.status = "disabled".to_string();
+        sub.note = "Signed in · click Connect to enable in LS Code.".to_string();
+    }
+}
+
+/// Probes all 8 supported subscriptions in parallel, updates the in-memory cache, and returns the list.
+pub async fn detect_all() -> Vec<DetectedSub> {
+    #[cfg(test)]
+    if crate::settings::TEST_HOME.with(|h| h.borrow().is_some()) {
+        let cfg = load_config();
+        let list: Vec<DetectedSub> = ALL_KINDS.iter().map(|k| placeholder_sub(*k, &cfg)).collect();
+        if let Ok(mut w) = DETECTED.write() {
+            *w = list.clone();
+        }
+        return list;
+    }
+
+    let cfg = load_config();
+    // Spawn each probe on the Tokio executor so the 8 parallel probes run across worker threads
+    // with minimal stack footprint (avoiding large combined state machines on the Windows 1MB main stack).
+    let handles: Vec<_> = ALL_KINDS
+        .into_iter()
+        .map(|kind| {
+            let c = cfg.clone();
+            tokio::spawn(async move { probe_one(kind, c).await })
+        })
+        .collect();
+    let mut list = Vec::with_capacity(ALL_KINDS.len());
+    for (kind, handle) in ALL_KINDS.into_iter().zip(handles) {
+        match handle.await {
+            Ok(sub) => list.push(sub),
+            Err(_) => list.push(placeholder_sub(kind, &cfg)),
+        }
+    }
+    if let Ok(mut w) = DETECTED.write() {
+        *w = list.clone();
+    }
+    list
+}
+
+async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
+    let mut sub = placeholder_sub(kind, &cfg);
+
+    // Special API-backed Coding Plan: Z.AI (GLM Coding Plan)
+    if kind == SubKind::Zai {
+        if let Some((key, base)) = load_zai_key() {
+            sub.installed = true;
+            sub.signed_in = true;
+            sub.binary_path = base.clone();
+            sub.auth_method = if zai_secret_entry().and_then(|e| e.get_password().ok()).is_some() {
+                "Keychain".to_string()
+            } else {
+                "Environment".to_string()
+            };
+            sub.plan_label = if base.contains("bigmodel.cn") { "Coding Plan (CN)".to_string() } else { "Coding Plan".to_string() };
+            if let Ok(models) = fetch_zai_models(&base, &key).await {
+                if !models.is_empty() {
+                    sub.default_model_id = models[0].id.clone();
+                    sub.models = models;
+                }
+            }
+        }
+        append_custom_models(&mut sub.models, kind, &cfg, &sub.cli_caps);
+        apply_config_state(&mut sub, kind, &cfg);
+        refresh_sub_cap_flags(&mut sub);
+        return sub;
+    }
+
+    // Check Desktop App presence (especially helpful for Antigravity UI & Kimi Desktop!)
+    if let Some(desktop) = find_desktop_app(kind) {
+        sub.desktop_detected = true;
+        sub.desktop_path = desktop.display().to_string();
+    }
+
+    let custom = cfg.custom_paths.get(kind.id()).cloned().unwrap_or_default();
+    let binary = find_binary(kind, (!custom.is_empty()).then_some(custom.as_str()));
+    let Some(bin) = binary else {
+        apply_config_state(&mut sub, kind, &cfg);
+        refresh_sub_cap_flags(&mut sub);
+        return sub;
+    };
+    sub.installed = true;
+    sub.binary_path = bin.display().to_string();
+
+    match kind {
+        SubKind::Claude => {
+            let (ver, auth, help) = tokio::join!(
+                run_quick(&bin, &["--version"], Duration::from_secs(4)),
+                run_quick(&bin, &["auth", "status"], Duration::from_secs(4)),
+                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+            );
+            if let Some(v) = ver {
+                sub.version = parse_version_line(&v);
+            }
+            if let Some(h) = help {
+                sub.cli_caps = parse_cli_help(&h);
+            }
+            if let Some(raw) = auth {
+                if let Some(info) = parse_claude_auth_status(&raw) {
+                    sub.signed_in = info.logged_in;
+                    sub.auth_method = info.auth_method;
+                    sub.account_label = info.email;
+                    sub.plan_label = info.plan_label;
+                }
+            }
+            if !sub.signed_in && std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                sub.signed_in = true;
+                sub.auth_method = "ANTHROPIC_API_KEY".to_string();
+                sub.plan_label = "API Key".to_string();
+            }
+            sub.models = default_models_for(kind, &sub.cli_caps);
+        }
+
+        SubKind::Antigravity => {
+            let (ver, help, models_out, usage_out) = tokio::join!(
+                run_quick(&bin, &["--version"], Duration::from_secs(4)),
+                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["models"], Duration::from_secs(6)),
+                run_quick(&bin, &["usage"], Duration::from_secs(6)),
+            );
+            if let Some(v) = ver {
+                sub.version = parse_version_line(&v);
+            }
+            if let Some(h) = help {
+                sub.cli_caps = parse_cli_help(&h);
+            }
+            let parsed_models = models_out.as_deref().map(|raw| parse_agy_models(raw, &sub.cli_caps)).unwrap_or_default();
+            if !parsed_models.is_empty() {
+                sub.signed_in = true;
+                sub.auth_method = "Google Account".to_string();
+                sub.plan_label = "Google AI".to_string();
+                let mut all = default_models_for(kind, &sub.cli_caps);
+                all.extend(parsed_models);
+                sub.models = all;
+            }
+            if let Some(u_raw) = usage_out {
+                let q = parse_agy_usage(&u_raw);
+                if !q.is_empty() {
+                    sub.signed_in = true;
+                    sub.auth_method = "Google Account".to_string();
+                    if sub.plan_label.is_empty() {
+                        sub.plan_label = "Google AI".to_string();
+                    }
+                    sub.quota_summary = q;
+                }
+            }
+            if !sub.signed_in {
+                let home = dirs::home_dir();
+                let has_cfg = home.as_ref().is_some_and(|h| {
+                    h.join(".gemini").join("antigravity-cli").join("settings.json").is_file()
+                        || h.join(".gemini").join("antigravity").is_dir()
+                        || h.join(".config").join("antigravity").is_dir()
+                });
+                if has_cfg {
+                    sub.signed_in = true;
+                    sub.auth_method = "Google Account".to_string();
+                    sub.plan_label = "Antigravity".to_string();
+                }
+            }
+        }
+
+        SubKind::Kimi => {
+            let (ver, help, prov_json) = tokio::join!(
+                run_quick(&bin, &["--version"], Duration::from_secs(4)),
+                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["provider", "list", "--json"], Duration::from_secs(5)),
+            );
+            if let Some(v) = ver {
+                sub.version = parse_version_line(&v);
+            }
+            if let Some(h) = help {
+                sub.cli_caps = parse_cli_help(&h);
+            }
+            if let Some(raw) = prov_json {
+                let (has_oauth, has_any_provider, models) = parse_kimi_providers_json(&raw);
+                if has_oauth || has_any_provider {
+                    sub.signed_in = true;
+                    sub.auth_method = if has_oauth { "Kimi OAuth".to_string() } else { "Kimi Config".to_string() };
+                    sub.plan_label = if has_oauth { "Kimi Code".to_string() } else { "Configured".to_string() };
+                }
+                if !models.is_empty() {
+                    let mut all = default_models_for(kind, &sub.cli_caps);
+                    // Propagate best discovered capabilities onto Kimi Default as well
+                    if let Some(first) = models.first() {
+                        all[0].context_length = first.context_length;
+                        all[0].video = models.iter().any(|m| m.video);
+                        all[0].vision = models.iter().any(|m| m.vision);
+                        if !first.efforts.is_empty() {
+                            all[0].efforts = first.efforts.clone();
+                            all[0].default_effort = first.default_effort.clone();
+                        }
+                    }
+                    all.extend(models);
+                    sub.models = all;
+                }
+            }
+            if !sub.signed_in {
+                let has_cfg = dirs::home_dir().is_some_and(|h| h.join(".kimi-code").join("config.toml").is_file());
+                if has_cfg {
+                    sub.signed_in = true;
+                    sub.auth_method = "Kimi Config".to_string();
+                    sub.plan_label = "Kimi Code".to_string();
+                }
+            }
+        }
+
+        SubKind::Codex => {
+            let (ver, help, status_out) = tokio::join!(
+                run_quick(&bin, &["--version"], Duration::from_secs(4)),
+                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["login", "status"], Duration::from_secs(4)),
+            );
+            if let Some(v) = ver {
+                sub.version = parse_version_line(&v);
+            }
+            if let Some(h) = help {
+                sub.cli_caps = parse_cli_help(&h);
+            }
+            if let Some(st) = status_out {
+                let low = st.to_ascii_lowercase();
+                if low.contains("logged in") && !low.contains("not logged in") {
+                    sub.signed_in = true;
+                    sub.auth_method = if low.contains("chatgpt") { "ChatGPT Account".to_string() } else { "OpenAI".to_string() };
+                    sub.plan_label = if low.contains("chatgpt") { "ChatGPT".to_string() } else { "Codex".to_string() };
+                }
+            }
+            if !sub.signed_in {
+                // Existence-only check of official Codex auth file (never reads tokens) or env var.
+                let has_auth = dirs::home_dir().is_some_and(|h| h.join(".codex").join("auth.json").is_file())
+                    || std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+                if has_auth {
+                    sub.signed_in = true;
+                    sub.auth_method = "Codex Auth".to_string();
+                    sub.plan_label = "ChatGPT".to_string();
+                }
+            }
+            // Dynamically surface the user's configured default model from non-secret ~/.codex/config.toml if present.
+            let mut models = default_models_for(kind, &sub.cli_caps);
+            if let Some(cfg_model) = read_codex_configured_model() {
+                if !models.iter().any(|m| m.cli_model == cfg_model) {
+                    let mut m = fallback_discovered_model(kind, &cfg_model, &sub.cli_caps);
+                    m.description = "Configured model from ~/.codex/config.toml.".to_string();
+                    models.push(m);
+                }
+            }
+            sub.models = models;
+        }
+
+        SubKind::Gemini => {
+            let (ver, help) = tokio::join!(
+                run_quick(&bin, &["--version"], Duration::from_secs(4)),
+                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+            );
+            if let Some(v) = ver {
+                sub.version = parse_version_line(&v);
+            }
+            if let Some(h) = help {
+                sub.cli_caps = parse_cli_help(&h);
+            }
+            let home = dirs::home_dir();
+            let has_oauth = home.as_ref().is_some_and(|h| {
+                h.join(".gemini").join("oauth_creds.json").is_file()
+                    || h.join(".gemini").join("google_accounts.json").is_file()
+            });
+            let has_env = std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || std::env::var("GOOGLE_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+            if has_oauth {
+                sub.signed_in = true;
+                sub.auth_method = "Google Account".to_string();
+                sub.plan_label = "Google AI".to_string();
+            } else if has_env {
+                sub.signed_in = true;
+                sub.auth_method = "API key env".to_string();
+                sub.plan_label = "Gemini API".to_string();
+            }
+            sub.models = default_models_for(kind, &sub.cli_caps);
+        }
+
+        SubKind::Copilot => {
+            let (ver, help) = tokio::join!(
+                run_quick(&bin, &["--version"], Duration::from_secs(4)),
+                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+            );
+            if let Some(v) = ver {
+                sub.version = parse_version_line(&v);
+            }
+            if let Some(h) = help {
+                sub.cli_caps = parse_cli_help(&h);
+            }
+            // Existence-only check of ~/.copilot or GITHUB_TOKEN / GH_TOKEN (never reading secrets).
+            let has_cfg = dirs::home_dir().is_some_and(|h| {
+                h.join(".copilot").join("config.json").is_file()
+                    || h.join(".config").join("github-copilot").is_dir()
+            });
+            let has_env = std::env::var("GH_TOKEN").is_ok_and(|v| !v.trim().is_empty())
+                || std::env::var("GITHUB_TOKEN").is_ok_and(|v| !v.trim().is_empty());
+            if has_cfg || has_env {
+                sub.signed_in = true;
+                sub.auth_method = if has_cfg { "GitHub Account".to_string() } else { "GitHub Token".to_string() };
+                sub.plan_label = "Copilot".to_string();
+            }
+            sub.models = default_models_for(kind, &sub.cli_caps);
+        }
+
+        SubKind::OpenCode => {
+            let (ver, run_help, models_out) = tokio::join!(
+                run_quick(&bin, &["--version"], Duration::from_secs(4)),
+                run_quick(&bin, &["run", "--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["models"], Duration::from_secs(6)),
+            );
+            if let Some(v) = ver {
+                sub.version = parse_version_line(&v);
+            }
+            if let Some(h) = run_help {
+                sub.cli_caps = parse_cli_help(&h);
+            }
+            let parsed = models_out.as_deref().map(|raw| parse_opencode_models(raw, &sub.cli_caps)).unwrap_or_default();
+            if !parsed.is_empty() {
+                sub.signed_in = true;
+                sub.auth_method = "OpenCode Providers".to_string();
+                sub.plan_label = format!("{} models", parsed.len());
+                let mut all = default_models_for(kind, &sub.cli_caps);
+                all.extend(parsed);
+                sub.models = all;
+            }
+        }
+
+        SubKind::Zai => {}
+    }
+
+    append_custom_models(&mut sub.models, kind, &cfg, &sub.cli_caps);
+    apply_config_state(&mut sub, kind, &cfg);
+    refresh_sub_cap_flags(&mut sub);
+    sub
+}
+
+// ---- Dynamic parsers for live CLI output & config metadata ----
+
+/// Inspects `<cli> --help` text to discover supported flags without hardcoding version assumptions.
+pub fn parse_cli_help(help: &str) -> CliCaps {
+    let low = help.to_ascii_lowercase();
+    let supports_effort = low.contains("--effort");
+    let supports_variant = low.contains("--variant");
+    let supports_stream_json = low.contains("stream-json");
+    let supports_json = low.contains("--json") || low.contains("\"json\"");
+    let supports_resume = low.contains("--resume") || low.contains("--session") || low.contains("--conversation");
+
+    // Extract inline effort choices like `(none|low|medium|high|xhigh|max)` or `(low, medium, high, max)`.
+    let mut effort_choices = Vec::new();
+    for line in help.lines() {
+        if line.to_ascii_lowercase().contains("--effort") {
+            let known = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+            if let (Some(open), Some(close)) = (line.rfind('('), line.rfind(')')) {
+                if close > open {
+                    let inside = &line[open + 1..close];
+                    for part in inside.split(['|', ',', '/', ' ']) {
+                        let tok = part.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+                        if known.contains(&tok.as_str()) && !effort_choices.contains(&tok) {
+                            effort_choices.push(tok);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CliCaps {
+        supports_effort,
+        effort_choices,
+        supports_variant,
+        supports_stream_json,
+        supports_json,
+        supports_resume,
+    }
+}
+
+/// Parses `agy models` tab-separated output (`<id>\t<display_name>`), dynamically collapsing
+/// effort-suffixed variants (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-none`) into clean
+/// base models with exact effort lists and variant routing maps.
+pub fn parse_agy_models(raw: &str, cli_caps: &CliCaps) -> Vec<DiscoveredModel> {
+    const SUFFIXES: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
+    let mut standalone: Vec<(String, String)> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Fetching") || trimmed.starts_with("Error") {
+            continue;
+        }
+        let Some((id_part, label_part)) = trimmed.split_once('\t') else { continue };
+        let id = id_part.trim();
+        let label = label_part.trim();
+        if id.is_empty() || id.contains(' ') {
+            continue;
+        }
+
+        let mut matched_effort: Option<(&str, &str)> = None;
+        for suf in SUFFIXES {
+            if let Some(base) = id.strip_suffix(&format!("-{suf}")) {
+                if !base.is_empty() {
+                    matched_effort = Some((base, *suf));
+                    break;
+                }
+            }
+        }
+
+        if let Some((base, eff)) = matched_effort {
+            let clean_label = strip_trailing_paren(label);
+            if !grouped.contains_key(base) {
+                order.push(base.to_string());
+            }
+            let entry = grouped.entry(base.to_string()).or_insert_with(|| (clean_label.to_string(), BTreeMap::new()));
+            entry.1.insert(eff.to_string(), id.to_string());
+        } else {
+            standalone.push((id.to_string(), if label.is_empty() { prettify_model_name(id) } else { label.to_string() }));
+        }
+    }
+
+    let mut out = Vec::new();
+    for base in order {
+        if let Some((clean_name, eff_map)) = grouped.remove(&base) {
+            let mut efforts: Vec<String> = SUFFIXES
+                .iter()
+                .filter(|s| eff_map.contains_key(**s))
+                .map(|s| (*s).to_string())
+                .collect();
+            if efforts.is_empty() && !cli_caps.effort_choices.is_empty() {
+                efforts = cli_caps.effort_choices.clone();
+            }
+            let default_effort = ["high", "medium", "low"]
+                .iter()
+                .find(|e| efforts.iter().any(|x| x == *e))
+                .map(|s| (*s).to_string())
+                .or_else(|| efforts.first().cloned());
+            let default_cli_model = default_effort
+                .as_deref()
+                .and_then(|e| eff_map.get(e))
+                .cloned()
+                .or_else(|| eff_map.values().next().cloned())
+                .unwrap_or_else(|| base.clone());
+            let (vision, video, audio, reasoning, ctx) = infer_capabilities(SubKind::Antigravity, &base);
+            out.push(DiscoveredModel {
+                id: format!("{PREFIX}agy/{base}"),
+                cli_model: default_cli_model,
+                name: clean_name,
+                description: format!("Dynamic Google Antigravity model ({} effort levels).", efforts.len()),
+                context_length: ctx,
+                max_output_tokens: 65_536,
+                vision,
+                video,
+                audio,
+                reasoning,
+                efforts,
+                default_effort,
+                effort_models: eff_map,
+                custom: false,
+            });
+        }
+    }
+
+    for (id, label) in standalone {
+        let (vision, video, audio, reasoning, ctx) = infer_capabilities(SubKind::Antigravity, &id);
+        out.push(DiscoveredModel {
+            id: format!("{PREFIX}agy/{id}"),
+            cli_model: id,
+            name: label,
+            description: "Dynamic Google Antigravity model.".to_string(),
+            context_length: ctx,
+            max_output_tokens: 65_536,
+            vision,
+            video,
+            audio,
+            reasoning,
+            efforts: cli_caps.effort_choices.clone(),
+            default_effort: None,
+            effort_models: BTreeMap::new(),
+            custom: false,
+        });
+    }
+    out
+}
+
+fn strip_trailing_paren(label: &str) -> &str {
+    if let Some(idx) = label.rfind(" (") {
+        if label.ends_with(')') {
+            return label[..idx].trim();
+        }
+    }
+    label.trim()
+}
+
+/// Parses `agy usage` tab-separated quota output into a crisp one-line summary.
+pub fn parse_agy_usage(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() >= 3 && cols[2].ends_with('%') {
+            let group = if cols[0].to_ascii_lowercase().contains("gemini") {
+                "Gemini"
+            } else if cols[0].to_ascii_lowercase().contains("claude") {
+                "Claude/GPT"
+            } else {
+                cols[0]
+            };
+            let window = if cols[1].to_ascii_lowercase().contains("five") {
+                "5h"
+            } else if cols[1].to_ascii_lowercase().contains("week") {
+                "wk"
+            } else {
+                continue;
+            };
+            parts.push(format!("{group} {window} {}", cols[2]));
+        }
+    }
+    parts.into_iter().take(4).collect::<Vec<_>>().join(" · ")
+}
+
+/// Parses `kimi provider list --json` metadata ONLY (never reads API keys or secrets).
+/// Returns `(has_oauth_kimi_code, has_any_provider, discovered_models)`.
+pub fn parse_kimi_providers_json(raw: &str) -> (bool, bool, Vec<DiscoveredModel>) {
+    let trimmed = raw.trim();
+    let Some(start) = trimmed.find('{') else { return (false, false, Vec::new()) };
+    let Some(end) = trimmed.rfind('}') else { return (false, false, Vec::new()) };
+    let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) else { return (false, false, Vec::new()) };
+
+    let providers_obj = v.get("providers").and_then(Value::as_object);
+    let has_any = providers_obj.is_some_and(|p| !p.is_empty());
+    let has_oauth = providers_obj.is_some_and(|p| {
+        p.iter().any(|(k, pv)| {
+            k.contains("kimi-code")
+                || pv.get("type").and_then(Value::as_str) == Some("kimi")
+                || pv.get("source").and_then(Value::as_str) == Some("oauth")
+        })
+    });
+
+    let Some(models_obj) = v.get("models").and_then(Value::as_object) else {
+        return (has_oauth, has_any, Vec::new());
+    };
+
+    // Prioritize official `managed:kimi-code` & `moonshot-ai` models first, then any user-configured default.
+    let default_alias = v.get("default_model").or_else(|| v.get("defaultModel")).and_then(Value::as_str).unwrap_or("");
+    let mut ranked: Vec<(u8, String, &Value)> = Vec::new();
+    for (alias, mv) in models_obj {
+        let prov = mv.get("provider").and_then(Value::as_str).unwrap_or("");
+        let rank = if prov == "managed:kimi-code" || alias.starts_with("kimi-code/") {
+            0
+        } else if prov == "moonshot-ai" || alias.starts_with("moonshot-ai/") {
+            1
+        } else if !default_alias.is_empty() && alias == default_alias {
+            2
+        } else {
+            continue;
+        };
+        ranked.push((rank, alias.clone(), mv));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let mut out = Vec::new();
+    for (_, alias, mv) in ranked.into_iter().take(12) {
+        let caps_arr: Vec<&str> = mv
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let vision = caps_arr.iter().any(|c| *c == "image_in" || *c == "vision");
+        let video = caps_arr.iter().any(|c| *c == "video_in" || *c == "video");
+        let audio = caps_arr.iter().any(|c| *c == "audio_in" || *c == "audio");
+        let reasoning = caps_arr.iter().any(|c| c.contains("thinking") || *c == "reasoning");
+        let ctx = mv
+            .get("maxContextSize")
+            .or_else(|| mv.get("max_context_size"))
+            .or_else(|| mv.get("contextWindow"))
+            .and_then(Value::as_u64)
+            .filter(|&c| c > 0)
+            .unwrap_or(256_000);
+        let efforts: Vec<String> = mv
+            .get("supportEfforts")
+            .or_else(|| mv.get("support_efforts"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let default_effort = mv
+            .get("defaultEffort")
+            .or_else(|| mv.get("default_effort"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let disp = mv
+            .get("displayName")
+            .or_else(|| mv.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| prettify_model_name(&alias));
+        let prov = mv.get("provider").and_then(Value::as_str).unwrap_or("kimi");
+        let name = if out.iter().any(|x: &DiscoveredModel| x.name == disp) {
+            format!("{disp} ({})", alias.split('/').next_back().unwrap_or(&alias))
+        } else {
+            disp
+        };
+
+        let mut cap_desc = Vec::new();
+        if video { cap_desc.push("video"); }
+        if vision { cap_desc.push("vision"); }
+        if reasoning { cap_desc.push("thinking"); }
+        let desc = if cap_desc.is_empty() {
+            format!("Kimi Code model ({prov}).")
+        } else {
+            format!("Kimi Code model ({prov}) · {}.", cap_desc.join(", "))
+        };
+
+        out.push(DiscoveredModel {
+            id: format!("{PREFIX}kimi/{alias}"),
+            cli_model: alias,
+            name,
+            description: desc,
+            context_length: ctx,
+            max_output_tokens: 64_000,
+            vision,
+            video,
+            audio,
+            reasoning,
+            efforts,
+            default_effort,
+            effort_models: BTreeMap::new(),
+            custom: false,
+        });
+    }
+
+    (has_oauth, has_any, out)
+}
+
+/// Parses `opencode models` output (one `provider/model` per line), skipping local-runtime
+/// duplicates (`lmstudio/`, `ollama/`) that LS Code already exposes natively under Local models.
+pub fn parse_opencode_models(raw: &str, cli_caps: &CliCaps) -> Vec<DiscoveredModel> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let slug = line.trim();
+        if slug.is_empty() || !slug.contains('/') || slug.contains(' ') {
+            continue;
+        }
+        let low = slug.to_ascii_lowercase();
+        if low.starts_with("lmstudio/") || low.starts_with("ollama/") {
+            continue;
+        }
+        let (vision, video, audio, reasoning, ctx) = infer_capabilities(SubKind::OpenCode, slug);
+        let efforts = if cli_caps.supports_variant {
+            vec!["low".into(), "medium".into(), "high".into(), "max".into()]
+        } else {
+            Vec::new()
+        };
+        out.push(DiscoveredModel {
+            id: format!("{PREFIX}opencode/{slug}"),
+            cli_model: slug.to_string(),
+            name: prettify_model_name(slug),
+            description: format!("OpenCode model ({slug})."),
+            context_length: ctx,
+            max_output_tokens: 64_000,
+            vision,
+            video,
+            audio,
+            reasoning,
+            efforts,
+            default_effort: None,
+            effort_models: BTreeMap::new(),
+            custom: false,
+        });
+        if out.len() >= 14 {
+            break;
+        }
+    }
+    out
+}
+
+/// Reads ONLY non-secret `model = "..."` from `~/.codex/config.toml` (never reads `auth.json`).
+fn read_codex_configured_model() -> Option<String> {
+    let p = dirs::home_dir()?.join(".codex").join("config.toml");
+    let text = std::fs::read_to_string(p).ok()?;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("model") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() && !cleaned.contains(' ') {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Dynamically fetches live models from Z.AI's official Coding Plan OpenAI-compatible `/models` endpoint.
+async fn fetch_zai_models(base: &str, api_key: &str) -> Result<Vec<DiscoveredModel>, String> {
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get(&url)
+        .bearer_auth(api_key)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach Z.AI ({base}): {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err("Z.AI rejected that key (401/403). Make sure you pasted a GLM Coding Plan key for the selected region.".to_string());
+        }
+        return Err(format!("Z.AI returned HTTP {}: {}", status.as_u16(), tools::clip(&body, 180)));
+    }
+    let body: Value = resp.json().await.map_err(|e| format!("Invalid Z.AI models response: {e}"))?;
+    let list = body.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+
+    let mut out = Vec::new();
+    for item in list {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let low = id.to_ascii_lowercase();
+        // Keep chat/coding/multimodal GLM models; skip pure embedding/rerank/image-gen models.
+        if low.contains("embedding") || low.contains("rerank") || low.contains("cogview") || low.contains("cogvideo") || low.contains("asr") {
+            continue;
+        }
+        let is_multimodal = low.ends_with('v') || low.contains("-v") || low.contains("4.5v") || low.contains("4.6v") || low.contains("vision");
+        let ctx = item
+            .get("context_length")
+            .or_else(|| item.get("context_window"))
+            .and_then(Value::as_u64)
+            .filter(|&c| c > 0)
+            .unwrap_or(128_000);
+        out.push(DiscoveredModel {
+            id: format!("{PREFIX}zai/{id}"),
+            cli_model: id.to_string(),
+            name: prettify_model_name(id),
+            description: format!("Z.AI GLM Coding Plan model ({id})."),
+            context_length: ctx,
+            max_output_tokens: 64_000,
+            vision: is_multimodal,
+            video: is_multimodal,
+            audio: false,
+            reasoning: true,
+            efforts: Vec::new(),
+            default_effort: None,
+            effort_models: BTreeMap::new(),
+            custom: false,
+        });
+    }
+    // Sort newest / highest GLM numbers first
+    out.sort_by(|a, b| b.cli_model.cmp(&a.cli_model));
+    out.truncate(12);
+    Ok(out)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ClaudeAuthInfo {
+    logged_in: bool,
+    auth_method: String,
+    email: String,
+    plan_label: String,
+}
+
+fn parse_claude_auth_status(raw: &str) -> Option<ClaudeAuthInfo> {
+    let trimmed = raw.trim();
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    let v: Value = serde_json::from_str(&trimmed[start..=end]).ok()?;
+    let logged_in = v.get("loggedIn").and_then(Value::as_bool).unwrap_or(false);
+    let auth_method = v.get("authMethod").and_then(Value::as_str).unwrap_or("").to_string();
+    let email = v.get("email").and_then(Value::as_str).unwrap_or("").to_string();
+    let plan_tier = v.get("planTier").and_then(Value::as_str).unwrap_or("");
+    let sub_type = v.get("subscriptionType").and_then(Value::as_str).unwrap_or("");
+    let plan_label = format_claude_plan(plan_tier, sub_type);
+    Some(ClaudeAuthInfo { logged_in, auth_method, email, plan_label })
+}
+
+fn format_claude_plan(plan_tier: &str, sub_type: &str) -> String {
+    let raw = if !plan_tier.trim().is_empty() { plan_tier.trim() } else { sub_type.trim() };
+    let low = raw.to_ascii_lowercase();
+    match low.as_str() {
+        "" => String::new(),
+        "max_20x" | "default_claude_max_20x" => "Max 20x".to_string(),
+        "max_5x" | "default_claude_max_5x" => "Max 5x".to_string(),
+        "max" => "Max".to_string(),
+        "pro" => "Pro".to_string(),
+        "team" => "Team".to_string(),
+        "enterprise" => "Enterprise".to_string(),
+        _ => raw.replace('_', " "),
+    }
+}
+
+fn parse_version_line(raw: &str) -> String {
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        for tok in t.split_whitespace() {
+            let clean = tok.trim_start_matches('v').trim_end_matches(',');
+            if clean.chars().next().is_some_and(|c| c.is_ascii_digit()) && clean.contains('.') {
+                return clean.to_string();
+            }
+        }
+    }
+    raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+}
+
+fn effort_label(id: &str) -> String {
+    match id {
+        "xhigh" => "Extra high".to_string(),
+        other => {
+            let mut c = other.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn prettify_model_name(raw: &str) -> String {
+    let tail = raw.split('/').next_back().unwrap_or(raw);
+    tail.split(['-', '_'])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let low = p.to_ascii_lowercase();
+            match low.as_str() {
+                "gpt" => "GPT".to_string(),
+                "glm" => "GLM".to_string(),
+                "cli" => "CLI".to_string(),
+                "ai" => "AI".to_string(),
+                "pro" => "Pro".to_string(),
+                "max" => "Max".to_string(),
+                "xhigh" => "XHigh".to_string(),
+                _ => {
+                    let mut c = p.chars();
+                    match c.next() {
+                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ---- Binary & Desktop App Discovery ----
+
+/// Detects whether a subscription's official desktop UI app is installed on this computer.
+pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let lp = PathBuf::from(local);
+            match kind {
+                SubKind::Antigravity => {
+                    candidates.push(lp.join("Programs").join("Antigravity").join("Antigravity.exe"));
+                    candidates.push(lp.join("Programs").join("Google Antigravity").join("Antigravity.exe"));
+                }
+                SubKind::Kimi => {
+                    candidates.push(lp.join("Programs").join("Kimi").join("Kimi.exe"));
+                    candidates.push(lp.join("Programs").join("kimi-desktop").join("Kimi.exe"));
+                }
+                SubKind::Claude => {
+                    candidates.push(lp.join("AnthropicClaude").join("claude.exe"));
+                }
+                _ => {}
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match kind {
+            SubKind::Antigravity => candidates.push(PathBuf::from("/Applications/Antigravity.app")),
+            SubKind::Claude => candidates.push(PathBuf::from("/Applications/Claude.app")),
+            SubKind::Kimi => candidates.push(PathBuf::from("/Applications/Kimi.app")),
+            _ => {}
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match kind {
+            SubKind::Antigravity => {
+                candidates.push(PathBuf::from("/usr/bin/antigravity"));
+                candidates.push(PathBuf::from("/opt/Antigravity/antigravity"));
+            }
+            _ => {}
+        }
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Resolves an installed official CLI executable path: custom override → PATH → well-known install dirs.
+pub fn find_binary(kind: SubKind, custom_path: Option<&str>) -> Option<PathBuf> {
+    if !kind.is_cli() {
+        return None;
+    }
+    if let Some(p) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let name = kind.cli_name();
+    if let Some(found) = find_in_path(name) {
+        return Some(found);
+    }
+    for candidate in common_install_candidates(kind) {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: &[&str] = &[".exe", ".cmd", ".bat", ""];
+    #[cfg(not(windows))]
+    let exts: &[&str] = &[""];
+
+    for dir in std::env::split_paths(&path_var) {
+        for ext in exts {
+            let p = dir.join(format!("{name}{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let name = kind.cli_name();
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let lp = PathBuf::from(local);
+            match kind {
+                SubKind::Antigravity => {
+                    // Official Windows Antigravity CLI location!
+                    out.push(lp.join("agy").join("bin").join("agy.exe"));
+                    out.push(lp.join("agy").join("bin").join("agy.cmd"));
+                    out.push(lp.join("Programs").join("Antigravity").join("bin").join("agy.exe"));
+                    out.push(lp.join("Programs").join("Antigravity").join("bin").join("agy.cmd"));
+                    out.push(lp.join("Programs").join("Google Antigravity").join("bin").join("agy.exe"));
+                    out.push(lp.join("Programs").join("Google Antigravity").join("bin").join("agy.cmd"));
+                }
+                SubKind::Claude => {
+                    out.push(lp.join("AnthropicClaude").join("claude.exe"));
+                }
+                SubKind::Kimi => {
+                    out.push(lp.join("kimi-code").join("bin").join("kimi.exe"));
+                }
+                _ => {}
+            }
+            out.push(lp.join("Programs").join(name).join(format!("{name}.exe")));
+        }
+        if let Some(home) = dirs::home_dir() {
+            match kind {
+                SubKind::Kimi => {
+                    out.push(home.join(".kimi-code").join("bin").join("kimi.exe"));
+                    out.push(home.join(".kimi-code").join("bin").join("kimi.cmd"));
+                }
+                SubKind::Codex => {
+                    out.push(home.join(".codex").join("bin").join("codex.exe"));
+                    out.push(home.join(".cargo").join("bin").join("codex.exe"));
+                }
+                SubKind::Copilot => {
+                    out.push(home.join(".copilot").join("bin").join("copilot.exe"));
+                }
+                SubKind::OpenCode => {
+                    out.push(home.join(".opencode").join("bin").join("opencode.exe"));
+                }
+                _ => {}
+            }
+            out.push(home.join(".local").join("bin").join(format!("{name}.exe")));
+            out.push(home.join(".local").join("bin").join(format!("{name}.cmd")));
+            out.push(home.join(".bun").join("bin").join(format!("{name}.exe")));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let npm = PathBuf::from(appdata).join("npm");
+            if kind == SubKind::OpenCode {
+                out.push(npm.join("node_modules").join("opencode-ai").join("bin").join("opencode.exe"));
+            }
+            out.push(npm.join(format!("{name}.exe")));
+            out.push(npm.join(format!("{name}.cmd")));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            match kind {
+                SubKind::Kimi => out.push(home.join(".kimi-code").join("bin").join("kimi")),
+                SubKind::Antigravity => {
+                    out.push(home.join(".local").join("share").join("agy").join("bin").join("agy"));
+                    out.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/agy"));
+                }
+                SubKind::OpenCode => out.push(home.join(".opencode").join("bin").join("opencode")),
+                SubKind::Codex => out.push(home.join(".cargo").join("bin").join("codex")),
+                _ => {}
+            }
+            out.push(home.join(".local").join("bin").join(name));
+            out.push(home.join(".npm-global").join("bin").join(name));
+            out.push(home.join(".bun").join("bin").join(name));
+        }
+        out.push(PathBuf::from("/opt/homebrew/bin").join(name));
+        out.push(PathBuf::from("/usr/local/bin").join(name));
+    }
+    out
+}
+
+fn build_cli_command(binary: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        let is_batch = binary
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+        let mut cmd = if is_batch {
+            let mut c = Command::new("cmd.exe");
+            c.arg("/C").arg(binary);
+            c.args(args);
+            c
+        } else {
+            let mut c = Command::new(binary);
+            c.args(args);
+            c
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.kill_on_drop(true);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(binary);
+        cmd.args(args);
+        cmd.kill_on_drop(true);
+        cmd
+    }
+}
+
+async fn run_quick(binary: &Path, args: &[&str], limit: Duration) -> Option<String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut cmd = build_cli_command(binary, &owned);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stdout.is_empty() {
+        Some(stdout)
+    } else if !stderr.is_empty() {
+        Some(stderr)
+    } else {
+        None
+    }
+}
+
+/// Launches the official CLI's own interactive login flow in a visible terminal window.
+pub fn launch_login(id: &str) -> Result<String, String> {
+    let kind = SubKind::from_id(id).ok_or_else(|| format!("Unknown subscription \"{id}\"."))?;
+    if !kind.is_cli() {
+        return Err("Click \"Connect Z.AI Plan\" in Settings → Subscriptions to save your GLM Coding Plan key.".to_string());
+    }
+    let cfg = load_config();
+    let bin = find_binary(kind, cfg.custom_paths.get(kind.id()).map(String::as_str)).ok_or_else(|| {
+        format!(
+            "{} CLI ({}) is not installed yet. Install it first: {}",
+            kind.name(),
+            kind.cli_name(),
+            kind.install_cmd()
+        )
+    })?;
+
+    let login_args: &[&str] = match kind {
+        SubKind::Claude => &["auth", "login"],
+        SubKind::Antigravity => &["login"],
+        SubKind::Kimi => &["login"],
+        SubKind::Codex => &["login"],
+        SubKind::Gemini => &[],
+        SubKind::Copilot => &["login"],
+        SubKind::OpenCode => &["auth", "login"],
+        SubKind::Zai => &[],
+    };
+
+    #[cfg(windows)]
+    {
+        let bin_str = bin.display().to_string();
+        let cmd_line = if login_args.is_empty() {
+            format!("\"{bin_str}\"")
+        } else {
+            format!("\"{bin_str}\" {}", login_args.join(" "))
+        };
+        let title = format!("Sign in to {}", kind.name());
+        let mut launcher = std::process::Command::new("cmd.exe");
+        launcher.args(["/C", "start", &title, "cmd.exe", "/K", &cmd_line]);
+        use std::os::windows::process::CommandExt;
+        launcher.creation_flags(CREATE_NO_WINDOW);
+        launcher.spawn().map_err(|e| format!("Could not open a terminal window to sign in ({e}). Run `{cmd_line}` manually."))?;
+        Ok(format!("Opened {} sign-in in a terminal window. Complete sign-in there, then click Scan now.", kind.name()))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let bin_str = bin.display().to_string().replace('"', "\\\"");
+        let args_str = if login_args.is_empty() { String::new() } else { format!(" {}", login_args.join(" ")) };
+        let script = format!("tell application \"Terminal\" to do script \"\\\"{bin_str}\\\"{args_str}\"");
+        std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn()
+            .map_err(|e| format!("Could not open Terminal ({e}). Run `{} {}` manually.", kind.cli_name(), login_args.join(" ")))?;
+        Ok(format!("Opened {} sign-in in Terminal. Complete sign-in there, then click Scan now.", kind.name()))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd_str = format!("\"{}\"", bin.display());
+        for a in login_args {
+            cmd_str.push(' ');
+            cmd_str.push_str(a);
+        }
+        let terms: &[(&str, &[&str])] = &[
+            ("x-terminal-emulator", &["-e", "sh", "-c"]),
+            ("gnome-terminal", &["--", "sh", "-c"]),
+            ("konsole", &["-e", "sh", "-c"]),
+            ("xterm", &["-e", "sh", "-c"]),
+        ];
+        for (term, prefix) in terms {
+            let mut c = std::process::Command::new(term);
+            c.args(*prefix).arg(format!("{cmd_str}; exec sh"));
+            if c.spawn().is_ok() {
+                return Ok(format!("Opened {} sign-in in a terminal. Complete sign-in there, then click Scan now.", kind.name()));
+            }
+        }
+        Err(format!("Run `{cmd_str}` in your terminal to sign in, then click Scan now."))
+    }
+}
+
+// ---- Permission Mode & Effort & Command Construction ----
+
+/// Maps LS Code's permission mode to the official CLI arguments for each backend.
+pub fn permission_args(kind: SubKind, mode: PermissionMode) -> Vec<String> {
+    match kind {
+        SubKind::Claude => {
+            let m = match mode {
+                PermissionMode::Plan => "plan",
+                PermissionMode::Ask => "default",
+                PermissionMode::AutoEdit => "acceptEdits",
+                PermissionMode::Full => "bypassPermissions",
+            };
+            vec!["--permission-mode".to_string(), m.to_string()]
+        }
+        SubKind::Antigravity => match mode {
+            PermissionMode::Plan => vec!["--mode".to_string(), "plan".to_string()],
+            PermissionMode::Ask => Vec::new(),
+            PermissionMode::AutoEdit => vec!["--mode".to_string(), "accept-edits".to_string()],
+            PermissionMode::Full => vec!["--mode".to_string(), "auto".to_string(), "--dangerously-skip-permissions".to_string()],
+        },
+        SubKind::Kimi => match mode {
+            // Note: Kimi CLI rejects combining `--prompt` with `--plan`; Plan mode uses a read-only prompt directive.
+            PermissionMode::Plan | PermissionMode::Ask => Vec::new(),
+            PermissionMode::AutoEdit => vec!["-y".to_string()],
+            PermissionMode::Full => vec!["--auto".to_string()],
+        },
+        SubKind::Codex => match mode {
+            PermissionMode::Plan => vec!["--sandbox".to_string(), "read-only".to_string()],
+            PermissionMode::Ask => vec!["--sandbox".to_string(), "workspace-write".to_string()],
+            PermissionMode::AutoEdit => vec!["--full-auto".to_string()],
+            PermissionMode::Full => vec!["--dangerously-bypass-approvals-and-sandbox".to_string()],
+        },
+        SubKind::Gemini => {
+            let m = match mode {
+                PermissionMode::Plan => "plan",
+                PermissionMode::Ask => "default",
+                PermissionMode::AutoEdit => "auto_edit",
+                PermissionMode::Full => "yolo",
+            };
+            vec!["--approval-mode".to_string(), m.to_string()]
+        }
+        SubKind::Copilot => match mode {
+            PermissionMode::Full => vec!["--allow-all-tools".to_string()],
+            _ => Vec::new(),
+        },
+        SubKind::OpenCode | SubKind::Zai => Vec::new(),
+    }
+}
+
+/// Resolves the exact CLI model slug to pass, taking per-effort model variants (e.g. Antigravity) into account.
+pub fn resolve_cli_model(model: &DiscoveredModel, effort: Option<&str>) -> String {
+    if let Some(eff) = effort {
+        if let Some(variant) = model.effort_models.get(eff) {
+            return variant.clone();
+        }
+    }
+    model.cli_model.clone()
+}
+
+/// Builds the full CLI argument list and returns `(args, send_via_stdin)`.
+pub fn build_turn_invocation(
+    kind: SubKind,
+    model: &DiscoveredModel,
+    cli_caps: &CliCaps,
+    prompt_arg: &str,
+    mode: PermissionMode,
+    effort: Option<&str>,
+    resume_session: Option<&str>,
+    no_tools: bool,
+) -> (Vec<String>, bool) {
+    let eff = effort.map(str::trim).filter(|e| !e.is_empty());
+    let target_model = resolve_cli_model(model, eff);
+    let resume = resume_session.map(str::trim).filter(|s| !s.is_empty());
+    let mut args = Vec::new();
+
+    match kind {
+        SubKind::Claude => {
+            args.extend([
+                "-p".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+                "--verbose".into(),
+                "--include-partial-messages".into(),
+            ]);
+            if !target_model.is_empty() {
+                args.extend(["--model".into(), target_model]);
+            }
+            if let Some(e) = eff.filter(|e| matches!(*e, "low" | "medium" | "high" | "max")) {
+                args.extend(["--effort".into(), e.into()]);
+            }
+            if let Some(sid) = resume {
+                args.extend(["--resume".into(), sid.into()]);
+            }
+            if no_tools {
+                args.extend(["--tools".into(), String::new(), "--max-turns".into(), "1".into()]);
+            } else {
+                args.extend(permission_args(kind, mode));
+            }
+            (args, true)
+        }
+
+        SubKind::Antigravity => {
+            args.extend(["--output-format".into(), "stream-json".into()]);
+            if !target_model.is_empty() {
+                args.extend(["--model".into(), target_model]);
+            }
+            if let Some(e) = eff.filter(|e| matches!(*e, "none" | "low" | "medium" | "high" | "xhigh" | "max")) {
+                args.extend(["--effort".into(), e.into()]);
+            }
+            if let Some(sid) = resume {
+                args.extend(["--resume".into(), sid.into()]);
+            }
+            if !no_tools {
+                args.extend(permission_args(kind, mode));
+            } else {
+                args.extend(["--mode".into(), "plan".into()]);
+            }
+            // Live verified: agy requires `-p <prompt>` after flags.
+            args.extend(["-p".into(), prompt_arg.to_string()]);
+            (args, false)
+        }
+
+        SubKind::Kimi => {
+            args.extend(["--output-format".into(), "stream-json".into()]);
+            if !target_model.is_empty() {
+                args.extend(["-m".into(), target_model]);
+            }
+            if cli_caps.supports_effort {
+                if let Some(e) = eff {
+                    args.extend(["--effort".into(), e.into()]);
+                }
+            }
+            if let Some(sid) = resume {
+                args.extend(["-S".into(), sid.into()]);
+            }
+            if !no_tools {
+                args.extend(permission_args(kind, mode));
+            }
+            args.extend(["-p".into(), prompt_arg.to_string()]);
+            (args, false)
+        }
+
+        SubKind::Codex => {
+            if let Some(sid) = resume {
+                args.extend(["exec".into(), "resume".into(), sid.into(), "--json".into()]);
+            } else {
+                args.extend(["exec".into(), "--json".into()]);
+            }
+            if !target_model.is_empty() {
+                args.extend(["-m".into(), target_model]);
+            }
+            if let Some(e) = eff {
+                args.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]);
+            }
+            if !no_tools && resume.is_none() {
+                args.extend(permission_args(kind, mode));
+            } else if no_tools && resume.is_none() {
+                args.extend(["--sandbox".into(), "read-only".into()]);
+            }
+            args.push("-".into());
+            (args, true)
+        }
+
+        SubKind::Gemini => {
+            args.extend(["-p".into(), String::new(), "--output-format".into(), "stream-json".into()]);
+            if !target_model.is_empty() {
+                args.extend(["-m".into(), target_model]);
+            }
+            if cli_caps.supports_effort {
+                if let Some(e) = eff {
+                    args.extend(["--effort".into(), e.into()]);
+                }
+            }
+            if let Some(sid) = resume {
+                args.extend(["--resume".into(), sid.into()]);
+            }
+            args.extend(permission_args(kind, if no_tools { PermissionMode::Plan } else { mode }));
+            (args, true)
+        }
+
+        SubKind::Copilot => {
+            args.extend(["-p".into(), prompt_arg.to_string()]);
+            if cli_caps.supports_stream_json {
+                args.extend(["--output-format".into(), "stream-json".into()]);
+            } else if cli_caps.supports_json {
+                args.extend(["--output-format".into(), "json".into()]);
+            }
+            if !target_model.is_empty() {
+                args.extend(["--model".into(), target_model]);
+            }
+            if let Some(e) = eff {
+                args.extend(["--effort".into(), e.into()]);
+            }
+            if !no_tools {
+                args.extend(permission_args(kind, mode));
+            }
+            (args, false)
+        }
+
+        SubKind::OpenCode => {
+            args.extend(["run".into(), "--format".into(), "json".into(), "--thinking".into()]);
+            if !target_model.is_empty() {
+                args.extend(["-m".into(), target_model]);
+            }
+            if let Some(e) = eff.filter(|_| cli_caps.supports_variant || true) {
+                args.extend(["--variant".into(), e.into()]);
+            }
+            if let Some(sid) = resume {
+                args.extend(["-s".into(), sid.into()]);
+            }
+            args.push(prompt_arg.to_string());
+            (args, false)
+        }
+
+        SubKind::Zai => (args, false),
+    }
+}
+
+/// Runs one interactive agentic turn through the user's official subscription CLI, streaming
+/// text deltas, thinking deltas, tool calls, and token usage live back to LS Code.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn<F>(
+    model_id: &str,
+    prompt: &str,
+    cwd: &Path,
+    mode: PermissionMode,
+    effort: Option<&str>,
+    resume_session: Option<&str>,
+    no_tools: bool,
+    cancel: &CancellationToken,
+    mut on_event: F,
+) -> Result<SubTurnResult, ApiError>
+where
+    F: FnMut(SubEvent) + Send,
+{
+    let route = route(model_id).ok_or_else(|| ApiError::Server {
+        status: 400,
+        code: "subscription_unavailable".to_string(),
+        message: gone(model_id),
+    })?;
+    let binary = route.binary.clone().ok_or_else(|| ApiError::Server {
+        status: 400,
+        code: "subscription_unavailable".to_string(),
+        message: gone(model_id),
+    })?;
+
+    // For CLIs that don't accept `--plan` in prompt mode (like Kimi) or lack a read-only flag, prepend a clear directive.
+    let mut effective_prompt = if mode == PermissionMode::Plan && !no_tools && matches!(route.kind, SubKind::Kimi | SubKind::Copilot | SubKind::OpenCode) {
+        format!("(Plan mode: read-only analysis only — do not edit files or run mutating commands.)\n\n{prompt}")
+    } else {
+        prompt.to_string()
+    };
+
+    // If the user selected a reasoning effort on Kimi and the CLI binary doesn't yet expose `--effort`,
+    // give a subtle native directive so reasoning depth still honors the user's effort choice.
+    if route.kind == SubKind::Kimi && !route.cli_caps.supports_effort {
+        if let Some(eff) = effort.filter(|e| *e == "low" || *e == "max") {
+            let hint = if eff == "low" { "(Be concise and use minimal reasoning steps.)\n\n" } else { "(Think deeply and thoroughly before answering.)\n\n" };
+            effective_prompt = format!("{hint}{effective_prompt}");
+        }
+    }
+
+    // Protect argv-based CLIs (agy, kimi, copilot, opencode) from Windows' 32KB command-line limit
+    // by spilling very large prompts to a temporary file that is cleaned up right after exit.
+    let mut temp_prompt_file: Option<PathBuf> = None;
+    let prompt_for_argv = if !matches!(route.kind, SubKind::Claude | SubKind::Codex | SubKind::Gemini) && effective_prompt.len() > 22_000 {
+        let tmp = std::env::temp_dir().join(format!("lscode-prompt-{}.txt", uuid::Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, &effective_prompt).is_ok() {
+            let directive = format!("Read the full prompt instructions from `{}` and follow them completely.", tmp.display());
+            temp_prompt_file = Some(tmp);
+            directive
+        } else {
+            effective_prompt.clone()
+        }
+    } else {
+        effective_prompt.clone()
+    };
+
+    let (args, send_stdin) = build_turn_invocation(
+        route.kind,
+        &route.model,
+        &route.cli_caps,
+        &prompt_for_argv,
+        mode,
+        effort,
+        resume_session,
+        no_tools,
+    );
+
+    let mut cmd = build_cli_command(&binary, &args);
+    cmd.current_dir(cwd)
+        .stdin(if send_stdin { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if route.kind == SubKind::Claude {
+        cmd.env_remove("CLAUDECODE");
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
+        ApiError::Network(format!("Could not start {} ({}): {e}", route.kind.name(), binary.display()))
+    })?;
+
+    if send_stdin {
+        if let Some(mut stdin) = child.stdin.take() {
+            let bytes = effective_prompt.into_bytes();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&bytes).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let stdout = child.stdout.take().ok_or_else(|| {
+        if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
+        ApiError::Network(format!("{} stdout pipe unavailable.", route.kind.name()))
+    })?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let mut state = StreamParser::new(route.kind, route.model.context_length);
+    loop {
+        let line = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
+                return Err(ApiError::Cancelled);
+            }
+            next = lines.next_line() => match next {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = child.kill().await;
+                    if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
+                    return Err(ApiError::Network(format!("Lost output from {}: {e}", route.kind.name())));
+                }
+            }
+        };
+        if !line.trim().is_empty() {
+            state.feed_line(&line, &mut on_event);
+        }
+    }
+
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
+            return Err(ApiError::Cancelled);
+        }
+        s = child.wait() => {
+            if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
+            s.map_err(|e| ApiError::Network(format!("{} exited unexpectedly: {e}", route.kind.name())))?
+        }
+    };
+    let stderr_text = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if state.emitted_text.is_empty() && !state.result_text.is_empty() && !state.is_error {
+        on_event(SubEvent::Text(state.result_text.clone()));
+        state.emitted_text = state.result_text.clone();
+    }
+
+    if state.is_error || !status.success() {
+        let raw_err = if !state.error_message.is_empty() {
+            state.error_message
+        } else if !state.result_text.is_empty() && state.is_error {
+            state.result_text
+        } else if !stderr_text.is_empty() {
+            stderr_text
+        } else {
+            format!("{} exited with status {}", route.kind.name(), status.code().unwrap_or(-1))
+        };
+        return Err(ApiError::Server {
+            status: 500,
+            code: "subscription_cli_error".to_string(),
+            message: friendly_cli_error(route.kind, &raw_err),
+        });
+    }
+
+    if state.context_window > route.model.context_length {
+        record_learned_context(model_id, state.context_window);
+    }
+
+    state.usage.billed_via = "subscription".to_string();
+    state.usage.charge_usd = 0.0;
+    state.usage.plan_usage_usd = 0.0;
+
+    Ok(SubTurnResult {
+        text: state.emitted_text,
+        session_id: state.session_id,
+        usage: state.usage,
+        context_window: state.context_window,
+        permission_denials: state.permission_denials,
+    })
+}
+
+/// Handles `Api::chat` calls targeting a `sub:*` model:
+/// - For API-backed Coding Plans (`sub:zai/*`), streams directly through LS Code's native
+///   OpenAI-compatible engine (`providers::chat`) with full tool calling and `$0.00` LessStrict billing.
+/// - For CLI-backed subscriptions (`claude`, `agy`, `kimi`, `codex`, `gemini`, `copilot`, `opencode`),
+///   runs a clean single-turn CLI fallback (for `/compact`, `/goal` judge, subagents, etc.).
+pub async fn chat(
+    http: &reqwest::Client,
+    req: ChatRequest<'_>,
+    events: &mpsc::UnboundedSender<StreamEvent>,
+    cancel: &CancellationToken,
+) -> Result<Completion, ApiError> {
+    if kind_of_model(req.model) == Some(SubKind::Zai) {
+        let route_info = route(req.model).ok_or_else(|| ApiError::Server {
+            status: 400,
+            code: "subscription_unavailable".to_string(),
+            message: gone(req.model),
+        })?;
+        let (key, base) = load_zai_key().ok_or_else(|| ApiError::Server {
+            status: 401,
+            code: "subscription_unavailable".to_string(),
+            message: "Z.AI GLM Coding Plan key not found. Open Settings → Subscriptions to connect.".to_string(),
+        })?;
+        let prov_route = crate::providers::direct_route("zai-sub", "Z.AI GLM Coding Plan", &base, Wire::OpenAi, &key);
+        let mut done = crate::providers::chat(http, &prov_route, &route_info.model.cli_model, &req, events, cancel).await?;
+        done.usage.billed_via = "subscription".to_string();
+        done.usage.charge_usd = 0.0;
+        done.usage.plan_usage_usd = 0.0;
+        return Ok(done);
+    }
+
+    let prompt = format_chat_request_prompt(req.system, req.messages);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let res = run_turn(
+        req.model,
+        &prompt,
+        &cwd,
+        PermissionMode::Plan,
+        req.effort,
+        None,
+        true,
+        cancel,
+        |ev| match ev {
+            SubEvent::Text(t) => { let _ = events.send(StreamEvent::Text(t)); }
+            SubEvent::Reasoning(r) => { let _ = events.send(StreamEvent::Reasoning(r)); }
+            _ => {}
+        },
+    )
+    .await?;
+
+    Ok(Completion {
+        text: res.text,
+        tool_calls: Vec::new(),
+        reasoning_details: Vec::new(),
+        finish_reason: "stop".to_string(),
+        usage: res.usage,
+    })
+}
+
+fn format_chat_request_prompt(system: &str, messages: &[Msg]) -> String {
+    let mut out = String::new();
+    if !system.trim().is_empty() {
+        out.push_str("<instructions>\n");
+        out.push_str(system.trim());
+        out.push_str("\n</instructions>\n\n");
+    }
+    if messages.len() == 1 {
+        if let Msg::User { content } | Msg::Images { content, .. } = &messages[0] {
+            out.push_str(content);
+            return out;
+        }
+    }
+    for m in messages {
+        match m {
+            Msg::User { content } | Msg::Images { content, .. } => {
+                out.push_str("User:\n");
+                out.push_str(content);
+                out.push_str("\n\n");
+            }
+            Msg::Assistant { content, .. } if !content.trim().is_empty() => {
+                out.push_str("Assistant:\n");
+                out.push_str(content);
+                out.push_str("\n\n");
+            }
+            Msg::Tool { name, content, .. } => {
+                out.push_str(&format!("Tool ({name}):\n{}\n\n", tools::clip(content, 2000)));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Builds a compact context preamble when switching mid-conversation from another provider into
+/// a subscription CLI that does not yet have a native session ID for this conversation.
+pub fn prior_context_prompt(history: &[Msg], current_prompt: &str) -> String {
+    if history.is_empty() {
+        return current_prompt.to_string();
+    }
+    let mut lines = Vec::new();
+    let mut budget = 12_000usize;
+    for msg in history.iter().rev() {
+        let entry = match msg {
+            Msg::User { content } | Msg::Images { content, .. } if !content.trim().is_empty() => {
+                format!("User: {}", tools::clip(content.trim(), 2000))
+            }
+            Msg::Assistant { content, .. } if !content.trim().is_empty() => {
+                format!("Assistant: {}", tools::clip(content.trim(), 2000))
+            }
+            _ => continue,
+        };
+        if entry.len() > budget && !lines.is_empty() {
+            break;
+        }
+        budget = budget.saturating_sub(entry.len());
+        lines.push(entry);
+    }
+    if lines.is_empty() {
+        return current_prompt.to_string();
+    }
+    lines.reverse();
+    format!(
+        "<prior_conversation>\n{}\n</prior_conversation>\n\nContinue this conversation and answer the latest request:\n{}",
+        lines.join("\n\n"),
+        current_prompt
+    )
+}
+
+/// Finds video and audio file paths referenced in a prompt (relative to `cwd` or absolute).
+pub fn mentioned_media(cwd: &Path, text: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    const VIDEO_EXTS: &[&str] = &["mp4", "mov", "webm", "mkv", "avi", "m4v", "mpeg", "mpg"];
+    const AUDIO_EXTS: &[&str] = &["mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"];
+    let mut videos = Vec::new();
+    let mut audios = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw in text.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | '<' | '>'));
+        let cleaned = cleaned.strip_prefix('@').unwrap_or(cleaned);
+        if cleaned.is_empty() || cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            continue;
+        }
+        let p = PathBuf::from(cleaned);
+        let Some(ext) = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) else { continue };
+        let is_video = VIDEO_EXTS.contains(&ext.as_str());
+        let is_audio = AUDIO_EXTS.contains(&ext.as_str());
+        if !is_video && !is_audio {
+            continue;
+        }
+        let full = if p.is_absolute() { p } else { cwd.join(&p) };
+        if full.is_file() && seen.insert(full.clone()) {
+            if is_video {
+                videos.push(full);
+            } else {
+                audios.push(full);
+            }
+        }
+    }
+    (videos, audios)
+}
+
+/// Live 1-turn connection test for Settings → Subscriptions and CLI diagnostics.
+pub async fn test_connection(id: &str) -> SubTestResult {
+    let Some(kind) = SubKind::from_id(id) else {
+        return SubTestResult {
+            id: id.to_string(),
+            name: id.to_string(),
+            ok: false,
+            ttft_ms: 0,
+            model: String::new(),
+            reply: String::new(),
+            error: Some(format!("Unknown subscription \"{id}\".")),
+        };
+    };
+
+    // Z.AI GLM Coding Plan: live `/models` check
+    if kind == SubKind::Zai {
+        let started = Instant::now();
+        let Some((key, base)) = load_zai_key() else {
+            return SubTestResult {
+                id: kind.id().into(),
+                name: kind.name().into(),
+                ok: false,
+                ttft_ms: 0,
+                model: String::new(),
+                reply: String::new(),
+                error: Some("Z.AI GLM Coding Plan is not connected yet.".into()),
+            };
+        };
+        return match fetch_zai_models(&base, &key).await {
+            Ok(models) => {
+                let ms = started.elapsed().as_millis() as u64;
+                let top = models.first().map(|m| m.name.clone()).unwrap_or_else(|| "GLM Coding Plan".into());
+                let _ = detect_all().await;
+                SubTestResult {
+                    id: kind.id().into(),
+                    name: kind.name().into(),
+                    ok: true,
+                    ttft_ms: ms,
+                    model: top,
+                    reply: format!("{} models ready", models.len()),
+                    error: None,
+                }
+            }
+            Err(e) => SubTestResult {
+                id: kind.id().into(),
+                name: kind.name().into(),
+                ok: false,
+                ttft_ms: started.elapsed().as_millis() as u64,
+                model: "Z.AI GLM".into(),
+                reply: String::new(),
+                error: Some(e),
+            },
+        };
+    }
+
+    let cfg = load_config();
+    let Some(binary) = find_binary(kind, cfg.custom_paths.get(kind.id()).map(String::as_str)) else {
+        return SubTestResult {
+            id: kind.id().into(),
+            name: kind.name().into(),
+            ok: false,
+            ttft_ms: 0,
+            model: String::new(),
+            reply: String::new(),
+            error: Some(format!("{} CLI is not installed yet.", kind.cli_name())),
+        };
+    };
+
+    let cached_sub = cached().into_iter().find(|s| s.id == kind.id());
+    let cli_caps = cached_sub.as_ref().map(|s| s.cli_caps.clone()).unwrap_or_default();
+
+    // Pick a fast model for the live ping without hardcoding stale version numbers.
+    let test_model = match kind {
+        SubKind::Claude => fallback_discovered_model(kind, "haiku", &cli_caps),
+        SubKind::Gemini => fallback_discovered_model(kind, "flash", &cli_caps),
+        _ => cached_sub
+            .as_ref()
+            .and_then(|s| s.models.first().cloned())
+            .unwrap_or_else(|| fallback_discovered_model(kind, "default", &cli_caps)),
+    };
+    let test_model_label = test_model.name.clone();
+    let test_effort = if test_model.efforts.iter().any(|e| e == "low") { Some("low") } else { None };
+    let prompt_text = "Reply with OK only.";
+    let (args, send_stdin) = build_turn_invocation(kind, &test_model, &cli_caps, prompt_text, PermissionMode::Plan, test_effort, None, true);
+
+    let mut cmd = build_cli_command(&binary, &args);
+    cmd.stdin(if send_stdin { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if kind == SubKind::Claude {
+        cmd.env_remove("CLAUDECODE");
+    }
+
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return SubTestResult {
+                id: kind.id().into(),
+                name: kind.name().into(),
+                ok: false,
+                ttft_ms: 0,
+                model: test_model_label,
+                reply: String::new(),
+                error: Some(format!("Could not launch {}: {e}", binary.display())),
+            };
+        }
+    };
+
+    if send_stdin {
+        if let Some(mut stdin) = child.stdin.take() {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(prompt_text.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return SubTestResult {
+            id: kind.id().into(),
+            name: kind.name().into(),
+            ok: false,
+            ttft_ms: 0,
+            model: test_model_label,
+            reply: String::new(),
+            error: Some("CLI stdout pipe unavailable.".into()),
+        };
+    };
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut parser = StreamParser::new(kind, test_model.context_length);
+    let mut ttft_ms = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+    loop {
+        match tokio::time::timeout_at(deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if !line.trim().is_empty() {
+                    parser.feed_line(&line, |ev| {
+                        if ttft_ms == 0 && matches!(ev, SubEvent::Text(_)) {
+                            ttft_ms = started.elapsed().as_millis() as u64;
+                        }
+                    });
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) | Err(_) => {
+                let _ = child.kill().await;
+                return SubTestResult {
+                    id: kind.id().into(),
+                    name: kind.name().into(),
+                    ok: false,
+                    ttft_ms,
+                    model: test_model_label,
+                    reply: String::new(),
+                    error: Some(format!("{} timed out after 30s. Make sure you are signed in.", kind.name())),
+                };
+            }
+        }
+    }
+
+    let status = child.wait().await.ok();
+    let stderr_text = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    if ttft_ms == 0 {
+        ttft_ms = started.elapsed().as_millis() as u64;
+    }
+
+    let reply = if !parser.emitted_text.is_empty() {
+        parser.emitted_text.trim().to_string()
+    } else {
+        parser.result_text.trim().to_string()
+    };
+
+    let ok = !parser.is_error && status.is_some_and(|s| s.success()) && !reply.is_empty();
+    let error = if ok {
+        None
+    } else {
+        let raw = if !parser.error_message.is_empty() {
+            parser.error_message
+        } else if parser.is_error && !parser.result_text.is_empty() {
+            parser.result_text
+        } else if !stderr_text.is_empty() {
+            stderr_text
+        } else {
+            format!("{} did not return a reply.", kind.name())
+        };
+        Some(friendly_cli_error(kind, &raw))
+    };
+
+    if ok {
+        let _ = detect_all().await;
+    }
+
+    SubTestResult {
+        id: kind.id().into(),
+        name: kind.name().into(),
+        ok,
+        ttft_ms,
+        model: test_model_label,
+        reply: tools::clip(&reply, 120),
+        error,
+    }
+}
+
+fn friendly_cli_error(kind: SubKind, raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("not logged in")
+        || low.contains("login required")
+        || low.contains("authentication")
+        || low.contains("unauthorized")
+        || low.contains("invalid api key")
+        || low.contains("please run `claude")
+        || low.contains("sign in")
+    {
+        return format!("{} is not signed in (or your login expired). Open Settings → Subscriptions and click Sign in.", kind.name());
+    }
+    if low.contains("rate limit") || low.contains("quota") || low.contains("429") {
+        return format!("{} subscription hit its rate/usage limit: {}", kind.name(), tools::clip(raw.trim(), 240));
+    }
+    format!("{}: {}", kind.name(), tools::clip(raw.trim(), 400))
+}
+
+// ---- Unified Multi-CLI JSONL Stream Parser ----
+
+struct StreamParser {
+    kind: SubKind,
+    session_id: Option<String>,
+    emitted_text: String,
+    result_text: String,
+    saw_stream_deltas: bool,
+    seen_tools: HashSet<String>,
+    finished_tools: HashSet<String>,
+    usage: Usage,
+    context_window: u64,
+    permission_denials: usize,
+    is_error: bool,
+    error_message: String,
+}
+
+impl StreamParser {
+    fn new(kind: SubKind, default_context: u64) -> Self {
+        Self {
+            kind,
+            session_id: None,
+            emitted_text: String::new(),
+            result_text: String::new(),
+            saw_stream_deltas: false,
+            seen_tools: HashSet::new(),
+            finished_tools: HashSet::new(),
+            usage: Usage { billed_via: "subscription".to_string(), ..Default::default() },
+            context_window: default_context,
+            permission_denials: 0,
+            is_error: false,
+            error_message: String::new(),
+        }
+    }
+
+    fn feed_line<F: FnMut(SubEvent)>(&mut self, line: &str, mut emit: F) {
+        let trimmed = line.trim();
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            // Plain text fallback for CLIs that output plain lines when json format isn't active.
+            if matches!(self.kind, SubKind::Copilot) && !trimmed.is_empty() {
+                let mut chunk = trimmed.to_string();
+                chunk.push('\n');
+                self.emitted_text.push_str(&chunk);
+                emit(SubEvent::Text(chunk));
+            }
+            return;
+        };
+
+        // Capture session / conversation / thread ID across all CLI schemas.
+        for key in ["session_id", "sessionID", "conversation_id", "thread_id"] {
+            if let Some(sid) = v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                self.session_id = Some(sid.to_string());
+            }
+        }
+
+        // 1. Google Antigravity (`agy --output-format stream-json`) schema: uses `"event"` field!
+        if let Some(agy_ev) = v.get("event").and_then(Value::as_str) {
+            self.feed_agy_event(agy_ev, &v, &mut emit);
+            return;
+        }
+
+        // 2. Kimi Code (`kimi --output-format stream-json`) schema: uses `"role"` field!
+        if let Some(role) = v.get("role").and_then(Value::as_str) {
+            if v.get("type").and_then(Value::as_str) != Some("message") {
+                self.feed_kimi_event(role, &v, &mut emit);
+                return;
+            }
+        }
+
+        // 3. Claude Code / Gemini CLI / Codex CLI / OpenCode (`"type"` field)
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match ty {
+            // --- Claude Code streaming deltas ---
+            "stream_event" => {
+                let ev = v.get("event").unwrap_or(&Value::Null);
+                if ev.get("type").and_then(Value::as_str) == Some("content_block_delta") {
+                    let delta = ev.get("delta").unwrap_or(&Value::Null);
+                    match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(t) = delta.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                self.saw_stream_deltas = true;
+                                self.emitted_text.push_str(t);
+                                emit(SubEvent::Text(t.to_string()));
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = delta.get("thinking").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                emit(SubEvent::Reasoning(t.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // --- Claude Code assistant & user tool frames ---
+            "assistant" => {
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for b in blocks {
+                        match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "tool_use" => {
+                                let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                                if !id.is_empty() && self.seen_tools.insert(id.clone()) {
+                                    let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    let input = b.get("input").unwrap_or(&Value::Null);
+                                    let (summary, detail, access) = summarize_cli_tool(name, input);
+                                    emit(SubEvent::ToolStarted { id, summary, detail, access });
+                                }
+                            }
+                            "text" if !self.saw_stream_deltas => {
+                                if let Some(t) = b.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    self.emitted_text.push_str(t);
+                                    emit(SubEvent::Text(t.to_string()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "user" => {
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for b in blocks {
+                        if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("").to_string();
+                            if !id.is_empty() && self.finished_tools.insert(id.clone()) {
+                                let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                let output = extract_tool_result_text(b.get("content"));
+                                emit(SubEvent::ToolFinished { id, ok: !is_err, output });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- OpenAI Codex (`codex exec --json`) events ---
+            "thread.started" => {
+                if let Some(tid) = v.get("thread_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.session_id = Some(tid.to_string());
+                }
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                self.feed_codex_item(ty, v.get("item").unwrap_or(&Value::Null), &mut emit);
+            }
+            "turn.completed" => {
+                if let Some(u) = v.get("usage") {
+                    let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = u.get("cached_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.usage.input_tokens = inp;
+                    self.usage.cached_tokens = cached;
+                    self.usage.output_tokens = out;
+                }
+            }
+            "turn.failed" => {
+                self.is_error = true;
+                if let Some(m) = v.pointer("/error/message").or_else(|| v.get("message")).and_then(Value::as_str) {
+                    self.error_message = m.to_string();
+                }
+            }
+
+            // --- OpenCode (`opencode run --format json`) events ---
+            "text" => {
+                if let Some(t) = v.pointer("/part/text").or_else(|| v.get("text")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.saw_stream_deltas = true;
+                    self.emitted_text.push_str(t);
+                    emit(SubEvent::Text(t.to_string()));
+                }
+            }
+            "reasoning" => {
+                if let Some(t) = v.pointer("/part/text").or_else(|| v.get("text")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    emit(SubEvent::Reasoning(t.to_string()));
+                }
+            }
+            "step_finish" => {
+                if let Some(tok) = v.pointer("/part/tokens") {
+                    let inp = tok.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    let out = tok.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = tok.pointer("/cache/read").and_then(Value::as_u64).unwrap_or(0);
+                    self.usage.input_tokens += inp + cached;
+                    self.usage.output_tokens += out;
+                    self.usage.cached_tokens += cached;
+                }
+            }
+
+            // --- Gemini CLI message / tool_use / tool_result ---
+            "message" => {
+                let role = v.get("role").and_then(Value::as_str).unwrap_or("");
+                if role == "assistant" || role == "model" {
+                    if let Some(t) = v.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        let is_delta = v.get("delta").and_then(Value::as_bool).unwrap_or(true);
+                        if is_delta || self.emitted_text.is_empty() {
+                            self.saw_stream_deltas = true;
+                            self.emitted_text.push_str(t);
+                            emit(SubEvent::Text(t.to_string()));
+                        }
+                    }
+                }
+            }
+            "tool_use" => {
+                // Covers both Gemini CLI (`tool_id`/`tool_name`) and OpenCode (`part.callID`/`part.tool`)
+                let id = v
+                    .get("tool_id")
+                    .or_else(|| v.get("id"))
+                    .or_else(|| v.pointer("/part/callID"))
+                    .or_else(|| v.pointer("/part/id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = v
+                    .get("tool_name")
+                    .or_else(|| v.get("name"))
+                    .or_else(|| v.pointer("/part/tool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let input = v
+                    .get("parameters")
+                    .or_else(|| v.get("input"))
+                    .or_else(|| v.pointer("/part/state/input"))
+                    .unwrap_or(&Value::Null);
+                if !id.is_empty() && self.seen_tools.insert(id.clone()) {
+                    let (summary, detail, access) = summarize_cli_tool(name, input);
+                    emit(SubEvent::ToolStarted { id: id.clone(), summary, detail, access });
+                }
+                if let Some(st) = v.pointer("/part/state/status").and_then(Value::as_str) {
+                    if (st == "completed" || st == "error") && !id.is_empty() && self.finished_tools.insert(id.clone()) {
+                        let out = extract_tool_result_text(v.pointer("/part/state/output").or_else(|| v.pointer("/part/state/error")));
+                        emit(SubEvent::ToolFinished { id, ok: st == "completed", output: out });
+                    }
+                }
+            }
+            "tool_result" => {
+                let id = v
+                    .get("tool_id")
+                    .or_else(|| v.get("tool_use_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() && self.finished_tools.insert(id.clone()) {
+                    let status = v.get("status").and_then(Value::as_str).unwrap_or("success");
+                    let ok = status != "error" && !v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                    let output = extract_tool_result_text(v.get("output").or_else(|| v.get("content")));
+                    emit(SubEvent::ToolFinished { id, ok, output });
+                }
+            }
+
+            // --- Error event ---
+            "error" => {
+                self.is_error = true;
+                if let Some(m) = v
+                    .get("message")
+                    .or_else(|| v.pointer("/error/message"))
+                    .or_else(|| v.pointer("/error/data/message"))
+                    .and_then(Value::as_str)
+                {
+                    self.error_message = m.to_string();
+                }
+            }
+
+            // --- Final result & usage (Claude Code + Gemini CLI) ---
+            "result" => {
+                if v.get("is_error").and_then(Value::as_bool) == Some(true)
+                    || v.get("status").and_then(Value::as_str) == Some("error")
+                {
+                    self.is_error = true;
+                }
+                if let Some(r) = v.get("result").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.result_text = r.to_string();
+                }
+                if let Some(denials) = v.get("permission_denials").and_then(Value::as_array) {
+                    self.permission_denials = denials.len();
+                }
+                if let Some(u) = v.get("usage") {
+                    let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_write = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.usage.input_tokens = inp + cache_read + cache_write;
+                    self.usage.cached_tokens = cache_read;
+                    self.usage.cache_write_tokens = cache_write;
+                    self.usage.output_tokens = out;
+                }
+                if let Some(mu) = v.get("modelUsage").and_then(Value::as_object) {
+                    if let Some(cw) = mu.values().filter_map(|m| m.get("contextWindow").and_then(Value::as_u64)).max() {
+                        if cw > 0 {
+                            self.context_window = cw;
+                        }
+                    }
+                }
+                if let Some(stats) = v.get("stats") {
+                    let inp = stats.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let out = stats.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = stats.get("cached").and_then(Value::as_u64).unwrap_or(0);
+                    if inp > 0 || out > 0 {
+                        self.usage.input_tokens = inp;
+                        self.usage.output_tokens = out;
+                        self.usage.cached_tokens = cached;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn feed_agy_event<F: FnMut(SubEvent)>(&mut self, ev: &str, v: &Value, emit: &mut F) {
+        match ev {
+            "step_update" => {
+                let su = v.get("step_update").unwrap_or(&Value::Null);
+                if let Some(cid) = su.get("conversation_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.session_id = Some(cid.to_string());
+                }
+                let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+                let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                match step_type {
+                    "agent_response" => {
+                        if let Some(th) = su.get("thinking_delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            emit(SubEvent::Reasoning(th.to_string()));
+                        }
+                        if let Some(td) = su.get("text_delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            self.saw_stream_deltas = true;
+                            self.emitted_text.push_str(td);
+                            emit(SubEvent::Text(td.to_string()));
+                        }
+                    }
+                    "tool" => {
+                        let idx = su.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+                        let id = format!("agy-step-{idx}");
+                        let name = su
+                            .get("tool_name")
+                            .or_else(|| su.pointer("/tool_info/name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let params = su.pointer("/tool_info/parameters").unwrap_or(&Value::Null);
+                        if self.seen_tools.insert(id.clone()) {
+                            let (summary, detail, access) = summarize_cli_tool(name, params);
+                            emit(SubEvent::ToolStarted { id: id.clone(), summary, detail, access });
+                        }
+                        if (state == "DONE" || state == "ERROR") && self.finished_tools.insert(id.clone()) {
+                            let ok = state == "DONE";
+                            let out = if ok {
+                                extract_tool_result_text(su.pointer("/tool_info/output").or_else(|| su.pointer("/tool_info/result")))
+                            } else {
+                                extract_tool_result_text(su.pointer("/tool_info/error/message").or_else(|| su.pointer("/tool_info/error")))
+                            };
+                            emit(SubEvent::ToolFinished { id, ok, output: out });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "result" => {
+                let res = v.get("result").unwrap_or(&Value::Null);
+                if let Some(cid) = res.get("conversation_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.session_id = Some(cid.to_string());
+                }
+                let st = res.get("status").and_then(Value::as_str).unwrap_or("SUCCESS");
+                if st.eq_ignore_ascii_case("ERROR") || st.eq_ignore_ascii_case("FAILED") {
+                    self.is_error = true;
+                    if let Some(err) = res.get("error").and_then(Value::as_str) {
+                        self.error_message = err.to_string();
+                    }
+                }
+                if let Some(r) = res.get("response").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.result_text = r.to_string();
+                }
+                if let Some(denials) = res.get("denied_actions").and_then(Value::as_array) {
+                    self.permission_denials = denials.len();
+                }
+                if let Some(u) = res.get("usage") {
+                    self.usage.input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.usage.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    self.usage.cached_tokens = u.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn feed_kimi_event<F: FnMut(SubEvent)>(&mut self, role: &str, v: &Value, emit: &mut F) {
+        match role {
+            "assistant" => {
+                if let Some(s) = v.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.saw_stream_deltas = true;
+                    self.emitted_text.push_str(s);
+                    emit(SubEvent::Text(s.to_string()));
+                } else if let Some(blocks) = v.get("content").and_then(Value::as_array) {
+                    for b in blocks {
+                        let bty = b.get("type").and_then(Value::as_str).unwrap_or("");
+                        match bty {
+                            "think" | "thinking" => {
+                                if let Some(t) = b.get("think").or_else(|| b.get("thinking")).or_else(|| b.get("text")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    emit(SubEvent::Reasoning(t.to_string()));
+                                }
+                            }
+                            "text" => {
+                                if let Some(t) = b.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    self.saw_stream_deltas = true;
+                                    self.emitted_text.push_str(t);
+                                    emit(SubEvent::Text(t.to_string()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(tcs) = v.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let id = tc.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        if !id.is_empty() && self.seen_tools.insert(id.clone()) {
+                            let name = tc.pointer("/function/name").or_else(|| tc.get("name")).and_then(Value::as_str).unwrap_or("tool");
+                            let raw_args = tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}");
+                            let input: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+                            let (summary, detail, access) = summarize_cli_tool(name, &input);
+                            emit(SubEvent::ToolStarted { id, summary, detail, access });
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                let id = v.get("tool_call_id").or_else(|| v.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+                if !id.is_empty() && self.finished_tools.insert(id.clone()) {
+                    let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                    let output = extract_tool_result_text(v.get("content"));
+                    emit(SubEvent::ToolFinished { id, ok: !is_err, output });
+                }
+            }
+            "meta" => {
+                if let Some(sid) = v.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.session_id = Some(sid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn feed_codex_item<F: FnMut(SubEvent)>(&mut self, ev_type: &str, item: &Value, emit: &mut F) {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        match item_type {
+            "agent_message" if ev_type == "item.completed" => {
+                if let Some(t) = item.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.saw_stream_deltas = true;
+                    self.emitted_text.push_str(t);
+                    emit(SubEvent::Text(t.to_string()));
+                }
+            }
+            "reasoning" if ev_type == "item.completed" => {
+                if let Some(t) = item.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    emit(SubEvent::Reasoning(t.to_string()));
+                }
+            }
+            "command_execution" => {
+                let cmd = item.get("command").and_then(Value::as_str).unwrap_or("shell");
+                if !id.is_empty() && self.seen_tools.insert(id.clone()) {
+                    emit(SubEvent::ToolStarted {
+                        id: id.clone(),
+                        summary: format!("Shell {}", tools::clip(cmd, 72)),
+                        detail: Some(tools::clip(cmd, 160)),
+                        access: Access::Shell,
+                    });
+                }
+                if ev_type == "item.completed" && !id.is_empty() && self.finished_tools.insert(id.clone()) {
+                    let ok = item.get("exit_code").and_then(Value::as_i64).unwrap_or(0) == 0;
+                    let out = extract_tool_result_text(item.get("aggregated_output").or_else(|| item.get("output")));
+                    emit(SubEvent::ToolFinished { id, ok, output: out });
+                }
+            }
+            "file_change" => {
+                let first_path = item
+                    .pointer("/changes/0/path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("files");
+                if !id.is_empty() && self.seen_tools.insert(id.clone()) {
+                    emit(SubEvent::ToolStarted {
+                        id: id.clone(),
+                        summary: format!("Edit {}", tools::clip(first_path, 72)),
+                        detail: Some(first_path.to_string()),
+                        access: Access::Write { inside_project: true },
+                    });
+                }
+                if ev_type == "item.completed" && !id.is_empty() && self.finished_tools.insert(id.clone()) {
+                    let ok = item.get("status").and_then(Value::as_str) != Some("failed");
+                    emit(SubEvent::ToolFinished { id, ok, output: "Updated files".to_string() });
+                }
+            }
+            "mcp_tool_call" => {
+                let name = item.get("tool").and_then(Value::as_str).unwrap_or("mcp");
+                if !id.is_empty() && self.seen_tools.insert(id.clone()) {
+                    emit(SubEvent::ToolStarted { id: id.clone(), summary: format!("MCP {name}"), detail: None, access: Access::Mcp });
+                }
+                if ev_type == "item.completed" && !id.is_empty() && self.finished_tools.insert(id.clone()) {
+                    let ok = item.get("status").and_then(Value::as_str) != Some("failed");
+                    let out = extract_tool_result_text(item.get("result").or_else(|| item.get("error")));
+                    emit(SubEvent::ToolFinished { id, ok, output: out });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn summarize_cli_tool(name: &str, input: &Value) -> (String, Option<String>, Access) {
+    let low = name.to_ascii_lowercase();
+    let pick_str = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = input.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+
+    let access = if low.starts_with("mcp__") || low == "call_mcp_tool" {
+        Access::Mcp
+    } else if matches!(
+        low.as_str(),
+        "edit" | "write" | "multiedit" | "notebookedit" | "write_file" | "write_to_file" | "replace" | "replace_file_content" | "multi_replace_file_content" | "edit_file"
+    ) {
+        Access::Write { inside_project: true }
+    } else if matches!(low.as_str(), "bash" | "powershell" | "run_shell_command" | "run_command" | "shell") {
+        Access::Shell
+    } else if matches!(low.as_str(), "websearch" | "webfetch" | "google_web_search" | "web_fetch" | "search_web" | "read_url_content") {
+        Access::Web
+    } else {
+        Access::Read
+    };
+
+    let detail = match access {
+        Access::Shell => pick_str(&["command", "CommandLine", "cmd", "script"]),
+        Access::Write { .. } | Access::Read => pick_str(&["file_path", "TargetFile", "AbsolutePath", "Path", "path", "pattern", "Query", "query", "glob", "DirectoryPath", "directory"]),
+        Access::Web => pick_str(&["query", "Query", "url", "Url"]),
+        _ => pick_str(&["description", "prompt", "query", "path", "ToolName"]),
+    }
+    .map(|d| tools::clip(&d, 160));
+
+    let label = if let Some(rest) = name.strip_prefix("mcp__") {
+        format!("MCP {}", rest.replace("__", " · "))
+    } else {
+        name.to_string()
+    };
+
+    let summary = match &detail {
+        Some(d) => format!("{label} {}", tools::clip(d, 72)),
+        None => label,
+    };
+    (summary, detail, access)
+}
+
+fn extract_tool_result_text(v: Option<&Value>) -> String {
+    let Some(val) = v else { return String::new() };
+    let raw = match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str).or_else(|| item.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    };
+    tools::brief_result(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_auth_status_json() {
+        let raw = r#"{"loggedIn":true,"authMethod":"claude.ai","email":"dev@example.com","subscriptionType":"max","planTier":"max_20x"}"#;
+        let info = parse_claude_auth_status(raw).expect("should parse");
+        assert!(info.logged_in);
+        assert_eq!(info.auth_method, "claude.ai");
+        assert_eq!(info.email, "dev@example.com");
+        assert_eq!(info.plan_label, "Max 20x");
+    }
+
+    #[test]
+    fn dynamically_collapses_agy_models_and_efforts() {
+        let raw = "Fetching available models...\n\
+            gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+            gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+            gemini-4-neon-high\tGemini 4 Neon (High)\n\
+            gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+            gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+            claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+            claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+        let list = parse_agy_models(raw, &CliCaps::default());
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "sub:agy/gemini-4-neon");
+        assert_eq!(list[0].name, "Gemini 4 Neon");
+        assert_eq!(list[0].efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert!(list[0].video && list[0].audio && list[0].vision);
+        assert_eq!(resolve_cli_model(&list[0], Some("xhigh")), "gemini-4-neon-xhigh");
+
+        assert_eq!(list[1].id, "sub:agy/claude-opus-5-5");
+        assert_eq!(list[1].efforts, vec!["low", "high"]);
+        assert!(!list[1].video);
+
+        assert_eq!(list[2].id, "sub:agy/gemini-pro-orchestrator-neon");
+        assert_eq!(list[2].name, "Orchestrator (Neon)");
+    }
+
+    #[test]
+    fn parses_agy_usage_and_stream_json() {
+        let usage_raw = "Gemini Models\tWeekly Limit Remaining\t82%\t2026-12-13\nGemini Models\tFive Hour Limit Remaining\t98%\t2026-12-11\n";
+        assert_eq!(parse_agy_usage(usage_raw), "Gemini wk 82% · Gemini 5h 98%");
+
+        let mut p = StreamParser::new(SubKind::Antigravity, 1_000_000);
+        let mut evs = Vec::new();
+        p.feed_line(r#"{"event":"init","conversation_id":"agy-conv-1"}"#, |e| evs.push(e));
+        p.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hi "}}"#, |e| evs.push(e));
+        p.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}"#, |e| evs.push(e));
+        p.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"output":"ok"}}}"#, |e| evs.push(e));
+        p.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"there"}}"#, |e| evs.push(e));
+        p.feed_line(r#"{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"Hi there","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_tokens":200},"denied_actions":[{"action":"command"}]}}"#, |e| evs.push(e));
+
+        assert_eq!(p.session_id.as_deref(), Some("agy-conv-1"));
+        assert_eq!(p.emitted_text, "Hi there");
+        assert_eq!(p.usage.input_tokens, 1200);
+        assert_eq!(p.usage.output_tokens, 40);
+        assert_eq!(p.permission_denials, 1);
+        assert!(evs.iter().any(|e| matches!(e, SubEvent::ToolStarted { access: Access::Shell, .. })));
+        assert!(evs.iter().any(|e| matches!(e, SubEvent::ToolFinished { ok: true, .. })));
+    }
+
+    #[test]
+    fn parses_kimi_providers_video_capabilities_and_stream_json() {
+        let json_raw = r#"{
+            "providers": { "managed:kimi-code": { "type": "kimi", "source": "oauth" } },
+            "models": {
+                "kimi-code/kimi-for-coding": {
+                    "provider": "managed:kimi-code",
+                    "model": "kimi-for-coding",
+                    "maxContextSize": 1048576,
+                    "capabilities": ["thinking", "image_in", "video_in", "tool_use"],
+                    "displayName": "K2.8 Preview",
+                    "supportEfforts": ["low", "high", "max"],
+                    "defaultEffort": "max"
+                }
+            }
+        }"#;
+        let (oauth, any, models) = parse_kimi_providers_json(json_raw);
+        assert!(oauth && any);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].name, "K2.8 Preview");
+        assert_eq!(models[0].context_length, 1_048_576);
+        assert!(models[0].video && models[0].vision && models[0].reasoning);
+        assert_eq!(models[0].efforts, vec!["low", "high", "max"]);
+
+        let mut p = StreamParser::new(SubKind::Kimi, 1_048_576);
+        let mut evs = Vec::new();
+        p.feed_line(r#"{"role":"assistant","content":"OK"}"#, |e| evs.push(e));
+        p.feed_line(r#"{"role":"meta","type":"session.resume_hint","session_id":"session_abc"}"#, |e| evs.push(e));
+        assert_eq!(p.emitted_text, "OK");
+        assert_eq!(p.session_id.as_deref(), Some("session_abc"));
+    }
+
+    #[test]
+    fn parses_codex_and_claude_and_gemini_streams() {
+        let mut codex = StreamParser::new(SubKind::Codex, 256_000);
+        let mut cevs = Vec::new();
+        codex.feed_line(r#"{"type":"thread.started","thread_id":"th_9"}"#, |e| cevs.push(e));
+        codex.feed_line(r#"{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"cargo test"}}"#, |e| cevs.push(e));
+        codex.feed_line(r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"cargo test","exit_code":0,"aggregated_output":"ok"}}"#, |e| cevs.push(e));
+        codex.feed_line(r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"All passing."}}"#, |e| cevs.push(e));
+        codex.feed_line(r#"{"type":"turn.completed","usage":{"input_tokens":800,"cached_input_tokens":300,"output_tokens":25}}"#, |e| cevs.push(e));
+        assert_eq!(codex.session_id.as_deref(), Some("th_9"));
+        assert_eq!(codex.emitted_text, "All passing.");
+        assert_eq!(codex.usage.input_tokens, 800);
+        assert_eq!(codex.usage.cached_tokens, 300);
+        assert!(cevs.iter().any(|e| matches!(e, SubEvent::ToolFinished { ok: true, .. })));
+
+        let caps = parse_cli_help("  --effort  Reasoning effort (none|low|medium|high|xhigh|max)\n  --output-format stream-json\n  --resume");
+        assert!(caps.supports_effort && caps.supports_stream_json && caps.supports_resume);
+        assert_eq!(caps.effort_choices, vec!["none", "low", "medium", "high", "xhigh", "max"]);
+    }
+
+    #[test]
+    fn parses_claude_and_gemini_stream_events() {
+        let mut p = StreamParser::new(SubKind::Claude, 200_000);
+        let mut evs = Vec::new();
+        p.feed_line(r#"{"type":"system","subtype":"init","session_id":"sess-123"}"#, |e| evs.push(e));
+        p.feed_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Checking..."}}}"#, |e| evs.push(e));
+        p.feed_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Done!"}}}"#, |e| evs.push(e));
+        p.feed_line(r#"{"type":"result","session_id":"sess-123","result":"Done!","is_error":false,"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":200,"output_tokens":50},"modelUsage":{"claude-sonnet":{"contextWindow":1000000}}}"#, |e| evs.push(e));
+        assert_eq!(p.emitted_text, "Done!");
+        assert_eq!(p.context_window, 1_000_000);
+
+        let mut g = StreamParser::new(SubKind::Gemini, 1_000_000);
+        let mut gevs = Vec::new();
+        g.feed_line(r#"{"type":"init","session_id":"gem-99"}"#, |e| gevs.push(e));
+        g.feed_line(r#"{"type":"message","role":"assistant","content":"Tests pass.","delta":true}"#, |e| gevs.push(e));
+        g.feed_line(r#"{"type":"result","status":"success","stats":{"input_tokens":500,"output_tokens":20,"cached":100}}"#, |e| gevs.push(e));
+        assert_eq!(g.session_id.as_deref(), Some("gem-99"));
+        assert_eq!(g.emitted_text, "Tests pass.");
+    }
+
+    #[test]
+    fn permission_mode_and_auto_connect_logic() {
+        assert_eq!(permission_args(SubKind::Claude, PermissionMode::AutoEdit), vec!["--permission-mode", "acceptEdits"]);
+        assert_eq!(permission_args(SubKind::Antigravity, PermissionMode::AutoEdit), vec!["--mode", "accept-edits"]);
+        assert_eq!(permission_args(SubKind::Antigravity, PermissionMode::Full), vec!["--mode", "auto", "--dangerously-skip-permissions"]);
+        assert_eq!(permission_args(SubKind::Kimi, PermissionMode::Plan), Vec::<String>::new());
+        assert_eq!(permission_args(SubKind::Kimi, PermissionMode::AutoEdit), vec!["-y"]);
+        assert_eq!(permission_args(SubKind::Kimi, PermissionMode::Full), vec!["--auto"]);
+        assert_eq!(permission_args(SubKind::Codex, PermissionMode::AutoEdit), vec!["--full-auto"]);
+
+        let mut sub = placeholder_sub(SubKind::Antigravity, &SubConfig::default());
+        sub.desktop_detected = true;
+        apply_config_state(&mut sub, SubKind::Antigravity, &SubConfig::default());
+        assert_eq!(sub.status, "desktop_only");
+        assert!(!sub.enabled);
+
+        sub.installed = true;
+        sub.signed_in = true;
+        apply_config_state(&mut sub, SubKind::Antigravity, &SubConfig::default());
+        assert_eq!(sub.status, "connected");
+        assert!(sub.enabled && sub.auto_connected);
+    }
+}

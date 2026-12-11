@@ -23,19 +23,20 @@
     <p class="boot-note">Starting LS Code…</p>
   </section>
 
-  <section id="signin" class="center-screen" hidden>
+  <section id="signin" class="center-screen signin-overlay" hidden>
     <div class="signin-card">
       <div class="mark" aria-hidden="true"><svg viewBox="0 0 64 64"><path class="m-fg" d="M13 13h9v29h14v9H13V13z"/><path class="m-fg" d="M28 13h23v23h-9V22H28V13z"/><rect class="m-ac" x="42" y="42" width="9" height="9" rx="1.5"/></svg></div>
-      <h1 id="signin-title">Sign in to LS Code</h1>
-      <p class="muted" id="signin-about">LS Code works with your LessStrict account. Signing in opens a page in your browser where you confirm a short code.</p>
+      <h1 id="signin-title">Sign in to LessStrict</h1>
+      <p class="muted" id="signin-about">Optional — unlock LessStrict cloud models, free promotional models, one-click site deploys, and Remote Control. Subscriptions, local models, and API keys work without an account.</p>
       <div id="signin-code" class="code-box" hidden>
         <span class="muted">Confirm this code in your browser</span>
         <strong id="signin-code-value"></strong>
         <span class="waiting"><i class="dot"></i> Waiting for you to approve…</span>
       </div>
       <p id="signin-error" class="error-text" hidden></p>
-      <button id="signin-go" class="btn primary">Sign in</button>
+      <button id="signin-go" class="btn primary">Sign in with browser</button>
       <button id="signin-noproxy" class="btn" hidden>Connect without the proxy</button>
+      <button id="signin-skip" class="btn">Continue without an account</button>
     </div>
   </section>
 
@@ -91,6 +92,7 @@
           <div class="mark big" aria-hidden="true"><svg viewBox="0 0 64 64"><path class="m-fg" d="M13 13h9v29h14v9H13V13z"/><path class="m-fg" d="M28 13h23v23h-9V22H28V13z"/><rect class="m-ac" x="42" y="42" width="9" height="9" rx="1.5"/></svg></div>
           <h2>What are we building?</h2>
           <p class="muted">Working in <span id="welcome-folder"></span><span id="welcome-git" class="welcome-git"></span></p>
+          <div id="welcome-setup" class="welcome-setup" hidden></div>
           <div class="ideas">
             <button class="idea" data-text="Map out this project's architecture, key entry points, build and test setup, and highlight the top 3 improvements worth making."><span class="idea-k">Explore</span><span class="idea-t">Explain this codebase</span></button>
             <button class="idea" data-text="Review all uncommitted changes in this workspace for bugs, edge cases, and regressions, ordered most serious first."><span class="idea-k">Review</span><span class="idea-t">Audit uncommitted diffs</span></button>

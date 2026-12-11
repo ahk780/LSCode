@@ -26,7 +26,7 @@ fn model(id: &str, name: &str, tools: bool) -> ModelInfo {
         context_length: 200_000,
         max_output_tokens: 8192,
         pricing: Pricing { input_per_1m: 1.0, output_per_1m: 5.0 },
-        capabilities: Capabilities { vision: false, tools, reasoning: false },
+        capabilities: Capabilities { vision: false, video: false, audio: false, tools, reasoning: false },
         effort_levels: vec![EffortLevel { id: "low".into(), name: "Low".into() }, EffortLevel { id: "high".into(), name: "High".into() }],
         default_effort: None,
         free: false,
@@ -35,6 +35,7 @@ fn model(id: &str, name: &str, tools: bool) -> ModelInfo {
         local: false,
         local_runtime: String::new(),
         local_size: String::new(),
+        subscription: String::new(),
     }
 }
 

@@ -44,6 +44,7 @@ mod sites;
 mod store;
 mod skills;
 mod sound;
+mod subscriptions;
 mod tools;
 mod tui;
 mod update;
@@ -176,6 +177,39 @@ enum Sub {
         #[command(subcommand)]
         action: Option<LocalAction>,
     },
+    /// Connect your existing Claude Code, Google AI (Gemini CLI), or Antigravity subscription.
+    Subscriptions {
+        #[command(subcommand)]
+        action: Option<SubAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SubAction {
+    /// Detect installed & signed-in subscription CLIs and show their status.
+    Status,
+    /// Open the official CLI sign-in flow (claude, agy, kimi, codex, gemini, copilot, opencode).
+    Login { id: String },
+    /// Enable a connected subscription in your model picker.
+    Enable { id: String },
+    /// Disable a connected subscription from your model picker.
+    Disable { id: String },
+    /// Run a live connection test for any subscription ID.
+    Test { id: String },
+    /// Set a custom executable path for a CLI subscription (pass "" to clear).
+    Path { id: String, path: String },
+    /// Pin a custom model ID under any subscription (future-proof for new releases).
+    AddModel { id: String, model: String },
+    /// Remove a custom model ID from a subscription.
+    RemoveModel { id: String, model: String },
+    /// Connect Z.AI GLM Coding Plan (stores key securely in system keychain).
+    ZaiConnect {
+        /// Region: "global" (api.z.ai) or "china" (open.bigmodel.cn).
+        #[arg(long, default_value = "global")]
+        region: String,
+    },
+    /// Disconnect Z.AI GLM Coding Plan and delete its key from the system keychain.
+    ZaiDisconnect,
 }
 
 #[derive(Subcommand)]
@@ -294,11 +328,15 @@ fn parse_mode(s: &str) -> Result<PermissionMode> {
     })
 }
 
-/// Everything a session needs from the server, fetched once at start.
+/// Everything a session needs at start: optional LessStrict account config plus local/BYOK/subscription models.
 pub struct Startup {
     pub api: Api,
     pub remote: RemoteConfig,
     pub models: Vec<ModelInfo>,
+    /// True when signed in to a LessStrict account and connected; false in local/guest or offline mode.
+    pub signed_in: bool,
+    /// Optional status note shown when falling back to local mode (e.g. offline or expired sign-in).
+    pub offline_note: Option<String>,
 }
 
 /// The error for "nobody is signed in on this computer", so a script can be told that apart from
@@ -326,20 +364,61 @@ pub async fn connect_config() -> Result<(Api, RemoteConfig)> {
     Ok((api, remote))
 }
 
+/// Connects to LessStrict when signed in, or boots directly into local-first guest mode when not
+/// signed in (or offline) so connected subscriptions, local models, and BYOK API keys always work.
 pub async fn connect() -> Result<Startup> {
-    let token = auth::load_token().ok_or_else(|| anyhow::Error::new(NotSignedIn("You are not signed in yet. Run: lscode login")))?;
-    let api = Api::new(Some(token))?;
-    let (remote, models) = tokio::join!(api.config(), api.models());
-    let remote = match remote {
-        Ok(r) => r,
-        Err(ApiError::Server { status: 401, .. }) => return Err(anyhow::Error::new(NotSignedIn("This computer's sign-in is no longer valid (it may have been removed on the dashboard). Run: lscode login"))),
-        Err(e) => return Err(api::into_anyhow(e)),
+    let Some(token) = auth::load_token() else {
+        let _ = subscriptions::detect_all().await;
+        let api = Api::new(None)?;
+        let remote = RemoteConfig::guest();
+        let mut models = Vec::new();
+        providers::extend(&mut models, true);
+        local::extend(&mut models, true);
+        subscriptions::extend(&mut models);
+        return Ok(Startup { api, remote, models, signed_in: false, offline_note: None });
     };
-    let mut models = models.unwrap_or_default();
-    api::mark_free(&mut models, &remote);
-    providers::extend(&mut models, remote.features.own_models);
-    local::extend(&mut models, remote.local_models_allowed());
-    Ok(Startup { api, remote, models })
+
+    let api = Api::new(Some(token))?;
+    let (remote, models, _) = tokio::join!(api.config(), api.models(), subscriptions::detect_all());
+    match remote {
+        Ok(remote) => {
+            let mut models = models.unwrap_or_default();
+            api::mark_free(&mut models, &remote);
+            providers::extend(&mut models, remote.features.own_models);
+            local::extend(&mut models, remote.local_models_allowed());
+            subscriptions::extend(&mut models);
+            Ok(Startup { api, remote, models, signed_in: true, offline_note: None })
+        }
+        Err(ApiError::Server { status: 401, .. }) => {
+            let remote = RemoteConfig::guest();
+            let mut models = Vec::new();
+            providers::extend(&mut models, true);
+            local::extend(&mut models, true);
+            subscriptions::extend(&mut models);
+            Ok(Startup {
+                api: Api::new(None)?,
+                remote,
+                models,
+                signed_in: false,
+                offline_note: Some("Your LessStrict sign-in expired. Working in local mode — click Sign in to reconnect.".to_string()),
+            })
+        }
+        Err(e) => {
+            // Never lock out local models, BYOK providers, or connected subscriptions when offline.
+            let remote = RemoteConfig::guest();
+            let mut models = Vec::new();
+            providers::extend(&mut models, true);
+            local::extend(&mut models, true);
+            subscriptions::extend(&mut models);
+            Ok(Startup {
+                api: Api::new(None)?,
+                remote,
+                models,
+                signed_in: false,
+                offline_note: Some(format!("LessStrict is unreachable ({e}) — working in local mode.")),
+            })
+        }
+    }
 }
 
 /// When ssh (started by the server vault) needs a password, it runs this same program and reads the
@@ -361,7 +440,7 @@ async fn main() {
     }
     // One TLS provider for the whole program; set before the first connection.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    if let Err(e) = run().await {
+    if let Err(e) = Box::pin(run()).await {
         eprintln!("{e}");
         std::process::exit(1);
     }
@@ -408,10 +487,13 @@ async fn run() -> Result<()> {
                 list();
                 return Ok(());
             }
-            // Everything that changes the list needs the feature enabled on the account.
-            let (_, remote) = connect_config().await?;
-            if !remote.features.own_models {
-                bail!("Your own AI providers are switched off at LessStrict.");
+            // Optional LessStrict switch check when signed in; local/guest users can always manage BYOK keys.
+            if auth::load_token().is_some() {
+                if let Ok((_, remote)) = connect_config().await {
+                    if !remote.features.own_models {
+                        bail!("Your own AI providers are switched off at LessStrict.");
+                    }
+                }
             }
             let said = match action {
                 ProviderAction::Add { which, name, address, context } => {
@@ -466,9 +548,12 @@ async fn run() -> Result<()> {
                 println!("{}", hw.summary);
                 return Ok(());
             }
-            let (_, remote) = connect_config().await?;
-            if !remote.local_models_allowed() {
-                bail!("{}", remote.local_models_reason());
+            if auth::load_token().is_some() {
+                if let Ok((_, remote)) = connect_config().await {
+                    if !remote.local_models_allowed() {
+                        bail!("{}", remote.local_models_reason());
+                    }
+                }
             }
             match action.unwrap_or(LocalAction::List) {
                 LocalAction::Hardware => {}
@@ -524,6 +609,89 @@ async fn run() -> Result<()> {
                 }
                 LocalAction::AddFolder { path } => {
                     let msg = local::add_folder(&path).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
+            }
+            return Ok(());
+        }
+        Some(Sub::Subscriptions { action }) => {
+            match action.unwrap_or(SubAction::Status) {
+                SubAction::Status => {
+                    let list = subscriptions::detect_all().await;
+                    let cfg = subscriptions::load_config();
+                    println!("AI Subscriptions (auto-connect: {}):", if cfg.auto_connect { "ON" } else { "off" });
+                    for s in &list {
+                        let tag = match s.status.as_str() {
+                            "connected" => "CONNECTED",
+                            "needs_login" => "SIGN IN  ",
+                            "desktop_only" => "APP ONLY ",
+                            "disabled" => "OFF      ",
+                            _ => "NOT FOUND",
+                        };
+                        let ver = if s.version.is_empty() { String::new() } else { format!(" v{}", s.version) };
+                        let mut caps = Vec::new();
+                        if s.supports_video { caps.push("video"); }
+                        if s.supports_audio { caps.push("audio"); }
+                        if s.supports_efforts { caps.push("efforts"); }
+                        let cap_str = if caps.is_empty() { String::new() } else { format!(" [{}]", caps.join(", ")) };
+                        println!("  [{tag}] {:<24} ({}{}){} — {}", s.name, s.cli_name, ver, cap_str, s.note);
+                        if s.enabled {
+                            let ids: Vec<&str> = s.models.iter().take(6).map(|m| m.id.as_str()).collect();
+                            let more = if s.models.len() > 6 { format!(" (+{} more)", s.models.len() - 6) } else { String::new() };
+                            println!("              Models: {}{}", ids.join(", "), more);
+                        } else if !s.installed {
+                            println!("              Setup:   {}", s.install_cmd);
+                        } else if !s.signed_in {
+                            println!("              Sign in: lscode subscriptions login {}", s.id);
+                        }
+                    }
+                }
+                SubAction::Login { id } => {
+                    let msg = subscriptions::launch_login(&id).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
+                SubAction::Enable { id } => {
+                    let _ = subscriptions::detect_all().await;
+                    let msg = subscriptions::set_enabled(&id, true).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
+                SubAction::Disable { id } => {
+                    let _ = subscriptions::detect_all().await;
+                    let msg = subscriptions::set_enabled(&id, false).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
+                SubAction::Test { id } => {
+                    println!("Testing {id} subscription...");
+                    let res = subscriptions::test_connection(&id).await;
+                    if res.ok {
+                        println!("OK — {} ({}) replied \"{}\" in {}ms.", res.name, res.model, res.reply, res.ttft_ms);
+                    } else {
+                        bail!("{}", res.error.unwrap_or_else(|| "Connection test failed.".to_string()));
+                    }
+                }
+                SubAction::Path { id, path } => {
+                    let msg = subscriptions::set_custom_path(&id, &path).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
+                SubAction::AddModel { id, model } => {
+                    let msg = subscriptions::add_custom_model(&id, &model).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
+                SubAction::RemoveModel { id, model } => {
+                    let msg = subscriptions::remove_custom_model(&id, &model).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
+                SubAction::ZaiConnect { region } => {
+                    let key = match std::env::var("ZAI_API_KEY") {
+                        Ok(k) if !k.trim().is_empty() => k,
+                        _ => read_secret("Z.AI GLM Coding Plan API key (hidden): ")?,
+                    };
+                    println!("Connecting Z.AI ({region})...");
+                    let msg = subscriptions::connect_zai(&key, &region).await.map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
+                SubAction::ZaiDisconnect => {
+                    let msg = subscriptions::disconnect_zai().map_err(|e| anyhow!("{e}"))?;
                     println!("{msg}");
                 }
             }
@@ -796,6 +964,9 @@ async fn run() -> Result<()> {
                 // A model of the user's own that was asked for by name and cannot be used: the run
                 // stops here, instead of quietly doing the work on a model LessStrict bills.
                 if let Some(m) = asked_model.as_deref().filter(|m| m.contains(':') && !s.models.iter().any(|x| x.id == *m)) {
+                    if subscriptions::is_subscription_id(m) {
+                        bail!("{}", subscriptions::gone(m));
+                    }
                     if local::is_local_id(m) {
                         bail!("{}", local::gone(m));
                     }

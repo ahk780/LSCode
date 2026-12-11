@@ -43,6 +43,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "effort", about: "Set how hard the model thinks" },
     SlashCommand { name: "mode", about: "Choose what may happen without asking" },
     SlashCommand { name: "providers", about: "Add models from OpenAI, Anthropic, Google and others with your own API key" },
+    SlashCommand { name: "subscriptions", about: "Connect Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, or OpenCode" },
     SlashCommand { name: "local", about: "Detect, search, download, and run local AI models on your computer" },
     SlashCommand { name: "unload", about: "Unload loaded local AI models to free GPU and system memory" },
     SlashCommand { name: "server", about: "Save servers the AI can use without seeing their login" },
@@ -178,6 +179,13 @@ pub const FORM_PROVIDER_MODEL: &str = "Add a model";
 
 /// The second line of a model in a list to choose from: whose it is, what it costs, what it holds.
 fn model_hint(m: &ModelInfo) -> String {
+    if !m.subscription.is_empty() {
+        let mut caps = Vec::new();
+        if m.capabilities.video { caps.push("video"); }
+        if m.capabilities.audio { caps.push("audio"); }
+        let extra = if caps.is_empty() { String::new() } else { format!("  ·  {}", caps.join("+")) };
+        return format!("{} (subscription · $0){extra}  ·  {}  ·  {}k context", m.subscription, m.id, m.context_length / 1000);
+    }
     if m.local {
         let rt = if m.local_runtime.is_empty() { "Local" } else { m.local_runtime.as_str() };
         let sz = if m.local_size.is_empty() { String::new() } else { format!("  ·  {}", m.local_size) };
@@ -1168,6 +1176,7 @@ impl App {
                 self.open_settings(page, "");
             }
             "local" => self.run_local(arg),
+            "subscription" | "subscriptions" | "subs" => self.run_subscriptions(arg),
             "proxy" => self.run_proxy(arg),
             "sound" | "sounds" => self.run_sound(arg),
             "browser" => self.run_browser(arg),
@@ -1949,6 +1958,81 @@ impl App {
                 self.push(Kind::Notice(format!("Device: {}", hw.summary)));
             }
             _ => self.push(Kind::Notice("Usage: /local (opens settings), /local scan, /local search <query>, /local enable <id>, /local disable <id>, /local folder <path>, /local hardware".to_string())),
+        }
+    }
+
+    /// `/subscriptions`: connect Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, or OpenCode.
+    fn run_subscriptions(&mut self, arg: &str) {
+        let (verb, rest) = arg.trim().split_once(' ').unwrap_or((arg.trim(), ""));
+        let rest = rest.trim();
+        match verb {
+            "" | "status" | "scan" => {
+                self.push(Kind::Notice("Scanning for installed AI subscriptions (Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, OpenCode)…".to_string()));
+                let notes = self.notes.clone();
+                let handle = self.handle.clone();
+                tokio::spawn(async move {
+                    let list = crate::subscriptions::detect_all().await;
+                    let mut lines = vec!["AI Subscriptions:".to_string()];
+                    for s in &list {
+                        let tag = match s.status.as_str() {
+                            "connected" => "CONNECTED",
+                            "needs_login" => "SIGN IN  ",
+                            "desktop_only" => "APP ONLY ",
+                            "disabled" => "OFF      ",
+                            _ => "NOT FOUND",
+                        };
+                        let ver = if s.version.is_empty() { String::new() } else { format!(" v{}", s.version) };
+                        lines.push(format!("  [{tag}] {:<24} ({}{}) — {}", s.name, s.cli_name, ver, s.note));
+                    }
+                    lines.push("Commands: /subscriptions login <id> · enable <id> · disable <id> · test <id> · add-model <id> <model>".to_string());
+                    let _ = notes.send(Kind::Notice(lines.join("\n")));
+                    handle.send(Command::ReloadProviders);
+                });
+            }
+            "login" if !rest.is_empty() => match crate::subscriptions::launch_login(rest) {
+                Ok(t) => self.push(Kind::Notice(t)),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            "enable" | "on" if !rest.is_empty() => match crate::subscriptions::set_enabled(rest, true) {
+                Ok(t) => {
+                    self.push(Kind::Notice(t));
+                    self.handle.send(Command::ReloadProviders);
+                }
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            "disable" | "off" if !rest.is_empty() => match crate::subscriptions::set_enabled(rest, false) {
+                Ok(t) => {
+                    self.push(Kind::Notice(t));
+                    self.handle.send(Command::ReloadProviders);
+                }
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            "add-model" if rest.contains(' ') => {
+                let (id, model) = rest.split_once(' ').unwrap();
+                match crate::subscriptions::add_custom_model(id, model) {
+                    Ok(t) => {
+                        self.push(Kind::Notice(t));
+                        self.handle.send(Command::ReloadProviders);
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            "test" if !rest.is_empty() => {
+                let id = rest.to_string();
+                self.push(Kind::Notice(format!("Testing {id} subscription…")));
+                let notes = self.notes.clone();
+                let handle = self.handle.clone();
+                tokio::spawn(async move {
+                    let res = crate::subscriptions::test_connection(&id).await;
+                    if res.ok {
+                        let _ = notes.send(Kind::Notice(format!("{} OK ({}, {} ms): {}", res.name, res.model, res.ttft_ms, res.reply)));
+                        handle.send(Command::ReloadProviders);
+                    } else {
+                        let _ = notes.send(Kind::Error(format!("{} test failed: {}", res.name, res.error.unwrap_or_else(|| "unknown error".to_string()))));
+                    }
+                });
+            }
+            _ => self.push(Kind::Notice("Usage: /subscriptions [scan|login <id>|enable <id>|disable <id>|test <id>|add-model <id> <model>] (ids: claude, agy, kimi, codex, gemini, zai, copilot, opencode)".to_string())),
         }
     }
 
@@ -3806,15 +3890,13 @@ impl Drop for TerminalGuard {
 
 /// `attach`: None starts a new session here; Some(id) opens a background session again (Some(None) = the latest).
 pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>>, open: Open, asked_model: Option<String>) -> Result<()> {
-    if auth::load_token().is_none() {
-        println!("Welcome to LS Code {VERSION}. This computer is not signed in yet, so let's do that first.");
-        auth::login().await?;
-        println!();
-    }
     let startup = connect().await?;
     let remote: RemoteConfig = startup.remote.clone();
     let models = startup.models.clone();
-    let mut start_note = None;
+    let mut start_note = startup.offline_note.clone();
+    if !startup.signed_in && models.is_empty() && start_note.is_none() {
+        start_note = Some("Running in local mode (no LessStrict account required). Connect a subscription with /subscriptions, enable a local model with /local, add an API key with /providers, or sign in with `lscode login`.".to_string());
+    }
     let attaching = attach.is_some();
     let hello = match attach {
         Some(session) => crate::daemon::Hello::Attach { session },
@@ -3848,8 +3930,8 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
     let (paste_tx, mut paste_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App {
         cwd,
-        email: remote.account.email.clone(),
-        plan: remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+        email: if startup.signed_in { remote.account.email.clone() } else { "Local mode".to_string() },
+        plan: if startup.signed_in { remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default() } else { String::new() },
         models,
         settings: settings.clone(),
         settings_seen: settings.clone(),

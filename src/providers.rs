@@ -290,6 +290,63 @@ pub fn local_route(name: &str, base: &str) -> Arc<Route> {
     })
 }
 
+/// Builds (or returns a cached) route for an API-backed subscription endpoint (e.g. Z.AI GLM Coding Plan)
+/// so it shares LS Code's native streaming, tool-calling, reasoning, and adaptive field fallback engine.
+pub fn direct_route(id: &str, name: &str, base: &str, wire: Wire, key: &str) -> Arc<Route> {
+    let clean_base = base.trim_end_matches('/').to_string();
+    let cache_key = (format!("sub:{id}:{name}:{key_hash}", key_hash = key.len()), clean_base.clone());
+    if let Ok(mut map) = LOCAL_ROUTES.lock() {
+        if let Some(existing) = map.get(&cache_key) {
+            if existing.key == key && existing.provider.wire == wire {
+                return existing.clone();
+            }
+        }
+        let r = Arc::new(Route {
+            provider: Provider {
+                id: id.to_string(),
+                preset: CUSTOM.to_string(),
+                name: name.to_string(),
+                base: clean_base,
+                wire,
+                context: None,
+                models: Vec::new(),
+                hidden: Vec::new(),
+                chosen: None,
+                fetched: 0,
+                problem: None,
+                signed_in: false,
+            },
+            key: key.to_string(),
+            dropped: Mutex::new(HashSet::new()),
+            limit: Mutex::new(None),
+        });
+        if map.len() > 48 {
+            map.clear();
+        }
+        map.insert(cache_key, r.clone());
+        return r;
+    }
+    Arc::new(Route {
+        provider: Provider {
+            id: id.to_string(),
+            preset: CUSTOM.to_string(),
+            name: name.to_string(),
+            base: clean_base,
+            wire,
+            context: None,
+            models: Vec::new(),
+            hidden: Vec::new(),
+            chosen: None,
+            fetched: 0,
+            problem: None,
+            signed_in: false,
+        },
+        key: key.to_string(),
+        dropped: Mutex::new(HashSet::new()),
+        limit: Mutex::new(None),
+    })
+}
+
 /// The provider behind a model id, and the model's own id there. None for a LessStrict model.
 pub fn route(model: &str) -> Option<(Arc<Route>, String)> {
     let (pid, mid) = model.split_once(':')?;
@@ -333,7 +390,7 @@ fn as_info(p: &Provider, m: &OwnModel) -> ModelInfo {
         context_length: if m.context > 0 { m.context } else { p.context.unwrap_or(USUAL_CONTEXT) },
         max_output_tokens: m.max_output,
         pricing: Pricing { input_per_1m: m.input_per_1m, output_per_1m: m.output_per_1m },
-        capabilities: Capabilities { vision: m.vision, tools: m.tools, reasoning: m.reasoning },
+        capabilities: Capabilities { vision: m.vision, video: false, audio: false, tools: m.tools, reasoning: m.reasoning },
         effort_levels: m.efforts.iter().map(|e| EffortLevel { id: e.clone(), name: effort_name(e) }).collect(),
         default_effort: None,
         free: false,
@@ -342,6 +399,7 @@ fn as_info(p: &Provider, m: &OwnModel) -> ModelInfo {
         local: false,
         local_runtime: String::new(),
         local_size: String::new(),
+        subscription: String::new(),
     }
 }
 

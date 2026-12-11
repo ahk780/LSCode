@@ -8,7 +8,7 @@
 
 ### Open-source AI coding agent for your desktop window and terminal — built in Rust.
 
-**Run local GPU models (Ollama, LM Studio, llama.cpp), bring your own API keys, or connect LessStrict.**  
+**No account required.** Connect your existing AI subscriptions (Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, OpenCode), run local GPU models (Ollama, LM Studio, llama.cpp), bring your own API keys, or optionally sign in to LessStrict Cloud.  
 Multi-agent Crews · Live Git & Diff Inspector · Automatic GPU/RAM Unloading · Browser Automation · MCP & Skills · Goal Mode with Judge
 
 <p>
@@ -23,6 +23,7 @@ Multi-agent Crews · Live Git & Diff Inspector · Automatic GPU/RAM Unloading ·
 <p>
   <a href="#quick-start">Quick Start</a> •
   <a href="#why-ls-code">Why LS Code</a> •
+  <a href="#connected-ai-subscriptions">Subscriptions</a> •
   <a href="#local-ai-models--gpu-memory-management">Local Models</a> •
   <a href="#bring-your-own-keys-byok">BYOK</a> •
   <a href="#autonomous-multi-agent-crews">Crews</a> •
@@ -68,15 +69,18 @@ cargo build --release --locked
 ```
 Compiled binaries land in `target/release/lscode` (and `target/release/lscode-app.exe` on Windows).
 
-### Start Coding
+### Start Coding (No Account Required)
+
+Launch straight into LS Code — any installed subscription CLI, local GPU runtime, or BYOK key works immediately without creating an account:
 
 ```bash
 cd your-project
-lscode login                        # Sign in once (free LessStrict account)
 lscode                              # Launch interactive terminal TUI
 lscode app                          # Open the native Desktop Studio window
+lscode subscriptions status         # Auto-detect Claude Code, Antigravity, Kimi, Codex, Gemini, Z.AI, Copilot, OpenCode
 lscode -p "fix failing tests"       # Single headless run (scripts & CI)
 lscode -p "ship auth flow" --goal   # Keep iterating until a separate judge verifies every criterion
+lscode login                        # Optional: sign in to LessStrict for hosted cloud models, free offers, Remote Control & /deploy
 ```
 
 ---
@@ -87,7 +91,8 @@ Most coding agents force a choice between a bare CLI or a heavy Electron app, or
 
 | Capability | What LS Code Gives You |
 |---|---|
-| **Desktop Studio + Native TUI** | Switch seamlessly between the native Desktop window (`lscode app`) and Ratatui terminal UI (`lscode`) — shared sessions, shared background daemon, zero Electron bloat. |
+| **Desktop Studio + Native TUI** | Switch seamlessly between the native Desktop window (`lscode app`) and Ratatui terminal UI (`lscode`) — shared sessions, shared background daemon, zero Electron bloat, **no account required**. |
+| **Connected AI Subscriptions** | Auto-detect and use your existing **Claude Code, Google Antigravity, Kimi Code (with video + 1M context), OpenAI Codex, Gemini CLI, Z.AI GLM Coding Plan, GitHub Copilot, and OpenCode** subscriptions with dynamic model discovery, reasoning efforts, live quota, and video/audio capabilities. |
 | **Local GPU Models + Auto-Unload** | Native **Ollama** (`/api/chat` with `num_ctx` & `<think>`), **LM Studio**, and built-in **`llama.cpp` GGUF runner** — with hardware fit badges, resumable Hugging Face downloads, live `tok/s` benchmarks, configurable **idle auto-unload**, unload-on-switch, and one-click **Unload GPU**. |
 | **Private BYOK Providers** | Connect **OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter**, or any OpenAI-compatible server. API keys stay strictly in your OS keychain; requests go directly to your provider; transcripts stay on your machine. |
 | **Autonomous Multi-Agent Crews** | Orchestrate teams of specialized agents passing items across a Kanban stage board — per-robot models, human approval gates, non-stop execution, and live animated mission control. |
@@ -123,6 +128,30 @@ Most coding agents force a choice between a bare CLI or a heavy Electron app, or
     </td>
   </tr>
 </table>
+
+---
+
+## Connected AI Subscriptions
+
+Already paying for an AI coding plan? Use it inside LS Code's Desktop Studio, TUI, and Crews at **$0 extra cost** — LS Code automatically detects installed official CLIs and queries live models, capabilities, flags, and quotas dynamically (zero hardcoded model lock-in).
+
+| Subscription | Auto-Detected Tool | Capabilities |
+|---|---|---|
+| **Claude Code** (Anthropic Pro / Max) | `claude` CLI | Streaming, thinking, reasoning efforts, native `--resume` |
+| **Google Antigravity** (Google AI) | `agy` CLI & Desktop UI | Dynamic `agy models`, live `agy usage` quota, efforts, vision & video |
+| **Kimi Code** (Moonshot AI) | `kimi` CLI | Dynamic `kimi provider list`, **video + vision**, 1M context, efforts |
+| **ChatGPT / OpenAI Codex** | `codex` CLI | Reasoning efforts, live JSONL streaming, session resume |
+| **Google AI / Gemini CLI** | `gemini` CLI | Multimodal **video, audio & vision**, native session resume |
+| **Z.AI GLM Coding Plan** | Direct API (Global & China) | Dynamic `/models`, API key stored strictly in your OS keychain |
+| **GitHub Copilot** | `copilot` CLI | Live streaming & tool execution via your Copilot plan |
+| **OpenCode** | `opencode` CLI | Dynamic `opencode models` across all configured OpenCode providers |
+
+**Strict credential boundary:** LS Code delegates turns to each official installed CLI and never reads, copies, or uploads OAuth tokens from any third-party tool.
+
+```bash
+lscode subscriptions status         # Auto-detect installed subscriptions, models, and live quota
+lscode subscriptions enable claude  # Enable or disable a connected subscription
+```
 
 ---
 
@@ -202,6 +231,7 @@ lscode -p "task" --goal             # Goal mode with independent judge verificat
 lscode --continue | --resume        # Continue latest or pick an earlier session
 lscode sessions | attach [id]       # List or re-attach to background daemon sessions
 lscode crew                         # Inspect and manage autonomous Crews
+lscode subscriptions status         # Auto-detect and manage connected AI subscriptions
 lscode local hardware | scan        # Inspect GPU hardware and local models
 lscode providers add | list         # Manage local keychain BYOK providers
 lscode acp                          # Start Agent Client Protocol server for editors
@@ -236,10 +266,11 @@ LS Code separates the **Agent Engine** from every UI surface via a typed `Comman
                           ┌───────────────────┼───────────────────┐
                           ▼                   ▼                   ▼
                    Model Routers          Core Tools       Orchestration
-                • Local (Ollama/LM     • Files & Search   • Multi-Agent Crews
-                  Studio/llama.cpp)    • Shell + Guard    • Goal Mode + Judge
-                • BYOK (Keychain)      • Git & Worktrees  • Subagents & Races
-                • LessStrict Cloud     • Browser & MCP    • Schedules & Hooks
+                • Subscriptions (8 CLIs) • Files & Search   • Multi-Agent Crews
+                • Local (Ollama/LM       • Shell + Guard    • Goal Mode + Judge
+                  Studio/llama.cpp)      • Git & Worktrees  • Subagents & Races
+                • BYOK (Keychain)        • Browser & MCP    • Schedules & Hooks
+                • LessStrict Cloud (opt)
 ```
 
 For the full module-by-module breakdown, daemon protocol, compaction algorithm, and test harness guide, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.

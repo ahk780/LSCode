@@ -135,6 +135,10 @@ pub struct Saved {
     /// Timers the model set that have not gone off yet.
     #[serde(default)]
     pub timers: crate::wake::Timers,
+    /// Native session IDs for connected subscription CLIs (claude, gemini, agy) so multi-turn
+    /// conversations resume seamlessly across turns and saved sessions.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub external_sessions: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,7 +359,7 @@ pub fn list_all() -> Vec<SavedInfo> {
             cache.retain(|k, _| live.contains(k));
         }
     }
-    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     out
 }
 

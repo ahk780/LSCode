@@ -71,13 +71,14 @@ window.afterLoad = () => { syncEmpty(); foldAllUsers(); };
 // ---------- Settings: sections, and a list to move between them ----------
 S.settingsPage = "Work";
 // The sections in the order a person looks for them, under the short names the list shows.
-const PAGE_ORDER = ["Work", "models", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "channels", "schedules", "hooks", "remote", "proxy", "About"];
-const PAGE_NAMES = { Work: "General", models: "Models and limits", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", channels: "Telegram and alerts", schedules: "Scheduled tasks", remote: "Remote control" };
+const PAGE_ORDER = ["Work", "models", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "channels", "schedules", "hooks", "remote", "proxy", "About"];
+const PAGE_NAMES = { Work: "General", models: "Models and limits", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", channels: "Telegram and alerts", schedules: "Scheduled tasks", remote: "Remote control" };
 const PAGE_ICONS = {
   Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13"/>',
   Sounds: '<path d="M3 6.5v3h2.5L9 12.5v-9L5.5 6.5zM11.5 6a3 3 0 0 1 0 4"/>',
   Work: '<path d="M8 2l5 2.5v3.5c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4.5z"/>',
   models: '<circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/>',
+  subscriptions: '<path d="M9.5 2 4 8.8h4.2L6.5 14 12 7.2H7.8z"/>',
   skills: '<path d="M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z"/>',
   custom: '<path d="M3 4.5L6.5 8 3 11.5M8 11.5h5"/>',
   providers: '<circle cx="5.2" cy="10.8" r="2.7"/><path d="M7.2 8.8 13 3M10.6 5.4l1.9 1.9M12 4l1.5 1.5"/>',
@@ -219,19 +220,29 @@ window.foldUserMessage = fold;
 
 // Turn-level action bars (Copy, Retry, Edit, Rewind) are handled cleanly without layout shift by studio.js.
 
-// ---------- Who is signed in ----------
+// ---------- Who is signed in (or Local mode) ----------
 function drawAccount() {
   const box = $("account");
-  if (!S.boot || !S.boot.email || box.dataset.for === S.boot.email + S.boot.plan) return;
-  box.dataset.for = S.boot.email + S.boot.plan;
+  if (!S.boot) return;
+  const key = S.boot.signedIn ? `in:${S.boot.email}:${S.boot.plan}` : "guest";
+  if (box.dataset.for === key) return;
+  box.dataset.for = key;
   box.textContent = "";
-  const who = el("i", "avatar");
-  who.dataset.l = S.boot.email.slice(0, 1).toUpperCase();
-  who.style.setProperty("--h", hueOf(S.boot.email));
-  const text = el("span", "who", S.boot.email);
-  box.append(who, text);
-  if (S.boot.plan) box.appendChild(el("span", "plan", S.boot.plan));
-  box.title = S.boot.email;
+  if (S.boot.signedIn && S.boot.email) {
+    const who = el("i", "avatar");
+    who.dataset.l = S.boot.email.slice(0, 1).toUpperCase();
+    who.style.setProperty("--h", hueOf(S.boot.email));
+    const text = el("span", "who", S.boot.email);
+    box.append(who, text);
+    if (S.boot.plan) box.appendChild(el("span", "plan", S.boot.plan));
+    box.title = S.boot.email;
+  } else {
+    const who = el("i", "avatar guest");
+    who.dataset.l = "L";
+    who.style.setProperty("--h", 215);
+    box.append(who, el("span", "who", "Local mode"), el("span", "plan signin-pill", "Sign in"));
+    box.title = "Working in local mode — click for menu or to sign in to LessStrict";
+  }
 }
 const drawTopLook2 = drawTop;
 drawTop = function () { drawTopLook2(); drawAccount(); };
@@ -256,7 +267,10 @@ function paletteCommands() {
     mode("plan", "Plan only", "Reads and plans, changes nothing"),
     { kind: "Settings", name: "Settings", about: "", run: () => $("open-settings").click() },
   ];
-  for (const [key, title] of [["Work", "General"], ["models", "Models and limits"], ["providers", "Your own models"], ["local", "Local models"], ["Browser", "Browser"], ["Sounds", "Sounds"], ["skills", "Skills"], ["custom", "Commands & agents"], ["mcp", "MCP servers"], ["memory", "Memory"], ["servers", "Servers"], ["dbs", "Databases"], ["channels", "Telegram and alerts"], ["schedules", "Scheduled tasks"], ["hooks", "Hooks"], ["remote", "Remote control"], ["proxy", "Proxy"]]) {
+  if (S.boot && !S.boot.signedIn) {
+    list.push({ kind: "Account", name: "Sign in to LessStrict", about: "Optional — cloud models, free offers, Remote Control, /deploy", run: () => { if (window.openSignIn) window.openSignIn(true); } });
+  }
+  for (const [key, title] of [["Work", "General"], ["models", "Models and limits"], ["subscriptions", "Subscriptions"], ["providers", "Your own models"], ["local", "Local models"], ["Browser", "Browser"], ["Sounds", "Sounds"], ["skills", "Skills"], ["custom", "Commands & agents"], ["mcp", "MCP servers"], ["memory", "Memory"], ["servers", "Servers"], ["dbs", "Databases"], ["channels", "Telegram and alerts"], ["schedules", "Scheduled tasks"], ["hooks", "Hooks"], ["remote", "Remote control"], ["proxy", "Proxy"]]) {
     list.push({ kind: "Settings", name: title, about: "", run: () => { $("open-settings").click(); showSettingsPage(key); } });
   }
   for (const [name, about, fn] of MORE) if (!list.some((x) => x.name === name)) list.push({ kind: "Do", name: name.replace(/…$/, ""), about, run: fn });

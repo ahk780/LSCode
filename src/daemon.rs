@@ -330,6 +330,8 @@ struct CachedStartup {
     api: crate::api::Api,
     remote: crate::api::RemoteConfig,
     models: Vec<crate::api::ModelInfo>,
+    signed_in: bool,
+    offline_note: Option<String>,
 }
 
 static STARTUP_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedStartup>>> = LazyLock::new(|| tokio::sync::Mutex::new(None));
@@ -339,7 +341,17 @@ async fn daemon_connect() -> Result<crate::Startup> {
     let mut guard = STARTUP_CACHE.lock().await;
     if let Some(c) = guard.as_ref() {
         if c.token == token && c.at.elapsed() < Duration::from_secs(120) {
-            return Ok(crate::Startup { api: c.api.clone(), remote: c.remote.clone(), models: c.models.clone() });
+            let mut models = c.models.clone();
+            crate::providers::extend(&mut models, c.remote.features.own_models);
+            crate::local::extend(&mut models, c.remote.local_models_allowed());
+            crate::subscriptions::extend(&mut models);
+            return Ok(crate::Startup {
+                api: c.api.clone(),
+                remote: c.remote.clone(),
+                models,
+                signed_in: c.signed_in,
+                offline_note: c.offline_note.clone(),
+            });
         }
     }
     let fresh = crate::connect().await?;
@@ -349,6 +361,8 @@ async fn daemon_connect() -> Result<crate::Startup> {
         api: fresh.api.clone(),
         remote: fresh.remote.clone(),
         models: fresh.models.clone(),
+        signed_in: fresh.signed_in,
+        offline_note: fresh.offline_note.clone(),
     });
     Ok(fresh)
 }

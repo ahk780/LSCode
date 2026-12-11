@@ -43,7 +43,7 @@ function rankOf(id, updated, busy) {
 const busyNow = (id) => (S.state && S.state.session === id && S.busy) || !!liveOf(id);
 function newestFirst(list) {
   const rank = new Map(list.map((x) => [x.id, rankOf(x.id, x.updated, busyNow(x.id))]));
-  return [...list].sort((a, b) => rank.get(b.id) - rank.get(a.id) || b.updated - a.updated);
+  return [...list].sort((a, b) => rank.get(b.id) - rank.get(a.id) || b.updated - a.updated || a.id.localeCompare(b.id));
 }
 // When each project was last opened in this window: opening one is using it.
 S.openedAt = new Map();
@@ -216,13 +216,13 @@ function drawList() {
   // first. Skip FLIP layout reads completely when the row keys and order have not changed.
   const moving = orderChanged && !first && !calmMotion() && find === drawnFind && !document.hidden;
   const was = new Map();
-  if (moving) for (const [k, n] of Rows) was.set(k, n.offsetTop);
+  if (moving) for (const [k, n] of Rows) if (!n.hidden) was.set(k, n.offsetTop);
   const keys = new Set(nextKeys);
   const leaving = [];
   for (const [k, n] of Rows) {
     if (keys.has(k)) continue;
     Rows.delete(k);
-    if (moving && n.isConnected) leaving.push([n, n.offsetHeight]);
+    if (moving && n.isConnected && !n.hidden) leaving.push([n, n.offsetHeight]);
     else n.remove();
   }
   // Batch offsetHeight reads above before mutating classes/animations to avoid layout thrashing.
@@ -232,8 +232,10 @@ function drawList() {
     a.onfinish = a.oncancel = () => n.remove();
   }
   let before = box.firstElementChild;
-  // Rows on their way out keep their place until they are gone.
-  const skipGoing = () => { while (before && (before.classList.contains("going") || before.classList.contains("none"))) before = before.nextElementSibling; };
+  // Rows on their way out and non-row decorations (date-group headers, empty notices) stay skipped
+  // so unchanged rows are never shuffled in the DOM.
+  const isMeta = (n) => n.classList.contains("going") || n.classList.contains("none") || n.classList.contains("side-group") || n.classList.contains("studio-fts-wrap") || n.classList.contains("side-empty");
+  const skipGoing = () => { while (before && isMeta(before)) before = before.nextElementSibling; };
   for (const it of items) {
     let row = Rows.get(it.key);
     const fresh = !row;
@@ -249,9 +251,13 @@ function drawList() {
     if (!none) { none = el("div", "none"); box.appendChild(none); }
     setText(none, find ? "No conversation matches." : "Your conversations appear here.");
   } else if (none) none.remove();
+  // Apply date-group headers and filter visibility before measuring post-move FLIP positions so
+  // headers never cause false jump animations.
+  if (typeof window.decorateSessions === "function") window.decorateSessions();
   if (moving) {
     const deltas = [];
     for (const [k, n] of Rows) {
+      if (n.hidden) continue;
       const from = was.get(k);
       if (from === undefined) continue;
       const by = from - n.offsetTop;
@@ -326,4 +332,4 @@ setBusy = function (on) { setBusyBase(on); drawSessions(); };
 const drawSheetBase = drawSheet;
 drawSheet = function () { drawSheetBase(); drawSessions(); };
 // "5 min ago" goes on counting while the window is open.
-setInterval(() => { if (S.boot && S.boot.signedIn && !document.hidden && !S.loading) drawSessions(); }, 30000);
+setInterval(() => { if (S.boot && (S.boot.ready || S.boot.signedIn) && !document.hidden && !S.loading) drawSessions(); }, 30000);

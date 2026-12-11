@@ -778,7 +778,8 @@ function drawTop() {
   if (!st) return;
   if (t.tagName === "BUTTON" && !(S.opening && S.opening.key)) t.textContent = st.title || S.asked || "New conversation";
   const model = S.models.find((m) => m.id === st.model);
-  $("model-name").textContent = model ? model.name || model.id : st.model || "…";
+  $("model-name").textContent = model ? model.name || model.id : st.model || "Choose a model";
+  drawWelcomeSetup();
   // The task list that stays in the panel is only the open conversation's own.
   if (S.planFor && st.session && S.planFor !== st.session) drawPlanOf(st.session);
   drawModelMenu($("model-select").querySelector(".menu"), st);
@@ -812,25 +813,28 @@ function drawModelMenu(menu, st) {
   // Someone is typing in it or moving through it: leave it as it is.
   if (!menu.hidden && menu.contains(document.activeElement)) return;
   const all = S.models;
-  const sig = JSON.stringify([st.model, all.map((m) => [m.id, m.name, m.provider, m.local, m.local_runtime, m.local_size, m.free, m.free_until, m.context_length, m.capabilities?.vision, m.capabilities?.reasoning, m.pricing?.input_per_1m, m.pricing?.output_per_1m])]);
+  const sig = JSON.stringify([!!(S.boot && S.boot.signedIn), st.model, all.map((m) => [m.id, m.name, m.provider, m.local, m.local_runtime, m.local_size, m.subscription, m.free, m.free_until, m.context_length, m.capabilities?.vision, m.capabilities?.video, m.capabilities?.audio, m.capabilities?.reasoning, m.pricing?.input_per_1m, m.pricing?.output_per_1m])]);
   if (menu.dataset.sig === sig) return;
   menu.dataset.sig = sig;
   menu.textContent = "";
   const own = all.some((m) => m.provider);
   const hasLocal = all.some((m) => m.local);
-  const grouped = own || hasLocal;
+  const hasSub = all.some((m) => m.subscription);
+  const grouped = own || hasLocal || hasSub;
   const list = el("div", "menu-list");
   const fill = (typed) => {
     list.textContent = "";
     const want = typed.trim().toLowerCase();
-    const fits = (m) => !want || `${m.name || ""} ${m.id} ${m.local ? `local ${m.local_runtime || ""}` : m.provider || "lessstrict"} ${m.capabilities?.reasoning ? "reasoning" : ""} ${m.capabilities?.vision ? "vision" : ""}`.toLowerCase().includes(want);
+    const fits = (m) => !want || `${m.name || ""} ${m.id} ${m.subscription ? `subscription ${m.subscription}` : m.local ? `local ${m.local_runtime || ""}` : m.provider || "lessstrict"} ${m.capabilities?.reasoning ? "reasoning" : ""} ${m.capabilities?.vision ? "vision" : ""} ${m.capabilities?.video ? "video" : ""} ${m.capabilities?.audio ? "audio" : ""}`.toLowerCase().includes(want);
     let group = null;
     for (const m of all.filter(fits)) {
-      const g = m.local ? "Local" : m.provider || (grouped ? "LessStrict" : "");
+      const g = m.subscription ? m.subscription : m.local ? "Local" : m.provider || (grouped ? "LessStrict" : "");
       if (g && g !== group) {
         group = g;
         const h = el("div", "menu-group", g);
-        if (m.local) {
+        if (m.subscription) {
+          h.appendChild(el("span", "", "· your subscription"));
+        } else if (m.local) {
           h.appendChild(el("span", "", "· on this device"));
           const ej = el("button", "menu-group-btn", "Unload GPU");
           ej.type = "button";
@@ -847,19 +851,22 @@ function drawModelMenu(menu, st) {
       }
       const b = el("button", m.id === st.model ? "on" : "");
       const n = el("span", "n", m.name || m.id);
+      if (m.subscription) n.appendChild(el("span", "tag sub", "subscription"));
       if (m.local) n.appendChild(el("span", "tag local", m.local_runtime || "local"));
       if (m.free) n.appendChild(el("span", "tag free", m.free_until ? `free ${m.free_until}` : "free"));
       if (m.capabilities && m.capabilities.reasoning) n.appendChild(el("span", "tag reason", "reasoning"));
+      if (m.capabilities && m.capabilities.video) n.appendChild(el("span", "tag video", "video"));
+      if (m.capabilities && m.capabilities.audio) n.appendChild(el("span", "tag audio", "audio"));
       if (m.capabilities && m.capabilities.vision) n.appendChild(el("span", "tag eyes", "sees pictures"));
       // A model of the user's own is billed by its provider: a price is shown only when the provider gave one.
       const priced = m.pricing && (m.pricing.input_per_1m || m.pricing.output_per_1m);
-      const price = m.local ? [m.local_size, "local · $0"].filter(Boolean).join(" · ") : m.provider ? (priced ? `about $${+m.pricing.input_per_1m.toFixed(2)} in · $${+m.pricing.output_per_1m.toFixed(2)} out per 1M` : `billed by ${m.provider}`) : m.pricing ? `$${m.pricing.input_per_1m} in · $${m.pricing.output_per_1m} out per 1M` : "";
+      const price = m.subscription ? "your subscription · $0" : m.local ? [m.local_size, "local · $0"].filter(Boolean).join(" · ") : m.provider ? (priced ? `about $${+m.pricing.input_per_1m.toFixed(2)} in · $${+m.pricing.output_per_1m.toFixed(2)} out per 1M` : `billed by ${m.provider}`) : m.pricing ? `$${m.pricing.input_per_1m} in · $${m.pricing.output_per_1m} out per 1M` : "";
       const holds = m.context_length >= 1e6 ? `${+(m.context_length / 1e6).toFixed(1)}M context` : m.context_length ? `${Math.round(m.context_length / 1000)}k context` : "";
       b.append(n, el("span", "d", [holds, price].filter(Boolean).join(" · ")));
       b.addEventListener("click", () => { post({ t: "model", id: m.id }); closeMenus(); });
       list.appendChild(b);
     }
-    if (!list.childNodes.length) list.appendChild(el("div", "menu-none", "No model fits that."));
+    if (!list.childNodes.length) list.appendChild(el("div", "menu-none", all.length ? "No model fits that." : "No models connected yet — pick a source below."));
   };
   if (all.length > 5) {
     const box = el("div", "menu-find");
@@ -889,14 +896,24 @@ function drawModelMenu(menu, st) {
   });
   menu.appendChild(list);
   fill("");
+  if (S.boot && !S.boot.signedIn) {
+    const cloudBtn = el("button", "menu-cloud-cta");
+    cloudBtn.type = "button";
+    cloudBtn.append(el("span", "n", "Sign in to LessStrict"), el("span", "d", "Unlock hosted cloud models & free offers →"));
+    cloudBtn.addEventListener("click", () => { closeMenus(); openSignIn(true); });
+    menu.appendChild(cloudBtn);
+  }
   const foot = el("div", "menu-more-row");
+  const subBtn = el("button", "menu-more-btn");
+  subBtn.textContent = hasSub ? "Subscriptions" : "Connect subscription";
+  subBtn.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("subscriptions"); });
   const locBtn = el("button", "menu-more-btn");
-  locBtn.textContent = hasLocal ? "Manage local models" : "Local models";
+  locBtn.textContent = hasLocal ? "Local models" : "Local models";
   locBtn.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("local"); });
   const more = el("button", "menu-more menu-more-btn");
-  more.textContent = own ? "Manage your own models" : "Add your own models";
+  more.textContent = own ? "API keys" : "API keys";
   more.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("providers"); });
-  foot.append(locBtn, more);
+  foot.append(subBtn, locBtn, more);
   menu.appendChild(foot);
 }
 function drawUsage() {
@@ -1021,7 +1038,11 @@ function drawSettingsNow() {
   row(g2, "Secret firewall", "Hides keys and passwords found in files and output from the AI.", sw(!!s.secrets_hidden, (on) => set({ secrets_hidden: on })));
 
   const g5 = group("About");
-  row(g5, `LS Code ${S.boot.version}`, `${S.boot.email}${S.boot.plan ? ` · ${S.boot.plan} plan` : ""}`, (() => { const b = el("button", "btn small", "Sign out"); b.addEventListener("click", () => { if (S.busy) return toast("Stop the running task first."); post({ t: "signout" }); }); return b; })());
+  if (S.boot.signedIn) {
+    row(g5, `LS Code ${S.boot.version}`, `${S.boot.email}${S.boot.plan ? ` · ${S.boot.plan} plan` : ""}`, (() => { const b = el("button", "btn small", "Sign out"); b.addEventListener("click", () => { if (S.busy) return toast("Stop the running task first."); post({ t: "signout" }); }); return b; })());
+  } else {
+    row(g5, `LS Code ${S.boot.version}`, "Local mode — no LessStrict account required. Sign in anytime for cloud models, free offers, Remote Control, and site deploys.", (() => { const b = el("button", "btn small primary", "Sign in"); b.addEventListener("click", () => { $("settings").hidden = true; openSignIn(true); }); return b; })());
+  }
   if (!S.boot.store) row(g5, "Update automatically", "A newer LS Code is fetched when you start it and used from the next start. Off: you are told, and choose when.", sw(!s.auto_update_off, (on) => set({ auto_update_off: !on })));
   g5.appendChild(el("div", "d muted", "What you change here applies to this conversation and is where new ones start. Conversations that are already open elsewhere keep their own settings. The terminal shows the same settings and the same sessions: it is the same LS Code."));
   if (window.moreSettings) window.moreSettings(body);
@@ -1087,30 +1108,77 @@ function drawAttached() {
 }
 function stop() { post({ t: "stop" }); }
 
+function openSignIn(startNow) {
+  $("signin-title").textContent = "Sign in to LessStrict";
+  $("signin-about").textContent = "Optional — unlock LessStrict cloud models, free promotional models, one-click site deploys, and Remote Control. Subscriptions, local models, and API keys work without an account.";
+  $("signin-error").hidden = true;
+  $("signin-noproxy").hidden = true;
+  $("signin-code").hidden = true;
+  $("signin-go").hidden = false;
+  $("signin-go").textContent = "Sign in with browser";
+  $("signin-skip").textContent = startNow ? "Cancel — stay in local mode" : "Continue without an account";
+  $("signin").hidden = false;
+  if (startNow) {
+    $("signin-go").hidden = true;
+    post({ t: "signin" });
+  }
+}
+window.openSignIn = openSignIn;
+
+function drawWelcomeSetup() {
+  const host = $("welcome-setup");
+  if (!host) return;
+  const needSetup = (S.models || []).length === 0;
+  host.hidden = !needSetup;
+  if (!needSetup) return;
+  if (host.dataset.drawn === "1") return;
+  host.dataset.drawn = "1";
+  host.textContent = "";
+  host.appendChild(el("div", "welcome-setup-h", "Connect an AI model to get started — no account required"));
+  const grid = el("div", "welcome-setup-grid");
+  const cards = [
+    ["Subscriptions", "Claude Code, Antigravity, Kimi, Codex, Gemini, Z.AI", () => { $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("subscriptions"); }],
+    ["Local models", "Ollama, LM Studio, or built-in GGUF runner", () => { $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("local"); }],
+    ["API keys (BYOK)", "OpenAI, Anthropic, Google, OpenRouter, or custom", () => { $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("providers"); }],
+    ["LessStrict Cloud", "Sign in for hosted & free models, /deploy, Remote", () => openSignIn(true)],
+  ];
+  for (const [k, d, fn] of cards) {
+    const b = el("button", "ws-setup-card");
+    b.type = "button";
+    b.append(el("span", "idea-k", k), el("span", "idea-t", d));
+    b.addEventListener("click", fn);
+    grid.appendChild(b);
+  }
+  host.appendChild(grid);
+}
+
 // ---------- What the program sends ----------
 window.ls = {
   recv(m) {
     // The conversation on screen is fading out (see beginLoad): this is taken in right after.
     if (Load.held) { Load.held.push(m); return; }
     switch (m.t) {
-      case "boot":
+      case "boot": {
+        const booted = !!(m.ready || m.signedIn);
         S.boot = m; S.models = m.models || []; S.settings = m.settings || {}; S.cwd = m.cwd || "";
         $("boot").hidden = true;
-        $("signin").hidden = m.signedIn;
-        $("shell").hidden = !m.signedIn;
+        $("signin").hidden = booted;
+        $("shell").hidden = !booted;
         $("app").classList.remove("loading");
-        if (m.signedIn) {
+        if (booted) {
           $("version").textContent = m.version;
-          $("account").textContent = `${m.email}${m.plan ? ` · ${m.plan}` : ""}`;
+          $("account").textContent = m.signedIn ? `${m.email}${m.plan ? ` · ${m.plan}` : ""}` : "Local mode · Sign in";
           S.replaying = !!m.replaying;
           $("folder-name").textContent = S.cwd;
           $("welcome-folder").textContent = short(S.cwd);
+          drawWelcomeSetup();
           post({ t: "sessions" });
           $("input").focus();
           // A session of this window's own has nothing to replay: it is here already.
           loadProgress();
         }
         break;
+      }
       case "events":
         // The events are the conversation on screen's own: the program sends no other. They are not
         // marked with it: many are plain strings ("TurnStarted", "Cleared"), and in strict mode
@@ -1126,15 +1194,18 @@ window.ls = {
         drawSessions();
         break;
       case "mcp": S.mcp = m.list; if (!$("settings").hidden) drawSettings(); break;
-      case "signin": $("signin-code").hidden = false; $("signin-code-value").textContent = m.code; $("signin-go").hidden = true; $("signin-error").hidden = true; break;
+      case "signin": $("signin").hidden = false; $("signin-code").hidden = false; $("signin-code-value").textContent = m.code; $("signin-go").hidden = true; $("signin-error").hidden = true; $("signin-skip").textContent = "Cancel — stay in local mode"; break;
+      case "signin_done": $("signin").hidden = true; $("signin-code").hidden = true; $("signin-go").hidden = false; break;
       case "signin_error": {
+        $("signin").hidden = false;
         $("signin-error").textContent = m.text; $("signin-error").hidden = false; $("signin-code").hidden = true; $("signin-go").hidden = false; $("signin-go").textContent = "Try again";
+        $("signin-skip").textContent = "Continue in local mode";
         // Not being able to reach LessStrict is not a sign-in problem, and a proxy in the way is the first suspect.
-        $("signin-title").textContent = m.unreachable ? "LS Code cannot reach LessStrict" : "Sign in to LS Code";
+        $("signin-title").textContent = m.unreachable ? "LS Code cannot reach LessStrict" : "Sign in to LessStrict";
         $("signin-about").textContent = m.proxy
-          ? `LS Code is set to connect through your proxy (${m.proxy}), and the connection did not get through it. A proxy that has run out, expired or changed its login does this. You can connect without it; the address stays saved, and you can switch it back on in Settings.`
-          : m.unreachable ? "Check your internet connection, then try again." + (m.signedIn ? " You are still signed in." : "")
-          : "LS Code works with your LessStrict account. Signing in opens a page in your browser where you confirm a short code.";
+          ? `LS Code is set to connect through your proxy (${m.proxy}), and the connection did not get through it. You can connect without it or continue in local mode.`
+          : m.unreachable ? "Check your internet connection, then try again — or continue in local mode with your local models, subscriptions, and API keys."
+          : "Optional — unlock LessStrict cloud models, free promotional models, one-click site deploys, and Remote Control.";
         $("signin-noproxy").hidden = !m.proxy;
         break;
       }
@@ -1148,6 +1219,7 @@ window.ls = {
       case "local_download_progress": if (window.onLocalDownloadProgress) window.onLocalDownloadProgress(m.progress); break;
       case "local_search_result": if (window.onLocalSearchResult) window.onLocalSearchResult(m); break;
       case "local_test_result": if (window.onLocalTestResult) window.onLocalTestResult(m.result); break;
+      case "sub_test_result": if (window.onSubTestResult) window.onSubTestResult(m.result); break;
       case "data": if (m.what === "browser") { S.browserInfo = m.data || { extensions: [] }; if (!$("settings").hidden) drawSettings(); } if (window.onData) window.onData(m); break;
       case "files": for (const f of m.list) if (!S.attached.some((a) => a.path === f.path)) S.attached.push(f); drawAttached(); $("input").focus(); break;
       case "reset":
@@ -1168,8 +1240,9 @@ if (window.chrome && window.chrome.webview) {
 }
 
 // ---------- Wiring ----------
-$("signin-go").addEventListener("click", () => post({ t: "signin" }));
-$("signin-noproxy").addEventListener("click", () => { $("signin-noproxy").hidden = true; $("signin-error").hidden = true; post({ t: "proxy_off" }); });
+$("signin-go").addEventListener("click", () => { $("signin-go").hidden = true; $("signin-error").hidden = true; post({ t: "signin" }); });
+$("signin-noproxy").addEventListener("click", () => { $("signin-noproxy").hidden = true; $("signin-error").hidden = true; post({ t: "proxy_off" }); post({ t: "signin" }); });
+if ($("signin-skip")) $("signin-skip").addEventListener("click", () => { $("signin").hidden = true; post({ t: "signin_cancel" }); });
 $("send").addEventListener("click", () => (stopsNow() ? stop() : submit()));
 $("input").addEventListener("input", () => { grow(); clearTimeout(Kept.timer); Kept.timer = setTimeout(() => Kept.set("draft", $("input").value), 300); });
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } });
@@ -1259,12 +1332,13 @@ $("title").addEventListener("click", () => {
   input.addEventListener("blur", () => finish(true));
 });
 // The list on the left is kept fresh while the window is open: a task in the background may finish or ask something.
-setInterval(() => { if (S.boot && S.boot.signedIn && !document.hidden) post({ t: "sessions" }); }, 8000);
+setInterval(() => { if (S.boot && (S.boot.ready || S.boot.signedIn) && !document.hidden) post({ t: "sessions" }); }, 8000);
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); return $("new-session").click(); }
   if (e.ctrlKey && e.key === ",") { e.preventDefault(); return $("open-settings").click(); }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
   if (e.key === "Escape") {
+    if (!$("signin").hidden && S.boot && (S.boot.ready || S.boot.signedIn)) { $("signin").hidden = true; post({ t: "signin_cancel" }); return; }
     if (!$("settings").hidden) { $("settings").hidden = true; return; }
     closeMenus();
     if (S.permission) return decide("Deny");

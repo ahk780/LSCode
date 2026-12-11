@@ -91,7 +91,7 @@
     const hereKey = typeof keyOf === "function" && typeof nowCwd === "function" ? keyOf(nowCwd()) : "";
     const byId = new Map((S.sessions || []).map((s) => [s.id, s]));
     let lastGroup = "";
-    const rows = [...box.querySelectorAll(":scope > .session.row")];
+    const rows = [...box.querySelectorAll(":scope > .session.row:not(.going)")];
     let activeCount = 0;
     let visibleCount = 0;
     for (const row of rows) {
@@ -152,13 +152,8 @@
     }
   }
 
-  if (typeof drawList === "function") {
-    const baseDrawList = drawList;
-    drawList = function () {
-      baseDrawList();
-      applySideDecorations();
-    };
-  }
+  // Hook into projects.js drawList so date-group headers are inserted before FLIP measurement.
+  window.decorateSessions = applySideDecorations;
   let ftsTimer = null;
   if ($("find")) {
     $("find").addEventListener("input", () => {
@@ -178,8 +173,12 @@
   $("app").appendChild(acctPop);
   function drawAcctPop() {
     acctPop.textContent = "";
+    const isSignedIn = !!(S.boot && S.boot.signedIn);
     const head = el("div", "acct-head");
-    head.append(el("div", "acct-email", (S.boot && S.boot.email) || "Signed in"), el("div", "acct-plan", (S.boot && S.boot.plan ? `${S.boot.plan} plan` : "LessStrict account") + (S.boot && S.boot.version ? ` · v${S.boot.version}` : "")));
+    head.append(
+      el("div", "acct-email", isSignedIn ? ((S.boot && S.boot.email) || "Signed in") : "Local mode"),
+      el("div", "acct-plan", (isSignedIn ? (S.boot && S.boot.plan ? `${S.boot.plan} plan` : "LessStrict account") : "No LessStrict account") + (S.boot && S.boot.version ? ` · v${S.boot.version}` : "")),
+    );
     acctPop.appendChild(head);
     const addBtn = (label, kbdText, cls, fn) => {
       const b = el("button", cls || "");
@@ -188,15 +187,21 @@
       b.addEventListener("click", () => { acctPop.hidden = true; fn(); });
       acctPop.appendChild(b);
     };
+    if (!isSignedIn) {
+      addBtn("Sign in to LessStrict", "", "accent", () => { if (window.openSignIn) window.openSignIn(true); });
+    }
+    addBtn("Subscriptions", "", "", () => { $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage("subscriptions"); });
     addBtn("Settings", "Ctrl ,", "", () => $("open-settings").click());
     addBtn("Command palette", "Ctrl K", "", () => openPalette());
     addBtn("Keyboard shortcuts", "Ctrl /", "", () => openShortcutsModal());
     addBtn("Workspace inspector", "Ctrl Shift D", "", () => toggleInspector());
-    addBtn("Sign out", "", "bad", () => {
-      dialog("Sign out of LS Code", (b) => b.appendChild(el("p", "d", "Sign out on this computer? Saved conversations stay in your local folder.")), [
-        ["Sign out", "bad", () => { closeDialog(); post({ t: "signout" }); }],
-      ]);
-    });
+    if (isSignedIn) {
+      addBtn("Sign out", "", "bad", () => {
+        dialog("Sign out of LS Code", (b) => b.appendChild(el("p", "d", "Sign out on this computer? You can keep working in local mode, and saved conversations stay in your local folder.")), [
+          ["Sign out", "bad", () => { closeDialog(); post({ t: "signout" }); }],
+        ]);
+      });
+    }
   }
   if ($("account")) {
     $("account").addEventListener("click", (e) => {
@@ -218,7 +223,7 @@
   let gitTimer = null;
   function refreshGit(immediate) {
     clearTimeout(gitTimer);
-    if (!S.boot || !S.boot.signedIn) return;
+    if (!S.boot || !(S.boot.ready || S.boot.signedIn)) return;
     gitTimer = setTimeout(() => post({ t: "git_info" }), immediate ? 0 : 280);
   }
 
@@ -882,6 +887,18 @@
       });
       locRow.append(ejBtn);
       pop.appendChild(locRow);
+    } else if (curModel && curModel.subscription) {
+      const subRow = el("div", "u-local");
+      subRow.append(el("span", "u-local-lbl", `${curModel.subscription} · $0`));
+      const mgBtn = el("button", "btn", "Subscriptions");
+      mgBtn.title = "Manage connected AI subscriptions";
+      mgBtn.addEventListener("click", () => {
+        pop.hidden = true;
+        $("open-settings").click();
+        if (typeof showSettingsPage === "function") showSettingsPage("subscriptions");
+      });
+      subRow.append(mgBtn);
+      pop.appendChild(subRow);
     }
   }
   const usageEl = $("usage");
@@ -1212,7 +1229,7 @@
   // ========================================================================
   const SET_GROUPS = [
     ["Workspace", ["Work", "Browser", "Sounds"]],
-    ["AI & Models", ["models", "providers", "local", "skills", "custom", "memory"]],
+    ["AI & Models", ["models", "subscriptions", "providers", "local", "skills", "custom", "memory"]],
     ["Integrations", ["mcp", "servers", "dbs", "channels", "schedules", "hooks"]],
     ["System", ["remote", "proxy", "About"]],
   ];
@@ -1221,6 +1238,7 @@
     Browser: "chrome edge playwright extensions pointer visual hold sensitive payment password",
     Sounds: "audio chime alert notification quiet mute",
     models: "judge subagent compact limit steps rounds effort auto context threshold",
+    subscriptions: "claude code anthropic pro max google ai gemini cli antigravity agy kimi moonshot video audio chatgpt openai codex zai z.ai glm zhipu copilot github opencode subscription oauth sign in auto connect efforts quota",
     providers: "api key openai anthropic claude google gemini openrouter groq deepseek byok custom provider",
     local: "ollama lm studio lmstudio gguf llama vram gpu offline download huggingface benchmark unload eject ttl idle memory ram switch",
     skills: "slash instructions markdown prompt workflow",
@@ -1528,7 +1546,7 @@
 
   // Initial sync once booted
   const bootPoll = setInterval(() => {
-    if (S.boot && S.boot.signedIn) {
+    if (S.boot && (S.boot.ready || S.boot.signedIn)) {
       clearInterval(bootPoll);
       ST.gitCwd = (S.state && S.state.cwd) || S.cwd || "";
       refreshGit(true);

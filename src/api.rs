@@ -55,6 +55,7 @@ impl ApiError {
     /// or third-party connection failure never claims "Could not reach LessStrict".
     pub fn display_for(&self, model: &str) -> String {
         match self {
+            ApiError::Network(detail) if crate::subscriptions::is_subscription_id(model) => detail.clone(),
             ApiError::Network(detail) if crate::local::is_local_id(model) => {
                 if detail.starts_with("Ollama") || detail.starts_with("LM Studio") || detail.starts_with("Built-in") {
                     detail.clone()
@@ -215,6 +216,9 @@ pub struct ModelInfo {
     /// Human-readable file size ("8.5 GB"), when known.
     #[serde(default)]
     pub local_size: String,
+    /// Connected subscription label ("Claude Code · Max 20x", "Google AI", "Antigravity"), when routed via an official CLI.
+    #[serde(default)]
+    pub subscription: String,
 }
 
 /// A model the server offers free in LS Code for this account at the moment.
@@ -263,6 +267,10 @@ pub struct Pricing {
 pub struct Capabilities {
     #[serde(default)]
     pub vision: bool,
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub audio: bool,
     #[serde(default)]
     pub tools: bool,
     #[serde(default)]
@@ -315,8 +323,22 @@ pub struct PlanInfo {
 }
 
 impl RemoteConfig {
-    /// Whether this signed-in account may discover, download, and run local AI models in LS Code.
-    /// Open to every signed-in LessStrict account (free or paid) unless switched off at LessStrict.
+    /// Guest / local-only configuration used when no LessStrict account is signed in (or while offline).
+    /// Enables connected subscriptions, local models, and BYOK API keys freely, while keeping
+    /// LessStrict-hosted server features (cloud models, Remote Control, `/deploy`) gated until sign-in.
+    pub fn guest() -> Self {
+        Self {
+            features: Features {
+                own_models: true,
+                local_models: Some(true),
+                ..Features::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Whether this session may discover, download, and run local AI models in LS Code.
+    /// Open to every local/guest session and signed-in account unless switched off at LessStrict.
     pub fn local_models_allowed(&self) -> bool {
         self.features.local_models.unwrap_or(true)
     }
@@ -658,6 +680,11 @@ impl Api {
 
     /// Runs one model turn, streaming pieces to `events` as they arrive, and returns the whole reply.
     pub async fn chat(&self, req: ChatRequest<'_>, events: &mpsc::UnboundedSender<StreamEvent>, cancel: &CancellationToken) -> Result<Completion, ApiError> {
+        // Connected AI subscriptions: API-backed coding plans (e.g. Z.AI GLM Coding Plan) stream
+        // natively with full LS Code tools, while CLI-backed subscriptions use one-shot CLI fallback.
+        if crate::subscriptions::is_subscription_id(req.model) {
+            return crate::subscriptions::chat(&self.http, req, events, cancel).await;
+        }
         // Local models run directly on this device for any signed-in account and never send transcripts to LessStrict.
         if crate::local::is_local_id(req.model) {
             if let Some(route) = crate::local::route(req.model) {

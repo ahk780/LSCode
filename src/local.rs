@@ -626,7 +626,7 @@ pub fn extend(models: &mut Vec<ModelInfo>, allowed: bool) {
             context_length: ctx,
             max_output_tokens: 0,
             pricing: Pricing::default(),
-            capabilities: Capabilities { vision: m.vision, tools: true, reasoning: m.reasoning },
+            capabilities: Capabilities { vision: m.vision, video: false, audio: false, tools: true, reasoning: m.reasoning },
             effort_levels: Vec::new(),
             default_effort: None,
             free: false,
@@ -635,6 +635,7 @@ pub fn extend(models: &mut Vec<ModelInfo>, allowed: bool) {
             local: true,
             local_runtime: m.runtime.label().to_string(),
             local_size: format_bytes(m.size_bytes),
+            subscription: String::new(),
         });
     }
 
@@ -4311,7 +4312,7 @@ mod tests {
             context_length: 128_000,
             max_output_tokens: 16_000,
             pricing: Pricing::default(),
-            capabilities: Capabilities { vision: true, tools: true, reasoning: false },
+            capabilities: Capabilities { vision: true, video: false, audio: false, tools: true, reasoning: false },
             effort_levels: Vec::new(),
             default_effort: None,
             free: false,
@@ -4320,6 +4321,7 @@ mod tests {
             local: false,
             local_runtime: String::new(),
             local_size: String::new(),
+            subscription: String::new(),
         }];
 
         // Feature flag off (allowed = false): zero local models and route() returns None!

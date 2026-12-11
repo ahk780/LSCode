@@ -467,7 +467,7 @@ window.onData = function (m) {
 };
 
 function ask() {
-  if (document.hidden || !S.boot || !S.boot.signedIn) return;
+  if (document.hidden || !S.boot || !(S.boot.ready || S.boot.signedIn)) return;
   post({ t: "q", what: "crews" });
 }
 function schedulePoll() {
