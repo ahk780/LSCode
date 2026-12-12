@@ -6,6 +6,7 @@
 //! `lscode` itself.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[cfg(windows)]
@@ -14,7 +15,25 @@ unsafe extern "system" {
     fn AllowSetForegroundWindow(process_id: u32) -> i32;
 }
 
+/// When `ssh` (started by LS Code's server vault) invokes `lscode-app.exe` as `SSH_ASKPASS`,
+/// deliver the secret on the inherited stdout pipe and exit immediately. Because this binary uses
+/// `windows_subsystem = "windows"`, Windows never allocates a console window for it.
+fn answer_ssh_prompt() -> bool {
+    let Ok(secret) = std::env::var("LSCODE_ASKPASS_SECRET") else { return false };
+    let prompt = std::env::args().nth(1).unwrap_or_default().to_lowercase();
+    if prompt.contains("yes/no") || prompt.contains("fingerprint") {
+        std::process::exit(1);
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{secret}");
+    let _ = out.flush();
+    true
+}
+
 fn main() {
+    if answer_ssh_prompt() {
+        return;
+    }
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let name = if cfg!(windows) { "lscode.exe" } else { "lscode" };
     let program = here.map(|d| d.join(name)).filter(|p| p.is_file()).unwrap_or_else(|| name.into());

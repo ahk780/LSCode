@@ -431,9 +431,12 @@ fn write_startup_cache(token: &str, remote: &RemoteConfig, cloud_models: &[Model
 
 fn warm_subscriptions_in_background() {
     let _ = subscriptions::load_cached_from_disk();
-    if !subscriptions::cache_is_fresh(300) {
+    // Re-probe quietly in the background at most once per hour (manual Scan now & /refresh always
+    // probe immediately), with an in-process + cross-process guard so app & daemon never double-run.
+    if subscriptions::claim_background_warm(3600) {
         tokio::spawn(async {
             let _ = subscriptions::detect_all().await;
+            subscriptions::release_background_warm();
         });
     }
 }

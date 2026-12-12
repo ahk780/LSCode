@@ -31,7 +31,7 @@ static FILE_INDEX: LazyLock<Mutex<HashMap<PathBuf, IndexEntry>>> = LazyLock::new
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args).env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.arg("-C").arg(cwd).args(args).env("GIT_OPTIONAL_LOCKS", "0").stdin(std::process::Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output().ok()

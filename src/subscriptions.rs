@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -615,6 +616,45 @@ pub fn cache_is_fresh(max_age_secs: u64) -> bool {
         return false;
     };
     !disk.items.is_empty() && now_epoch_secs().saturating_sub(disk.cached_at) < max_age_secs
+}
+
+static WARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn probe_stamp_path() -> PathBuf {
+    crate::settings::home_dir().join("subscriptions-cache.probe")
+}
+
+/// Claims permission to run a background subscription warm-up.
+/// Prevents both in-process duplicate refreshes and cross-process bursts when `lscode app` and
+/// `lscode daemon` boot within a second of each other.
+pub fn claim_background_warm(max_age_secs: u64) -> bool {
+    if cache_is_fresh(max_age_secs) {
+        return false;
+    }
+    if WARM_IN_FLIGHT.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    let stamp = probe_stamp_path();
+    let other_active = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(60));
+    if other_active {
+        WARM_IN_FLIGHT.store(false, Ordering::Release);
+        return false;
+    }
+    if let Some(dir) = stamp.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&stamp, now_epoch_secs().to_string());
+    true
+}
+
+/// Releases a background warm-up claim once `detect_all()` finishes.
+pub fn release_background_warm() {
+    let _ = std::fs::remove_file(probe_stamp_path());
+    WARM_IN_FLIGHT.store(false, Ordering::Release);
 }
 
 fn save_cached_to_disk(items: &[DetectedSub]) {
@@ -2361,6 +2401,7 @@ fn build_cli_command(binary: &Path, args: &[String]) -> Command {
             c
         };
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.env("DISABLE_AUTOUPDATER", "1").env("NO_UPDATE_NOTIFIER", "1");
         cmd.kill_on_drop(true);
         cmd
     }
@@ -2368,13 +2409,417 @@ fn build_cli_command(binary: &Path, args: &[String]) -> Command {
     {
         let mut cmd = Command::new(binary);
         cmd.args(args);
+        cmd.env("DISABLE_AUTOUPDATER", "1").env("NO_UPDATE_NOTIFIER", "1");
         cmd.kill_on_drop(true);
         cmd
     }
 }
 
+/// Quotes one Windows command-line argument following standard Microsoft CRT / `CommandLineToArgvW` rules.
+#[cfg(any(windows, test))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push('"');
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// True when `binary` is a standalone Windows `.exe` (not a `.cmd`/`.bat` or tiny Scoop/Volta shim)
+/// safe to isolate inside a single-process Win32 Job Object during read-only metadata probes.
+#[cfg(any(windows, test))]
+fn should_isolate_probe_exe(binary: &Path, size_bytes: u64) -> bool {
+    let is_batch = binary
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if is_batch {
+        return false;
+    }
+    let is_agy = binary
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("agy"));
+    size_bytes >= 10_000_000 || (is_agy && size_bytes >= 2_000_000)
+}
+
+/// Runs a read-only CLI metadata probe inside a single-process Win32 Job Object
+/// (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1 | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with
+/// `CREATE_NO_WINDOW | CREATE_SUSPENDED` and `SW_HIDE`.
+///
+/// Why: some standalone CLIs (notably `agy.exe`) spawn a detached background auto-updater child
+/// without `CREATE_NO_WINDOW` whenever their update stamp is stale, which flashes a visible
+/// black Windows Terminal window on the user's desktop for ~150ms even when the parent process
+/// itself was started with `CREATE_NO_WINDOW`. Assigning the suspended probe process to a
+/// single-process Job Object before `ResumeThread` blocks detached updater spawns cleanly while
+/// preserving full stdout/stderr metadata output (`--version`, `--help`, `models`, `usage`, etc.).
+#[cfg(windows)]
+mod isolated_probe {
+    use super::quote_windows_arg;
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const SW_HIDE: u16 = 0;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        security_descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count_chars: u32,
+        y_count_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        std_input: *mut c_void,
+        std_output: *mut c_void,
+        std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        process: *mut c_void,
+        thread: *mut c_void,
+        process_id: u32,
+        thread_id: u32,
+    }
+
+    #[repr(C)]
+    struct BasicLimits {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        limit_flags: u32,
+        minimum_working_set: usize,
+        maximum_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io_counters: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        fn CreatePipe(read_pipe: *mut *mut c_void, write_pipe: *mut *mut c_void, sa: *const SecurityAttributes, size: u32) -> i32;
+        fn SetHandleInformation(object: *mut c_void, mask: u32, flags: u32) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            sa: *const SecurityAttributes,
+            creation_disposition: u32,
+            flags_and_attrs: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn CreateProcessW(
+            app_name: *const u16,
+            command_line: *mut u16,
+            proc_attrs: *mut c_void,
+            thread_attrs: *mut c_void,
+            inherit_handles: i32,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_dir: *const u16,
+            startup_info: *const StartupInfoW,
+            proc_info: *mut ProcessInformation,
+        ) -> i32;
+        fn ResumeThread(thread: *mut c_void) -> u32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+        fn ReadFile(file: *mut c_void, buffer: *mut u8, to_read: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+
+    impl HandleGuard {
+        fn new(h: *mut c_void) -> Option<Self> {
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+        fn raw(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn build_env_block() -> Vec<u16> {
+        let mut entries: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        for (k, v) in [("DISABLE_AUTOUPDATER", "1"), ("NO_UPDATE_NOTIFIER", "1")] {
+            if let Some(slot) = entries.iter_mut().find(|(ek, _)| ek.to_string_lossy().eq_ignore_ascii_case(k)) {
+                slot.1 = OsString::from(v);
+            } else {
+                entries.push((OsString::from(k), OsString::from(v)));
+            }
+        }
+        entries.sort_by(|a, b| a.0.to_string_lossy().to_ascii_uppercase().cmp(&b.0.to_string_lossy().to_ascii_uppercase()));
+        let mut block = Vec::new();
+        for (k, v) in entries {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn drain_pipe(handle_addr: usize) -> Vec<u8> {
+        let handle = handle_addr as *mut c_void;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut n = 0u32;
+            let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) };
+            if ok == 0 || n == 0 {
+                break;
+            }
+            let take = (n as usize).min(MAX_CAPTURE_BYTES.saturating_sub(out.len()));
+            if take > 0 {
+                out.extend_from_slice(&buf[..take]);
+            }
+        }
+        out
+    }
+
+    /// Returns `Ok((stdout, stderr))` when the process ran (even if it exited non-zero),
+    /// `Err(())` only if `CreateProcessW` / pipe setup itself failed (caller may fall back).
+    pub fn run(binary: &Path, args: &[String], limit: Duration) -> Result<(Vec<u8>, Vec<u8>), ()> {
+        let sa = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+
+        let (mut r_out, mut w_out) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let (mut r_err, mut w_err) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if unsafe { CreatePipe(&mut r_out, &mut w_out, &sa, 0) } == 0 {
+            return Err(());
+        }
+        let r_out = HandleGuard::new(r_out).ok_or(())?;
+        let w_out = HandleGuard::new(w_out).ok_or(())?;
+
+        if unsafe { CreatePipe(&mut r_err, &mut w_err, &sa, 0) } == 0 {
+            return Err(());
+        }
+        let r_err = HandleGuard::new(r_err).ok_or(())?;
+        let w_err = HandleGuard::new(w_err).ok_or(())?;
+
+        unsafe {
+            SetHandleInformation(r_out.raw(), HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(r_err.raw(), HANDLE_FLAG_INHERIT, 0);
+        }
+
+        let nul_name: Vec<u16> = "NUL\0".encode_utf16().collect();
+        let nul_in = HandleGuard::new(unsafe {
+            CreateFileW(nul_name.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, std::ptr::null_mut())
+        });
+
+        let job = HandleGuard::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) }).and_then(|j| {
+            let mut limits: ExtendedLimits = unsafe { std::mem::zeroed() };
+            limits.basic.limit_flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.basic.active_process_limit = 1;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    j.raw(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &limits as *const ExtendedLimits as *const c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                )
+            };
+            if ok != 0 { Some(j) } else { None }
+        });
+
+        let app_wide = to_wide_nul(binary.as_os_str());
+        let mut cmdline = quote_windows_arg(&binary.to_string_lossy());
+        for a in args {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_windows_arg(a));
+        }
+        let mut cmdline_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut env_wide = build_env_block();
+
+        let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        si.flags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.show_window = SW_HIDE;
+        si.std_input = nul_in.as_ref().map_or(INVALID_HANDLE_VALUE, HandleGuard::raw);
+        si.std_output = w_out.raw();
+        si.std_error = w_err.raw();
+
+        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+        let created = unsafe {
+            CreateProcessW(
+                app_wide.as_ptr(),
+                cmdline_wide.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                1,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env_wide.as_mut_ptr() as *mut c_void,
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        // Parent must close inherited write/input ends immediately so pipe readers see EOF on exit.
+        drop(w_out);
+        drop(w_err);
+        drop(nul_in);
+
+        if created == 0 {
+            return Err(());
+        }
+        let proc_h = HandleGuard::new(pi.process).ok_or(())?;
+        let thread_h = HandleGuard::new(pi.thread).ok_or(())?;
+
+        if let Some(ref j) = job {
+            let _ = unsafe { AssignProcessToJobObject(j.raw(), proc_h.raw()) };
+        }
+        unsafe {
+            ResumeThread(thread_h.raw());
+        }
+        drop(thread_h);
+
+        let r_out_addr = r_out.raw() as usize;
+        let r_err_addr = r_err.raw() as usize;
+        let t_out = std::thread::spawn(move || drain_pipe(r_out_addr));
+        let t_err = std::thread::spawn(move || drain_pipe(r_err_addr));
+
+        let wait_ms = limit.as_millis().min((u32::MAX - 1) as u128) as u32;
+        let waited = unsafe { WaitForSingleObject(proc_h.raw(), wait_ms) };
+        if waited == WAIT_TIMEOUT {
+            if let Some(ref j) = job {
+                unsafe {
+                    TerminateJobObject(j.raw(), 1);
+                }
+            }
+            unsafe {
+                TerminateProcess(proc_h.raw(), 1);
+                WaitForSingleObject(proc_h.raw(), 500);
+            }
+        }
+        drop(proc_h);
+        drop(job);
+
+        let stdout = t_out.join().unwrap_or_default();
+        let stderr = t_err.join().unwrap_or_default();
+        drop(r_out);
+        drop(r_err);
+        if waited == WAIT_TIMEOUT {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Ok((stdout, stderr))
+    }
+}
+
 async fn run_quick(binary: &Path, args: &[&str], limit: Duration) -> Option<String> {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+
+    #[cfg(windows)]
+    {
+        let size = std::fs::metadata(binary).map(|m| m.len()).unwrap_or(0);
+        if should_isolate_probe_exe(binary, size) {
+            let bin = binary.to_path_buf();
+            let owned_iso = owned.clone();
+            if let Ok(Ok((out_bytes, err_bytes))) = tokio::task::spawn_blocking(move || isolated_probe::run(&bin, &owned_iso, limit)).await {
+                let stdout = String::from_utf8_lossy(&out_bytes).trim().to_string();
+                let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
+                return if !stdout.is_empty() {
+                    Some(stdout)
+                } else if !stderr.is_empty() {
+                    Some(stderr)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
     let mut cmd = build_cli_command(binary, &owned);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
@@ -3988,5 +4433,31 @@ mod tests {
         apply_config_state(&mut sub, SubKind::Antigravity, &SubConfig::default());
         assert_eq!(sub.status, "connected");
         assert!(sub.enabled && sub.auto_connected);
+    }
+
+    #[test]
+    fn windows_probe_quoting_and_isolation_rules() {
+        assert_eq!(quote_windows_arg("--version"), "--version");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(quote_windows_arg("hello world"), "\"hello world\"");
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_arg(r"C:\Program Files\"), r#""C:\Program Files\\""#);
+        assert_eq!(quote_windows_arg(r#"foo\"bar"#), r#""foo\\\"bar""#);
+
+        assert!(!should_isolate_probe_exe(Path::new(r"C:\npm\opencode.cmd"), 50_000_000));
+        assert!(!should_isolate_probe_exe(Path::new(r"C:\scoop\shims\claude.exe"), 80_000));
+        assert!(should_isolate_probe_exe(Path::new(r"C:\Users\u\.local\bin\claude.exe"), 250_000_000));
+        assert!(should_isolate_probe_exe(Path::new(r"C:\Users\u\AppData\Local\agy\bin\agy.exe"), 5_000_000));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn isolated_probe_captures_stdout_with_job_object() {
+        let whoami = Path::new(r"C:\Windows\System32\whoami.exe");
+        if whoami.is_file() {
+            let (out, _err) = isolated_probe::run(whoami, &[], Duration::from_secs(5)).expect("isolated whoami runs");
+            let text = String::from_utf8_lossy(&out);
+            assert!(!text.trim().is_empty(), "expected non-empty whoami output");
+        }
     }
 }

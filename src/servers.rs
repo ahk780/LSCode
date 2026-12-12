@@ -238,6 +238,22 @@ fn clip_middle(s: &str, max: usize) -> String {
     format!("{head}\n... ({} characters left out) ...\n{tail}", n - max)
 }
 
+/// Picks the `SSH_ASKPASS` helper binary for `ssh`.
+/// In Microsoft Store (MSIX) builds, `lscode-app.exe` is packaged atomically beside `lscode.exe`
+/// and uses the GUI subsystem (`windows_subsystem = "windows"`), so Windows can never allocate a
+/// console window for it even if OpenSSH spawns `SSH_ASKPASS` without `CREATE_NO_WINDOW`.
+fn askpass_program(exe: PathBuf, packaged: bool) -> PathBuf {
+    #[cfg(windows)]
+    if packaged {
+        if let Some(gui) = exe.parent().map(|d| d.join("lscode-app.exe")).filter(|p| p.is_file()) {
+            return gui;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = packaged;
+    exe
+}
+
 /// Runs one command on a saved server and returns its output with the server's identity removed.
 pub async fn exec(vault: &Vault, name: &str, command: &str, timeout: Duration, cancel: &CancellationToken) -> ToolOutput {
     let Some(server) = vault.servers.get(name) else {
@@ -246,7 +262,7 @@ pub async fn exec(vault: &Vault, name: &str, command: &str, timeout: Duration, c
     let name_owned = name.to_string();
     let secret = tokio::task::spawn_blocking(move || load_secret(&name_owned)).await.ok().flatten();
     let mut cmd = tokio::process::Command::new("ssh"); cmd.quiet();
-    cmd.args(["-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "NumberOfPasswordPrompts=1", "-o", "ServerAliveInterval=20", "-o", "LogLevel=ERROR"]);
+    cmd.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "NumberOfPasswordPrompts=1", "-o", "ServerAliveInterval=20", "-o", "LogLevel=ERROR"]);
     cmd.args(["-p", &server.port.to_string()]);
     match &server.key_file {
         Some(k) => {
@@ -262,7 +278,7 @@ pub async fn exec(vault: &Vault, name: &str, command: &str, timeout: Duration, c
     match &secret {
         Some(s) => {
             // ssh asks our own program for the password instead of a terminal; it never appears on a command line.
-            if let Some(me) = crate::update::exe_path() {
+            if let Some(me) = crate::update::exe_path().map(|p| askpass_program(p, crate::store::packaged())) {
                 cmd.env("SSH_ASKPASS", me).env("SSH_ASKPASS_REQUIRE", "force").env(ASKPASS_ENV, s).env("DISPLAY", std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string()));
             }
         }
@@ -391,5 +407,21 @@ mod tests {
         assert!(plain("example.com") && plain("10.0.0.5") && plain("[2001:db8::1]"));
         assert!(!plain("-oProxyCommand=evil") && !plain("host name") && !plain("a;b") && !plain(""));
         assert!(valid_name("prod-web_1") && !valid_name("prod web"));
+    }
+
+    #[test]
+    fn askpass_helper_prefers_gui_binary_only_when_packaged() {
+        let dir = std::env::temp_dir().join(format!("lscode-askpass-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cli = dir.join("lscode.exe");
+        let gui = dir.join("lscode-app.exe");
+        let _ = std::fs::write(&cli, b"cli");
+        let _ = std::fs::write(&gui, b"gui");
+        assert_eq!(askpass_program(cli.clone(), false), cli);
+        #[cfg(windows)]
+        assert_eq!(askpass_program(cli.clone(), true), gui);
+        #[cfg(not(windows))]
+        assert_eq!(askpass_program(cli.clone(), true), cli);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
