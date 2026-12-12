@@ -3591,6 +3591,63 @@ pub async fn test_connection(id: &str) -> SubTestResult {
     let prompt_text = "Reply with OK only.";
     let (args, send_stdin) = build_turn_invocation(kind, &test_model, &cli_caps, prompt_text, PermissionMode::Plan, test_effort, None, true);
 
+    let started = Instant::now();
+    // On Windows, isolate no-tools standalone CLI pings (e.g. `agy.exe`) inside a single-process
+    // Job Object so background auto-updaters cannot flash a visible terminal window during Test.
+    #[cfg(windows)]
+    if !send_stdin {
+        let size = std::fs::metadata(&binary).map(|m| m.len()).unwrap_or(0);
+        if should_isolate_probe_exe(&binary, size) {
+            let bin_iso = binary.clone();
+            let args_iso = args.clone();
+            if let Ok(Ok((out_bytes, err_bytes))) =
+                tokio::task::spawn_blocking(move || isolated_probe::run(&bin_iso, &args_iso, Duration::from_secs(30))).await
+            {
+                let ttft_ms = started.elapsed().as_millis() as u64;
+                let mut parser = StreamParser::new(kind, test_model.context_length);
+                let out_text = String::from_utf8_lossy(&out_bytes);
+                for line in out_text.lines() {
+                    if !line.trim().is_empty() {
+                        parser.feed_line(line, |_| {});
+                    }
+                }
+                let stderr_text = String::from_utf8_lossy(&err_bytes).trim().to_string();
+                let reply = if !parser.emitted_text.is_empty() {
+                    parser.emitted_text.trim().to_string()
+                } else {
+                    parser.result_text.trim().to_string()
+                };
+                let ok = !parser.is_error && !reply.is_empty();
+                let error = if ok {
+                    None
+                } else {
+                    let raw = if !parser.error_message.is_empty() {
+                        parser.error_message
+                    } else if parser.is_error && !parser.result_text.is_empty() {
+                        parser.result_text
+                    } else if !stderr_text.is_empty() {
+                        stderr_text
+                    } else {
+                        format!("{} did not return a reply.", kind.name())
+                    };
+                    Some(friendly_cli_error(kind, &raw))
+                };
+                if ok {
+                    let _ = detect_all().await;
+                }
+                return SubTestResult {
+                    id: kind.id().into(),
+                    name: kind.name().into(),
+                    ok,
+                    ttft_ms,
+                    model: test_model_label,
+                    reply: tools::clip(&reply, 120),
+                    error,
+                };
+            }
+        }
+    }
+
     let mut cmd = build_cli_command(&binary, &args);
     cmd.stdin(if send_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -3599,7 +3656,6 @@ pub async fn test_connection(id: &str) -> SubTestResult {
         cmd.env_remove("CLAUDECODE");
     }
 
-    let started = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
