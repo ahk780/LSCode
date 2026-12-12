@@ -322,27 +322,27 @@ async fn run_job(sessions: &Sessions, job: &Job) -> String {
         Ok(s) => s,
         Err(e) => return format!("Not run: {e}"),
     };
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Event)>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, std::sync::Arc<Event>)>();
     session.shared.lock().unwrap().subs.push(tx);
     session.handle.send(Command::Submit(job.task.clone()));
     let mut answer = String::new();
     let mut refused = 0u32;
     let outcome = tokio::time::timeout(MAX_RUN, async {
         while let Some((_, ev)) = rx.recv().await {
-            match ev {
-                Event::Text(t) => answer.push_str(&t),
+            match ev.as_ref() {
+                Event::Text(t) => answer.push_str(t),
                 Event::ToolStarted { .. } => answer.clear(),
                 // Nobody is here to say yes.
                 Event::PermissionNeeded { id, .. } | Event::GoalReview { id, .. } => {
                     refused += 1;
                     session.shared.lock().unwrap().pending = None;
-                    session.handle.send(Command::Permission { id, decision: Decision::Deny });
+                    session.handle.send(Command::Permission { id: *id, decision: Decision::Deny });
                 }
                 Event::Question { id, .. } => {
                     session.shared.lock().unwrap().pending = None;
-                    session.handle.send(Command::Answer { id, text: "Nobody is here to answer: this is a scheduled task. Decide sensibly yourself and say what you decided.".to_string() });
+                    session.handle.send(Command::Answer { id: *id, text: "Nobody is here to answer: this is a scheduled task. Decide sensibly yourself and say what you decided.".to_string() });
                 }
-                Event::TurnFinished(end) => return Some(end),
+                Event::TurnFinished(end) => return Some(end.clone()),
                 _ => {}
             }
         }

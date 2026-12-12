@@ -31,6 +31,13 @@
     findHits: [],
     findAt: 0,
     lastTotals: null,
+    _sideDecoSig: "",
+    _insTab: "",
+    _insGitSig: "",
+    _insPreviewSig: "",
+    _insCpSig: "",
+    _lastDiffPath: null,
+    _gitRefreshAt: 0,
   };
 
   const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } };
@@ -86,14 +93,15 @@
   function applySideDecorations() {
     const box = $("sessions");
     if (!box) return;
-    box.querySelectorAll(".side-group, .studio-fts-wrap, .side-empty").forEach((n) => n.remove());
     const find = ($("find")?.value || "").trim().toLowerCase();
     const hereKey = typeof keyOf === "function" && typeof nowCwd === "function" ? keyOf(nowCwd()) : "";
     const byId = new Map((S.sessions || []).map((s) => [s.id, s]));
-    let lastGroup = "";
     const rows = [...box.querySelectorAll(":scope > .session.row:not(.going)")];
     let activeCount = 0;
     let visibleCount = 0;
+    const plan = [];
+    const sigParts = [ST.sideFilter, find, hereKey];
+    let lastGroup = "";
     for (const row of rows) {
       const k = row.dataset.key || "";
       const s = byId.get(k);
@@ -108,18 +116,33 @@
       } else if (ST.sideFilter === "active") {
         hide = !isActive;
       }
-      row.hidden = hide;
-      if (hide) continue;
+      if (row.hidden !== hide) row.hidden = hide;
+      if (hide) { sigParts.push(`${k}:0`); continue; }
       visibleCount++;
-      if (find) continue;
-      const g = dateBucket(s ? s.updated : Date.now() / 1000, isActive);
-      if (g !== lastGroup) {
+      const g = find ? "" : dateBucket(s ? s.updated : Date.now() / 1000, isActive);
+      sigParts.push(`${k}:1:${g}`);
+      if (!find && g !== lastGroup) {
         lastGroup = g;
-        box.insertBefore(el("div", "side-group", g), row);
+        plan.push([row, g]);
       }
     }
     const activeTab = sideFilters.querySelector('button[data-f="active"]');
-    if (activeTab) activeTab.textContent = activeCount > 0 ? `Active (${activeCount})` : "Active";
+    const activeLabel = activeCount > 0 ? `Active (${activeCount})` : "Active";
+    if (activeTab && activeTab.textContent !== activeLabel) activeTab.textContent = activeLabel;
+
+    let extraHits = [];
+    if (find.length >= 2 && ST.sessionHits && ST.sessionHits.query.toLowerCase() === find) {
+      const shownIds = new Set(rows.filter((r) => !r.hidden).map((r) => r.dataset.key));
+      extraHits = (ST.sessionHits.hits || []).filter((h) => !shownIds.has(h.id) && h.snippet);
+      sigParts.push("fts:" + extraHits.map((h) => `${h.id}:${h.snippet}`).join(","));
+    }
+    const decoSig = sigParts.join("|");
+    // Skip wiping and re-creating .side-group headers when row order, visibility, date buckets, and FTS hits are unchanged.
+    if (ST._sideDecoSig === decoSig && (plan.length === 0 || box.querySelector(":scope > .side-group"))) return;
+    ST._sideDecoSig = decoSig;
+
+    box.querySelectorAll(".side-group, .studio-fts-wrap, .side-empty").forEach((n) => n.remove());
+    for (const [row, g] of plan) box.insertBefore(el("div", "side-group", g), row);
     if (visibleCount === 0 && !find && rows.length > 0) {
       const msg = ST.sideFilter === "active"
         ? "No active conversations right now."
@@ -128,27 +151,22 @@
           : "";
       if (msg) box.appendChild(el("div", "side-empty", msg));
     }
-    // Append body-content full-text matches from Rust when searching
-    if (find.length >= 2 && ST.sessionHits && ST.sessionHits.query.toLowerCase() === find) {
-      const shownIds = new Set(rows.filter((r) => !r.hidden).map((r) => r.dataset.key));
-      const extra = (ST.sessionHits.hits || []).filter((h) => !shownIds.has(h.id) && h.snippet);
-      if (extra.length) {
-        const wrap = el("div", "studio-fts-wrap");
-        wrap.appendChild(el("div", "side-group", `In messages (${extra.length})`));
-        for (const h of extra) {
-          const r = el("div", "session row");
-          const btn = el("button", "open");
-          btn.append(el("span", "t", h.title || "(no title)"), el("span", "session-snip", h.snippet));
-          btn.addEventListener("click", () => {
-            if (typeof forgetPlan === "function") forgetPlan();
-            if (typeof beginLoad === "function") beginLoad({ key: h.id, id: h.id, title: h.title || "", cwd: h.cwd });
-            post({ t: "resume", id: h.id });
-          });
-          r.appendChild(btn);
-          wrap.appendChild(r);
-        }
-        box.appendChild(wrap);
+    if (extraHits.length) {
+      const wrap = el("div", "studio-fts-wrap");
+      wrap.appendChild(el("div", "side-group", `In messages (${extraHits.length})`));
+      for (const h of extraHits) {
+        const r = el("div", "session row");
+        const btn = el("button", "open");
+        btn.append(el("span", "t", h.title || "(no title)"), el("span", "session-snip", h.snippet));
+        btn.addEventListener("click", () => {
+          if (typeof forgetPlan === "function") forgetPlan();
+          if (typeof beginLoad === "function") beginLoad({ key: h.id, id: h.id, title: h.title || "", cwd: h.cwd });
+          post({ t: "resume", id: h.id });
+        });
+        r.appendChild(btn);
+        wrap.appendChild(r);
       }
+      box.appendChild(wrap);
     }
   }
 
@@ -249,7 +267,11 @@
   function refreshGit(immediate) {
     clearTimeout(gitTimer);
     if (!S.boot || !(S.boot.ready || S.boot.signedIn)) return;
-    gitTimer = setTimeout(() => post({ t: "git_info" }), immediate ? 0 : 280);
+    const wait = immediate ? 0 : Math.max(280, 1200 - (Date.now() - ST._gitRefreshAt));
+    gitTimer = setTimeout(() => {
+      ST._gitRefreshAt = Date.now();
+      post({ t: "git_info" });
+    }, wait);
   }
 
   function drawTopWorkspace() {
@@ -486,36 +508,138 @@
     const badge = body.querySelector(":scope > .ins-toolbar > .ins-badge");
     if (badge) badge.textContent = ST.fileTotal ? `${ST.fileTotal}` : "";
     if (!list) return false;
+    const keepTop = list.scrollTop;
     list.style.maxHeight = ST.preview ? "34%" : "none";
     list.textContent = "";
     if (!ST.fileList.length) {
       list.appendChild(el("div", "ins-empty", ST.fileQuery ? "No matching files." : "Loading project files…"));
     } else {
+      const frag = document.createDocumentFragment();
       for (const f of ST.fileList) {
         const b = el("button", "ins-file" + (ST.preview && ST.preview.path === f.path ? " on" : ""));
+        b.dataset.path = f.path;
         const p = el("span", "ins-path");
         p.append(document.createTextNode(f.name));
         if (f.dir) p.appendChild(el("span", "ins-dir", f.dir));
         b.appendChild(p);
         b.addEventListener("click", () => openFilePreview(f.path));
-        list.appendChild(b);
+        frag.appendChild(b);
       }
+      list.appendChild(frag);
     }
+    list.scrollTop = keepTop;
     return true;
   }
 
-  function drawInspector() {
+  function renderInspectorFilePreview(body) {
+    const existing = body.querySelector(":scope > .ins-pane");
+    const list = body.querySelector(":scope > .ins-list");
+    if (list) {
+      list.style.maxHeight = ST.preview ? "34%" : "none";
+      const activePath = ST.preview ? ST.preview.path : "";
+      list.querySelectorAll(".ins-file").forEach((b) => b.classList.toggle("on", b.dataset.path === activePath));
+    }
+    if (!ST.preview) {
+      if (existing) existing.remove();
+      ST._insPreviewSig = "";
+      return;
+    }
+    const p = ST.preview;
+    const prevSig = `${p.path}|${p.loading ? 1 : 0}|${p.error || ""}|${p.binary ? 1 : 0}|${p.size || 0}|${p.line || ""}|${(p.content || "").length}`;
+    if (existing && ST._insPreviewSig === prevSig) return;
+    ST._insPreviewSig = prevSig;
+
+    const keepScroll = existing && existing.dataset.path === p.path ? (existing.querySelector(".ins-diff-scroll")?.scrollTop || 0) : 0;
+    const pane = el("div", "ins-pane");
+    pane.dataset.path = p.path || "";
+    const ph = el("div", "ins-pane-head");
+    ph.appendChild(el("span", "ins-pane-path", p.path));
+    const mentionB = el("button", "ins-btn", "@Mention");
+    mentionB.addEventListener("click", () => insertMention(p.path));
+    const openB = el("button", "ins-btn", "Open");
+    openB.addEventListener("click", () => post({ t: "open_path", path: p.path }));
+    const closeB = el("button", "ins-btn", "×");
+    closeB.addEventListener("click", () => { ST.preview = null; renderInspectorFilePreview(body); });
+    ph.append(mentionB, openB, closeB);
+    pane.appendChild(ph);
+    const sc = el("div", "ins-diff-scroll");
+    if (p.loading) sc.appendChild(el("div", "ins-empty", "Loading file…"));
+    else if (p.error) sc.appendChild(el("div", "ins-empty", p.error));
+    else if (p.binary) sc.appendChild(el("div", "ins-empty", `Binary file (${Math.round((p.size || 0) / 1024)} KB).`));
+    else {
+      const content = String(p.content || "");
+      const ext = p.ext || extOf(p.path);
+      const rawLines = content.split("\n");
+      const maxInitial = p.line ? Math.max(1000, p.line + 200) : 1000;
+      const renderLines = (limit) => {
+        sc.textContent = "";
+        const slice = rawLines.slice(0, limit);
+        const joined = slice.join("\n");
+        const hlLines = window.highlight ? splitHighlightedLines(window.highlight(joined, ext)) : slice.map((l) => esc(l));
+        const t = el("table", "diff-table");
+        const tb2 = document.createElement("tbody");
+        let targetRow = null;
+        for (let idx = 0; idx < slice.length; idx++) {
+          const n = idx + 1;
+          const tr = el("tr", p.line === n ? "diff-row hi" : "diff-row");
+          if (p.line === n) targetRow = tr;
+          const td = el("td", "diff-txt");
+          td.innerHTML = hlLines[idx] ?? "";
+          tr.append(el("td", "diff-ln", String(n)), td);
+          tb2.appendChild(tr);
+        }
+        t.appendChild(tb2);
+        sc.appendChild(t);
+        if (rawLines.length > limit) {
+          const more = el("button", "code-expand", `Show all ${rawLines.length} lines`);
+          more.addEventListener("click", () => renderLines(rawLines.length));
+          sc.appendChild(more);
+        }
+        if (targetRow) requestAnimationFrame(() => targetRow.scrollIntoView({ block: "center" }));
+      };
+      renderLines(Math.min(rawLines.length, maxInitial));
+    }
+    pane.appendChild(sc);
+    if (existing) existing.replaceWith(pane);
+    else body.appendChild(pane);
+    if (keepScroll && !p.line) sc.scrollTop = keepScroll;
+  }
+
+  function gitSigOf(g) {
+    if (!g) return "null";
+    if (!g.is_repo) return "norepo";
+    return `${g.branch || ""}|${g.ahead || 0}|${g.behind || 0}|${g.added || 0}|${g.removed || 0}|` + (g.files || []).map((f) => `${f.path}:${f.status}:${f.staged ? 1 : 0}:${f.added || 0}:${f.removed || 0}`).join(",");
+  }
+
+  function drawInspector(force) {
     if (!ST.insOpen) return;
     const body = $("ins-body");
     if (!body) return;
-    body.textContent = "";
 
     if (ST.insTab === "changes") {
+      const files = (ST.git && ST.git.is_repo && ST.git.files) || [];
+      if (ST.git && ST.git.is_repo && files.length && (!ST.diffPath || !files.some((f) => f.path === ST.diffPath))) {
+        ST.diffPath = files[0].path;
+        ST.diffData = null;
+        post({ t: "git_diff", path: ST.diffPath });
+      } else if (!files.length) {
+        ST.diffPath = null;
+        ST.diffData = null;
+      }
+      const d = ST.diffData;
+      const sig = `${gitSigOf(ST.git)}||${ST.diffPath || ""}|${ST.diffSplit ? 1 : 0}|${d ? (d.binary ? "B" : d.error ? "E:" + d.error : "D:" + (d.diff || "").length + ":" + (d.diff || "").slice(0, 64) + ":" + (d.diff || "").slice(-64)) : "L"}`;
+      if (!force && ST._insTab === "changes" && ST._insGitSig === sig) return;
+      const prevListTop = ST._insTab === "changes" ? (body.querySelector(".ins-list")?.scrollTop || 0) : 0;
+      const prevDiffTop = (ST._insTab === "changes" && ST._lastDiffPath === ST.diffPath) ? (body.querySelector(".ins-diff-scroll")?.scrollTop || 0) : 0;
+      ST._insTab = "changes";
+      ST._insGitSig = sig;
+      ST._lastDiffPath = ST.diffPath;
+      body.textContent = "";
+
       if (!ST.git || !ST.git.is_repo) {
         body.appendChild(el("div", "ins-empty", "This folder is not a git repository."));
         return;
       }
-      const files = ST.git.files || [];
       const tb = el("div", "ins-toolbar");
       const branchWrap = el("span", "ins-path");
       branchWrap.append(document.createTextNode(`${ST.git.branch || "HEAD"} · ${files.length} changed file${files.length === 1 ? "" : "s"}`));
@@ -541,16 +665,8 @@
       }
       body.appendChild(tb);
       if (!files.length) {
-        ST.diffPath = null;
-        ST.diffData = null;
         body.appendChild(el("div", "ins-empty", "Working tree is clean. File edits made by LS Code will appear here live."));
         return;
-      }
-      // Auto-select the first changed file when opening Changes so the diff shows immediately.
-      if (!ST.diffPath || !files.some((f) => f.path === ST.diffPath)) {
-        ST.diffPath = files[0].path;
-        ST.diffData = null;
-        post({ t: "git_diff", path: ST.diffPath });
       }
       const list = el("div", "ins-list");
       list.style.maxHeight = ST.diffPath ? "36%" : "none";
@@ -573,6 +689,7 @@
         list.appendChild(btn);
       }
       body.appendChild(list);
+      if (prevListTop) list.scrollTop = prevListTop;
 
       if (ST.diffPath) {
         const activeFile = files.find((f) => f.path === ST.diffPath);
@@ -581,7 +698,7 @@
         const ph = el("div", "ins-pane-head");
         ph.appendChild(el("span", "ins-pane-path", ST.diffPath));
         const splitB = el("button", "ins-btn" + (ST.diffSplit ? " on" : ""), ST.diffSplit ? "Split" : "Unified");
-        splitB.addEventListener("click", () => { ST.diffSplit = !ST.diffSplit; drawInspector(); });
+        splitB.addEventListener("click", () => { ST.diffSplit = !ST.diffSplit; drawInspector(true); });
         const copyB = el("button", "ins-btn", "Copy diff");
         copyB.disabled = !(ST.diffData && ST.diffData.diff);
         copyB.addEventListener("click", () => {
@@ -622,11 +739,20 @@
         }
         pane.appendChild(sc);
         body.appendChild(pane);
+        if (prevDiffTop) sc.scrollTop = prevDiffTop;
       }
       return;
     }
 
     if (ST.insTab === "files") {
+      // Preserve search input focus and file list scroll when already on the Files tab.
+      if (!force && ST._insTab === "files" && body.querySelector('input[data-ins-files-search]')) {
+        renderInspectorFilePreview(body);
+        return;
+      }
+      ST._insTab = "files";
+      ST._insPreviewSig = "";
+      body.textContent = "";
       const tb = el("div", "ins-toolbar");
       const inp = el("input");
       inp.type = "search";
@@ -647,50 +773,17 @@
       list.style.overflowY = "auto";
       body.appendChild(list);
       renderInspectorFilesList(body);
-
-      if (ST.preview) {
-        const pane = el("div", "ins-pane");
-        const ph = el("div", "ins-pane-head");
-        ph.appendChild(el("span", "ins-pane-path", ST.preview.path));
-        const mentionB = el("button", "ins-btn", "@Mention");
-        mentionB.addEventListener("click", () => insertMention(ST.preview.path));
-        const openB = el("button", "ins-btn", "Open");
-        openB.addEventListener("click", () => post({ t: "open_path", path: ST.preview.path }));
-        const closeB = el("button", "ins-btn", "×");
-        closeB.addEventListener("click", () => { ST.preview = null; drawInspector(); });
-        ph.append(mentionB, openB, closeB);
-        pane.appendChild(ph);
-        const sc = el("div", "ins-diff-scroll");
-        if (ST.preview.loading) sc.appendChild(el("div", "ins-empty", "Loading file…"));
-        else if (ST.preview.error) sc.appendChild(el("div", "ins-empty", ST.preview.error));
-        else if (ST.preview.binary) sc.appendChild(el("div", "ins-empty", `Binary file (${Math.round((ST.preview.size || 0) / 1024)} KB).`));
-        else {
-          const t = el("table", "diff-table");
-          const tb2 = document.createElement("tbody");
-          const lines = String(ST.preview.content || "").split("\n");
-          const ext = ST.preview.ext || extOf(ST.preview.path);
-          let targetRow = null;
-          lines.forEach((line, idx) => {
-            const n = idx + 1;
-            const tr = el("tr", ST.preview.line === n ? "diff-row hi" : "diff-row");
-            if (ST.preview.line === n) targetRow = tr;
-            const td = el("td", "diff-txt");
-            td.innerHTML = window.highlight ? window.highlight(line, ext) : esc(line);
-            tr.append(el("td", "diff-ln", String(n)), td);
-            tb2.appendChild(tr);
-          });
-          t.appendChild(tb2);
-          sc.appendChild(t);
-          if (targetRow) requestAnimationFrame(() => targetRow.scrollIntoView({ block: "center" }));
-        }
-        pane.appendChild(sc);
-        body.appendChild(pane);
-      }
+      renderInspectorFilePreview(body);
       return;
     }
 
     if (ST.insTab === "checkpoints") {
       const cps = S.checkpoints || [];
+      const sig = cps.map((c) => `${c.id}:${c.files}:${c.label || ""}`).join("|");
+      if (!force && ST._insTab === "checkpoints" && ST._insCpSig === sig) return;
+      ST._insTab = "checkpoints";
+      ST._insCpSig = sig;
+      body.textContent = "";
       const tb = el("div", "ins-toolbar");
       tb.appendChild(el("span", "ins-path", `${cps.length} checkpoint${cps.length === 1 ? "" : "s"} this session`));
       const redoB = el("button", "ins-btn", "Redo last undo");
@@ -784,6 +877,18 @@
     if (active) active.scrollIntoView({ block: "nearest" });
   }
 
+  function syncMentionActive() {
+    const pop = $("mention-pop");
+    if (!pop) return;
+    let active = null;
+    pop.querySelectorAll(".mention-item").forEach((x, j) => {
+      const on = j === ST.mentionAt;
+      x.classList.toggle("on", on);
+      if (on) active = x;
+    });
+    if (active) active.scrollIntoView({ block: "nearest" });
+  }
+
   let mentionTimer = null;
   const inputEl = $("input");
   if (inputEl) {
@@ -807,8 +912,7 @@
     };
     inputEl.addEventListener("input", checkMention);
     inputEl.addEventListener("keyup", (e) => {
-      if (["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) return;
-      checkMention();
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") checkMention();
     });
     inputEl.addEventListener("click", checkMention);
     inputEl.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== inputEl) closeMention(); }, 160));
@@ -818,7 +922,7 @@
         e.preventDefault(); e.stopImmediatePropagation();
         const n = ST.mentionItems.length;
         ST.mentionAt = (ST.mentionAt + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
-        drawMention();
+        syncMentionActive();
       } else if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault(); e.stopImmediatePropagation();
         const pick = ST.mentionItems[ST.mentionAt];
@@ -842,6 +946,12 @@
   function drawUsagePopover() {
     const pop = $("usage-pop");
     if (!pop) return;
+    // Preserve typed focus prompt and selection if the user is typing while Usage/State arrives.
+    const prevInp = pop.querySelector(".u-actions input");
+    const keepVal = prevInp ? prevInp.value : "";
+    const hadFocus = !!(prevInp && document.activeElement === prevInp);
+    const selStart = hadFocus ? prevInp.selectionStart : null;
+    const selEnd = hadFocus ? prevInp.selectionEnd : null;
     pop.textContent = "";
     const t = S.totals || ST.lastTotals;
     const ctxUsed = t ? (t.context_tokens ?? t.context_used ?? 0) : 0;
@@ -885,6 +995,7 @@
     const acts = el("div", "u-actions");
     const focusInp = el("input");
     focusInp.placeholder = "Optional: keep details about…";
+    if (keepVal) focusInp.value = keepVal;
     const doCompact = () => {
       if (S.busy) return toast("Wait for the current task to finish first.");
       const f = focusInp.value.trim();
@@ -898,6 +1009,10 @@
     compactBtn.addEventListener("click", doCompact);
     acts.append(focusInp, compactBtn);
     pop.appendChild(acts);
+    if (hadFocus) {
+      focusInp.focus();
+      if (selStart !== null && selEnd !== null) focusInp.setSelectionRange(selStart, selEnd);
+    }
 
     const curModel = (S.models || []).find((m) => m.id === S.state?.model);
     if (curModel && curModel.local) {
@@ -1084,9 +1199,10 @@
     pre.classList.add("studio-code");
     const lang = pre.getAttribute("data-lang") || "code";
     const rawText = code.textContent || "";
-    if (lang && lang !== "code" && window.highlight && !code.querySelector("span[class^='tok-']")) {
+    if (lang && lang !== "code" && window.highlight && !code.dataset.hl && !code.querySelector("span[class^='tok-']")) {
       code.innerHTML = window.highlight(rawText, lang);
     }
+    code.dataset.hl = "1";
     const lineCount = rawText.split("\n").length;
 
     const head = el("div", "code-head");
@@ -1139,14 +1255,30 @@
   }
 
   function enhanceFeedNode(root) {
-    // 1. Code block toolbars (skip actively streaming message)
+    if (!root) return;
     const streamingNode = S.streaming && S.streaming.node;
-    root.querySelectorAll(".msg-ai pre:not([data-studio-code])").forEach((pre) => {
-      if (streamingNode && streamingNode.contains(pre)) return;
+    const streamingTail = S.streaming && S.streaming.tail;
+    const insideAi = !!(root.closest && root.closest(".msg-ai"));
+
+    // 1. Code block toolbars (upgrade finalized blocks immediately, skipping only the active streaming tail)
+    const pres = root.matches && root.matches("pre:not([data-studio-code])") && insideAi
+      ? [root]
+      : insideAi
+        ? root.querySelectorAll("pre:not([data-studio-code])")
+        : root.querySelectorAll(".msg-ai pre:not([data-studio-code])");
+    pres.forEach((pre) => {
+      if (streamingTail && streamingTail.contains(pre)) return;
+      if (streamingNode && streamingNode.contains(pre) && !pre.closest(".md-blk")) return;
       upgradeCodeBlock(pre);
     });
+
     // 2. Clickable project file references in inline <code> (skip fenced code blocks inside <pre> / .code-body)
-    root.querySelectorAll(".msg-ai :not(pre):not(.code-body) > code:not([data-fref])").forEach((c) => {
+    const codes = insideAi
+      ? root.querySelectorAll(":not(pre):not(.code-body) > code:not([data-fref])")
+      : root.querySelectorAll(".msg-ai :not(pre):not(.code-body) > code:not([data-fref])");
+    codes.forEach((c) => {
+      if (streamingTail && streamingTail.contains(c)) return;
+      if (c.closest("pre, .code-body")) return;
       c.dataset.fref = "1";
       const txt = (c.textContent || "").trim();
       const m = FILE_REF_RE.exec(txt);
@@ -1157,8 +1289,14 @@
       c.title = `Preview ${path}${line ? ` at line ${line}` : ""}`;
       c.addEventListener("click", () => openFilePreview(path, line));
     });
+
     // 3. Zero-shift turn action bars on User & AI messages
-    root.querySelectorAll(".msg-user:not([data-tacts])").forEach((u) => {
+    const userNodes = root.matches && root.matches(".msg-user:not([data-tacts])")
+      ? [root]
+      : insideAi
+        ? []
+        : root.querySelectorAll(".msg-user:not([data-tacts])");
+    userNodes.forEach((u) => {
       u.dataset.tacts = "1";
       const acts = el("div", "turn-acts");
       const cp = el("button", "", "Copy");
@@ -1203,7 +1341,13 @@
       }
       u.appendChild(acts);
     });
-    root.querySelectorAll(".msg-ai:not([data-tacts])").forEach((a) => {
+
+    const aiNodes = root.matches && root.matches(".msg-ai:not([data-tacts])")
+      ? [root]
+      : insideAi
+        ? []
+        : root.querySelectorAll(".msg-ai:not([data-tacts])");
+    aiNodes.forEach((a) => {
       if (streamingNode && streamingNode === a) return;
       a.dataset.tacts = "1";
       const acts = el("div", "turn-acts");
@@ -1234,20 +1378,10 @@
     });
   }
 
-  let enhRaf = 0;
-  function scheduleEnhance() {
-    if (enhRaf) return;
-    enhRaf = requestAnimationFrame(() => {
-      enhRaf = 0;
-      const feed = $("feed");
-      if (feed) enhanceFeedNode(feed);
-    });
-  }
-  const feedEl = $("feed");
-  if (feedEl) {
-    new MutationObserver(scheduleEnhance).observe(feedEl, { childList: true, subtree: true });
-    scheduleEnhance();
-  }
+  // Targeted enhancement called directly from app.js (stream block finalize, endStream, userMessage, and afterLoad)
+  // instead of a subtree MutationObserver that fired 60x/s across the entire feed during streaming.
+  window.enhanceElement = enhanceFeedNode;
+  if ($("feed")) enhanceFeedNode($("feed"));
 
   // ========================================================================
   // 7. SETTINGS SEARCH & GROUPED NAVIGATION
@@ -1324,6 +1458,10 @@
   function applySettingsNavGrouping() {
     const nav = $("settings-nav");
     if (!nav) return;
+    if (nav.dataset.groupedSig && nav.dataset.groupedSig === nav.dataset.pagesSig && nav.querySelector(".set-group-h")) {
+      filterSettingsNav();
+      return;
+    }
     const buttons = [...nav.querySelectorAll(":scope > button")];
     if (!buttons.length) return;
     const keyByTitle = new Map();
@@ -1333,8 +1471,7 @@
     const byKey = new Map();
     const rest = [];
     for (const b of buttons) {
-      const label = (b.textContent || "").trim();
-      const k = keyByTitle.get(label.toLowerCase());
+      const k = b.dataset.page || keyByTitle.get((b.textContent || "").trim().toLowerCase());
       if (k && !byKey.has(k)) byKey.set(k, b);
       else rest.push(b);
     }
@@ -1355,6 +1492,7 @@
       b.dataset.ssearch = (b.textContent || "").toLowerCase();
       nav.appendChild(b);
     }
+    nav.dataset.groupedSig = nav.dataset.pagesSig || "1";
     filterSettingsNav();
   }
   if (typeof layoutSettings === "function") {
@@ -1482,6 +1620,7 @@
   const prevOnEvent = typeof onEvent === "function" ? onEvent : null;
   if (prevOnEvent) {
     onEvent = function (e) {
+      const finishedTool = (e && typeof e === "object" && e.ToolFinished) ? S.tools.get(e.ToolFinished.id) : null;
       prevOnEvent(e);
       if (e && typeof e === "object") {
         if (e.Usage) {
@@ -1492,10 +1631,15 @@
           drawTopWorkspace();
           if (ST.insOpen && ST.insTab === "checkpoints") drawInspector();
         }
-        if (e.TurnFinished || e.ToolFinished) {
-          scheduleEnhance();
-          refreshGit(false);
-          if (e.TurnFinished && ST.insOpen && ST.insTab === "changes" && ST.diffPath) post({ t: "git_diff", path: ST.diffPath });
+        if (e.TurnFinished) {
+          if (!S.loading && !S.replaying) {
+            refreshGit(false);
+            if (ST.insOpen && ST.insTab === "changes" && ST.diffPath) post({ t: "git_diff", path: ST.diffPath });
+          }
+        } else if (e.ToolFinished) {
+          // Only re-poll git when a tool could have modified the working tree (skip Read/Web/Browser/etc. and replay).
+          const mayMutate = !finishedTool || finishedTool.kind === "Write" || finishedTool.kind === "Shell" || finishedTool.kind === "Server";
+          if (!S.loading && !S.replaying && mayMutate) refreshGit(false);
         }
         if (e.State) {
           if ($("usage-pop") && !$("usage-pop").hidden) drawUsagePopover();
@@ -1504,7 +1648,8 @@
             ST.diffPath = null;
             ST.diffData = null;
             ST.preview = null;
-            refreshGit(true);
+            ST._insGitSig = "";
+            if (!S.loading) refreshGit(true);
           }
         }
       }
@@ -1513,8 +1658,9 @@
 
   const prevAfterLoad = window.afterLoad;
   window.afterLoad = function () {
+    // Enhance synchronously before #scroll jumps to bottom and #main fades in, eliminating 1-frame code-block collapse flashes.
+    enhanceFeedNode($("feed"));
     if (prevAfterLoad) prevAfterLoad();
-    scheduleEnhance();
     drawTopWorkspace();
     refreshGit(true);
   };

@@ -184,8 +184,53 @@ function splitBlocksFrom(text, startPos) {
   return { blocks, nextStablePos };
 }
 const OPEN_FENCE_RE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)\n([\s\S]*)$/;
+function isFenceCloseLine(line, ch, minLen) {
+  const t = line.trim();
+  if (t.length < minLen || t[0] !== ch) return false;
+  for (let i = 1; i < t.length; i++) if (t[i] !== ch) return false;
+  return true;
+}
+function isPartialFenceClose(line, ch) {
+  const t = line.trim();
+  if (!t.length) return false;
+  for (let i = 0; i < t.length; i++) if (t[i] !== ch) return false;
+  return true;
+}
 function renderStream(st, final) {
   if (!st.done) { st.done = []; st.tail = null; st.tailText = ""; st.stablePos = 0; st.openCode = null; }
+  // Fast O(1) path while inside an unclosed fenced code block: only scan newly arrived characters
+  // past `scanPos` for a closing fence line, appending directly into a single Text node.
+  if (!final && st.openCode) {
+    const oc = st.openCode;
+    const text = st.text;
+    let closed = false;
+    let pos = oc.scanPos;
+    while (pos < text.length) {
+      const nl = text.indexOf("\n", pos);
+      if (nl < 0) break;
+      const line = text.slice(pos, nl);
+      if (isFenceCloseLine(line, oc.fenceCh, oc.fenceLen)) {
+        closed = true;
+        break;
+      }
+      pos = nl + 1;
+    }
+    if (!closed) {
+      const committed = pos > oc.committedPos ? text.slice(oc.committedPos, pos) : "";
+      const rem = text.slice(pos);
+      const showRem = isPartialFenceClose(rem, oc.fenceCh) ? "" : rem;
+      if (committed) {
+        if (oc.pendingTn.data) oc.pendingTn.data = "";
+        oc.tn.appendData(committed);
+        oc.committedPos = pos;
+      }
+      if (oc.pendingTn.data !== showRem) oc.pendingTn.data = showRem;
+      oc.scanPos = pos;
+      return;
+    }
+    st.openCode = null;
+  }
+
   const { blocks, nextStablePos } = splitBlocksFrom(st.text, st.stablePos);
   if (!blocks.length) return;
   const stableCount = blocks.length - 1;
@@ -197,6 +242,8 @@ function renderStream(st, final) {
       if (st.tail) st.node.insertBefore(b, st.tail);
       else st.node.appendChild(b);
       st.done.push(blocks[i]);
+      // Upgrade finalized code blocks & file refs immediately so they never jump/collapse at turn end.
+      if (!S.loading && window.enhanceElement) window.enhanceElement(b);
     }
     if (nextStablePos > st.stablePos) st.stablePos = nextStablePos;
     st.tailText = "";
@@ -206,28 +253,29 @@ function renderStream(st, final) {
     st.node.appendChild(st.tail);
   }
   const last = blocks[blocks.length - 1];
-  // While inside an unclosed fenced code block, append new text incrementally into a single Text
-  // node (O(1) per frame) and run full syntax highlighting once the fence closes or streaming ends.
   const fm = !final && OPEN_FENCE_RE.exec(last);
   if (fm) {
+    const fence = fm[1];
     const lang = fm[2].toLowerCase();
-    const body = fm[3];
-    if (!st.openCode || st.openCode.lang !== lang || !body.startsWith(st.openCode.body)) {
-      st.tail.textContent = "";
-      const pre = el("pre");
-      if (lang) pre.dataset.lang = lang;
-      const copy = el("button", "copy", "Copy");
-      const code = el("code");
-      const tn = document.createTextNode(body);
-      code.appendChild(tn);
-      pre.append(copy, code);
-      st.tail.appendChild(pre);
-      st.openCode = { lang, body, tn };
-    } else if (body.length > st.openCode.body.length) {
-      st.openCode.tn.appendData(body.slice(st.openCode.body.length));
-      st.openCode.body = body;
-    }
-    st.tailText = last;
+    const headerEnd = st.stablePos + last.indexOf("\n") + 1;
+    const body = st.text.slice(headerEnd);
+    const lastNl = body.lastIndexOf("\n");
+    const committedLen = lastNl >= 0 ? lastNl + 1 : 0;
+    const committed = body.slice(0, committedLen);
+    const rem = body.slice(committedLen);
+    const showRem = isPartialFenceClose(rem, fence[0]) ? "" : rem;
+    st.tail.textContent = "";
+    const pre = el("pre");
+    if (lang) pre.dataset.lang = lang;
+    const copy = el("button", "copy", "Copy");
+    const code = el("code");
+    const tn = document.createTextNode(committed);
+    const pendingTn = document.createTextNode(showRem);
+    code.append(tn, pendingTn);
+    pre.append(copy, code);
+    st.tail.appendChild(pre);
+    st.openCode = { lang, fenceCh: fence[0], fenceLen: fence.length, committedPos: headerEnd + committedLen, scanPos: headerEnd + committedLen, tn, pendingTn };
+    st.tailText = "";
     return;
   }
   st.openCode = null;
@@ -275,7 +323,19 @@ const short = (p) => { const parts = String(p).split(/[\\/]/).filter(Boolean); r
 // While a conversation is built out of sight nothing is measured and nothing is scrolled: asking
 // where the end is after every line is what made a long one slow to open and scroll past the eye.
 const atBottom = () => { if (S.loading) return true; const s = $("scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 60; };
-function follow() { if (S.stick && !S.loading) { const s = $("scroll"); s.scrollTop = s.scrollHeight; } }
+let followRaf = 0;
+let autoScrollUntil = 0;
+function followNow() {
+  followRaf = 0;
+  if (!S.stick || S.loading) return;
+  const s = $("scroll");
+  autoScrollUntil = performance.now() + 80;
+  s.scrollTop = s.scrollHeight;
+}
+function follow() {
+  if (!S.stick || S.loading || followRaf) return;
+  followRaf = requestAnimationFrame(followNow);
+}
 
 const ICONS = {
   Read: '<path d="M3 2.5h7l3 3v8H3z"/><path d="M10 2.5v3h3"/>',
@@ -312,13 +372,18 @@ function flushThinking(th) {
 function endStream() {
   if (S.lastThink) flushThinking(S.lastThink);
   if (S.streaming) {
-    if (S.streaming.pending || S.unseen.has(S.streaming) || S.streaming.openCode) {
-      S.streaming.pending = false;
-      S.unseen.delete(S.streaming);
-      renderStream(S.streaming, true);
+    const st = S.streaming;
+    if (st.pendingCr) { st.text += "\n"; st.pendingCr = false; }
+    if (st.throttleTimer) { clearTimeout(st.throttleTimer); st.throttleTimer = 0; }
+    if (st.pending || S.unseen.has(st) || st.openCode || st.dirty) {
+      st.pending = false;
+      st.dirty = false;
+      S.unseen.delete(st);
+      renderStream(st, true);
     }
-    S.streaming.node.classList.remove("streaming");
+    st.node.classList.remove("streaming");
     S.streaming = null;
+    if (!S.loading && window.enhanceElement) window.enhanceElement(st.node);
   }
 }
 function endThinking() {
@@ -335,7 +400,10 @@ function userMessage(text, queued) {
   if (queued) m.appendChild(el("span", "when", "sent while the AI is working; it takes this in at its next step"));
   if (window.showAttached) window.showAttached(m, text);
   const node = add(m);
-  if (!S.loading && window.foldUserMessage) requestAnimationFrame(() => window.foldUserMessage(node));
+  if (!S.loading) {
+    if (window.enhanceElement) window.enhanceElement(node);
+    if (window.foldUserMessage) requestAnimationFrame(() => window.foldUserMessage(node));
+  }
   return node;
 }
 function note(text, cls = "note") { endStream(); return add(el("div", cls, text)); }
@@ -343,11 +411,13 @@ function note(text, cls = "note") { endStream(); return add(el("div", cls, text)
 function colourDiff(pre, text) {
   pre.textContent = "";
   pre.classList.add("is-diff");
+  const frag = document.createDocumentFragment();
   for (const line of text.split("\n")) {
     if (line.startsWith("+++") || line.startsWith("---")) continue;
     const cls = line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : line.startsWith("@@") ? "diff-at" : "diff-ctx";
-    pre.appendChild(el("span", cls, line));
+    frag.appendChild(el("span", cls, line));
   }
+  pre.appendChild(frag);
 }
 function toolCard(e) {
   endStream(); endThinking();
@@ -455,8 +525,9 @@ function tick() {
 // the page builds it out of sight and shows it once, whole and at its end: the one that was open
 // fades out, the new one fades in. `S.opening` is the row the user chose, known before the program
 // has answered, so the list and the title follow the click at once.
-// FADE_MS is a little longer than the fade itself (side.css), which starts with the next frame.
-const Load = { QUIET_MS: 50, FADE_MS: 150, LATEST_MS: 400, timer: 0, guard: 0, slow: 0, arrived: 0, t0: 0, held: null, sure: false, ending: 0 };
+// Fast, zero-hold conversation swap: incoming events are applied immediately off-screen while
+// `S.loading` is true and revealed as soon as replay completes (no 150ms artificial blank delay).
+const Load = { QUIET_MS: 24, FADE_MS: 0, LATEST_MS: 260, timer: 0, guard: 0, slow: 0, arrived: 0, t0: 0, held: null, sure: false, ending: 0 };
 // `opening` is the row the user chose. `began` says the program has started to answer (it emptied
 // the page): from then on what arrives belongs to the new conversation.
 function beginLoad(opening, began) {
@@ -476,12 +547,6 @@ function beginLoad(opening, began) {
     // nothing to fade: the greeting stays where it is, and only what may follow is held back.
     const calm = !opening && !$("feed").childElementCount && !$("welcome").hidden;
     main.classList.add(calm ? "holding" : "swapping");
-    // The user chose this, and the program has not answered yet: what is on screen fades before
-    // anything of it is taken away. What the program sends in that moment waits for the fade.
-    if (!began && !calm) {
-      Load.held = [];
-      setTimeout(() => { const waiting = Load.held || []; Load.held = null; for (const m of waiting) window.ls.recv(m); }, Load.FADE_MS);
-    }
     // Only a load that takes long says that it is loading; a quick one would just flash it.
     clearTimeout(Load.slow);
     Load.slow = setTimeout(() => { if (S.loading) main.classList.add("slow"); }, 450);
@@ -545,10 +610,10 @@ function endLoad() {
   clearTimeout(Load.arrived);
   if (!stayed) {
     main.classList.add("arriving");
-    Load.arrived = setTimeout(() => main.classList.remove("arriving"), 320);
+    Load.arrived = setTimeout(() => main.classList.remove("arriving"), 160);
   }
   // Pictures and long messages settle a moment later; the end stays in view.
-  requestAnimationFrame(() => { if (S.stick && !S.loading) s.scrollTop = s.scrollHeight; });
+  requestAnimationFrame(() => { if (S.stick && !S.loading) { autoScrollUntil = performance.now() + 80; s.scrollTop = s.scrollHeight; } });
   drawTop();
   drawSessions();
   // The conversation that was left may be at work in the background now: the list is asked for again.
@@ -576,17 +641,41 @@ function onEvent(ev) {
       // The conversation is called after the first thing that was asked in it, until the user names it.
       if (!S.asked) { S.asked = v.split(/\r?\n/)[0].slice(0, 80); drawTop(); }
       break;
-    case "Text":
+    case "Text": {
       endThinking();
-      if (!S.streaming) { S.streaming = { node: add(el("div", "msg-ai streaming")), text: "", done: [], tail: null, tailText: "", stablePos: 0, openCode: null }; setStatus("Writing"); }
-      S.streaming.text += v;
-      if (S.loading) { S.unseen.add(S.streaming); break; }
-      if (!S.streaming.pending) {
-        S.streaming.pending = true;
-        const st = S.streaming;
-        requestAnimationFrame(() => { if (!st.pending) return; st.pending = false; renderStream(st, false); follow(); });
+      if (!S.streaming) { S.streaming = { node: add(el("div", "msg-ai streaming")), text: "", done: [], tail: null, tailText: "", stablePos: 0, openCode: null, pendingCr: false, lastRenderAt: 0, throttleTimer: 0, dirty: false }; setStatus("Writing"); }
+      const st = S.streaming;
+      let chunk = String(v || "");
+      if (st.pendingCr) { chunk = "\r" + chunk; st.pendingCr = false; }
+      if (chunk.endsWith("\r")) { st.pendingCr = true; chunk = chunk.slice(0, -1); }
+      if (chunk.includes("\r")) chunk = chunk.replace(/\r\n?/g, "\n");
+      st.text += chunk;
+      st.dirty = true;
+      if (S.loading) { S.unseen.add(st); break; }
+      if (!st.pending && !st.throttleTimer) {
+        const tailLen = st.text.length - st.stablePos;
+        const waitMs = !st.openCode && tailLen > 2500 ? 55 : 0;
+        const runFrame = () => {
+          st.throttleTimer = 0;
+          if (st.pending) return;
+          st.pending = true;
+          requestAnimationFrame(() => {
+            if (!st.pending) return;
+            st.pending = false;
+            st.dirty = false;
+            renderStream(st, false);
+            follow();
+          });
+        };
+        if (waitMs > 0 && performance.now() - st.lastRenderAt < waitMs) {
+          st.throttleTimer = setTimeout(() => { st.lastRenderAt = performance.now(); runFrame(); }, waitMs);
+        } else {
+          st.lastRenderAt = performance.now();
+          runFrame();
+        }
       }
       break;
+    }
     case "Reasoning":
       // Some models think again in the middle of a sentence. The answer is not broken in two for that:
       // the thought joins the thinking shown before the answer, and the sentence carries on.
@@ -661,7 +750,8 @@ function onEvent(ev) {
       if (v.repeat && v.repeat.prompt) S.lastRepeatPrompt = v.repeat.prompt;
       if (v.settings) S.settings = { ...S.settings, ...v.settings };
       if (v.cwd) S.cwd = v.cwd;
-      drawTop(); if (!$("settings").hidden) drawSettings();
+      drawTop();
+      if (!$("settings").hidden) drawSettingsIfChanged();
       if (window.drawActivity) window.drawActivity();
       if (window.drawRepeatBar) window.drawRepeatBar();
       if (window.syncToolsIndicator) window.syncToolsIndicator();
@@ -906,8 +996,12 @@ function drawTop() {
   // The task list that stays in the panel is only the open conversation's own.
   if (S.planFor && st.session && S.planFor !== st.session) drawPlanOf(st.session);
   const modelMenu = $("model-select").querySelector(".menu");
-  drawModelMenu(modelMenu, st);
-  drawModelEffortStrip(modelMenu, model, st);
+  if (!modelMenu.hidden) {
+    drawModelMenu(modelMenu, st);
+    drawModelEffortStrip(modelMenu, model, st);
+  } else {
+    modelMenu.dataset.dirty = "1";
+  }
   document.querySelectorAll("#mode button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.mode === st.mode)));
   $("folder-name").textContent = S.cwd;
   $("folder-name").title = S.cwd;
@@ -1230,15 +1324,54 @@ function drawSessions() {
 }
 
 // ---------- Settings ----------
+function settingsSig() {
+  const s = S.settings || {};
+  const b = S.boot || {};
+  return JSON.stringify([
+    !!b.signedIn, b.version || "", b.email || "", b.plan || "", !!b.store,
+    S.state ? S.state.budget_usd ?? "" : "",
+    !!s.browser_own, !!s.browser_windows, !!s.browser_pointer_off, !!s.sounds_off,
+    !!s.short_replies, !!s.auto_route, !!s.compact_off, s.temperature ?? "",
+    !!s.guard_off, !!s.browser_sensitive_off, !!s.secrets_hidden, !!s.auto_update_off,
+    S.browserInfo ? (S.browserInfo.extensions || []).join("|") : "",
+  ]);
+}
+function drawSettingsIfChanged() {
+  const modal = $("settings");
+  if (modal.hidden) return;
+  const active = document.activeElement;
+  // Never wipe Settings DOM while the user is typing inside an input/textarea in Settings.
+  if (active && modal.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return;
+  const sig = settingsSig();
+  if (modal.dataset.sig === sig) return;
+  drawSettings();
+}
 function drawSettings() { keepFocus($("settings"), drawSettingsNow); }
 function drawSettingsNow() {
   const s = S.settings, body = $("settings-body");
+  $("settings").dataset.sig = settingsSig();
   const keep = body.scrollTop;
   body.textContent = "";
   const group = (title) => { const g = el("section", "group"); g.appendChild(el("h3", "", title)); body.appendChild(g); return g; };
   const row = (g, name, about, control) => { const r = el("div", "row"); const d = el("div"); d.append(el("div", "n", name), el("div", "d", about)); if (control.getAttribute("role") === "switch") control.setAttribute("aria-label", name); r.append(d, control); g.appendChild(r); return r; };
-  const sw = (on, change) => { const b = el("button", "switch"); b.setAttribute("role", "switch"); b.setAttribute("aria-checked", String(!!on)); b.addEventListener("click", () => change(!on)); return b; };
-  const set = (patch) => { S.settings = { ...S.settings, ...patch }; post({ t: "set", patch }); drawSettings(); };
+  const sw = (on, change) => {
+    let cur = !!on;
+    const b = el("button", "switch");
+    b.setAttribute("role", "switch");
+    b.setAttribute("aria-checked", String(cur));
+    b.addEventListener("click", () => {
+      cur = !cur;
+      b.setAttribute("aria-checked", String(cur));
+      change(cur);
+    });
+    return b;
+  };
+  const set = (patch, redraw) => {
+    S.settings = { ...S.settings, ...patch };
+    $("settings").dataset.sig = settingsSig();
+    post({ t: "set", patch });
+    if (redraw) drawSettings();
+  };
 
   const g0 = group("Browser");
   const choice = el("div", "choice");
@@ -1247,7 +1380,7 @@ function drawSettingsNow() {
     b.setAttribute("role", "radio");
     b.setAttribute("aria-checked", String(!!s.browser_own === own));
     b.append(el("span", "n", name), el("span", "d", about));
-    b.addEventListener("click", () => set({ browser_own: own }));
+    b.addEventListener("click", () => set({ browser_own: own }, true));
     choice.appendChild(b);
   }
   g0.appendChild(choice);
@@ -1384,7 +1517,26 @@ function submit() {
   S.own.push(text);
   post({ t: "cmd", cmd: { Submit: text } });
 }
-function grow() { const i = $("input"); i.style.height = "auto"; i.style.height = Math.min(200, i.scrollHeight) + "px"; i.style.overflowY = i.scrollHeight > 200 ? "auto" : "hidden"; drawSend(); }
+function grow() {
+  const i = $("input");
+  const v = i.value;
+  if (!v) {
+    if (i.style.height !== "") i.style.height = "";
+    if (i.style.overflowY !== "hidden") i.style.overflowY = "hidden";
+    drawSend();
+    return;
+  }
+  // Avoid double reflow when typing on a single line that fits comfortably.
+  if (!v.includes("\n") && v.length < 70 && (!i.style.height || i.style.height === "auto")) {
+    drawSend();
+    return;
+  }
+  i.style.height = "auto";
+  const sh = i.scrollHeight;
+  i.style.height = `${Math.min(200, sh)}px`;
+  i.style.overflowY = sh > 200 ? "auto" : "hidden";
+  drawSend();
+}
 function drawAttached() {
   let box = document.querySelector(".attached");
   if (!S.attached.length) { if (box) box.remove(); return; }
@@ -1454,7 +1606,8 @@ window.ls = {
         $("app").classList.remove("loading");
         if (booted) {
           $("version").textContent = m.version;
-          $("account").textContent = m.signedIn ? `${m.email}${m.plan ? ` · ${m.plan}` : ""}` : "Local mode · Sign in";
+          if (typeof drawAccount === "function") drawAccount();
+          else $("account").textContent = m.signedIn ? `${m.email}${m.plan ? ` · ${m.plan}` : ""}` : "Local mode · Sign in";
           S.replaying = !!m.replaying;
           $("folder-name").textContent = S.cwd;
           $("welcome-folder").textContent = short(S.cwd);
@@ -1517,12 +1670,16 @@ window.ls = {
           S.boot.can_share_team_providers = !!m.data.can_share_team_providers;
           if (m.data.teams_url) S.boot.teams_url = m.data.teams_url;
           drawTop();
-          if (S.state) drawModelMenu($("model-select").querySelector(".menu"), S.state);
+          const mm = $("model-select").querySelector(".menu");
+          if (S.state) {
+            if (!mm.hidden) drawModelMenu(mm, S.state);
+            else mm.dataset.dirty = "1";
+          }
           if (window.onTeamStateChanged) window.onTeamStateChanged(m.data);
         }
         break;
       }
-      case "data": if (m.what === "browser") { S.browserInfo = m.data || { extensions: [] }; if (!$("settings").hidden) drawSettings(); } if (window.onData) window.onData(m); break;
+      case "data": if (m.what === "browser") { S.browserInfo = m.data || { extensions: [] }; if (!$("settings").hidden) drawSettingsIfChanged(); } if (window.onData) window.onData(m); break;
       case "files": for (const f of m.list) if (!S.attached.some((a) => a.path === f.path)) S.attached.push(f); drawAttached(); $("input").focus(); break;
       case "reset":
         // Another session takes the screen. What it holds follows, and is shown when it is all here.
@@ -1575,7 +1732,7 @@ $("scroll").addEventListener("scroll", () => {
   if (scrollRaf) return;
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0;
-    if (S.loading) return;
+    if (S.loading || performance.now() < autoScrollUntil) return;
     S.stick = atBottom();
     $("to-bottom").hidden = S.stick;
   });
@@ -1590,12 +1747,21 @@ document.querySelectorAll(".select-btn").forEach((b) => b.addEventListener("clic
   m.hidden = !was;
   b.setAttribute("aria-expanded", String(!m.hidden));
 }));
-// The model list opens ready to be typed into, scrolled to the model in use.
+// The model list builds lazily on open, scrolled to the model in use.
 $("model-select").querySelector(".select-btn").addEventListener("click", () => {
   const menu = $("model-select").querySelector(".menu");
   if (menu.hidden) return;
+  if (S.state && (menu.dataset.dirty === "1" || !menu.childElementCount)) {
+    delete menu.dataset.dirty;
+    drawModelMenu(menu, S.state);
+    const model = S.models.find((m) => m.id === S.state.model);
+    drawModelEffortStrip(menu, model, S.state);
+  }
   const find = menu.querySelector(".menu-find input");
-  if (find) { find.value = ""; find.dispatchEvent(new Event("input")); find.focus(); }
+  if (find) {
+    if (find.value) { find.value = ""; find.dispatchEvent(new Event("input")); }
+    find.focus();
+  }
   const on = menu.querySelector(".menu-list .m-row.on");
   if (on) on.scrollIntoView({ block: "center" });
 });
@@ -1617,7 +1783,13 @@ if (typeof ResizeObserver === "function") {
   new ResizeObserver((entries) => {
     const e = entries[0];
     const h = e && e.borderBoxSize && e.borderBoxSize[0] ? Math.round(e.borderBoxSize[0].blockSize) : $("composer").offsetHeight;
-    if (h) $("main").style.setProperty("--composer-h", `${h}px`);
+    if (h) {
+      // Update only #to-bottom directly (never #main) so changing composer height doesn't
+      // invalidate inherited styles across hundreds of messages in #feed.
+      const btn = $("to-bottom");
+      if (btn) btn.style.setProperty("--composer-h", `${h}px`);
+      if (S.stick && !S.loading) follow();
+    }
   }).observe($("composer"));
 }
 // A link clicked with the wheel (or any other button) goes to the user's browser too: the window never opens one of its own.
@@ -1640,8 +1812,20 @@ $("title").addEventListener("click", () => {
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); });
   input.addEventListener("blur", () => finish(true));
 });
-// The list on the left is kept fresh while the window is open: a task in the background may finish or ask something.
-setInterval(() => { if (S.boot && (S.boot.ready || S.boot.signedIn) && !document.hidden) post({ t: "sessions" }); }, 8000);
+// Adaptive sidebar refresh: faster while tasks are running, calm when idle.
+let sessionsPollTimer = 0;
+function scheduleSessionsPoll() {
+  clearTimeout(sessionsPollTimer);
+  const ms = (S.busy || (S.running && S.running.length > 0)) ? 10000 : 30000;
+  sessionsPollTimer = setTimeout(() => {
+    if (S.boot && (S.boot.ready || S.boot.signedIn) && !document.hidden) post({ t: "sessions" });
+    scheduleSessionsPoll();
+  }, ms);
+}
+scheduleSessionsPoll();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && S.boot && (S.boot.ready || S.boot.signedIn)) post({ t: "sessions" });
+});
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); return $("new-session").click(); }
   if (e.ctrlKey && e.key === ",") { e.preventDefault(); return $("open-settings").click(); }

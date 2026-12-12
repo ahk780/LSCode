@@ -1076,9 +1076,14 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             // The sound that called for the user, when it last played and how often.
             let mut waiting: Option<(Cue, Instant, u32)> = None;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
-            // Deduplicate periodic poll payloads so unchanged sessions/crews skip WebView2 IPC + JS redraws.
+            // Deduplicate periodic poll payloads so unchanged sessions/crews/git skip WebView2 IPC + JS redraws.
             let last_sessions: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
             let last_crews: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+            let last_git_info: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+            let sessions_seq = Arc::new(AtomicU64::new(0));
+            let git_seq = Arc::new(AtomicU64::new(0));
+            let search_sessions_seq = Arc::new(AtomicU64::new(0));
+            let mut last_title = String::new();
             let (folder_tx, mut folder_rx) = mpsc::unbounded_channel::<PathBuf>();
             // Optional in-app LessStrict sign-in state (cancellable without leaving the workspace).
             let mut signin_cancel: Option<tokio_util::sync::CancellationToken> = None;
@@ -1155,10 +1160,39 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                         // 12ms to bundle rapid token chunks into a single WebView2 evaluate_script call.
                         let streaming_chunk = matches!(first, Event::Text(_) | Event::Reasoning(_));
                         let mut batch = vec![first];
-                        let push_merged = |batch: &mut Vec<Event>, e: Event| match (batch.last_mut(), e) {
-                            (Some(Event::Text(prev)), Event::Text(more)) => prev.push_str(&more),
-                            (Some(Event::Reasoning(prev)), Event::Reasoning(more)) => prev.push_str(&more),
-                            (_, other) => batch.push(other),
+                        // Coalesce consecutive Text/Reasoning deltas, latest-wins snapshot events,
+                        // and same-id ToolProgress updates within each batch (never across Cleared).
+                        let push_merged = |batch: &mut Vec<Event>, e: Event| {
+                            match (batch.last_mut(), &e) {
+                                (Some(Event::Text(prev)), Event::Text(more)) => {
+                                    prev.push_str(more);
+                                    return;
+                                }
+                                (Some(Event::Reasoning(prev)), Event::Reasoning(more)) => {
+                                    prev.push_str(more);
+                                    return;
+                                }
+                                _ => {}
+                            }
+                            let floor = batch.iter().rposition(|x| matches!(x, Event::Cleared)).map(|i| i + 1).unwrap_or(0);
+                            let replace_idx = match &e {
+                                Event::Usage(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Usage(_))).map(|i| i + floor),
+                                Event::State(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::State(_))).map(|i| i + floor),
+                                Event::Checkpoints(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Checkpoints(_))).map(|i| i + floor),
+                                Event::Mcp(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Mcp(_))).map(|i| i + floor),
+                                Event::Skills(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Skills(_))).map(|i| i + floor),
+                                Event::Repeat(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Repeat(_))).map(|i| i + floor),
+                                Event::ToolProgress { id, .. } => batch[floor..]
+                                    .iter()
+                                    .rposition(|x| matches!(x, Event::ToolProgress { id: pid, .. } if pid == id))
+                                    .map(|i| i + floor),
+                                _ => None,
+                            };
+                            if let Some(idx) = replace_idx {
+                                batch[idx] = e;
+                            } else {
+                                batch.push(e);
+                            }
                         };
                         while batch.len() < 400 {
                             match live.events.try_recv() {
@@ -1255,10 +1289,18 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     repeating = s.repeat.is_some();
                                     saved = s.session.clone();
                                     if !s.cwd.is_empty() {
-                                        cwd = PathBuf::from(&s.cwd);
+                                        let next_cwd = PathBuf::from(&s.cwd);
+                                        if next_cwd != cwd {
+                                            *last_git_info.lock().unwrap() = None;
+                                        }
+                                        cwd = next_cwd;
                                         *PROJECT.lock().unwrap() = Some(cwd.clone());
                                     }
-                                    let _ = page.0.send_event(Ui::Title(if s.title.is_empty() { "LS Code".to_string() } else { format!("{} · LS Code", crate::tools::clip(&s.title, 60)) }));
+                                    let next_title = if s.title.is_empty() { "LS Code".to_string() } else { format!("{} · LS Code", crate::tools::clip(&s.title, 60)) };
+                                    if next_title != last_title {
+                                        last_title = next_title.clone();
+                                        let _ = page.0.send_event(Ui::Title(next_title));
+                                    }
                                 }
                                 Event::Repeat(r) => {
                                     repeating = r.is_some();
@@ -1289,19 +1331,30 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                     }
                     msg = from_page.recv() => {
                         let Some(msg) = msg else { return };
+                        // Persists changed defaults off the bridge loop so settings toggles never stall UI events.
+                        let persist_defaults = |settings: &Settings, seen: &mut Settings| {
+                            let seen_snap = seen.clone();
+                            let next_snap = settings.clone();
+                            let page_c = page.clone();
+                            *seen = settings.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || Settings::remember_changes(&seen_snap, &next_snap)).await;
+                                match res {
+                                    Ok(Ok(held)) if !held.is_empty() => {
+                                        let what = held.join(" and ");
+                                        let mut c = what.chars();
+                                        let what = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+                                        page_c.toast(format!("{what} is for this conversation only. New ones keep the safer setting."));
+                                    }
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) => page_c.toast(format!("The change is in force here, but could not be saved for new conversations: {e}")),
+                                    Err(_) => {}
+                                }
+                            });
+                        };
                         // A change of settings made here: into force in this session, and remembered for new ones.
                         let apply = |settings: &mut Settings, seen: &mut Settings, rev: &mut u64, live: &Live| {
-                            match Settings::remember_changes(seen, settings) {
-                                Ok(held) if !held.is_empty() => {
-                                    let what = held.join(" and ");
-                                    let mut c = what.chars();
-                                    let what = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
-                                    page.toast(format!("{what} is for this conversation only. New ones keep the safer setting."));
-                                }
-                                Ok(_) => {}
-                                Err(e) => page.toast(format!("The change is in force here, but could not be saved for new conversations: {e}")),
-                            }
-                            *seen = settings.clone();
+                            persist_defaults(settings, seen);
                             *rev += 1;
                             live.handle.send(Command::Settings { rev: *rev, settings: Box::new(settings.session_part()) });
                         };
@@ -1409,25 +1462,25 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             "model" => {
                                 if let Some(id) = msg["id"].as_str().filter(|id| startup.models.iter().any(|m| m.id == *id)) {
                                     settings.model_main = Some(id.to_string());
-                                    apply(&mut settings, &mut seen, &mut rev, &live);
+                                    persist_defaults(&settings, &mut seen);
                                     live.handle.send(Command::SetModel(id.to_string()));
                                 }
                             }
                             "effort" => {
                                 settings.effort = msg["id"].as_str().map(str::to_string);
-                                apply(&mut settings, &mut seen, &mut rev, &live);
+                                persist_defaults(&settings, &mut seen);
                                 live.handle.send(Command::SetEffort(settings.effort.clone()));
                             }
                             "mode" => {
                                 if let Ok(mode) = serde_json::from_value::<PermissionMode>(msg["mode"].clone()) {
                                     settings.permission_mode = mode;
-                                    apply(&mut settings, &mut seen, &mut rev, &live);
+                                    persist_defaults(&settings, &mut seen);
                                     live.handle.send(Command::SetMode(mode));
                                 }
                             }
                             "budget" => {
                                 settings.task_budget_usd = msg["usd"].as_f64().filter(|b| b.is_finite() && *b > 0.0);
-                                apply(&mut settings, &mut seen, &mut rev, &live);
+                                persist_defaults(&settings, &mut seen);
                                 live.handle.send(Command::SetBudget(settings.task_budget_usd));
                             }
                             "sessions" => {
@@ -1435,6 +1488,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let cwd_s = cwd.display().to_string();
                                 let page_c = page.clone();
                                 let cache = last_sessions.clone();
+                                let seq_slot = sessions_seq.clone();
+                                let my_seq = seq_slot.fetch_add(1, Ordering::Relaxed) + 1;
                                 tokio::spawn(async move {
                                     let disk = tokio::task::spawn_blocking(|| {
                                         let list: Vec<Value> = crate::history::conversations().into_iter().take(160).map(|s| json!({ "id": s.id, "cwd": s.cwd, "title": s.title, "updated": s.updated, "tasks": s.tasks })).collect();
@@ -1442,6 +1497,9 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         (list, projects)
                                     });
                                     let (disk_res, daemon_list) = tokio::join!(disk, crate::daemon::list());
+                                    if seq_slot.load(Ordering::Relaxed) != my_seq {
+                                        return;
+                                    }
                                     let (list, projects) = disk_res.unwrap_or_else(|_| (Vec::new(), Projects::default()));
                                     // Sessions still at work in the background service, other than the one on screen.
                                     let running: Vec<Value> = daemon_list.unwrap_or_default().into_iter().filter(|s| Some(&s.id) != live_session.as_ref() && (s.busy || s.waiting || s.repeating)).map(|s| json!({ "id": s.id, "saved": s.saved, "cwd": s.cwd, "title": s.title, "busy": s.busy || s.repeating, "waiting": s.waiting, "repeating": s.repeating })).collect();
@@ -1477,7 +1535,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         // What is at work carries on in the background; the other conversation opens beside it.
                                         live.handle.leave(false);
                                         let id_owned = id.to_string();
-                                        if let Ok(Some(folder)) = tokio::task::spawn_blocking(move || crate::history::list_all().into_iter().find(|s| s.id == id_owned).map(|s| PathBuf::from(s.cwd)).filter(|p| p.is_dir())).await {
+                                        if let Ok(Some(folder)) = tokio::task::spawn_blocking(move || crate::history::info(&id_owned).map(|s| PathBuf::from(s.cwd)).filter(|p| p.is_dir())).await {
                                             cwd = folder;
                                         }
                                         settings = Settings::for_new_session();
@@ -1577,9 +1635,22 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             "git_info" => {
                                 let cwd_c = cwd.clone();
                                 let page_c = page.clone();
+                                let cache = last_git_info.clone();
+                                let seq_slot = git_seq.clone();
+                                let my_seq = seq_slot.fetch_add(1, Ordering::Relaxed) + 1;
                                 tokio::spawn(async move {
                                     if let Ok(data) = tokio::task::spawn_blocking(move || workspace::git_info(&cwd_c)).await {
-                                        page_c.send(json!({ "t": "git_info", "data": data }));
+                                        if seq_slot.load(Ordering::Relaxed) != my_seq {
+                                            return;
+                                        }
+                                        let serialized = json!({ "t": "git_info", "data": data }).to_string();
+                                        let mut prev = cache.lock().unwrap();
+                                        if prev.as_deref() == Some(serialized.as_str()) {
+                                            return;
+                                        }
+                                        *prev = Some(serialized.clone());
+                                        drop(prev);
+                                        page_c.send_json(serialized);
                                     }
                                 });
                             }
@@ -1597,6 +1668,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let cwd_c = cwd.clone();
                                 let path = msg["path"].as_str().unwrap_or("").to_string();
                                 let page_c = page.clone();
+                                let cache = last_git_info.clone();
                                 tokio::spawn(async move {
                                     let res = tokio::task::spawn_blocking(move || {
                                         let out = workspace::git_revert_file(&cwd_c, &path);
@@ -1609,7 +1681,9 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                             Ok(m) => page_c.send(json!({ "t": "toast", "text": m, "ms": 5000 })),
                                             Err(e) => page_c.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
                                         }
-                                        page_c.send(json!({ "t": "git_info", "data": info }));
+                                        let serialized = json!({ "t": "git_info", "data": info }).to_string();
+                                        *cache.lock().unwrap() = Some(serialized.clone());
+                                        page_c.send_json(serialized);
                                     }
                                 });
                             }
@@ -1653,9 +1727,14 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let q = msg["q"].as_str().unwrap_or("").to_string();
                                 let seq = msg["seq"].as_u64().unwrap_or(0);
                                 let page_c = page.clone();
+                                let cancel_slot = search_sessions_seq.clone();
+                                let my_seq = cancel_slot.fetch_add(1, Ordering::Relaxed) + 1;
                                 tokio::spawn(async move {
-                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::search_sessions(&q, 30)).await {
-                                        page_c.send(json!({ "t": "search_sessions", "seq": seq, "data": data }));
+                                    let cancel_bg = cancel_slot.clone();
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::search_sessions_cancellable(&q, 30, Some((&cancel_bg, my_seq)))).await {
+                                        if cancel_slot.load(Ordering::Relaxed) == my_seq && !data["cancelled"].as_bool().unwrap_or(false) {
+                                            page_c.send(json!({ "t": "search_sessions", "seq": seq, "data": data }));
+                                        }
                                     }
                                 });
                             }
@@ -2671,7 +2750,42 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     Err(text) => page.send(json!({ "t": "toast", "text": text, "ms": 7000, "bad": true })),
                                 }
                                 let part = manage::part_of(&what);
-                                if !part.is_empty() && part != "team" {
+                                // Actions that already emit their own async/sync `{ t: "data" }` refresh skip the redundant second push.
+                                let self_refreshed = matches!(
+                                    what.as_str(),
+                                    "local_scan"
+                                        | "local_add_folder"
+                                        | "local_remove_folder"
+                                        | "local_add_endpoint"
+                                        | "local_remove_endpoint"
+                                        | "local_pick_folder"
+                                        | "local_test"
+                                        | "local_unload"
+                                        | "local_set_idle_unload"
+                                        | "local_set_unload_on_switch"
+                                        | "local_delete_model"
+                                        | "local_start_server"
+                                        | "local_download"
+                                        | "local_install_runtime"
+                                        | "local_open_dir"
+                                        | "local_cancel_download"
+                                        | "sub_scan"
+                                        | "sub_toggle"
+                                        | "sub_auto_connect"
+                                        | "sub_login"
+                                        | "sub_test"
+                                        | "sub_set_path"
+                                        | "sub_pick_path"
+                                        | "sub_use"
+                                        | "sub_model_add"
+                                        | "sub_model_remove"
+                                        | "sub_zai_connect"
+                                        | "sub_zai_disconnect"
+                                        | "provider_add"
+                                        | "provider_refresh"
+                                        | "provider_login"
+                                );
+                                if !part.is_empty() && part != "team" && !(self_refreshed && said.is_ok()) {
                                     let part_s = part.to_string();
                                     let cwd_c = cwd.clone();
                                     let settings_c = settings.clone();

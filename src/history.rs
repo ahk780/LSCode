@@ -19,11 +19,121 @@ use crate::settings::home_dir;
 /// Saved sessions kept in total, across all folders.
 const KEEP: usize = 300;
 
-/// Cached metadata per session file, keyed by (mtime, byte len), so listing conversations
-/// never re-reads or re-parses hundreds of multi-MB JSON files on every poll.
-static META_CACHE: LazyLock<Mutex<HashMap<PathBuf, (SystemTime, u64, Option<SavedInfo>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Serializable file stamp `(mtime_secs, mtime_nanos, byte_len)` for exact cache validation across processes.
+type FileStamp = (u64, u32, u64);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IndexRow {
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    len: u64,
+    info: Option<SavedInfo>,
+}
+
+/// Cached metadata per session file, keyed by (mtime_secs, mtime_nanos, byte_len), so listing conversations
+/// never re-reads or re-parses hundreds of multi-MB JSON files on startup or across daemon saves.
+static META_CACHE: LazyLock<Mutex<HashMap<PathBuf, (FileStamp, Option<SavedInfo>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static INDEX_STATE: LazyLock<Mutex<(Option<PathBuf>, Option<FileStamp>)>> = LazyLock::new(|| Mutex::new((None, None)));
 static LAST_PRUNE: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn file_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    let mtime = meta.modified().ok()?;
+    let dur = mtime.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Some((dur.as_secs(), dur.subsec_nanos(), meta.len()))
+}
+
+fn index_path(d: &Path) -> PathBuf {
+    // Non-.json extension keeps older LSCode versions from treating the cache as a session file.
+    d.join(".index.idx")
+}
+
+/// Hydrates or refreshes `META_CACHE` from `~/.lscode/sessions/.index.idx` whenever the on-disk
+/// index file was written by another process (e.g. the background daemon saving a multi-MB session).
+fn sync_index_from_disk(d: &Path) {
+    let idx = index_path(d);
+    let disk_stamp = std::fs::metadata(&idx).ok().and_then(|m| file_stamp(&m));
+    let need_load = if let Ok(mut st) = INDEX_STATE.lock() {
+        let dir_changed = st.0.as_deref() != Some(d);
+        let stamp_changed = disk_stamp.is_some() && st.1 != disk_stamp;
+        if !dir_changed && !stamp_changed {
+            false
+        } else {
+            st.0 = Some(d.to_path_buf());
+            st.1 = disk_stamp;
+            disk_stamp.is_some()
+        }
+    } else {
+        false
+    };
+    if !need_load {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&idx) else { return };
+    let Ok(rows) = serde_json::from_slice::<HashMap<String, IndexRow>>(&bytes) else { return };
+    if let Ok(mut cache) = META_CACHE.lock() {
+        for (name, row) in rows {
+            let p = d.join(name);
+            let stamp = (row.mtime_secs, row.mtime_nanos, row.len);
+            let replace = match cache.get(&p) {
+                Some((cur, _)) => *cur != stamp,
+                None => true,
+            };
+            if replace {
+                cache.insert(p, (stamp, row.info));
+            }
+        }
+    }
+}
+
+/// Atomically persists the compact metadata index (~40 KB for 300 sessions) for instant cold starts
+/// and zero-parse cross-process updates.
+fn persist_index(d: &Path) {
+    let rows: HashMap<String, IndexRow> = {
+        let Ok(cache) = META_CACHE.lock() else { return };
+        cache
+            .iter()
+            .filter_map(|(path, (stamp, info))| {
+                if path.parent() != Some(d) {
+                    return None;
+                }
+                let name = path.file_name()?.to_str()?.to_string();
+                Some((
+                    name,
+                    IndexRow {
+                        mtime_secs: stamp.0,
+                        mtime_nanos: stamp.1,
+                        len: stamp.2,
+                        info: info.clone(),
+                    },
+                ))
+            })
+            .collect()
+    };
+    let idx = index_path(d);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = d.join(format!(".index.{}.{}.tmp", std::process::id(), seq));
+    let written = (|| -> std::io::Result<()> {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::with_capacity(32 * 1024, f);
+        serde_json::to_writer(&mut w, &rows).map_err(std::io::Error::other)?;
+        use std::io::Write;
+        w.flush()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &idx).is_ok() {
+        let new_stamp = std::fs::metadata(&idx).ok().and_then(|m| file_stamp(&m));
+        if let Ok(mut st) = INDEX_STATE.lock() {
+            st.0 = Some(d.to_path_buf());
+            st.1 = new_stamp;
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
 
 /// Lightweight partial view used when scanning the sessions folder: skips full message/event payloads
 /// with zero intermediate JSON AST allocations (unlike `#[serde(untagged)]`).
@@ -141,7 +251,7 @@ pub struct Saved {
     pub external_sessions: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedInfo {
     pub id: String,
     /// The folder the session worked in.
@@ -154,14 +264,22 @@ pub struct SavedInfo {
     pub tasks: usize,
 }
 
-fn dir() -> PathBuf {
+pub fn sessions_dir() -> PathBuf {
     home_dir().join("sessions")
 }
 
-fn file(id: &str) -> PathBuf {
+fn dir() -> PathBuf {
+    sessions_dir()
+}
+
+fn file_in(d: &Path, id: &str) -> PathBuf {
     // Ids are made by LS Code; anything else is refused rather than turned into a path.
     let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-    dir().join(format!("{safe}.json"))
+    d.join(format!("{safe}.json"))
+}
+
+fn file(id: &str) -> PathBuf {
+    file_in(&dir(), id)
 }
 
 pub fn now() -> u64 {
@@ -178,9 +296,12 @@ pub fn same_folder(a: &str, b: &Path) -> bool {
 }
 
 pub fn save(s: &Saved) -> Result<(), String> {
-    let d = dir();
-    std::fs::create_dir_all(&d).map_err(|e| format!("could not create {}: {e}", d.display()))?;
-    let path = file(&s.id);
+    save_in(&dir(), s)
+}
+
+pub fn save_in(d: &Path, s: &Saved) -> Result<(), String> {
+    std::fs::create_dir_all(d).map_err(|e| format!("could not create {}: {e}", d.display()))?;
+    let path = file_in(d, &s.id);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     {
@@ -206,9 +327,10 @@ pub fn save(s: &Saved) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("could not write {}: {e}", path.display())
     })?;
-    // Keep the metadata cache fresh immediately so subsequent polls do zero extra reads for this file.
+    // Keep the metadata cache + persistent index fresh immediately so other processes (like lscode app)
+    // pick up the new mtime/size/title without re-parsing this multi-MB session JSON.
     if let Ok(meta) = std::fs::metadata(&path) {
-        if let Ok(mtime) = meta.modified() {
+        if let Some(stamp) = file_stamp(&meta) {
             let info = if s.messages.is_empty() {
                 None
             } else {
@@ -221,12 +343,14 @@ pub fn save(s: &Saved) -> Result<(), String> {
                     updated: s.updated,
                 })
             };
+            sync_index_from_disk(d);
             if let Ok(mut cache) = META_CACHE.lock() {
-                cache.insert(path.clone(), (mtime, meta.len(), info));
+                cache.insert(path.clone(), (stamp, info));
             }
+            persist_index(d);
         }
     }
-    maybe_prune();
+    maybe_prune_in(d);
     Ok(())
 }
 
@@ -273,12 +397,143 @@ pub fn archive(id: &str, messages: &[Msg]) -> Result<PathBuf, String> {
 /// When a session's file was last written, as the file itself says. An engine remembers this after
 /// each save; a different time means someone else has saved the same session since.
 pub fn stamp(id: &str) -> Option<SystemTime> {
-    std::fs::metadata(file(id)).ok()?.modified().ok()
+    stamp_in(&dir(), id)
+}
+
+pub fn stamp_in(d: &Path, id: &str) -> Option<SystemTime> {
+    std::fs::metadata(file_in(d, id)).ok()?.modified().ok()
 }
 
 pub fn load(id: &str) -> Result<Saved, String> {
-    let text = std::fs::read_to_string(file(id)).map_err(|_| "That session is no longer saved.".to_string())?;
-    serde_json::from_str(&text).map_err(|_| "That session's file could not be read.".to_string())
+    load_in(&dir(), id)
+}
+
+pub fn load_in(d: &Path, id: &str) -> Result<Saved, String> {
+    let bytes = std::fs::read(file_in(d, id)).map_err(|_| "That session is no longer saved.".to_string())?;
+    serde_json::from_slice(&bytes).map_err(|_| "That session's file could not be read.".to_string())
+}
+
+/// Fast single-session metadata lookup using the cached index, avoiding scanning all saved sessions.
+pub fn info(id: &str) -> Option<SavedInfo> {
+    let d = dir();
+    sync_index_from_disk(&d);
+    let path = file(id);
+    let (info, parsed) = read_info(&path);
+    if parsed {
+        persist_index(&d);
+    }
+    info
+}
+
+/// Streams a saved session's `transcript` for the first `UserMessage` or `Text` containing `query_lower`,
+/// skipping `messages` (including base64 screenshots), `ledger`, and `totals` with zero full-AST allocation.
+pub fn find_snippet(id: &str, query_lower: &str) -> Option<String> {
+    if query_lower.is_empty() {
+        return None;
+    }
+    let f = std::fs::File::open(file(id)).ok()?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, f);
+    let mut de = serde_json::Deserializer::from_reader(reader);
+
+    struct RootVisitor<'a> {
+        q: &'a str,
+    }
+    impl<'de, 'a> serde::de::Visitor<'de> for RootVisitor<'a> {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a saved session object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found: Option<String> = None;
+            while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if k == "transcript" && found.is_none() {
+                    found = map.next_value_seed(TranscriptSeed { q: self.q })?;
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    struct TranscriptSeed<'a> {
+        q: &'a str,
+    }
+    impl<'de, 'a> serde::de::DeserializeSeed<'de> for TranscriptSeed<'a> {
+        type Value = Option<String>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct SeqV<'a> {
+                q: &'a str,
+            }
+            impl<'de, 'a> serde::de::Visitor<'de> for SeqV<'a> {
+                type Value = Option<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a transcript array")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut found: Option<String> = None;
+                    while let Some(hit) = if found.is_none() {
+                        seq.next_element_seed(EventSeed { q: self.q })?
+                    } else {
+                        seq.next_element::<serde::de::IgnoredAny>()?.map(|_| None)
+                    } {
+                        if hit.is_some() {
+                            found = hit;
+                        }
+                    }
+                    Ok(found)
+                }
+            }
+            d.deserialize_seq(SeqV { q: self.q })
+        }
+    }
+
+    struct EventSeed<'a> {
+        q: &'a str,
+    }
+    impl<'de, 'a> serde::de::DeserializeSeed<'de> for EventSeed<'a> {
+        type Value = Option<String>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            struct EvV<'a> {
+                q: &'a str,
+            }
+            impl<'de, 'a> serde::de::Visitor<'de> for EvV<'a> {
+                type Value = Option<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a transcript event")
+                }
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut found: Option<String> = None;
+                    while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if found.is_none() && (k == "UserMessage" || k == "Text") {
+                            let text: std::borrow::Cow<'de, str> = map.next_value()?;
+                            found = extract_snippet(&text, self.q);
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(found)
+                }
+            }
+            d.deserialize_any(EvV { q: self.q })
+        }
+    }
+
+    serde::Deserializer::deserialize_map(&mut de, RootVisitor { q: query_lower }).ok().flatten()
+}
+
+fn extract_snippet(text: &str, query_lower: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let idx = lower.find(query_lower)?;
+    // Preserve original casing when case-folding did not shift byte offsets; otherwise slice `lower` safely.
+    let src = if lower.len() == text.len() && text.is_char_boundary(idx) { text } else { lower.as_str() };
+    let start = src[..idx].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
+    let end = src[idx..].char_indices().nth(110).map(|(i, _)| idx + i).unwrap_or(src.len());
+    let s = src.get(start..end).unwrap_or("").replace(['\r', '\n'], " ");
+    Some(format!("{}{}{}", if start > 0 { "…" } else { "" }, s.trim(), if end < src.len() { "…" } else { "" }))
 }
 
 /// The conversations saved for this folder, newest first.
@@ -311,26 +566,27 @@ pub fn delete(id: &str) -> Result<bool, String> {
     }
     let res = std::fs::remove_file(&path).map(|()| true).map_err(|e| format!("The conversation could not be deleted: {e}"));
     if res.is_ok() {
+        let d = dir();
         if let Ok(mut cache) = META_CACHE.lock() {
             cache.remove(&path);
         }
+        persist_index(&d);
     }
     res
 }
 
-fn read_info(path: &Path) -> Option<SavedInfo> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?;
-    let len = meta.len();
+fn read_info(path: &Path) -> (Option<SavedInfo>, bool) {
+    let Ok(meta) = std::fs::metadata(path) else { return (None, false) };
+    let Some(stamp) = file_stamp(&meta) else { return (None, false) };
     if let Ok(cache) = META_CACHE.lock() {
-        if let Some((cm, cl, info)) = cache.get(path) {
-            if *cm == mtime && *cl == len {
-                return info.clone();
+        if let Some((cs, info)) = cache.get(path) {
+            if *cs == stamp {
+                return (info.clone(), false);
             }
         }
     }
-    let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
+    let Ok(file) = std::fs::File::open(path) else { return (None, false) };
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let info = serde_json::from_reader::<_, SavedHeader>(reader).ok().and_then(|s| {
         if !s.messages {
             return None;
@@ -338,26 +594,47 @@ fn read_info(path: &Path) -> Option<SavedInfo> {
         Some(SavedInfo { tasks: s.transcript, id: s.id, cwd: s.cwd, title: s.title, named: s.named, updated: s.updated })
     });
     if let Ok(mut cache) = META_CACHE.lock() {
-        cache.insert(path.to_path_buf(), (mtime, len, info.clone()));
+        cache.insert(path.to_path_buf(), (stamp, info.clone()));
     }
-    info
+    (info, true)
 }
 
 /// Every saved session, whichever folder it worked in, newest first: the user's conversations and
 /// the saved runs of scheduled tasks alike. A list a person reads uses [`conversations`].
 pub fn list_all() -> Vec<SavedInfo> {
-    let Ok(entries) = std::fs::read_dir(dir()) else { return Vec::new() };
+    let d = dir();
+    sync_index_from_disk(&d);
+    let Ok(entries) = std::fs::read_dir(&d) else { return Vec::new() };
     let paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+        .filter(|p| {
+            p.extension().map(|x| x == "json").unwrap_or(false)
+                && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
+        })
         .collect();
-    let mut out: Vec<SavedInfo> = paths.iter().filter_map(|p| read_info(p)).collect();
+    let mut parsed_any = false;
+    let mut out: Vec<SavedInfo> = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let (info, parsed) = read_info(p);
+        if parsed {
+            parsed_any = true;
+        }
+        if let Some(i) = info {
+            out.push(i);
+        }
+    }
+    let mut pruned_cache = false;
     if let Ok(mut cache) = META_CACHE.lock() {
         if cache.len() > paths.len().saturating_add(64) {
             let live: std::collections::HashSet<&PathBuf> = paths.iter().collect();
-            cache.retain(|k, _| live.contains(k));
+            let before = cache.len();
+            cache.retain(|k, _| k.parent() != Some(d.as_path()) || live.contains(k));
+            pruned_cache = cache.len() != before;
         }
+    }
+    if parsed_any || pruned_cache {
+        persist_index(&d);
     }
     out.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     out
@@ -407,7 +684,7 @@ pub fn mend(messages: &mut Vec<Msg>) {
 }
 
 /// Prunes at most once a minute, avoiding 300 stat syscalls on every mid-turn autosave.
-fn maybe_prune() {
+fn maybe_prune_in(d: &Path) {
     let should = LAST_PRUNE
         .lock()
         .map(|mut last| {
@@ -419,13 +696,13 @@ fn maybe_prune() {
         })
         .unwrap_or(true);
     if should {
-        prune();
+        prune_in(d);
     }
 }
 
 /// Deletes the oldest files beyond the limit.
-fn prune() {
-    let Ok(entries) = std::fs::read_dir(dir()) else { return };
+fn prune_in(d: &Path) {
+    let Ok(entries) = std::fs::read_dir(d) else { return };
     let mut files: Vec<(SystemTime, PathBuf)> = entries.flatten().filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false)).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
     if files.len() <= KEEP {
         return;
@@ -526,5 +803,17 @@ mod tests {
     #[test]
     fn ids_cannot_escape_the_folder() {
         assert!(file("../../etc/passwd").ends_with("etcpasswd.json"));
+    }
+
+    #[test]
+    fn extract_snippet_handles_ascii_and_unicode_case_expansion() {
+        let s = extract_snippet("Hello world, checking Performance optimizations in LSCode!", "performance").unwrap();
+        assert!(s.contains("Performance"));
+        // Turkish capital dotted I ('\u{0130}', 2 bytes) lowercases to "i\u{0307}" (3 bytes),
+        // which used to panic or return empty when slicing original text by lowercased byte offsets.
+        let uni = "\u{0130}\u{0130}\u{0130} searching target needle here";
+        let hit = extract_snippet(uni, "needle").unwrap();
+        assert!(hit.contains("needle"));
+        assert!(extract_snippet("nothing matches", "xyz").is_none());
     }
 }

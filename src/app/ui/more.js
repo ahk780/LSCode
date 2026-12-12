@@ -195,12 +195,23 @@ function runbookDialog(list) {
 const PHASES = { Planning: "working out the finish line", Review: "waiting for you to agree", Working: "working", Judging: "being checked by the judge", Paused: "paused", Approved: "approved", NotApproved: "not approved: the rounds ran out", Blocked: "needs you" };
 window.drawActivity = function () {
   const box = $("activity");
-  box.textContent = "";
   const st = S.state;
-  if (!st) { box.hidden = true; return; }
+  if (!st) {
+    if (!box.hidden) box.hidden = true;
+    delete box.dataset.sig;
+    return;
+  }
+  const g = st.goal;
+  const sig = JSON.stringify([
+    g ? [g.phase, g.round, g.rounds, g.text] : null,
+    st.jobs || [],
+    st.timers ? st.timers.length : 0,
+  ]);
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.textContent = "";
   const chip = (text, cls) => { const c = el("span", "chip " + (cls || "")); c.appendChild(el("span", "", text)); box.appendChild(c); return c; };
-  if (st.goal) {
-    const g = st.goal;
+  if (g) {
     const c = chip(`Goal ${PHASES[g.phase] || g.phase}${g.round ? ` · round ${g.round} of ${g.rounds}` : ""}: ${g.text.length > 70 ? g.text.slice(0, 69) + "…" : g.text}`, g.phase === "Approved" ? "ok" : g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved" ? "warn" : "live");
     c.title = g.text;
     if (g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved") {
@@ -213,9 +224,8 @@ window.drawActivity = function () {
   }
   if (st.jobs && st.jobs.length) { const c = chip(`${st.jobs.length} command${st.jobs.length === 1 ? "" : "s"} running in the background`, "live"); c.title = st.jobs.join("\n"); const b = el("button", "", "Show"); b.addEventListener("click", () => askList("jobs", "")); c.appendChild(b); }
   if (st.timers && st.timers.length) { const c = chip(`${st.timers.length} timer${st.timers.length === 1 ? "" : "s"} set`, ""); const b = el("button", "", "Show"); b.addEventListener("click", () => askList("timers", "")); c.appendChild(b); }
-  const stick = atBottom();
   box.hidden = !box.childNodes.length;
-  if (stick) { S.stick = true; follow(); }
+  if (S.stick && !S.loading) follow();
 };
 window.onMoreEvent = function (kind, v) {
   if (kind === "Checkpoints") S.checkpoints = v || [];
@@ -1471,29 +1481,45 @@ function makeFitBadge(fit) {
 
 function renderDownloadTray(tray) {
   if (!tray) return;
-  tray.textContent = "";
   const active = [...LOCAL_UI.downloads.values()].filter((p) => !p.done);
   tray.hidden = active.length === 0;
+  const activeIds = new Set(active.map((p) => String(p.id)));
+  for (const existing of [...tray.querySelectorAll(":scope > .loc-dl-item")]) {
+    if (!activeIds.has(existing.dataset.dlId)) existing.remove();
+  }
   for (const p of active) {
-    const row = el("div", "loc-dl-item");
-    const top = el("div", "loc-dl-top");
+    const id = String(p.id);
     const pct = p.total > 0 ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : 0;
     const stats = [
       p.total > 0 ? `${pct}%` : "",
       p.total > 0 ? `${fmtBytesJs(p.downloaded)} / ${fmtBytesJs(p.total)}` : p.downloaded > 0 ? fmtBytesJs(p.downloaded) : "",
       fmtSpeedJs(p.speed_bps),
     ].filter(Boolean).join(" · ");
-    top.append(
-      el("span", "n", p.name || "Downloading…"),
-      el("span", "muted mono", stats || p.status || "Starting…"),
-      button("Cancel", () => act("local_cancel_download", { id: p.id }), "quiet"),
-    );
-    const bar = el("div", "loc-dl-bar");
-    const fill = el("div", `loc-dl-fill${p.total > 0 ? "" : " indet"}`);
-    if (p.total > 0) fill.style.width = `${pct}%`;
-    bar.append(fill);
-    row.append(top, bar, el("div", "d", p.status || ""));
-    tray.append(row);
+    let row = tray.querySelector(`:scope > .loc-dl-item[data-dl-id="${CSS.escape(id)}"]`);
+    if (!row) {
+      row = el("div", "loc-dl-item");
+      row.dataset.dlId = id;
+      const top = el("div", "loc-dl-top");
+      const nameEl = el("span", "n");
+      const statsEl = el("span", "muted mono");
+      top.append(nameEl, statsEl, button("Cancel", () => act("local_cancel_download", { id: p.id }), "quiet"));
+      const bar = el("div", "loc-dl-bar");
+      const fill = el("div", "loc-dl-fill");
+      bar.append(fill);
+      const statusEl = el("div", "d");
+      row.append(top, bar, statusEl);
+      row._parts = { nameEl, statsEl, fill, statusEl };
+      tray.append(row);
+    }
+    const parts = row._parts;
+    const nameText = p.name || "Downloading…";
+    const statText = stats || p.status || "Starting…";
+    const statusText = p.status || "";
+    if (parts.nameEl.textContent !== nameText) parts.nameEl.textContent = nameText;
+    if (parts.statsEl.textContent !== statText) parts.statsEl.textContent = statText;
+    parts.fill.classList.toggle("indet", !(p.total > 0));
+    parts.fill.style.width = p.total > 0 ? `${pct}%` : "";
+    if (parts.statusEl.textContent !== statusText) parts.statusEl.textContent = statusText;
   }
 }
 

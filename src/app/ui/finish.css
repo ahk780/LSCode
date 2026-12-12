@@ -119,8 +119,8 @@ select.field { -webkit-appearance: none; appearance: none; padding-right: 30px; 
 .menu.wide .d { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.4; }
 #mode .d { white-space: normal; line-height: 1.4; }
 
-.modal, .settings, .palette { -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); }
-.modal:not([hidden]), .settings:not([hidden]), .palette:not([hidden]) { animation: veil-in 0.16s ease both; }
+.modal, .settings, .palette { background: rgba(5, 4, 8, 0.74); }
+.modal:not([hidden]), .settings:not([hidden]), .palette:not([hidden]) { animation: veil-in 0.14s ease both; }
 .modal:not([hidden]) .modal-card, .settings:not([hidden]) .settings-card, .palette:not([hidden]) .palette-card { animation: card-in 0.22s var(--ease) both; }
 @keyframes veil-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes card-in { from { opacity: 0; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: none; } }

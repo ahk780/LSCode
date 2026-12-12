@@ -132,12 +132,23 @@ impl Vault {
     }
 }
 
+static SERVER_SECRETS: LazyLock<std::sync::RwLock<std::collections::HashMap<String, Option<String>>>> = LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
 fn secret_entry(name: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, &format!("server:{name}")).context("the system keychain is not available")
 }
 
 pub fn load_secret(name: &str) -> Option<String> {
-    secret_entry(name).ok()?.get_password().ok().filter(|s| !s.is_empty())
+    if let Ok(cache) = SERVER_SECRETS.read() {
+        if let Some(cached) = cache.get(name) {
+            return cached.clone();
+        }
+    }
+    let loaded = secret_entry(name).ok().and_then(|e| e.get_password().ok()).filter(|s| !s.is_empty());
+    if let Ok(mut cache) = SERVER_SECRETS.write() {
+        cache.insert(name.to_string(), loaded.clone());
+    }
+    loaded
 }
 
 /// What the "add a server" form collects.
@@ -177,8 +188,14 @@ pub fn add(new: NewServer) -> Result<()> {
     // The secret goes to the keychain first: without a keychain nothing is saved at all, never a password in a file.
     if !new.secret.is_empty() {
         secret_entry(&name)?.set_password(&new.secret).context("could not store the password in the system keychain")?;
+        if let Ok(mut cache) = SERVER_SECRETS.write() {
+            cache.insert(name.clone(), Some(new.secret.clone()));
+        }
     } else if let Ok(e) = secret_entry(&name) {
         let _ = e.delete_credential();
+        if let Ok(mut cache) = SERVER_SECRETS.write() {
+            cache.insert(name.clone(), None);
+        }
     }
     let mut vault = Vault::load();
     vault.servers.insert(name, Server { host, port, user, key_file, jump: None, policy: Policy::Ask, note: new.note.trim().chars().take(200).collect() });
@@ -192,6 +209,9 @@ pub fn remove(name: &str) -> Result<bool> {
         vault.save()?;
         if let Ok(e) = secret_entry(name) {
             let _ = e.delete_credential();
+        }
+        if let Ok(mut cache) = SERVER_SECRETS.write() {
+            cache.remove(name);
         }
     }
     Ok(had)
@@ -262,7 +282,7 @@ pub async fn exec(vault: &Vault, name: &str, command: &str, timeout: Duration, c
     let name_owned = name.to_string();
     let secret = tokio::task::spawn_blocking(move || load_secret(&name_owned)).await.ok().flatten();
     let mut cmd = tokio::process::Command::new("ssh"); cmd.quiet();
-    cmd.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "NumberOfPasswordPrompts=1", "-o", "ServerAliveInterval=20", "-o", "LogLevel=ERROR"]);
+    cmd.args(["-T", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "NumberOfPasswordPrompts=1", "-o", "ServerAliveInterval=20", "-o", "GSSAPIAuthentication=no", "-o", "LogLevel=ERROR"]);
     cmd.args(["-p", &server.port.to_string()]);
     match &server.key_file {
         Some(k) => {

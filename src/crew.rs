@@ -3018,7 +3018,7 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
                     sessions.lock().unwrap().remove(&session.id);
                     (Some(TurnEnd::Cancelled), "Stopped by you before the turn began. What it held is back on the board.".to_string(), String::new(), 0.0, 0)
                 } else {
-                let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Event)>();
+                let (tx, mut rx) = mpsc::unbounded_channel::<(u64, std::sync::Arc<Event>)>();
                 session.shared.lock().unwrap().subs.push(tx);
                 session.handle.send(Command::Submit(prompt));
                 let mut answer = String::new();
@@ -3100,11 +3100,11 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
                                 continue;
                             }
                         };
-                        match ev {
-                            Event::Text(t) => answer.push_str(&t),
+                        match ev.as_ref() {
+                            Event::Text(t) => answer.push_str(t),
                             Event::Error(e) => {
                                 if !e.trim().is_empty() {
-                                    last_err = e;
+                                    last_err = e.clone();
                                 }
                             }
                             Event::ToolStarted { summary, .. } => {
@@ -3148,13 +3148,13 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
                             Event::PermissionNeeded { id, .. } | Event::GoalReview { id, .. } => {
                                 refused += 1;
                                 session.shared.lock().unwrap().pending = None;
-                                session.handle.send(Command::Permission { id, decision: Decision::Deny });
+                                session.handle.send(Command::Permission { id: *id, decision: Decision::Deny });
                             }
                             Event::Question { id, .. } => {
                                 session.shared.lock().unwrap().pending = None;
-                                session.handle.send(Command::Answer { id, text: "Nobody is here to answer: you are a robot working by yourself. Decide sensibly, or release the item with a question for the user.".to_string() });
+                                session.handle.send(Command::Answer { id: *id, text: "Nobody is here to answer: you are a robot working by yourself. Decide sensibly, or release the item with a question for the user.".to_string() });
                             }
-                            Event::TurnFinished(end) => return Some(end),
+                            Event::TurnFinished(end) => return Some(end.clone()),
                             _ => {}
                         }
                     }
@@ -3168,7 +3168,7 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
                 if !ended_cleanly {
                     let _ = tokio::time::timeout(Duration::from_secs(2), async {
                         while let Some((_, ev)) = rx.recv().await {
-                            if matches!(ev, Event::TurnFinished(_)) {
+                            if matches!(*ev, Event::TurnFinished(_)) {
                                 break;
                             }
                         }

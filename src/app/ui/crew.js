@@ -1163,8 +1163,8 @@ function drawAddItemForm(c, presetStage) {
   title.focus();
 }
 
-function buildItemMore(c, i, waits) {
-  const more = el("div", "more");
+function buildItemMore(c, i, waits, fresh) {
+  const more = el("div", fresh ? "more fresh" : "more");
   const dl = el("dl");
   for (const [k, v] of Object.entries(i.fields || {})) {
     dl.append(el("dt", "", k), el("dd", "", v));
@@ -1365,11 +1365,14 @@ function drawItems(c) {
     tools.append(seg);
   }
 
-  const itemsSig = JSON.stringify([c.id, Crew.view, Crew.stage, q, Crew.openItem, Crew.editingItem, list, there, c.stages.map((s) => `${s.name}:${s.count}:${s.waiting}`)]);
+  const listKey = list.map((i) => `${i.n}:${i.stage}:${i.title}:${i.key}:${i.ok}:${i.held || ""}:${i.stuck ? 1 : 0}:${i.question || ""}:${i.updated}:${(i.notes || []).length}:${i.fields ? Object.keys(i.fields).length : 0}`).join("|");
+  const itemsSig = `${c.id}|${Crew.view}|${Crew.stage || ""}|${q}|${Crew.openItem ?? ""}|${Crew.editingItem ?? ""}|${there}|${c.stages.map((s) => `${s.name}:${s.count}:${s.waiting}`).join(",")}|${listKey}`;
   const items = $("crew-items");
   const typingInItems = items && document.activeElement && items.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (itemsSig !== Crew.lastItems && !typingInItems) {
     Crew.lastItems = itemsSig;
+    const justOpened = Crew._justOpenedItem;
+    Crew._justOpenedItem = null;
     $("crew-board-title").textContent = special ? "Waiting for you" : Crew.stage ? Crew.stage : "Board";
     $("crew-board-sub").textContent = q
       ? `${list.length} match${list.length === 1 ? "" : "es"}`
@@ -1427,12 +1430,13 @@ function drawItems(c) {
           b.innerHTML = `<span class="t">${esc(i.title)}</span><span class="k">${esc(i.key)}</span>${tag ? `<span class="tag ${tag[1]}">${esc(tag[0])}</span>` : ""}`;
           b.addEventListener("click", () => {
             Crew.openItem = Crew.openItem === i.n ? null : i.n;
+            Crew._justOpenedItem = Crew.openItem;
             Crew.editingItem = null;
             Crew.lastItems = "";
             drawItems(current());
           });
           card.append(b);
-          if (Crew.openItem === i.n) card.append(buildItemMore(c, i, waits));
+          if (Crew.openItem === i.n) card.append(buildItemMore(c, i, waits, justOpened === i.n));
           body.append(card);
         }
         col.append(body);
@@ -1458,12 +1462,13 @@ function drawItems(c) {
         b.innerHTML = `<span class="t">${esc(i.title)}</span><span class="k">${esc(i.key)}</span><span class="tag ${tag[1]}">${esc(tag[0])}</span>`;
         b.addEventListener("click", () => {
           Crew.openItem = Crew.openItem === i.n ? null : i.n;
+          Crew._justOpenedItem = Crew.openItem;
           Crew.editingItem = null;
           Crew.lastItems = "";
           drawItems(current());
         });
         row.append(b);
-        if (Crew.openItem === i.n) row.append(buildItemMore(c, i, waits));
+        if (Crew.openItem === i.n) row.append(buildItemMore(c, i, waits, justOpened === i.n));
         items.append(row);
       }
     }
@@ -1497,11 +1502,13 @@ function drawItems(c) {
   if (feedSig !== Crew.lastFeed) {
     Crew.lastFeed = feedSig;
     const feed = $("crew-feed");
+    const keepFeedTop = feed.scrollTop;
     feed.textContent = "";
     if (!visibleFeed.length) feed.append(el("div", "crew-empty", Crew.feedRobot ? `No activity from ${Crew.feedRobot} yet.` : "Nothing yet."));
     Crew.fed = Crew.fed || {};
     const seen = Crew.fed[c.id];
     const now = new Set();
+    const frag = document.createDocumentFragment();
     for (const f of visibleFeed) {
       const key = `${f.at}|${f.robot || ""}|${f.text}`;
       now.add(key);
@@ -1509,9 +1516,11 @@ function drawItems(c) {
       const kind = /did not finish|declined|stopped|trouble|paused/.test(t) ? "bad" : /approved|finished|moved/.test(t) ? "ok" : /needs you|added|told|reset/.test(t) ? "warn" : "";
       const p = el("p", `${seen && !seen.has(key) ? "new " : ""}${kind}`.trim());
       p.innerHTML = `<i></i><span>${f.robot ? `<b>${esc(f.robot)}</b> ` : ""}${esc(f.text)}</span><time data-at="${f.at}">${esc(ago(f.at))}</time>`;
-      feed.append(p);
+      frag.append(p);
     }
+    feed.append(frag);
     if (!Crew.feedRobot) Crew.fed[c.id] = now;
+    if (keepFeedTop) feed.scrollTop = keepFeedTop;
   }
 }
 
@@ -1650,17 +1659,19 @@ function buildRobotSheetBody(c, r, typedOrder) {
 
   // Telemetry strip
   const tele = el("div", "sheet-tele");
-  const kv = (k, v) => {
+  const kv = (idKey, k, v) => {
     const d = el("div", "tele-item");
-    d.append(el("span", "tk", k), el("span", "tv", v));
+    const tv = el("span", "tv", v);
+    tv.dataset.tele = idKey;
+    d.append(el("span", "tk", k), tv);
     return d;
   };
   tele.append(
-    kv("Turns", String(r.turns || 0)),
-    kv("Handled", String(r.handled || 0)),
-    kv("Streak", r.streak ? `${r.streak}` : "—"),
-    kv("Last turn", r.last_duration ? fmtDur(r.last_duration) : "—"),
-    kv("Spent", money(r.spent))
+    kv("turns", "Turns", String(r.turns || 0)),
+    kv("handled", "Handled", String(r.handled || 0)),
+    kv("streak", "Streak", r.streak ? `${r.streak}` : "—"),
+    kv("dur", "Last turn", r.last_duration ? fmtDur(r.last_duration) : "—"),
+    kv("spent", "Spent", money(r.spent))
   );
   body.append(tele);
 
@@ -1692,22 +1703,34 @@ function buildRobotSheetBody(c, r, typedOrder) {
   mdl.append(el("h4", "", "Model"), row, el("div", "muted", `Change it whenever you like, also while the crew works: a robot in the middle of a turn changes over at its next step.${ranOn}`));
   body.append(mdl);
 
-  const block = (title, text, cls) => {
+  const block = (title, text, cls, key) => {
     if (!text) return;
     const d = el("div");
-    d.append(el("h4", "", title), el("div", `box ${cls || ""}`, text));
+    const box = el("div", `box ${cls || ""}`, text);
+    if (key) box.dataset.sheetBox = key;
+    d.append(el("h4", "", title), box);
     body.append(d);
   };
-  block("Trouble", r.state === "trouble" ? r.trouble : "", "bad");
-  block("Doing now", r.state === "working" ? [r.doing, r.step].filter(Boolean).join("\n") : "");
+  block("Trouble", r.state === "trouble" ? r.trouble : "", "bad", "trouble");
+  block("Doing now", r.state === "working" ? [r.doing, r.step].filter(Boolean).join("\n") : "", "", "doing");
   block("Its job", r.job);
   block("Never", r.never);
   const told = el("div");
   told.append(el("h4", "", "Standing instructions (added on top of its job; it takes a new one in at its next step, even mid-turn)"), ordersBox(c, r.id, r.orders || [], `Tell ${r.name} something`, typedOrder || ""));
   body.append(told);
-  block("Last turn", r.last_result);
-  block("Its notebook (what it wrote down for its next turn)", r.notebook);
+  block("Last turn", r.last_result, "", "last");
+  block("Its notebook (what it wrote down for its next turn)", r.notebook, "", "notebook");
   return body;
+}
+
+function robotSheetStructSig(c, r) {
+  return JSON.stringify([
+    r.state, r.look, r.color, r.orders, r.model, r.on_model, r.paused, c.nonstop,
+    !!(r.state === "trouble" && r.trouble),
+    !!(r.state === "working" && (r.doing || r.step)),
+    !!r.last_result,
+    !!r.notebook,
+  ]);
 }
 
 function robotSheet(id, focusStyle) {
@@ -1715,7 +1738,8 @@ function robotSheet(id, focusStyle) {
   const r = c && c.robots.find((x) => x.id === id);
   if (!r) return;
   Crew.sheetId = id;
-  Crew.sheetSig = JSON.stringify([r.state, r.look, r.color, r.doing, r.step, r.trouble, r.last_result, r.notebook, r.orders, r.model, r.on_model, r.turns, r.handled, r.streak, r.last_duration, r.spent, r.paused, c.nonstop]);
+  Crew.sheetStructSig = robotSheetStructSig(c, r);
+  Crew.sheetSig = JSON.stringify([r.state, r.next_in, r.look, r.color, r.doing, r.step, r.trouble, r.last_result, r.notebook, r.orders, r.model, r.on_model, r.turns, r.handled, r.streak, r.last_duration, r.spent, r.paused, c.nonstop]);
   modalBox(r.name, buildRobotSheetBody(c, r, ""), robotSheetActions(c, r), true);
   if (focusStyle) {
     requestAnimationFrame(() => $("modal-body")?.querySelector(".sheet-style")?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
@@ -1725,7 +1749,8 @@ function robotSheet(id, focusStyle) {
 function refreshRobotSheet(id) {
   const b = $("modal-body");
   // Never overwrite a non-Crew modal (e.g. Keyboard Shortcuts) if the sheet was closed via backdrop click.
-  if (!b || !b.querySelector(".robot-sheet")) {
+  const sheet = b && b.querySelector(".robot-sheet");
+  if (!sheet) {
     Crew.sheetId = null;
     return;
   }
@@ -1736,9 +1761,28 @@ function refreshRobotSheet(id) {
     return;
   }
   if (document.activeElement && b.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
-  const sig = JSON.stringify([r.state, r.look, r.color, r.doing, r.step, r.trouble, r.last_result, r.notebook, r.orders, r.model, r.on_model, r.turns, r.handled, r.streak, r.last_duration, r.spent, r.paused, c.nonstop]);
+  const sig = JSON.stringify([r.state, r.next_in, r.look, r.color, r.doing, r.step, r.trouble, r.last_result, r.notebook, r.orders, r.model, r.on_model, r.turns, r.handled, r.streak, r.last_duration, r.spent, r.paused, c.nonstop]);
   if (sig === Crew.sheetSig) return;
   Crew.sheetSig = sig;
+  const structSig = robotSheetStructSig(c, r);
+  // Fast in-place patch when only telemetry/progress text changed: avoids rebuilding all 11 SVG figures every poll.
+  if (structSig === Crew.sheetStructSig) {
+    const st = sheet.querySelector(".sheet-status");
+    if (st) st.textContent = `${STATE_WORD[r.state] || r.state}${r.state === "resting" && r.next_in != null ? ` · next turn in ${mins(r.next_in)}` : ""}`;
+    const patchTele = (k, v) => { const n = sheet.querySelector(`[data-tele="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
+    patchTele("turns", String(r.turns || 0));
+    patchTele("handled", String(r.handled || 0));
+    patchTele("streak", r.streak ? `${r.streak}` : "—");
+    patchTele("dur", r.last_duration ? fmtDur(r.last_duration) : "—");
+    patchTele("spent", money(r.spent));
+    const patchBox = (k, v) => { const n = sheet.querySelector(`[data-sheet-box="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
+    if (r.state === "trouble") patchBox("trouble", r.trouble || "");
+    if (r.state === "working") patchBox("doing", [r.doing, r.step].filter(Boolean).join("\n"));
+    if (r.last_result) patchBox("last", r.last_result);
+    if (r.notebook) patchBox("notebook", r.notebook);
+    return;
+  }
+  Crew.sheetStructSig = structSig;
   const keepTop = b.scrollTop;
   const typed = b.querySelector(".order-add input")?.value || "";
   b.textContent = "";

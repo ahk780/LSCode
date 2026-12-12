@@ -94,15 +94,13 @@
 }
 
 /* ---------- One conversation gives way to another ----------
-   The page builds the new one out of sight (see beginLoad in app.js): what was open fades, and the
-   new one comes in whole, at its end. */
-#scroll { transition: opacity 0.16s linear; }
-#main.swapping #scroll { opacity: 0; transition-duration: 0.1s; pointer-events: none; }
+   Built out of sight and revealed cleanly without a jarring fade-out blank or transform layer snap. */
+#scroll { transition: opacity 0.1s linear; }
+#main.swapping #scroll { opacity: 0; transition-duration: 0.06s; pointer-events: none; }
 #main.holding #feed { visibility: hidden; }
-#main.swapping :is(#sheet, #plan, #activity, #status, #attention, #to-bottom) { opacity: 0 !important; pointer-events: none; transition: opacity 0.1s linear; }
-#main.arriving #scroll { animation: conv-in 0.28s var(--ease) both; }
-#main.arriving :is(#sheet, #plan, #activity, #status, #attention) { animation: conv-fade 0.22s linear both; }
-@keyframes conv-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+#main.swapping :is(#sheet, #plan, #activity, #status, #attention, #to-bottom) { opacity: 0 !important; pointer-events: none; transition: opacity 0.06s linear; }
+#main.arriving #scroll { animation: conv-fade 0.12s linear both; }
+#main.arriving :is(#sheet, #plan, #activity, #status, #attention) { animation: conv-fade 0.12s linear both; }
 @keyframes conv-fade { from { opacity: 0; } to { opacity: 1; } }
 /* Only a conversation that takes long to arrive says that it is on its way. */
 #main.slow::after {

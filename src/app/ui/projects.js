@@ -316,9 +316,18 @@ function drawWhere(list) {
     chip.addEventListener("click", (e) => { e.stopPropagation(); $("where").querySelector(".select-btn").click(); });
     $("top").insertBefore(chip, $("title"));
   }
-  chip.textContent = nameOf(nowCwd());
-  chip.title = nowCwd();
-  $("welcome-folder").textContent = short(nowCwd());
+  const curCwd = nowCwd();
+  const curName = nameOf(curCwd);
+  const labelSpan = chip.querySelector(":scope > span");
+  if (labelSpan) {
+    if (labelSpan.textContent !== curName) labelSpan.textContent = curName;
+  } else if (chip.textContent !== curName) {
+    chip.textContent = curName;
+  }
+  if (chip.title !== curCwd) chip.title = curCwd;
+  const wf = $("welcome-folder");
+  const wfText = short(curCwd);
+  if (wf && wf.textContent !== wfText) wf.textContent = wfText;
 }
 
 $("add-project").addEventListener("click", () => post({ t: "new_in" }));
@@ -331,5 +340,13 @@ const setBusyBase = setBusy;
 setBusy = function (on) { setBusyBase(on); drawSessions(); };
 const drawSheetBase = drawSheet;
 drawSheet = function () { drawSheetBase(); drawSessions(); };
-// "5 min ago" goes on counting while the window is open.
-setInterval(() => { if (S.boot && (S.boot.ready || S.boot.signedIn) && !document.hidden && !S.loading) drawSessions(); }, 30000);
+// Update relative "5 min ago" labels in place every 30s without full sidebar/header teardown.
+setInterval(() => {
+  if (!S.boot || !(S.boot.ready || S.boot.signedIn) || document.hidden || S.loading) return;
+  for (const row of Rows.values()) {
+    const it = row.item;
+    if (!it || it.state !== "idle" || !it.saved || !it.saved.updated) continue;
+    const text = ago(it.saved.updated);
+    if (row.parts && row.parts.when.textContent !== text) row.parts.when.textContent = text;
+  }
+}, 30000);

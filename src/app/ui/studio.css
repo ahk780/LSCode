@@ -3261,8 +3261,7 @@ button.sub-chip.active.current {
   position: fixed;
   inset: 0;
   z-index: 90;
-  background: color-mix(in srgb, var(--bg-0) 76%, transparent);
-  backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--bg-0) 88%, transparent);
 }
 #account .plan.signin-pill {
   background: var(--accent-soft);

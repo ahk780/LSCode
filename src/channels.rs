@@ -212,12 +212,12 @@ struct Chat {
 }
 
 fn watch(session: &Arc<Session>, tx: mpsc::UnboundedSender<(String, Event)>) -> tokio::task::JoinHandle<()> {
-    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<(u64, Event)>();
+    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
     session.shared.lock().unwrap().subs.push(sub_tx);
     let id = session.id.clone();
     tokio::spawn(async move {
         while let Some((_, ev)) = sub_rx.recv().await {
-            if tx.send((id.clone(), ev)).is_err() {
+            if tx.send((id.clone(), (*ev).clone())).is_err() {
                 break;
             }
         }

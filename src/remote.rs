@@ -222,24 +222,24 @@ async fn connect_once(sessions: &Sessions, state: &SharedRemote) -> Result<(), S
                         let Some(session) = find() else { continue };
                         // History, the point it reaches and the live feed are taken under one lock, so the page
                         // can tell exactly which live events it has already seen in the replay.
-                        let (history, upto, pending, fresh_rx) = {
+                        let (history, current_snaps, upto, pending, fresh_rx) = {
                             let mut sh = session.shared.lock().unwrap();
                             let rx = if watching.contains_key(&session_id) {
                                 None
                             } else {
-                                let (tx, rx) = mpsc::unbounded_channel::<(u64, Event)>();
+                                let (tx, rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
                                 sh.subs.push(tx);
                                 Some(rx)
                             };
-                            (sh.log.clone(), sh.seq, sh.pending, rx)
+                            (sh.log.clone(), sh.current.all(), sh.seq, sh.pending, rx)
                         };
                         if let Some(mut rx) = fresh_rx {
                             let (out, sid, lock) = (out_tx.clone(), session_id.clone(), lock.clone());
                             let forwarder = tokio::spawn(async move {
                                 while let Some((seq, ev)) = rx.recv().await {
                                     let ev = match &lock {
-                                        None => json!(ev),
-                                        Some(l) => json!(l.seal(&serde_json::to_string(&ev).unwrap_or_default())),
+                                        None => json!(ev.as_ref()),
+                                        Some(l) => json!(l.seal(&serde_json::to_string(ev.as_ref()).unwrap_or_default())),
                                     };
                                     if out.send(json!({ "t": "event", "session": sid, "seq": seq, "ev": ev }).to_string()).is_err() {
                                         break;
@@ -251,8 +251,11 @@ async fn connect_once(sessions: &Sessions, state: &SharedRemote) -> Result<(), S
                         if let Some(w) = watching.get_mut(&session_id) {
                             w.viewers.insert(viewer.clone());
                         }
-                        for ev in history {
-                            let _ = out_tx.send(json!({ "t": "event", "session": session_id, "viewer": viewer, "seq": 0, "ev": wrap(&ev) }).to_string());
+                        for ev in &history {
+                            let _ = out_tx.send(json!({ "t": "event", "session": session_id, "viewer": viewer, "seq": 0, "ev": wrap(ev) }).to_string());
+                        }
+                        for ev in &current_snaps {
+                            let _ = out_tx.send(json!({ "t": "event", "session": session_id, "viewer": viewer, "seq": 0, "ev": wrap(ev) }).to_string());
                         }
                         let _ = out_tx.send(json!({ "t": "replayed", "session": session_id, "viewer": viewer, "upto": upto, "pending": pending }).to_string());
                     }

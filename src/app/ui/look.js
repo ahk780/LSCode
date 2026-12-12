@@ -58,10 +58,13 @@ drawTop = function () {
 // conversation: the box stays where it is, and takes its place when that one is all here.
 function syncEmpty() { if (!S.loading) $("main").classList.toggle("empty", $("feed").childElementCount === 0); }
 function foldAllUsers() {
-  // Batch scrollHeight reads before writing .long + button to avoid layout thrashing on replay.
+  // Cheap text heuristic skips layout reads on short messages so off-screen content-visibility stays intact.
   const tall = [];
   for (const n of $("feed").querySelectorAll(".msg-user")) {
-    if (!n.dataset.folded && n.scrollHeight >= 260) tall.push(n);
+    if (n.dataset.folded) continue;
+    const raw = n.dataset.raw || n.textContent || "";
+    if (raw.length < 320 && (raw.match(/\n/g) || []).length < 6) continue;
+    if (n.scrollHeight >= 260) tall.push(n);
   }
   for (const n of tall) applyFold(n);
 }
@@ -107,17 +110,30 @@ function layoutSettings() {
   pages.sort((a, b) => place(a) - place(b));
   for (const p of pages) p.title = PAGE_NAMES[p.key] || p.title;
   if (!pages.some((p) => p.key === S.settingsPage)) S.settingsPage = pages.length ? pages[0].key : "";
-  nav.textContent = "";
-  for (const p of pages) {
-    const on = p.key === S.settingsPage;
-    p.node.classList.toggle("shown", on);
-    const b = el("button", on ? "on" : "");
-    b.setAttribute("aria-current", on ? "page" : "false");
-    const ico = el("span", "ico");
-    ico.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${PAGE_ICONS[p.key] || PAGE_ICONS.About}</svg>`;
-    b.append(ico, el("span", "", p.title));
-    b.addEventListener("click", () => showSettingsPage(p.key));
-    nav.appendChild(b);
+  for (const p of pages) p.node.classList.toggle("shown", p.key === S.settingsPage);
+  const navSig = pages.map((p) => p.key).join("|");
+  const existingBtns = nav.querySelectorAll("button[data-page]");
+  if (nav.dataset.pagesSig === navSig && existingBtns.length === pages.length) {
+    existingBtns.forEach((b) => {
+      const on = b.dataset.page === S.settingsPage;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-current", on ? "page" : "false");
+    });
+  } else {
+    nav.dataset.pagesSig = navSig;
+    delete nav.dataset.groupedSig;
+    nav.textContent = "";
+    for (const p of pages) {
+      const on = p.key === S.settingsPage;
+      const b = el("button", on ? "on" : "");
+      b.dataset.page = p.key;
+      b.setAttribute("aria-current", on ? "page" : "false");
+      const ico = el("span", "ico");
+      ico.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${PAGE_ICONS[p.key] || PAGE_ICONS.About}</svg>`;
+      b.append(ico, el("span", "", p.title));
+      b.addEventListener("click", () => showSettingsPage(p.key));
+      nav.appendChild(b);
+    }
   }
   const cur = pages.find((p) => p.key === S.settingsPage);
   $("settings-title").textContent = cur ? cur.title : "Settings";

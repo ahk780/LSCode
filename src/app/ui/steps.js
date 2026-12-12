@@ -124,39 +124,67 @@ function drawPlan() {
   const box = $("plan");
   const p = S.plan;
   const done = p ? p.filter((i) => i.state === "done").length : 0;
-  if (!p || !p.length || (!S.busy && done === p.length)) { box.hidden = true; return; }
+  if (!p || !p.length || (!S.busy && done === p.length)) {
+    if (!box.hidden) box.hidden = true;
+    delete box.dataset.sig;
+    return;
+  }
   const open = box.dataset.open === "1";
-  box.textContent = "";
+  const pct = Math.round((done / p.length) * 100);
+  const sig = `${open ? 1 : 0}|${done}/${p.length}|${p.map((i) => `${i.state}:${i.text}`).join("\n")}`;
+  if (!box.hidden && box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
   const doing = p.find((i) => i.state === "doing") || p.find((i) => i.state !== "done");
-  const head = el("button", "plan-head");
-  head.setAttribute("aria-expanded", String(open));
-  head.title = open ? "Hide the plan" : "Show the whole plan";
-  const ring = el("span", "plan-ring");
-  ring.style.setProperty("--p", String(Math.round((done / p.length) * 100)));
-  head.append(ring, el("span", "plan-now", done === p.length ? "Every step of the plan is done" : doing ? doing.text : "Working through the plan"), el("span", "plan-count", `${done} of ${p.length}`), el("span", "chev", "›"));
-  head.addEventListener("click", () => { box.dataset.open = open ? "" : "1"; drawPlan(); });
-  const bar = el("div", "plan-bar");
-  const fill = el("i");
-  fill.style.width = `${(done / p.length) * 100}%`;
-  bar.appendChild(fill);
-  box.append(head, bar);
-  if (open) {
+  const nowText = done === p.length ? "Every step of the plan is done" : doing ? doing.text : "Working through the plan";
+  const countText = `${done} of ${p.length}`;
+
+  // Build skeleton once and patch in place so the progress bar smoothly transitions without blinking.
+  if (!box._parts) {
+    box.textContent = "";
+    const head = el("button", "plan-head");
+    const ring = el("span", "plan-ring");
+    const now = el("span", "plan-now");
+    const count = el("span", "plan-count");
+    head.append(ring, now, count, el("span", "chev", "›"));
+    head.addEventListener("click", () => { box.dataset.open = box.dataset.open === "1" ? "" : "1"; drawPlan(); });
+    const bar = el("div", "plan-bar");
+    const fill = el("i");
+    bar.appendChild(fill);
     const list = el("div", "plan-list");
-    for (const i of p) {
-      const row = el("div", i.state);
-      row.append(el("span", "tick"), el("span", "", i.text));
-      list.appendChild(row);
+    list.hidden = true;
+    box.append(head, bar, list);
+    box._parts = { head, ring, now, count, fill, list };
+  }
+  const parts = box._parts;
+  parts.head.setAttribute("aria-expanded", String(open));
+  parts.head.title = open ? "Hide the plan" : "Show the whole plan";
+  parts.ring.style.setProperty("--p", String(pct));
+  if (parts.now.textContent !== nowText) parts.now.textContent = nowText;
+  if (parts.count.textContent !== countText) parts.count.textContent = countText;
+  parts.fill.style.width = `${(done / p.length) * 100}%`;
+  parts.list.hidden = !open;
+  if (open) {
+    const listSig = p.map((i) => `${i.state}:${i.text}`).join("\n");
+    if (parts.list.dataset.sig !== listSig) {
+      parts.list.dataset.sig = listSig;
+      const frag = document.createDocumentFragment();
+      for (const i of p) {
+        const row = el("div", i.state);
+        row.append(el("span", "tick"), el("span", "", i.text));
+        frag.appendChild(row);
+      }
+      parts.list.textContent = "";
+      parts.list.appendChild(frag);
     }
-    box.appendChild(list);
   }
   box.hidden = false;
 }
 // `takePlan` reads a step's detail; `planSet` takes the list whole. Both end in the same panel.
-function takePlan(detail) {
+function takePlan(detail, skipDraw) {
   const before = S.plan ? S.plan.filter((i) => i.state === "done").length : 0;
   const tasks = detail.split("\n").map((l) => ({ state: l.startsWith("[x]") ? "done" : l.startsWith("[>]") ? "doing" : "todo", text: l.slice(3).trim() })).filter((i) => i.text);
   S.plan = tasks;
-  drawPlan();
+  if (!skipDraw) drawPlan();
   // A step ticked off shows for a moment (avoid forced layout via offsetWidth).
   if (tasks.filter((i) => i.state === "done").length > before && !S.replaying) {
     const p = $("plan");
@@ -247,7 +275,7 @@ toolCard = function (e) {
   const tasks = e.summary.startsWith("Tasks ") && e.detail;
   // `session` says which conversation set the list; without one (an older background service) it is
   // taken for the one on screen.
-  if (tasks) planSet(takePlan(e.detail), idIn(e));
+  if (tasks) planSet(takePlan(e.detail, true), idIn(e));
   // The plan has its own place above the message box; a card for every change to it would only repeat it.
   if (S.simple && tasks) { endStream(); endThinking(); return null; }
   const card = toolCardBase(e);

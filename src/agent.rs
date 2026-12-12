@@ -533,6 +533,16 @@ pub struct Extras {
     pub edits: Option<mpsc::UnboundedSender<(String, tools::FileEdit)>>,
 }
 
+/// Tracks the latest non-blocking mid-turn periodic save so final saves stay serialized and
+/// never trigger false "opened in another window" forks.
+#[derive(Default)]
+struct BgSave {
+    in_flight: bool,
+    last_session: String,
+    last_stamp: Option<std::time::SystemTime>,
+    last_err: Option<String>,
+}
+
 struct Engine {
     api: Api,
     cwd: PathBuf,
@@ -568,6 +578,9 @@ struct Engine {
     saved_at: std::time::Instant,
     /// Snapshot of (messages.len, transcript.len) at the last save, to skip redundant periodic disk writes.
     saved_sig: (usize, usize),
+    /// Serializes disk saves between background periodic checkpoints and final synchronous saves.
+    bg_save: Arc<Mutex<BgSave>>,
+    save_io_lock: Arc<Mutex<()>>,
     /// Frozen prompt environment facts (today's date, git status, project instructions) loaded at session
     /// start or /refresh so prefix caching stays intact across turns and avoids per-turn disk I/O.
     prompt_today: String,
@@ -762,6 +775,8 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         dirty: false,
         saved_at: std::time::Instant::now(),
         saved_sig: (0, 0),
+        bg_save: Arc::new(Mutex::new(BgSave::default())),
+        save_io_lock: Arc::new(Mutex::new(())),
         prompt_today,
         prompt_git,
         project_instr,
@@ -1655,17 +1670,92 @@ impl Engine {
         self.project_instr = crate::prompt::project_instructions(&self.cwd);
     }
 
-    /// Saves periodically while a task is running, skipping redundant rewrites when nothing changed.
+    /// Pulls the stamp and any error recorded by a finished background periodic save into `self`.
+    fn sync_bg_save(&mut self) {
+        let mut bg = self.bg_save.lock().unwrap();
+        if let Some(err) = bg.last_err.take() {
+            let _ = self.events.send(Event::Error(format!("This session could not be saved for later: {err}")));
+        }
+        if bg.last_session == self.session {
+            if let Some(st) = bg.last_stamp.take() {
+                self.stamp = Some(st);
+            }
+        }
+    }
+
+    /// Saves periodically in the background while a task is running, without blocking the Tokio
+    /// loop or bumping `updated` mid-turn (which would otherwise thrash sidebar caches every few seconds).
     fn save_periodic(&mut self) {
-        if self.saved_at.elapsed() <= Duration::from_secs(8) {
+        if self.saved_at.elapsed() <= Duration::from_secs(15) {
             return;
         }
+        if self.messages.is_empty() || self.settings.seat.is_some() {
+            return;
+        }
+        if crate::history::is_scheduled(&self.session) && !self.settings.one_shot {
+            return;
+        }
+        {
+            let bg = self.bg_save.lock().unwrap();
+            if bg.in_flight {
+                return;
+            }
+        }
+        self.sync_bg_save();
         let sig = (self.messages.len(), self.transcript.lock().unwrap().len());
         if sig == self.saved_sig {
             self.saved_at = std::time::Instant::now();
             return;
         }
-        self.save();
+        let on_disk = crate::history::stamp(&self.session);
+        if on_disk.is_some() && on_disk != self.stamp {
+            self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
+            let _ = self.events.send(Event::Notice("This conversation was also opened in another window, and that one has carried on with it. What happens here from now on is kept as a session of its own, so neither overwrites the other. Both are listed under /resume.".to_string()));
+        }
+        if self.updated == 0 {
+            self.updated = crate::history::now();
+        }
+        self.saved_at = std::time::Instant::now();
+        let transcript = self.transcript.lock().unwrap().clone();
+        self.saved_sig = (self.messages.len(), transcript.len());
+        let saved = crate::history::Saved {
+            id: self.session.clone(),
+            cwd: self.cwd.display().to_string(),
+            title: self.title.clone(),
+            named: self.named,
+            updated: self.updated,
+            model: self.model.clone(),
+            messages: self.messages.clone(),
+            transcript,
+            totals: self.totals.clone(),
+            goal: self.goal.as_ref().and_then(|g| g.to_save()),
+            settings: Some(self.session_settings()),
+            summary: self.summary.clone(),
+            ledger: self.ledger.clone(),
+            timers: self.timers.clone(),
+            external_sessions: self.external_sessions.clone(),
+        };
+        self.dirty = false;
+        self.bg_save.lock().unwrap().in_flight = true;
+        let bg_slot = Arc::clone(&self.bg_save);
+        let io_lock = Arc::clone(&self.save_io_lock);
+        let sessions_dir = crate::history::sessions_dir();
+        tokio::task::spawn_blocking(move || {
+            let _guard = io_lock.lock().unwrap();
+            let res = crate::history::save_in(&sessions_dir, &saved);
+            let new_stamp = crate::history::stamp_in(&sessions_dir, &saved.id);
+            let mut bg = bg_slot.lock().unwrap();
+            bg.in_flight = false;
+            match res {
+                Ok(()) => {
+                    bg.last_session = saved.id;
+                    bg.last_stamp = new_stamp;
+                }
+                Err(e) => {
+                    bg.last_err = Some(e);
+                }
+            }
+        });
     }
 
     /// Writes the session to disk after real conversation activity, bumping its `updated` timestamp
@@ -1686,6 +1776,11 @@ impl Engine {
     fn save_if_dirty(&mut self) {
         if self.dirty || (!self.messages.is_empty() && self.stamp.is_none()) {
             self.write_to_disk(false);
+        } else {
+            // Wait for any in-flight periodic write so the outgoing session file is settled on disk.
+            let io_lock = Arc::clone(&self.save_io_lock);
+            let _guard = io_lock.lock().unwrap();
+            self.sync_bg_save();
         }
     }
 
@@ -1702,6 +1797,10 @@ impl Engine {
         if crate::history::is_scheduled(&self.session) && !self.settings.one_shot {
             return;
         }
+        // Serialize against any in-flight periodic save and absorb its stamp before checking disk.
+        let io_lock = Arc::clone(&self.save_io_lock);
+        let _io_guard = io_lock.lock().unwrap();
+        self.sync_bg_save();
         // The same conversation can be open twice: resumed in another window while this one still
         // had it. Whoever wrote last owns the saved file; the other carries on as a session of its
         // own, so neither wipes out what the other did.
@@ -1799,9 +1898,14 @@ impl Engine {
         self.emit(Event::State(self.state()));
     }
 
-    /// Swaps the current conversation for a saved one.
-    fn resume(&mut self, id: &str) {
-        let saved = match crate::history::load(id) {
+    /// Swaps the current conversation for a saved one, loading the session file off the Tokio worker thread.
+    async fn resume(&mut self, id: &str) {
+        let id_owned = id.to_string();
+        let sessions_dir = crate::history::sessions_dir();
+        let loaded = tokio::task::spawn_blocking(move || crate::history::load_in(&sessions_dir, &id_owned))
+            .await
+            .unwrap_or_else(|e| Err(format!("That session could not be loaded: {e}")));
+        let saved = match loaded {
             Ok(s) => s,
             Err(e) => return self.emit(Event::Error(e)),
         };
@@ -1876,15 +1980,15 @@ impl Engine {
             self.emit(Event::Text(answer));
         }
         self.emit_checkpoints();
-        self.emit(Event::Usage(self.totals.clone()));
         let _ = self.events.send(Event::Notice(format!("Resumed the session from {}. Carry on where you left off. (Files are as they are on disk now; /rewind starts fresh from here.)", crate::history::ago(saved.updated))));
+        let mut need_skills_refresh = false;
         if let Some(note) = moved {
             let _ = self.events.send(Event::Notice(note));
             // What belongs to the folder is read again: its skills, its memory, its instructions and its servers.
             self.refresh_prompt_env();
-            self.skills = skills::discover(&self.cwd, &self.settings); self.agents = crate::custom::agents(&self.cwd);
+            self.agents = crate::custom::agents(&self.cwd);
             self.memory_text = crate::memory::prompt_section_for(&self.cwd, self.allow_remember());
-            self.emit_skills();
+            need_skills_refresh = true;
             if !self.queued.iter().any(|c| matches!(c, Command::ReloadMcp)) {
                 self.queued.push_back(Command::ReloadMcp);
             }
@@ -1934,7 +2038,15 @@ impl Engine {
                     ProxyMode::Off => "This session had the proxy off, so it is off here again. /proxy always turns it on.".to_string(),
                 }));
             }
+            let skills_changed = old.disabled_skills != self.settings.disabled_skills || old.enabled_skills != self.settings.enabled_skills;
             self.take_settings(old, false);
+            if skills_changed {
+                need_skills_refresh = false;
+            }
+        }
+        if need_skills_refresh {
+            self.skills = skills::discover(&self.cwd, &self.settings);
+            self.emit_skills();
         }
         // The goal the session had comes back with it, paused, with its finish line and rounds as they were.
         self.goal = saved.goal.filter(|g| g.phase.resumable() && !g.criteria.is_empty());
@@ -2411,6 +2523,39 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         self.emit(Event::Mcp(self.mcp.info()));
     }
 
+    /// Starts or reloads MCP servers in the background so the interactive command loop stays
+    /// responsive even if a stdio/HTTP MCP server takes 30-80s to initialize.
+    fn start_mcp_bg(&mut self, pending: &mut Option<tokio::sync::oneshot::Receiver<(usize, McpManager)>>, announce: bool) {
+        *pending = None;
+        let old = std::mem::take(&mut self.mcp);
+        let Some((wanted, config)) = self.prepare_mcp_config() else {
+            tokio::spawn(async move {
+                old.shutdown().await;
+            });
+            self.emit(Event::Mcp(Vec::new()));
+            return;
+        };
+        if wanted == 0 {
+            tokio::spawn(async move {
+                old.shutdown().await;
+            });
+            self.emit(Event::Mcp(Vec::new()));
+            return;
+        }
+        if announce {
+            self.emit(Event::Notice(format!("Connecting to {wanted} MCP server{}...", if wanted == 1 { "" } else { "s" })));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let proxy = self.settings.proxy_mode;
+        let cwd = self.cwd.clone();
+        tokio::spawn(async move {
+            old.shutdown().await;
+            let mgr = McpManager::start(&config, proxy, &cwd).await;
+            let _ = tx.send((wanted, mgr));
+        });
+        *pending = Some(rx);
+    }
+
     /// Connects to the saved MCP servers, dropping the old connections first.
     async fn reload_mcp(&mut self) {
         let Some((wanted, config)) = self.prepare_mcp_config() else {
@@ -2710,19 +2855,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let mut pending_mcp: Option<tokio::sync::oneshot::Receiver<(usize, McpManager)>> = None;
         if self.settings.one_shot {
             self.reload_mcp().await;
-        } else if let Some((wanted, config)) = self.prepare_mcp_config() {
-            if wanted > 0 {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let proxy = self.settings.proxy_mode;
-                let cwd = self.cwd.clone();
-                tokio::spawn(async move {
-                    let mgr = McpManager::start(&config, proxy, &cwd).await;
-                    let _ = tx.send((wanted, mgr));
-                });
-                pending_mcp = Some(rx);
-            } else {
-                self.emit(Event::Mcp(Vec::new()));
-            }
+        } else {
+            self.start_mcp_bg(&mut pending_mcp, false);
         }
         loop {
             let next = match self.queued.pop_front() {
@@ -2748,6 +2882,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             // The session is over: the programs started for its MCP servers, and whatever
                             // they started in turn, are ended with it instead of being left running.
                             None => {
+                                drop(self.save_io_lock.lock());
                                 self.mcp.shutdown().await;
                                 return;
                             }
@@ -2975,7 +3110,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     };
                     self.end_turn(end);
                 }
-                Command::ReloadMcp => self.reload_mcp().await,
+                Command::ReloadMcp => {
+                    if self.settings.one_shot {
+                        self.reload_mcp().await;
+                    } else {
+                        self.start_mcp_bg(&mut pending_mcp, true);
+                    }
+                }
                 Command::McpLogout(name) => {
                     let had = crate::mcp_auth::forget(&name);
                     self.emit(Event::Notice(if had { format!("Forgot the sign-in to {name}.") } else { format!("There was no sign-in kept for {name}.") }));
@@ -3015,7 +3156,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         self.emit(Event::Error(format!("There is no MCP server called {name}.")));
                     }
                 }
-                Command::Resume(id) => self.resume(&id),
+                Command::Resume(id) => self.resume(&id).await,
                 Command::Rename(name) => self.rename(&name),
                 Command::Update => {
                     self.emit(Event::TurnStarted);
@@ -4892,7 +5033,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let display = if out.ok && matches!(prepared.access, Access::Read | Access::Web) {
             tools::clip_middle(&out.content, 6_000)
         } else {
-            out.content.clone()
+            // Keep full output in `self.messages` for the model, but cap UI/transcript display
+            // so huge shell/server_exec logs don't bloat saved sessions or stall replay.
+            tools::clip_middle(&out.content, 12_000)
         };
         self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: display });
         out

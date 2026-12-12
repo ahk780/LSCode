@@ -272,9 +272,9 @@ fn read_lock() -> Option<Lock> {
 }
 
 pub struct Shared {
-    pub log: Vec<Event>,
+    pub log: Vec<Arc<Event>>,
     /// Everyone watching the session live. Each event carries its number in the session's history.
-    pub subs: Vec<mpsc::UnboundedSender<(u64, Event)>>,
+    pub subs: Vec<mpsc::UnboundedSender<(u64, Arc<Event>)>>,
     /// How many events the session has produced so far.
     pub seq: u64,
     pub busy: bool,
@@ -314,7 +314,7 @@ impl Current {
         }
     }
 
-    fn all(&self) -> Vec<Event> {
+    pub(crate) fn all(&self) -> Vec<Event> {
         [&self.skills, &self.mcp, &self.checkpoints, &self.usage, &self.state].into_iter().flatten().cloned().collect()
     }
 }
@@ -398,9 +398,31 @@ async fn daemon_connect() -> Result<crate::Startup> {
     Ok(fresh)
 }
 
-/// Adds an event to a session's history, draining in batches to avoid O(N) memmove on every event.
-fn record(log: &mut Vec<Event>, ev: &Event) {
-    agent::record(log, ev);
+/// Adds an event to a session's replay log, skipping transient progress and snapshot events
+/// already carried in `Current` (which are emitted once at attach time) and coalescing text deltas.
+fn record(log: &mut Vec<Arc<Event>>, ev: &Arc<Event>) {
+    match ev.as_ref() {
+        Event::Reasoning(_)
+        | Event::ToolProgress { .. }
+        | Event::State(_)
+        | Event::Usage(_)
+        | Event::Mcp(_)
+        | Event::Skills(_)
+        | Event::Checkpoints(_)
+        | Event::Repeat(_) => return,
+        Event::Text(t) => {
+            if let Some(last) = log.last_mut() {
+                if matches!(last.as_ref(), Event::Text(_)) {
+                    if let Event::Text(prev) = Arc::make_mut(last) {
+                        prev.push_str(t);
+                        return;
+                    }
+                }
+            }
+            log.push(Arc::clone(ev));
+        }
+        _ => log.push(Arc::clone(ev)),
+    }
     if log.len() > MAX_LOG + 512 {
         let extra = log.len() - MAX_LOG;
         log.drain(..extra);
@@ -457,18 +479,31 @@ pub async fn new_session_with(sessions: &Sessions, cwd: PathBuf, settings: Setti
             }
             sh.last_active = Instant::now();
             sh.current.note(&ev);
-            record(&mut sh.log, &ev);
+            let ev_arc = Arc::new(ev);
+            record(&mut sh.log, &ev_arc);
             sh.seq += 1;
             let seq = sh.seq;
-            sh.subs.retain(|tx| tx.send((seq, ev.clone())).is_ok());
+            sh.subs.retain(|tx| tx.send((seq, Arc::clone(&ev_arc))).is_ok());
         }
         shared.lock().unwrap().ended = true;
     });
     Ok(session)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ToClientEventRef<'a> {
+    Event(&'a Event),
+}
+
 async fn send_buffered(w: &mut (impl AsyncWriteExt + Unpin), msg: &ToClient) -> std::io::Result<()> {
     let mut line = serde_json::to_string(msg).unwrap_or_else(|_| "{\"error\":\"could not encode\"}".to_string());
+    line.push('\n');
+    w.write_all(line.as_bytes()).await
+}
+
+async fn send_event_buffered(w: &mut (impl AsyncWriteExt + Unpin), ev: &Event) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(&ToClientEventRef::Event(ev)).unwrap_or_else(|_| "{\"error\":\"could not encode\"}".to_string());
     line.push('\n');
     w.write_all(line.as_bytes()).await
 }
@@ -587,32 +622,38 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
     let (session, fresh) = session;
     // What is typed into a conversation counts as the user's own word when it comes from LS Code:
     // from its window or its terminal. Another program that speaks to the service (it only needs
-    // the token) can hold a conversation too, but is not taken for the user. Looked into once, at
-    // the first message that starts work.
+    // the token) can hold a conversation too, but is not taken for the user. Verify eagerly in the
+    // background on attach so the first prompt never stalls 50-200ms hashing the client binary.
+    let mut own_task = Some(tokio::spawn(is_lscode(ends)));
     let mut own: Option<bool> = None;
     static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
     let client = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
     clients.lock().unwrap().insert(client, Client { build: first.build, follows: first.follows });
 
     // Taking the history and subscribing happen under one lock, so no event is missed or seen twice.
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Event)>();
-    let (history, pending) = {
+    // Cloning Vec<Arc<Event>> copies only pointer refcounts rather than deep-cloning multi-MB logs under the mutex.
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
+    let (history, current_snaps, pending) = {
         let mut sh = session.shared.lock().unwrap();
         sh.subs.push(tx);
         sh.last_active = Instant::now();
         // The session as it is now follows the history, so a screen shows this session's own model
         // and settings even when the events that set them have dropped off a long history.
-        let mut log = sh.log.clone();
-        log.extend(sh.current.all());
-        (log, sh.pending)
+        (sh.log.clone(), sh.current.all(), sh.pending)
     };
     let attached_startup = session.startup.lock().ok().map(|s| s.clone());
     let mut ok = send_buffered(&mut write, &ToClient::Attached { session: session.id.clone(), cwd: session.cwd.display().to_string(), fresh, startup: attached_startup }).await.is_ok();
-    for ev in history {
+    for ev in &history {
         if !ok {
             break;
         }
-        ok = send_buffered(&mut write, &ToClient::Event(ev)).await.is_ok();
+        ok = send_event_buffered(&mut write, ev).await.is_ok();
+    }
+    for ev in &current_snaps {
+        if !ok {
+            break;
+        }
+        ok = send_event_buffered(&mut write, ev).await.is_ok();
     }
     ok = ok && send(&mut write, &ToClient::Event(Event::Replayed { pending })).await.is_ok();
 
@@ -621,10 +662,10 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
         tokio::select! {
             ev = rx.recv() => match ev {
                 Some((_, ev)) => {
-                    ok = send_buffered(&mut write, &ToClient::Event(ev)).await.is_ok();
+                    ok = send_event_buffered(&mut write, &ev).await.is_ok();
                     while ok {
                         match rx.try_recv() {
-                            Ok((_, more)) => ok = send_buffered(&mut write, &ToClient::Event(more)).await.is_ok(),
+                            Ok((_, more)) => ok = send_event_buffered(&mut write, &more).await.is_ok(),
                             Err(_) => break,
                         }
                     }
@@ -648,7 +689,10 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
                             }
                         }
                         if agent::starts_work(&c) && own.is_none() {
-                            own = Some(is_lscode(ends).await);
+                            own = Some(match own_task.take() {
+                                Some(handle) => handle.await.unwrap_or(false),
+                                None => is_lscode(ends).await,
+                            });
                         }
                         if matches!(c, Command::ReloadProviders | Command::Refresh) {
                             *STARTUP_CACHE.lock().await = None;
@@ -1237,13 +1281,27 @@ mod tests {
     #[test]
     fn history_merges_streamed_text_and_keeps_the_latest_usage() {
         let mut log = Vec::new();
-        for ev in [Event::Text("Hel".into()), Event::Text("lo".into()), Event::Reasoning("hmm".into()), Event::Usage(Totals { requests: 1, ..Default::default() }), Event::Usage(Totals { requests: 2, ..Default::default() }), Event::Notice("n".into()), Event::Text("again".into())] {
-            record(&mut log, &ev);
+        let mut cur = Current::default();
+        for ev in [
+            Event::Text("Hel".into()),
+            Event::Text("lo".into()),
+            Event::Reasoning("hmm".into()),
+            Event::ToolProgress { id: "t1".into(), text: "working".into() },
+            Event::Usage(Totals { requests: 1, ..Default::default() }),
+            Event::Usage(Totals { requests: 2, ..Default::default() }),
+            Event::Notice("n".into()),
+            Event::Text("again".into()),
+        ] {
+            cur.note(&ev);
+            let arc = Arc::new(ev);
+            record(&mut log, &arc);
         }
-        assert_eq!(log.len(), 4);
-        assert!(matches!(&log[0], Event::Text(t) if t == "Hello"));
-        assert!(matches!(&log[1], Event::Usage(u) if u.requests == 2));
-        assert!(matches!(&log[3], Event::Text(t) if t == "again"));
+        // Snapshot events (Usage/State/etc.) live in `Current` and transient ToolProgress/Reasoning are excluded from `log`.
+        assert_eq!(log.len(), 3);
+        assert!(matches!(log[0].as_ref(), Event::Text(t) if t == "Hello"));
+        assert!(matches!(log[1].as_ref(), Event::Notice(n) if n == "n"));
+        assert!(matches!(log[2].as_ref(), Event::Text(t) if t == "again"));
+        assert!(matches!(cur.usage, Some(Event::Usage(ref u)) if u.requests == 2));
     }
 
     #[test]

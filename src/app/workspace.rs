@@ -4,10 +4,12 @@
 //! project root so a crafted path can never escape the workspace.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -21,13 +23,28 @@ const FILE_INDEX_TTL: Duration = Duration::from_secs(12);
 const MAX_INDEX_FILES: usize = 12_000;
 const MAX_PREVIEW_BYTES: usize = 160 * 1024;
 const MAX_DIFF_BYTES: usize = 260 * 1024;
+const MAX_UNTRACKED_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
 struct IndexEntry {
     at: Instant,
-    files: Vec<String>,
+    /// `(original_path, lowercased_path)` shared via Arc to avoid cloning 12k strings on every keystroke.
+    files: Arc<Vec<(String, String)>>,
 }
 
 static FILE_INDEX: LazyLock<Mutex<HashMap<PathBuf, IndexEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static UNTRACKED_LINES_CACHE: LazyLock<Mutex<HashMap<PathBuf, (SystemTime, u64, u64)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Reads at most `max_bytes + 1` bytes from `path` so huge binaries/logs are never pulled into RAM.
+fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let f = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    f.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, truncated))
+}
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = Command::new("git");
@@ -67,6 +84,8 @@ pub fn git_info(cwd: &Path) -> Value {
     let mut ahead: u32 = 0;
     let mut behind: u32 = 0;
     let mut entries: Vec<(String, String, bool)> = Vec::new();
+    let mut has_unstaged = false;
+    let mut has_staged = false;
 
     for line in text.lines() {
         if let Some(head) = line.strip_prefix("## ") {
@@ -112,12 +131,25 @@ pub fn git_info(cwd: &Path) -> Value {
             "M"
         };
         let staged = x != ' ' && x != '?';
+        if staged {
+            has_staged = true;
+        }
+        if y != ' ' && y != '?' {
+            has_unstaged = true;
+        }
         entries.push((path, status.to_string(), staged));
     }
 
-    // Collect +/- counts from both unstaged and staged diffs.
+    // Collect +/- counts only for diff categories that actually have entries (saves 2 git spawns on clean repos).
     let mut stats: HashMap<String, (u64, u64)> = HashMap::new();
-    for args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
+    let mut diff_runs: Vec<&[&str]> = Vec::with_capacity(2);
+    if has_unstaged {
+        diff_runs.push(&["diff", "--numstat"][..]);
+    }
+    if has_staged {
+        diff_runs.push(&["diff", "--cached", "--numstat"][..]);
+    }
+    for args in diff_runs {
         if let Some(o) = git_cmd(cwd, args) {
             if o.status.success() {
                 for line in String::from_utf8_lossy(&o.stdout).lines() {
@@ -134,6 +166,8 @@ pub fn git_info(cwd: &Path) -> Value {
         }
     }
 
+    let root = std::fs::canonicalize(cwd).ok();
+    let mut scanned_untracked_bytes = 0u64;
     let mut total_added = 0u64;
     let mut total_removed = 0u64;
     let files: Vec<Value> = entries
@@ -141,14 +175,44 @@ pub fn git_info(cwd: &Path) -> Value {
         .take(300)
         .map(|(path, status, staged)| {
             let (mut a, r) = stats.get(&path).copied().unwrap_or((0, 0));
-            // For untracked text files, count lines cheaply when small.
+            // For untracked text files, count lines cheaply with mtime+len cache and a per-call byte cap.
             if status == "U" && a == 0 {
-                if let Ok((canon, _)) = resolve_inside(cwd, &path) {
-                    if let Ok(meta) = std::fs::metadata(&canon) {
-                        if meta.len() <= 256 * 1024 {
-                            if let Ok(bytes) = std::fs::read(&canon) {
-                                if !bytes.iter().take(4096).any(|&b| b == 0) {
-                                    a = bytes.iter().filter(|&&b| b == b'\n').count() as u64 + if bytes.is_empty() || bytes.last() == Some(&b'\n') { 0 } else { 1 };
+                if let Some(ref root_dir) = root {
+                    if !path.contains("..") && !Path::new(&path).is_absolute() {
+                        let candidate = root_dir.join(&path);
+                        if let Ok(meta) = std::fs::metadata(&candidate) {
+                            let len = meta.len();
+                            if meta.is_file() && len <= 256 * 1024 {
+                                let mtime = meta.modified().ok();
+                                let cached = mtime.and_then(|mt| {
+                                    UNTRACKED_LINES_CACHE.lock().ok().and_then(|c| {
+                                        c.get(&candidate).and_then(|(cmt, clen, lines)| if *cmt == mt && *clen == len { Some(*lines) } else { None })
+                                    })
+                                });
+                                if let Some(lines) = cached {
+                                    a = lines;
+                                } else if scanned_untracked_bytes.saturating_add(len) <= MAX_UNTRACKED_SCAN_BYTES {
+                                    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                                        if canon.starts_with(root_dir) {
+                                            scanned_untracked_bytes = scanned_untracked_bytes.saturating_add(len);
+                                            if let Ok(bytes) = std::fs::read(&canon) {
+                                                let lines = if bytes.iter().take(4096).any(|&b| b == 0) {
+                                                    0
+                                                } else {
+                                                    bytes.iter().filter(|&&b| b == b'\n').count() as u64 + if bytes.is_empty() || bytes.last() == Some(&b'\n') { 0 } else { 1 }
+                                                };
+                                                a = lines;
+                                                if let Some(mt) = mtime {
+                                                    if let Ok(mut c) = UNTRACKED_LINES_CACHE.lock() {
+                                                        if c.len() > 512 {
+                                                            c.clear();
+                                                        }
+                                                        c.insert(candidate, (mt, len, lines));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -184,14 +248,12 @@ pub fn git_diff(cwd: &Path, path: Option<&str>) -> Value {
             let line = String::from_utf8_lossy(&st.stdout);
             if line.starts_with("??") {
                 if let Ok((canon, clean)) = resolve_inside(cwd, p) {
-                    return match std::fs::read(&canon) {
-                        Ok(bytes) => {
+                    return match read_bounded(&canon, MAX_PREVIEW_BYTES) {
+                        Ok((bytes, truncated)) => {
                             if bytes.iter().take(4096).any(|&b| b == 0) {
                                 json!({ "path": clean, "diff": "", "binary": true })
                             } else {
-                                let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-                                let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
-                                let text = String::from_utf8_lossy(slice);
+                                let text = String::from_utf8_lossy(&bytes);
                                 let lines: Vec<&str> = text.lines().collect();
                                 let mut out = format!("--- /dev/null\n+++ b/{clean}\n@@ -0,0 +1,{} @@\n", lines.len());
                                 for l in lines {
@@ -264,15 +326,15 @@ pub fn invalidate_index(cwd: &Path) {
     }
 }
 
-fn project_file_list(cwd: &Path) -> Vec<String> {
+fn project_file_list(cwd: &Path) -> Arc<Vec<(String, String)>> {
     if let Ok(map) = FILE_INDEX.lock() {
         if let Some(e) = map.get(cwd) {
             if e.at.elapsed() < FILE_INDEX_TTL {
-                return e.files.clone();
+                return Arc::clone(&e.files);
             }
         }
     }
-    let mut files = Vec::with_capacity(512);
+    let mut files: Vec<(String, String)> = Vec::with_capacity(512);
     let walker = ignore::WalkBuilder::new(cwd)
         .hidden(false)
         .git_ignore(true)
@@ -288,40 +350,41 @@ fn project_file_list(cwd: &Path) -> Vec<String> {
             continue;
         }
         if let Ok(rel) = entry.path().strip_prefix(cwd) {
-            files.push(rel.to_string_lossy().replace('\\', "/"));
+            let p = rel.to_string_lossy().replace('\\', "/");
+            let lower = p.to_lowercase();
+            files.push((p, lower));
             if files.len() >= MAX_INDEX_FILES {
                 break;
             }
         }
     }
-    files.sort_unstable();
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let shared = Arc::new(files);
     if let Ok(mut map) = FILE_INDEX.lock() {
         if map.len() > 8 {
             map.clear();
         }
-        map.insert(cwd.to_path_buf(), IndexEntry { at: Instant::now(), files: files.clone() });
+        map.insert(cwd.to_path_buf(), IndexEntry { at: Instant::now(), files: Arc::clone(&shared) });
     }
-    files
+    shared
 }
 
-/// Fuzzy score for `query` against `path` (higher is better, None = no match).
-pub fn fuzzy_score(query: &str, path: &str) -> Option<i32> {
-    let q = query.trim().to_lowercase();
+/// Fuzzy score for pre-lowercased `q` against pre-lowercased `p` (zero heap allocations).
+fn fuzzy_score_lower(q: &str, p: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let p = path.to_lowercase();
-    let name = p.rsplit('/').next().unwrap_or(&p);
+    let name = p.rsplit('/').next().unwrap_or(p);
     if name == q {
         return Some(10_000);
     }
-    if name.starts_with(&q) {
+    if name.starts_with(q) {
         return Some(5_000 - (name.len() as i32));
     }
-    if let Some(pos) = name.find(&q) {
+    if let Some(pos) = name.find(q) {
         return Some(3_000 - (pos as i32) * 10 - (p.len() as i32));
     }
-    if let Some(pos) = p.find(&q) {
+    if let Some(pos) = p.find(q) {
         return Some(1_500 - (pos as i32) * 4 - (p.len() as i32));
     }
     // Subsequence match with boundary bonus.
@@ -346,18 +409,37 @@ pub fn fuzzy_score(query: &str, path: &str) -> Option<i32> {
     }
 }
 
+/// Fuzzy score for `query` against `path` (higher is better, None = no match).
+#[cfg(test)]
+pub fn fuzzy_score(query: &str, path: &str) -> Option<i32> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let p = path.to_lowercase();
+    fuzzy_score_lower(&q, &p)
+}
+
 /// Fast fuzzy project file lookup for `@` mention autocomplete and the Files inspector tab.
 pub fn files_search(cwd: &Path, query: &str, limit: usize) -> Value {
     let limit = limit.clamp(1, 200);
     let all = project_file_list(cwd);
     let total = all.len();
     let q = query.trim();
-    let mut scored: Vec<(i32, &String)> = if q.is_empty() {
-        all.iter().take(limit).map(|p| (0, p)).collect()
+    let mut scored: Vec<(i32, &str)> = if q.is_empty() {
+        all.iter().take(limit).map(|(p, _)| (0, p.as_str())).collect()
     } else {
-        let mut hits: Vec<(i32, &String)> = all.iter().filter_map(|p| fuzzy_score(q, p).map(|s| (s, p))).collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(b.1)));
-        hits.truncate(limit);
+        let q_lower = q.to_lowercase();
+        let mut hits: Vec<(i32, &str)> = all
+            .iter()
+            .filter_map(|(p, lower)| fuzzy_score_lower(&q_lower, lower).map(|s| (s, p.as_str())))
+            .collect();
+        let cmp = |a: &(i32, &str), b: &(i32, &str)| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(b.1));
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit, cmp);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by(cmp);
         hits
     };
     let items: Vec<Value> = scored
@@ -365,7 +447,7 @@ pub fn files_search(cwd: &Path, query: &str, limit: usize) -> Value {
         .map(|(_, p)| {
             let (dir, name) = match p.rsplit_once('/') {
                 Some((d, n)) => (d, n),
-                None => ("", p.as_str()),
+                None => ("", p),
             };
             json!({ "path": p, "name": name, "dir": dir })
         })
@@ -385,16 +467,14 @@ pub fn file_read(cwd: &Path, rel: &str) -> Value {
         Err(e) => return json!({ "path": display, "error": e.to_string() }),
     };
     let size = meta.len();
-    let bytes = match std::fs::read(&canon) {
+    let (bytes, truncated) = match read_bounded(&canon, MAX_PREVIEW_BYTES) {
         Ok(b) => b,
         Err(e) => return json!({ "path": display, "error": e.to_string() }),
     };
     if bytes.iter().take(4096).any(|&b| b == 0) {
         return json!({ "path": display, "binary": true, "size": size });
     }
-    let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-    let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
-    let content = String::from_utf8_lossy(slice).into_owned();
+    let content = String::from_utf8_lossy(&bytes).into_owned();
     let lines = content.lines().count();
     let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     json!({ "path": display, "ext": ext, "content": content, "lines": lines, "size": size, "truncated": truncated })
@@ -407,8 +487,9 @@ pub fn open_in_os(cwd: &Path, rel: &str) -> Result<String, String> {
     Ok(format!("Opened {display}"))
 }
 
-/// Full-text search across saved conversations (titles, folders, and message contents).
-pub fn search_sessions(query: &str, limit: usize) -> Value {
+/// Full-text search across saved conversations (titles, folders, and message contents), with optional
+/// cancellation token so superseded sidebar keystrokes abort immediately.
+pub fn search_sessions_cancellable(query: &str, limit: usize, cancel: Option<(&AtomicU64, u64)>) -> Value {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return json!({ "query": "", "hits": [] });
@@ -417,27 +498,18 @@ pub fn search_sessions(query: &str, limit: usize) -> Value {
     let sessions = crate::history::conversations();
     let mut hits = Vec::new();
     for info in sessions.iter().take(200) {
-        let title_match = info.title.to_lowercase().contains(&q);
-        let cwd_match = info.cwd.to_lowercase().contains(&q);
-        let mut snippet: Option<String> = None;
-        if !title_match && !cwd_match {
-            if let Ok(saved) = crate::history::load(&info.id) {
-                for ev in &saved.transcript {
-                    let text = match ev {
-                        crate::agent::Event::UserMessage(t) | crate::agent::Event::Text(t) => t.as_str(),
-                        _ => continue,
-                    };
-                    let lower = text.to_lowercase();
-                    if let Some(idx) = lower.find(&q) {
-                        let start = lower[..idx].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
-                        let end = text[idx..].char_indices().nth(110).map(|(i, _)| idx + i).unwrap_or(text.len());
-                        let s = text.get(start..end).unwrap_or("").replace(['\r', '\n'], " ");
-                        snippet = Some(format!("{}{}{}", if start > 0 { "…" } else { "" }, s.trim(), if end < text.len() { "…" } else { "" }));
-                        break;
-                    }
-                }
+        if let Some((counter, seq)) = cancel {
+            if counter.load(Ordering::Relaxed) != seq {
+                return json!({ "query": query.trim(), "hits": [], "cancelled": true });
             }
         }
+        let title_match = info.title.to_lowercase().contains(&q);
+        let cwd_match = info.cwd.to_lowercase().contains(&q);
+        let snippet = if !title_match && !cwd_match {
+            crate::history::find_snippet(&info.id, &q)
+        } else {
+            None
+        };
         if title_match || cwd_match || snippet.is_some() {
             hits.push(json!({
                 "id": info.id,
@@ -452,6 +524,12 @@ pub fn search_sessions(query: &str, limit: usize) -> Value {
         }
     }
     json!({ "query": query.trim(), "hits": hits })
+}
+
+/// Full-text search across saved conversations (titles, folders, and message contents).
+#[allow(dead_code)]
+pub fn search_sessions(query: &str, limit: usize) -> Value {
+    search_sessions_cancellable(query, limit, None)
 }
 
 #[cfg(test)]
@@ -488,5 +566,28 @@ mod tests {
         let c = fuzzy_score("mod", "src/memory/old_data.rs").unwrap();
         assert!(a > b && b > c, "{a} > {b} > {c}");
         assert!(fuzzy_score("zzz", "src/app/mod.rs").is_none());
+    }
+
+    #[test]
+    fn read_bounded_caps_large_files_and_search_respects_cancellation() {
+        let root = std::env::temp_dir().join(format!("lscode-ws-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let big = root.join("big.txt");
+        std::fs::write(&big, "x".repeat(MAX_PREVIEW_BYTES + 1024)).unwrap();
+
+        let (bytes, truncated) = read_bounded(&big, MAX_PREVIEW_BYTES).unwrap();
+        assert!(truncated);
+        assert_eq!(bytes.len(), MAX_PREVIEW_BYTES);
+
+        let preview = file_read(&root, "big.txt");
+        assert_eq!(preview["truncated"], true);
+        assert_eq!(preview["content"].as_str().unwrap().len(), MAX_PREVIEW_BYTES);
+
+        let cancel = AtomicU64::new(2);
+        let res = search_sessions_cancellable("anything", 10, Some((&cancel, 1)));
+        assert_eq!(res["hits"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

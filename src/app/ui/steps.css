@@ -10,9 +10,8 @@
 .done-mark { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: var(--ok-soft); color: var(--ok); font-size: 12px; font-weight: 700; animation: pop 0.32s cubic-bezier(0.2, 1.4, 0.4, 1); }
 .worklog.problem .done-mark { background: var(--accent-soft); color: var(--accent); }
 @keyframes pop { from { transform: scale(0.4); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-@keyframes sheen { from { background-position: 100% 0; } to { background-position: -120% 0; } }
 .worklog-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 550; color: var(--ink-2); }
-.worklog.live .worklog-title { background: linear-gradient(90deg, var(--ink-2) 0%, var(--ink) 45%, var(--ink-2) 90%); background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sheen 2.2s linear infinite; }
+.worklog.live .worklog-title { color: var(--ink); }
 .worklog-meta { flex: none; font-size: 12.5px; color: var(--ink-3); }
 .chev { flex: none; color: var(--ink-3); transition: transform 0.15s; display: inline-block; }
 .worklog.open > .worklog-head .chev, .plan[data-open="1"] .chev { transform: rotate(90deg); }

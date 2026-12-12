@@ -383,12 +383,18 @@ pub fn save_config(cfg: &SubConfig) -> Result<(), String> {
 
 // ---- Secure OS Keychain storage for Z.AI GLM Coding Plan (never stored in plaintext) ----
 
-fn zai_secret_entry() -> Option<keyring::Entry> {
+static ZAI_KEY_CACHE: LazyLock<std::sync::RwLock<std::collections::HashMap<String, Option<(String, String)>>>> = LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+fn zai_secret_account() -> String {
     #[cfg(test)]
     let home = format!("@test:{}", crate::settings::home_dir().display());
     #[cfg(not(test))]
     let home = std::env::var("LSCODE_HOME").map(|h| format!("@{h}")).unwrap_or_default();
-    keyring::Entry::new("lscode", &format!("subscription:zai{home}")).ok()
+    format!("subscription:zai{home}")
+}
+
+fn zai_secret_entry() -> Option<keyring::Entry> {
+    keyring::Entry::new("lscode", &zai_secret_account()).ok()
 }
 
 fn load_zai_key() -> Option<(String, String)> {
@@ -396,15 +402,29 @@ fn load_zai_key() -> Option<(String, String)> {
 }
 
 fn load_zai_key_with_source(check_keychain: bool) -> Option<(String, String, &'static str)> {
-    // 1. Saved in OS system keychain (only queried when Z.AI is enabled or explicitly requested)
+    // 1. Saved in OS system keychain (cached in-process to avoid repeated Win32/macOS keychain IPC)
     if check_keychain {
-        if let Some(raw) = zai_secret_entry().and_then(|e| e.get_password().ok()) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+        let acct = zai_secret_account();
+        if let Some(hit) = ZAI_KEY_CACHE.read().ok().and_then(|c| c.get(&acct).cloned()) {
+            if let Some((key, base)) = hit {
+                return Some((key, base, "Keychain"));
+            }
+        } else {
+            let parsed = zai_secret_entry().and_then(|e| e.get_password().ok()).and_then(|raw| {
+                let v = serde_json::from_str::<Value>(&raw).ok()?;
                 let key = v.get("key").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 let base = v.get("base").and_then(Value::as_str).unwrap_or(ZAI_GLOBAL_BASE).trim().to_string();
-                if !key.is_empty() {
-                    return Some((key, if base.is_empty() { ZAI_GLOBAL_BASE.to_string() } else { base }, "Keychain"));
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, if base.is_empty() { ZAI_GLOBAL_BASE.to_string() } else { base }))
                 }
+            });
+            if let Ok(mut c) = ZAI_KEY_CACHE.write() {
+                c.insert(acct, parsed.clone());
+            }
+            if let Some((key, base)) = parsed {
+                return Some((key, base, "Keychain"));
             }
         }
     }
@@ -463,6 +483,9 @@ pub async fn connect_zai(api_key: &str, region: &str) -> Result<String, String> 
         .ok_or("The system keychain is not available on this computer.")?
         .set_password(&json!({ "key": key, "base": base, "region": norm_region }).to_string())
         .map_err(|e| format!("Could not save Z.AI key to your system keychain ({e})."))?;
+    if let Ok(mut c) = ZAI_KEY_CACHE.write() {
+        c.insert(zai_secret_account(), Some((key.to_string(), base.to_string())));
+    }
 
     let mut cfg = load_config();
     cfg.zai_region = norm_region.to_string();
@@ -531,6 +554,9 @@ pub fn zai_team_share_payload() -> Result<crate::providers::TeamSharePayload, St
 pub fn disconnect_zai() -> Result<String, String> {
     if let Some(entry) = zai_secret_entry() {
         let _ = entry.delete_credential();
+    }
+    if let Ok(mut c) = ZAI_KEY_CACHE.write() {
+        c.insert(zai_secret_account(), None);
     }
     let mut cfg = load_config();
     cfg.force_enabled.retain(|x| x != "zai");

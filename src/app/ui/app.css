@@ -129,7 +129,7 @@ h1, h2, h3, p { margin: 0; }
 #feed, .welcome { width: min(860px, 100% - 36px); margin: 0 auto; }
 #feed { display: grid; gap: 12px; }
 /* Off-screen completed conversation items skip layout/paint until scrolled near the viewport. */
-#feed > .msg-ai:not(.streaming), #feed > .msg-user, #feed > .worklog:not(.live), #feed > .tool:not(.running), #feed > .think { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+#feed > .msg-ai:not(.streaming), #feed > .msg-user, #feed > .worklog:not(.live), #feed > .tool:not(.running), #feed > .think, #feed > .note, #feed > .err, #feed > .judge, #feed > .shots { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .welcome { display: grid; gap: 12px; justify-items: start; padding: 8vh 0 0; }
 .welcome h2 { font-size: 26px; letter-spacing: -0.025em; line-height: 1.15; }
 .welcome p { max-width: 560px; }
