@@ -498,6 +498,16 @@ async fn serve_socket(
                         );
                         match decision {
                             InboundDecision::Allow { stripped_text } => {
+                                // Best-effort instant :eyes: reaction so the user sees immediate receipt in Slack.
+                                if !ts.is_empty() {
+                                    let _ = api_call(
+                                        &http,
+                                        bot_token,
+                                        "reactions.add",
+                                        json!({ "channel": &channel, "timestamp": ts, "name": "eyes" }),
+                                    )
+                                    .await;
+                                }
                                 // Only download Slack files AFTER sender passed inbound policy checks!
                                 let mut attachments = Vec::new();
                                 let mut transcript = None;

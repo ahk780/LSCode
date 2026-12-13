@@ -29,9 +29,9 @@ use crate::proc::Quiet;
 use crate::settings::{Settings, home_dir};
 
 const WA_CHUNK: usize = 3500;
-const BRIDGE_VER: &str = "// lscode-wa-bridge v4";
+const BRIDGE_VER: &str = "// lscode-wa-bridge v5";
 
-const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v4
+const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v5
 import makeWASocketPkg, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -579,6 +579,22 @@ rl.on('line', async (line) => {
         await sock.readMessages([{ remoteJid: cmd.jid, id: cmd.id, participant: cmd.participant || undefined }]);
       } catch {}
     }
+  } else if (cmd.op === 'react') {
+    if (sock && cmd.jid && cmd.id) {
+      try {
+        await sock.sendMessage(normalizeTargetJid(cmd.jid), {
+          react: {
+            text: String(cmd.emoji || ''),
+            key: {
+              remoteJid: normalizeTargetJid(cmd.jid),
+              id: cmd.id,
+              fromMe: Boolean(cmd.from_me),
+              participant: cmd.participant || undefined,
+            },
+          },
+        });
+      } catch {}
+    }
   } else if (cmd.op === 'list_groups') {
     await fetchGroups();
   } else if (cmd.op === 'logout') {
@@ -997,6 +1013,17 @@ impl WaLive {
                 Err("Timed out downloading WhatsApp attachment.".to_string())
             }
         }
+    }
+
+    fn react(&self, jid: &str, msg_id: &str, from_me: bool, participant: Option<&str>, emoji: &str) {
+        let _ = self.cmd_tx.send(json!({
+            "op": "react",
+            "jid": jid,
+            "id": msg_id,
+            "from_me": from_me,
+            "participant": participant,
+            "emoji": emoji,
+        }));
     }
 }
 
@@ -1540,6 +1567,7 @@ async fn run_bridge_process(
                         let sender_phone = ev.get("sender_phone").and_then(Value::as_str).unwrap_or("").to_string();
                         let sender_name = ev.get("sender_name").and_then(Value::as_str).unwrap_or(&sender_phone).to_string();
                         let is_group = ev.get("is_group").and_then(Value::as_bool).unwrap_or(false);
+                        let from_me = ev.get("from_me").and_then(Value::as_bool).unwrap_or(false);
                         let is_self = ev.get("is_self_chat").and_then(Value::as_bool).unwrap_or(false);
                         let mentions_me = ev.get("mentions_me").and_then(Value::as_bool).unwrap_or(false);
                         let raw_text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -1590,6 +1618,9 @@ async fn run_bridge_process(
                             InboundDecision::Allow { stripped_text } => {
                                 if wa.read_receipts && !is_self && !msg_id.is_empty() {
                                     live.mark_read(&chat_jid, &msg_id, participant.as_deref());
+                                }
+                                if !msg_id.is_empty() {
+                                    live.react(&chat_jid, &msg_id, from_me, participant.as_deref(), "👀");
                                 }
                                 // Only download inbound media AFTER sender passed inbound policy checks!
                                 let mut attachments = Vec::new();

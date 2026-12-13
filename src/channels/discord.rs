@@ -571,6 +571,15 @@ async fn serve_gateway(
                                 );
                                 match decision {
                                     InboundDecision::Allow { stripped_text } => {
+                                        // Best-effort instant 👀 reaction so the user immediately sees LS Code received the message.
+                                        if !message_id.is_empty() {
+                                            let _ = http
+                                                .put(format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}/reactions/%F0%9F%91%80/@me"))
+                                                .header("Authorization", format!("Bot {token}"))
+                                                .header("Content-Length", "0")
+                                                .send()
+                                                .await;
+                                        }
                                         // Optionally spin up a clean Discord thread in guild channels when `thread_replies` is enabled.
                                         let target_channel = if is_group && cur.thread_replies && !is_existing_thread && !message_id.is_empty() && !has_prompt {
                                             let thread_title = crate::tools::clip(&stripped_text, 80);

@@ -716,6 +716,8 @@
       el("code", "", "/undo"),
       el("code", "", "/rewind"),
       el("code", "", "/compact"),
+      el("code", "", "/crew"),
+      el("code", "", "/schedule"),
       el("code", "", "/cost"),
       el("code", "", "/stop"),
       el("code", "", "/help")

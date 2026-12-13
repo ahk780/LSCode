@@ -101,6 +101,8 @@ pub const HELP: &str = "Send any text, photo, voice note, or file and it becomes
 /undo             undo file edits from the last turn (owner chat)\n\
 /rewind [number]  undo edits back to an earlier checkpoint (owner chat)\n\
 /compact [focus]  summarize conversation to free context window\n\
+/crew [cmd]       list, start, stop, or approve autonomous crews (owner chat)\n\
+/schedule [cmd]   list, run, add, or remove scheduled tasks (owner chat)\n\
 /cost             show tokens and cost for this session\n\
 /status           see model, folder, mode, and active step\n\
 /stop             stop the current task (and clear queued follow-ups)";
@@ -811,6 +813,103 @@ impl PeerBridge {
                     s.handle.send(Command::CompactWith(rest));
                 }
                 out.push(OutMsg::Text { peer: peer_s, text: "Compacting conversation context to save tokens…".to_string() });
+                return out;
+            }
+            "crew" => {
+                if !is_owner {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Only the owner's primary/self chat can manage autonomous crews.".to_string(),
+                    });
+                    return out;
+                }
+                let folder = self
+                    .peers
+                    .get(peer)
+                    .and_then(|p| p.session.as_ref().map(|s| PathBuf::from(info(s).cwd)).or_else(|| p.folder_override.clone()))
+                    .or_else(|| (!policy.folder.trim().is_empty()).then(|| PathBuf::from(policy.folder.trim())))
+                    .or_else(|| fallback_folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from))
+                    .unwrap_or_else(home_dir);
+                let (verb, name) = rest
+                    .split_once(char::is_whitespace)
+                    .map(|(v, n)| (v.to_lowercase(), n.trim().to_string()))
+                    .unwrap_or_else(|| (rest.to_lowercase(), String::new()));
+                let reply = match verb.as_str() {
+                    "" | "list" | "status" => crate::crew::describe(),
+                    "start" | "stop" | "ok" | "approve" => {
+                        if name.is_empty() {
+                            format!("Usage: /crew {verb} <crew name>  (send /crew to list crews)")
+                        } else if let Some(found) = crate::crew::find(&name) {
+                            let what = match verb.as_str() {
+                                "start" => "crew_start",
+                                "stop" => "crew_stop",
+                                _ => "crew_decide",
+                            };
+                            match crate::crew::act(&serde_json::json!({ "what": what, "crew": found.crew.id, "yes": true }), &folder, &[]) {
+                                Ok(said) => said,
+                                Err(e) => format!("Could not update crew: {e}"),
+                            }
+                        } else {
+                            format!("No crew named \"{name}\". Send /crew to see your crews.")
+                        }
+                    }
+                    _ => "Usage: /crew  ·  /crew start <name>  ·  /crew stop <name>  ·  /crew ok <name>".to_string(),
+                };
+                out.push(OutMsg::Text { peer: peer_s, text: reply });
+                return out;
+            }
+            "schedule" => {
+                if !is_owner {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Only the owner's primary/self chat can manage scheduled tasks.".to_string(),
+                    });
+                    return out;
+                }
+                let folder = self
+                    .peers
+                    .get(peer)
+                    .and_then(|p| p.session.as_ref().map(|s| PathBuf::from(info(s).cwd)).or_else(|| p.folder_override.clone()))
+                    .or_else(|| (!policy.folder.trim().is_empty()).then(|| PathBuf::from(policy.folder.trim())))
+                    .or_else(|| fallback_folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from))
+                    .unwrap_or_else(home_dir);
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let reply = match words.as_slice() {
+                    [] | ["list"] => crate::schedule::describe(),
+                    ["run", n] => match n.parse::<usize>().ok().map(crate::schedule::run_now) {
+                        Some(Ok(j)) => format!("Triggered scheduled task #{n} ({}): {}", crate::schedule::describe_when(&j.when), j.task),
+                        Some(Err(e)) => e,
+                        None => "Usage: /schedule run <number>".to_string(),
+                    },
+                    ["remove" | "rm" | "delete", n] => match n.parse::<usize>().ok().map(crate::schedule::remove) {
+                        Some(Ok(j)) => format!("Removed scheduled task #{n}: {}", j.task),
+                        Some(Err(e)) => e,
+                        None => "Usage: /schedule remove <number>".to_string(),
+                    },
+                    ["add", tail @ ..] => match crate::schedule::parse_when(tail) {
+                        Ok((when, used)) => {
+                            let task = tail[used..].join(" ");
+                            let mode = self
+                                .peers
+                                .get(peer)
+                                .and_then(|p| p.mode_override)
+                                .unwrap_or_else(|| policy.parsed_permission_mode());
+                            match crate::schedule::add(when, &folder, &task, mode) {
+                                Ok(j) => format!(
+                                    "Scheduled ({}) in {}:\n{}\n\n{}",
+                                    crate::schedule::describe_when(&j.when),
+                                    j.folder,
+                                    j.task,
+                                    crate::schedule::caution(j.mode)
+                                ),
+                                Err(e) => e,
+                            }
+                        }
+                        Err(e) => e,
+                    },
+                    _ => "Usage: /schedule  ·  /schedule run <n>  ·  /schedule add <daily 09:00 | every 2h> <task>  ·  /schedule remove <n>".to_string(),
+                };
+                out.push(OutMsg::Text { peer: peer_s, text: reply });
                 return out;
             }
             "status" => {
@@ -1748,11 +1847,17 @@ mod tests {
         let policy = ChannelPolicy::default();
         let tmp = std::env::temp_dir();
 
-        // Non-owner cannot /cd or /rewind
+        // Non-owner cannot /cd, /rewind, /crew, or /schedule
         let outs = rt.block_on(bridge.handle_message(&sessions, "guest", &format!("/cd {}", tmp.display()), &policy, None, false));
         assert!(matches!(outs.first(), Some(OutMsg::Text { text, .. }) if text.contains("Only the owner")));
 
         let outs = rt.block_on(bridge.handle_message(&sessions, "guest", "/rewind", &policy, None, false));
+        assert!(matches!(outs.first(), Some(OutMsg::Text { text, .. }) if text.contains("Only the owner")));
+
+        let outs = rt.block_on(bridge.handle_message(&sessions, "guest", "/crew", &policy, None, false));
+        assert!(matches!(outs.first(), Some(OutMsg::Text { text, .. }) if text.contains("Only the owner")));
+
+        let outs = rt.block_on(bridge.handle_message(&sessions, "guest", "/schedule", &policy, None, false));
         assert!(matches!(outs.first(), Some(OutMsg::Text { text, .. }) if text.contains("Only the owner")));
 
         // Owner can /cd to a real folder and /pwd reports it

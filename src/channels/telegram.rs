@@ -348,6 +348,8 @@ fn tg_bot_commands_payload() -> Value {
             { "command": "undo", "description": "Undo file edits from last turn" },
             { "command": "rewind", "description": "Rewind to any earlier checkpoint" },
             { "command": "compact", "description": "Summarize context to free tokens" },
+            { "command": "crew", "description": "List, start, stop, or approve crews" },
+            { "command": "schedule", "description": "List, run, or manage scheduled tasks" },
             { "command": "cost", "description": "Show active session tokens and cost" },
             { "command": "status", "description": "Show active session status" },
             { "command": "stop", "description": "Stop the current task" },
@@ -716,6 +718,14 @@ async fn on_update(
 
     match decision {
         InboundDecision::Allow { stripped_text } => {
+            if let Some(mid) = msg.get("message_id").and_then(Value::as_i64) {
+                let _ = tg
+                    .call(
+                        "setMessageReaction",
+                        json!({ "chat_id": &peer, "message_id": mid, "reaction": [{ "type": "emoji", "emoji": "👀" }] }),
+                    )
+                    .await;
+            }
             // Only download inbound attachments AFTER sender passed inbound policy checks.
             let mut attachments = Vec::new();
             let mut transcript = None;

@@ -8,7 +8,7 @@
 //! is listed with none of them. Notifications go out as for any task.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
@@ -57,6 +57,8 @@ pub struct Job {
     pub running: bool,
 }
 
+static SCHEDULE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 fn path() -> PathBuf {
     home_dir().join("schedules.json")
 }
@@ -66,8 +68,17 @@ pub fn load() -> Vec<Job> {
 }
 
 fn save(jobs: &[Job]) -> Result<(), String> {
-    let _ = std::fs::create_dir_all(home_dir());
-    std::fs::write(path(), serde_json::to_string_pretty(jobs).map_err(|e| e.to_string())?).map_err(|e| format!("could not save the schedule: {e}"))
+    let dir = home_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let data = serde_json::to_string_pretty(jobs).map_err(|e| e.to_string())?;
+    let dest = path();
+    let tmp = dest.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, &data).map_err(|e| format!("could not save the schedule: {e}"))?;
+    if std::fs::rename(&tmp, &dest).is_err() {
+        std::fs::copy(&tmp, &dest).map_err(|e| format!("could not save the schedule: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 /// Reads "every 2h", "every 30m", "daily 09:00", "weekdays 9:30", "once 18:30" or
@@ -109,12 +120,15 @@ pub fn parse_when_at(words: &[&str], now: u64) -> Result<(When, usize), String> 
             Ok((When::Once { at: if slot > now { slot } else { slot + 24 * 3600 } }, 2))
         }
         "every" => {
-            let (num, unit) = value.split_at(value.len().saturating_sub(1));
+            let Some((split_idx, unit_char)) = value.char_indices().next_back() else {
+                return Err(HELP.to_string());
+            };
+            let num = &value[..split_idx];
             let n: u32 = num.parse().map_err(|_| HELP.to_string())?;
-            let minutes = match unit {
-                "m" => n,
-                "h" => n.saturating_mul(60),
-                "d" => n.saturating_mul(1440),
+            let minutes = match unit_char {
+                'm' | 'M' => n,
+                'h' | 'H' => n.saturating_mul(60),
+                'd' | 'D' => n.saturating_mul(1440),
                 _ => return Err(HELP.to_string()),
             };
             if minutes < MIN_EVERY_MINUTES {
@@ -177,6 +191,7 @@ pub fn add(when: When, folder: &std::path::Path, task: &str, mode: PermissionMod
     if task.is_empty() {
         return Err("Say what to do after the time, for example: /schedule add daily 09:00 Check for outdated dependencies and list them".to_string());
     }
+    let _g = SCHEDULE_LOCK.lock().unwrap();
     let mut jobs = load();
     let now = crate::history::now();
     jobs.iter().filter(|j| stale(j, now)).for_each(forget_run);
@@ -192,6 +207,7 @@ pub fn add(when: When, folder: &std::path::Path, task: &str, mode: PermissionMod
 
 /// Removes job number `n` (starting at 1) and returns it.
 pub fn remove(n: usize) -> Result<Job, String> {
+    let _g = SCHEDULE_LOCK.lock().unwrap();
     let mut jobs = load();
     if n == 0 || n > jobs.len() {
         return Err(format!("There is no scheduled task number {n}."));
@@ -232,11 +248,13 @@ pub fn run_now(n: usize) -> Result<Job, String> {
 fn ask_for_run(id: &str) -> Result<(), String> {
     // One id per line, so several can be asked for before the service looks.
     use std::io::Write;
+    let _ = std::fs::create_dir_all(home_dir());
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(home_dir().join("schedule-run-now")).map_err(|e| e.to_string())?;
     writeln!(f, "{id}").map_err(|e| e.to_string())
 }
 
 fn update(id: &str, f: impl FnOnce(&mut Job)) {
+    let _g = SCHEDULE_LOCK.lock().unwrap();
     let mut jobs = load();
     if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
         f(j);
@@ -428,6 +446,10 @@ mod tests {
         assert_eq!(parse_when(&["every", "30m"]).unwrap().0, When::Every { minutes: 30 });
         assert_eq!(parse_when(&["weekdays", "9:05"]).unwrap().0, When::Daily { hour: 9, minute: 5, weekdays_only: true });
         assert!(parse_when(&["every", "1m"]).is_err() && parse_when(&["daily", "25:00"]).is_err() && parse_when(&["sometimes", "x"]).is_err() && parse_when(&["daily"]).is_err());
+        // Multi-byte UTF-8 units must return an error cleanly instead of panicking on byte boundary.
+        assert!(parse_when(&["every", "5分"]).is_err());
+        assert!(parse_when(&["every", "5é"]).is_err());
+        assert!(parse_when(&["every", ""]).is_err());
         assert_eq!(describe_when(&When::Every { minutes: 120 }), "every 2h");
         assert_eq!(describe_when(&When::Daily { hour: 9, minute: 5, weekdays_only: false }), "daily 09:05");
         // "once" with a time alone is the next time the clock shows it; with a date it is that day.
