@@ -10,6 +10,7 @@
 //! beside it and carries messages between the pages and the session: what the session reports
 //! goes to the pages as JSON, and what the user chooses comes back the same way.
 
+mod local_media;
 mod manage;
 mod workspace;
 
@@ -56,6 +57,8 @@ const FINISH_STYLE: &str = include_str!("ui/finish.css");
 const SIDE_STYLE: &str = include_str!("ui/side.css");
 const STUDIO: &str = include_str!("ui/studio.js");
 const STUDIO_STYLE: &str = include_str!("ui/studio.css");
+const MEDIA: &str = include_str!("ui/media.js");
+const MEDIA_STYLE: &str = include_str!("ui/media.css");
 
 /// What the bridge asks the window to do.
 enum Ui {
@@ -220,7 +223,7 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
     if let Some(dir) = std::env::var_os("LSCODE_APP_UI_DIR") {
         let name = match path.trim_start_matches('/') {
             "" => "index.html",
-            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "channels.js" | "channels.css" | "marketplace.js" | "marketplace.css" | "finish.css" | "side.css" | "studio.js" | "studio.css") => n,
+            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "channels.js" | "channels.css" | "marketplace.js" | "marketplace.css" | "finish.css" | "side.css" | "studio.js" | "studio.css" | "media.js" | "media.css") => n,
             _ => "",
         };
         if let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) {
@@ -251,6 +254,8 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "side.css" => (SIDE_STYLE, "text/css; charset=utf-8"),
         "studio.js" => (STUDIO, "text/javascript; charset=utf-8"),
         "studio.css" => (STUDIO_STYLE, "text/css; charset=utf-8"),
+        "media.js" => (MEDIA, "text/javascript; charset=utf-8"),
+        "media.css" => (MEDIA_STYLE, "text/css; charset=utf-8"),
         _ => return Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])).unwrap(),
     };
     Response::builder().status(200).header("Content-Type", kind).header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff").body(Cow::Borrowed(body.as_bytes())).unwrap()
@@ -580,11 +585,17 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     let rt = tokio::runtime::Handle::current();
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_asynchronous_custom_protocol("lscode".into(), move |_id, request: Request<Vec<u8>>, responder| {
-            if request.uri().path() == "/picture" {
+            let req_path = request.uri().path();
+            if req_path == "/picture" {
                 let query = request.uri().query().unwrap_or("").to_string();
                 rt.spawn_blocking(move || responder.respond(picture(&query)));
+            } else if req_path == "/localfile" {
+                let query = request.uri().query().unwrap_or("").to_string();
+                let method = request.method().as_str().to_string();
+                let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_string);
+                rt.spawn_blocking(move || responder.respond(local_media::serve_local_file(&query, &method, range.as_deref())));
             } else {
-                responder.respond(asset(request.uri().path()));
+                responder.respond(asset(req_path));
             }
         })
         // The browser's own keys (reload, find, print, zoom) are off: this is an app, and a reload would only empty it.
@@ -1635,10 +1646,70 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 page.send(json!({ "t": "toast", "ms": 9000, "text": if help.copied { format!("The address is copied{}. In Chrome, click the address bar, press Ctrl+V, then Enter. (Chrome does not let another program open this page for you.)", if help.started { ", and Chrome is starting" } else { "" }) } else { format!("In Chrome, type {} into the address bar.", crate::browser::SWITCH_PAGE) } }));
                             }
                             "open" => {
-                                // Links in the conversation open in the user's browser, never in this window.
-                                if let Some(url) = msg["url"].as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
-                                    let _ = open::that(url);
+                                // Links in the conversation open in the user's browser or default OS app, never in this window.
+                                if let Some(url) = msg["url"].as_str() {
+                                    if url.starts_with("https://") || url.starts_with("http://") {
+                                        let _ = open::that(url);
+                                    } else if url.to_ascii_lowercase().starts_with("file://") {
+                                        let cwd_c = cwd.clone();
+                                        let raw = url.to_string();
+                                        let page_c = page.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || local_media::open_local_file(&cwd_c, &raw)).await {
+                                                page_c.send(json!({ "t": "toast", "text": e, "ms": 6000, "bad": true }));
+                                            }
+                                        });
+                                    }
                                 }
+                            }
+                            "stat_files" => {
+                                let cwd_c = cwd.clone();
+                                let seq = msg["seq"].as_u64().unwrap_or(0);
+                                let paths: Vec<String> = msg["paths"]
+                                    .as_array()
+                                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                                    .unwrap_or_default();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || local_media::stat_files(&cwd_c, &paths)).await {
+                                        page_c.send(json!({ "t": "file_stats", "seq": seq, "items": data["items"] }));
+                                    }
+                                });
+                            }
+                            "local_file_preview" => {
+                                let cwd_c = cwd.clone();
+                                let seq = msg["seq"].as_u64().unwrap_or(0);
+                                let path = msg["path"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || local_media::preview_text_file(&cwd_c, &path)).await {
+                                        page_c.send(json!({ "t": "local_file_preview", "seq": seq, "data": data }));
+                                    }
+                                });
+                            }
+                            "open_file" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || local_media::open_local_file(&cwd_c, &path)).await {
+                                        page_c.send(json!({ "t": "toast", "text": e, "ms": 6000, "bad": true }));
+                                    }
+                                });
+                            }
+                            "reveal_file" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(res) = tokio::task::spawn_blocking(move || local_media::reveal_local_file(&cwd_c, &path)).await {
+                                        match res {
+                                            Ok(m) if m.contains("moved or removed") => page_c.send(json!({ "t": "toast", "text": m, "ms": 5000 })),
+                                            Ok(_) => {}
+                                            Err(e) => page_c.send(json!({ "t": "toast", "text": e, "ms": 6000, "bad": true })),
+                                        }
+                                    }
+                                });
                             }
                             "git_info" => {
                                 let cwd_c = cwd.clone();
@@ -3217,7 +3288,7 @@ mod tests {
         // No script written into the page itself, no handlers in attributes, nothing fetched from the web.
         assert!(!INDEX.contains("<script>") && !INDEX.contains(" onclick=") && !INDEX.contains("http://") && !INDEX.contains("https://"));
         assert!(!STYLE.contains("url(") && !STYLE.contains("@import"));
-        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, CHANNELS, MARKETPLACE, STUDIO] {
+        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, CHANNELS, MARKETPLACE, STUDIO, MEDIA] {
             assert!(!script.contains("fetch(") && !script.contains("XMLHttpRequest") && !script.contains("eval(") && !script.contains("innerHTML = m."));
         }
         assert_eq!(asset("/more.js").status(), 200);
@@ -3227,6 +3298,8 @@ mod tests {
         assert_eq!(asset("/marketplace.css").status(), 200);
         assert_eq!(asset("/studio.js").status(), 200);
         assert_eq!(asset("/studio.css").status(), 200);
+        assert_eq!(asset("/media.js").status(), 200);
+        assert_eq!(asset("/media.css").status(), 200);
     }
 
     #[test]

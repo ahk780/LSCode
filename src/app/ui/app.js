@@ -32,15 +32,91 @@ function keepFocus(box, draw) {
 
 // ---------- Markdown, drawn safely: everything is escaped first, then marked up ----------
 const fmtInline = (t) => t.replace(/~~([^~\n]+)~~/g, "<del>$1</del>").replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>").replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+const LOCAL_KNOWN_EXT = /^(?:pdf|mp4|m4v|webm|mov|ogv|mkv|mp3|wav|ogg|oga|m4a|flac|aac|opus|weba|png|jpe?g|webp|gif|bmp|avif|ico|svg|html?|pptx?|key|odp|docx?|rtf|odt|xlsx?|ods|csv|tsv|zip|tar|gz|tgz|7z|rar|bz2|xz|msix|exe|msi|dmg|apk|md|markdown|txt|jsonc?|jsonl|ya?ml|toml|xml|ini|conf|log|rs|tsx?|jsx?|mjs|cjs|py|go|java|kt|cpp|hpp|[ch]|cs|rb|php|swift|s?css|sql|sh|bash|ps1|bat|gql|graphql)$/i;
+function unescHtml(s) {
+  return String(s).replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+}
+function localExtOf(raw) {
+  const clean = String(raw).split(/[?#]/)[0];
+  const m = clean.match(/\.([A-Za-z0-9]{1,10})$/);
+  return m ? m[1].toLowerCase() : "";
+}
+function localKindOf(ext) {
+  if (ext === "pdf") return "pdf";
+  if (/^(?:mp4|m4v|webm|mov|ogv|mkv)$/.test(ext)) return "video";
+  if (/^(?:mp3|wav|ogg|oga|m4a|flac|aac|opus|weba)$/.test(ext)) return "audio";
+  if (/^(?:png|jpe?g|webp|gif|bmp|avif|ico|svg)$/.test(ext)) return "image";
+  if (/^html?$/.test(ext)) return "html";
+  if (/^(?:pptx?|key|odp)$/.test(ext)) return "slides";
+  if (/^(?:docx?|rtf|odt)$/.test(ext)) return "doc";
+  if (/^(?:xlsx?|ods|csv|tsv)$/.test(ext)) return "sheet";
+  if (/^(?:zip|tar|gz|tgz|7z|rar|bz2|xz|msix|exe|msi|dmg|apk)$/.test(ext)) return "archive";
+  return "file";
+}
+function isLocalLinkTarget(rawEsc) {
+  let t = unescHtml(rawEsc).trim();
+  if (t.startsWith("<") && t.endsWith(">")) t = t.slice(1, -1).trim();
+  if (!t || /^(?:https?:|mailto:|javascript:|data:|blob:|tel:|ftp:|#)/i.test(t)) return false;
+  if (/^file:\/\//i.test(t)) return true;
+  if (/^[A-Za-z]:[\\/]/.test(t)) return true;
+  const ext = localExtOf(t);
+  if (!ext || !LOCAL_KNOWN_EXT.test(ext)) return false;
+  if (/^(?:\/|\.\.?\/)/.test(t) || /[\\/]/.test(t)) return true;
+  // Bare filename with an explicit file extension (skip domain-like names).
+  return !/^[a-z0-9-]+\.(?:com|org|net|io|ai|sh|dev|app|co|gg|me|xyz|tv|uk|de|fr|jp)$/i.test(t);
+}
+function prettyFileHint(raw) {
+  let s = String(raw).trim();
+  if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1).trim();
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\/(?:localhost)?/i, "");
+    try { s = decodeURIComponent(s.split(/[?#]/)[0]); } catch { s = s.split(/[?#]/)[0]; }
+    if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  }
+  return s;
+}
+function renderLocalFileLink(labelEsc, targetEsc) {
+  let raw = unescHtml(targetEsc).trim();
+  if (raw.startsWith("<") && raw.endsWith(">")) raw = raw.slice(1, -1).trim();
+  const ext = localExtOf(raw);
+  const kind = localKindOf(ext);
+  const hint = prettyFileHint(raw);
+  const baseName = hint.split(/[\\/]/).filter(Boolean).pop() || hint;
+  const shown = labelEsc && labelEsc.trim() ? fmtInline(labelEsc) : esc(baseName);
+  const badgeTxt = ext ? ext.toUpperCase().slice(0, 4) : "FILE";
+  return `<a class="file-link fl-${kind}" href="#" data-file-path="${esc(raw)}" data-file-label="${esc(unescHtml(labelEsc || "") || baseName)}" data-file-kind="${kind}" title="${esc(hint)}"><span class="fl-tag">${esc(badgeTxt)}</span><span class="fl-name">${shown}</span></a>`;
+}
 function inline(s) {
   s = esc(s);
   const codes = [];
   s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
   const links = [];
+  // Markdown images pointing at local files -> clickable file link (hydrated into rich preview card below).
+  s = s.replace(/!\[([^\]\n]*)\]\((&lt;(?:(?!&gt;)[^\n])+&gt;|(?:[^\s()\n]|\([^\s()\n]*\))+)\)/g, (m, alt, target) => {
+    if (!isLocalLinkTarget(target)) return m;
+    links.push(renderLocalFileLink(alt, target));
+    return `\u0001${links.length - 1}\u0001`;
+  });
+  // Web links: [label](https://...)
   s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
     links.push(`<a href="${url}">${fmtInline(label)}</a>`);
     return `\u0001${links.length - 1}\u0001`;
   });
+  // Local file links: [label](file:///...), [label](<file:///path with spaces>), [label](E:/...), [label](./out.pdf)
+  s = s.replace(/\[([^\]\n]+)\]\((&lt;(?:(?!&gt;)[^\n])+&gt;|(?:[^\s()\n]|\([^\s()\n]*\))+)\)/g, (m, label, target) => {
+    if (!isLocalLinkTarget(target)) return m;
+    links.push(renderLocalFileLink(label, target));
+    return `\u0001${links.length - 1}\u0001`;
+  });
+  // Bare file:/// URLs in prose.
+  s = s.replace(/(^|[\s(])(file:\/\/\/(?:(?!&lt;|&gt;|&quot;|&#39;)[^\s)\n])+)/gi, (_, pre, rawUrl) => {
+    const trimmed = rawUrl.replace(/[.,;:!?]+$/, "");
+    const tail = rawUrl.slice(trimmed.length);
+    if (!trimmed || trimmed.length <= 8) return `${pre}${rawUrl}`;
+    links.push(renderLocalFileLink("", trimmed));
+    return `${pre}\u0001${links.length - 1}\u0001${tail}`;
+  });
+  // Bare http(s) URLs in prose.
   s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?])/g, (_, pre, url) => {
     links.push(`<a href="${url}">${url}</a>`);
     return `${pre}\u0001${links.length - 1}\u0001`;
@@ -1773,7 +1849,15 @@ $("model-select").querySelector(".select-btn").addEventListener("click", () => {
 document.addEventListener("click", (e) => {
   closeMenus();
   const a = e.target.closest("a[href]");
-  if (a) { e.preventDefault(); post({ t: "open", url: a.href }); }
+  if (a) {
+    e.preventDefault();
+    if (a.classList.contains("file-link") || a.dataset.filePath) {
+      if (window.onLocalFileLinkClick) window.onLocalFileLinkClick(a, e);
+      else if (a.dataset.filePath) post({ t: "open_file", path: a.dataset.filePath });
+    } else {
+      post({ t: "open", url: a.href });
+    }
+  }
   const c = e.target.closest(".copy");
   if (c) {
     navigator.clipboard.writeText(c.parentElement.querySelector("code").textContent).then(() => {
@@ -1802,7 +1886,13 @@ document.addEventListener("auxclick", (e) => {
   const a = e.target.closest && e.target.closest("a[href]");
   if (!a) return;
   e.preventDefault();
-  if (e.button === 1) post({ t: "open", url: a.href });
+  if (e.button === 1) {
+    if (a.classList.contains("file-link") || a.dataset.filePath) {
+      if (a.dataset.filePath) post({ t: "open_file", path: a.dataset.filePath });
+    } else {
+      post({ t: "open", url: a.href });
+    }
+  }
 });
 $("title").addEventListener("click", () => {
   const b = $("title");

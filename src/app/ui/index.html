@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:; font-src 'self'">
 <title>LS Code</title>
 <script src="first.js"></script>
 <link rel="stylesheet" href="app.css">
@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="side.css">
 <link rel="stylesheet" href="theme.css">
 <link rel="stylesheet" href="studio.css">
+<link rel="stylesheet" href="media.css">
 <link rel="stylesheet" href="channels.css">
 <link rel="stylesheet" href="marketplace.css">
 </head>
@@ -245,5 +246,6 @@
 <script src="channels.js"></script>
 <script src="marketplace.js"></script>
 <script src="studio.js"></script>
+<script src="media.js"></script>
 </body>
 </html>

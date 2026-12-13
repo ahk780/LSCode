@@ -1836,11 +1836,11 @@ body {
   filter: brightness(1.06);
 }
 
-/* Fix toast colliding with open Settings header: float cleanly bottom-center */
+/* Float toast cleanly above the composer without colliding with top headers or modals */
 .toast {
   top: auto !important;
-  bottom: 22px !important;
-  z-index: 95 !important;
+  bottom: 148px !important;
+  z-index: 120 !important;
   border-radius: var(--r-3) !important;
   border: 1px solid var(--line-2) !important;
   background: var(--bg-2) !important;

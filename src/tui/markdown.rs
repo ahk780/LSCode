@@ -121,10 +121,95 @@ fn hard_wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// `**bold**` and `` `code` `` inside one line of text.
+fn decode_percent_tui(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (
+            bytes[i],
+            bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok()),
+        ) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn pretty_file_uri(target: &str) -> Option<String> {
+    let t = target.trim().trim_start_matches('<').trim_end_matches('>').trim();
+    if !t.to_ascii_lowercase().starts_with("file://") {
+        return None;
+    }
+    let rest = &t[7..];
+    let without_frag = rest.split_once('#').map(|(a, _)| a).unwrap_or(rest);
+    let without_query = without_frag.split_once('?').map(|(a, _)| a).unwrap_or(without_frag);
+    let mut decoded = decode_percent_tui(without_query);
+    if let Some(after) = decoded.strip_prefix("localhost/").or_else(|| decoded.strip_prefix("LOCALHOST/")) {
+        decoded = if after.as_bytes().get(1) == Some(&b':') { after.to_string() } else { format!("/{after}") };
+    } else if let Some(after) = decoded.strip_prefix('/') {
+        if after.as_bytes().len() >= 3 && after.as_bytes()[0].is_ascii_alphabetic() && after.as_bytes()[1] == b':' {
+            decoded = after.to_string();
+        }
+    }
+    #[cfg(windows)]
+    {
+        if decoded.as_bytes().len() >= 3 && decoded.as_bytes()[0].is_ascii_alphabetic() && decoded.as_bytes()[1] == b':' {
+            decoded = decoded.replace('/', "\\");
+        }
+    }
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+/// Parses `[label](target)` or `![label](target)` starting at `chars[start]`, returning `(label, target, next_idx)`.
+fn parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+    let bracket = if chars.get(start) == Some(&'!') && chars.get(start + 1) == Some(&'[') {
+        start + 1
+    } else if chars.get(start) == Some(&'[') {
+        start
+    } else {
+        return None;
+    };
+    let close_bracket = (bracket + 1..chars.len()).find(|&j| chars[j] == ']')?;
+    if chars.get(close_bracket + 1) != Some(&'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut close_paren = None;
+    for j in (close_bracket + 2)..chars.len() {
+        match chars[j] {
+            '(' => depth += 1,
+            ')' if depth == 0 => {
+                close_paren = Some(j);
+                break;
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
+    let label: String = chars[bracket + 1..close_bracket].iter().collect();
+    let target: String = chars[close_bracket + 2..close_paren].iter().collect();
+    if target.trim().is_empty() {
+        return None;
+    }
+    Some((label, target.trim().to_string(), close_paren + 1))
+}
+
+/// `**bold**`, `` `code` ``, `*italic*`, and Markdown links inside one line of text.
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     // Fast path for lines with no inline Markdown delimiters (~80% of lines).
-    if !text.contains(['`', '*']) {
+    if !text.contains(['`', '*', '[']) {
         return if text.is_empty() { Vec::new() } else { vec![Span::styled(text.to_string(), base)] };
     }
     let mut spans = Vec::new();
@@ -134,6 +219,36 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let mut bold = false;
     let style_of = |bold: bool| if bold { base.add_modifier(Modifier::BOLD) } else { base };
     while i < chars.len() {
+        if chars[i] == '[' || (chars[i] == '!' && chars.get(i + 1) == Some(&'[')) {
+            if let Some((label, target, next_i)) = parse_md_link(&chars, i) {
+                if let Some(local_path) = pretty_file_uri(&target) {
+                    if !buf.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut buf), style_of(bold)));
+                    }
+                    let shown = if label.trim().is_empty() {
+                        local_path.rsplit(['/', '\\']).next().unwrap_or(&local_path).to_string()
+                    } else {
+                        label
+                    };
+                    spans.push(Span::styled(shown, theme::accent().add_modifier(Modifier::BOLD)));
+                    spans.push(Span::styled(" · ".to_string(), theme::dim()));
+                    spans.push(Span::styled(local_path, theme::code_inline()));
+                    i = next_i;
+                    continue;
+                } else if target.starts_with("https://") || target.starts_with("http://") {
+                    if !buf.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut buf), style_of(bold)));
+                    }
+                    let shown = if label.trim().is_empty() { target.clone() } else { label };
+                    spans.push(Span::styled(shown.clone(), style_of(bold).add_modifier(Modifier::UNDERLINED)));
+                    if shown != target {
+                        spans.push(Span::styled(format!(" ({target})"), theme::dim()));
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
         if chars[i] == '`' {
             if let Some(end) = chars[i + 1..].iter().position(|c| *c == '`') {
                 if !buf.is_empty() {
@@ -641,5 +756,22 @@ mod tests {
         let t = text_of(&render("Use **bold** and `code` here, 2 * 3 ** stays", 80)).concat();
         assert!(t.contains("Use bold and code here"));
         assert!(t.contains("2 * 3 ** stays"));
+    }
+
+    #[test]
+    fn file_links_show_both_filename_and_clean_local_location() {
+        let md = "[BitFollow-Official-Presentation.pdf](file:///E:/Programming/bitfollow.ai/BitFollow-Official-Presentation.pdf) (12 slides)";
+        let t = text_of(&render(md, 160)).concat();
+        assert!(t.contains("BitFollow-Official-Presentation.pdf"), "{t}");
+        assert!(!t.contains("file:///"), "raw file:/// scheme should be cleaned: {t}");
+        assert!(
+            t.contains(r"E:\Programming\bitfollow.ai\BitFollow-Official-Presentation.pdf")
+                || t.contains("E:/Programming/bitfollow.ai/BitFollow-Official-Presentation.pdf"),
+            "expected readable path in output: {t}"
+        );
+
+        let spaced = "[My Deck.pdf](file:///E:/My%20Docs/My%20Deck%20%28Final%29.pdf)";
+        let t2 = text_of(&render(spaced, 160)).concat();
+        assert!(t2.contains("My Docs") && t2.contains("My Deck (Final).pdf"), "{t2}");
     }
 }

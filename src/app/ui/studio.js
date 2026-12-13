@@ -1090,7 +1090,7 @@
       acceptNode(node) {
         if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
         const p = node.parentElement;
-        if (!p || p.closest(".turn-acts, .code-head, button")) return NodeFilter.FILTER_REJECT;
+        if (!p || p.closest(".turn-acts, .code-head, .fc-actions, .fc-foot, button")) return NodeFilter.FILTER_REJECT;
         return node.nodeValue.toLowerCase().includes(lower) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
       },
     });
@@ -1360,7 +1360,7 @@
       const cp = el("button", "", "Copy");
       cp.addEventListener("click", () => {
         const clone = a.cloneNode(true);
-        clone.querySelectorAll(".turn-acts, .code-head, .code-expand, .copy").forEach((x) => x.remove());
+        clone.querySelectorAll(".turn-acts, .code-head, .code-expand, .copy, .fc-tray").forEach((x) => x.remove());
         navigator.clipboard.writeText(clone.innerText.trim()).then(() => {
           cp.textContent = "Copied"; cp.classList.add("copied");
           setTimeout(() => { cp.textContent = "Copy"; cp.classList.remove("copied"); }, 1200);
@@ -1618,7 +1618,7 @@
       else if (!acctPop.hidden) { e.preventDefault(); acctPop.hidden = true; }
       return;
     }
-    const overlayOpen = ($("settings") && !$("settings").hidden) || ($("modal") && !$("modal").hidden) || !!document.querySelector(".palette:not([hidden])");
+    const overlayOpen = ($("settings") && !$("settings").hidden) || ($("modal") && !$("modal").hidden) || ($("media-lightbox") && !$("media-lightbox").hidden) || !!document.querySelector(".palette:not([hidden])");
     if (overlayOpen) return;
     const mod = e.ctrlKey || e.metaKey;
     if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
