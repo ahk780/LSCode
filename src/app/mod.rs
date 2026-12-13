@@ -1390,7 +1390,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             }
                             "cmd" => match serde_json::from_value::<Command>(msg["cmd"].clone()) {
                                 // The page may give work, answer, and tidy the conversation. Nothing else comes from a page.
-                                Ok(c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::GoalDrop | Command::RepeatSet { .. } | Command::RepeatStop | Command::Clear | Command::Compact | Command::CompactWith(_) | Command::ShowSummary | Command::UnloadLocal | Command::Rename(_) | Command::Rewind(_) | Command::Redo | Command::Export(_) | Command::Jobs(_) | Command::Timers(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Update | Command::Refresh)) => live.handle.send(c),
+                                Ok(c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::GoalDrop | Command::RepeatSet { .. } | Command::RepeatStop | Command::Clear | Command::Compact | Command::CompactWith(_) | Command::ShowSummary | Command::UnloadLocal | Command::Rename(_) | Command::Rewind(_) | Command::Redo | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Export(_) | Command::Jobs(_) | Command::Timers(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Update | Command::Refresh)) => live.handle.send(c),
                                 Ok(c @ (Command::Permission { .. } | Command::Answer { .. })) => {
                                     waiting = None;
                                     live.handle.send(c);

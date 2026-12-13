@@ -473,8 +473,8 @@ function endThinking() {
     S.thinking = null;
   }
 }
-function userMessage(text, queued) {
-  const m = el("div", "msg-user" + (queued ? " queued" : ""), text);
+function userMessage(text, queued, isAnswer) {
+  const m = el("div", "msg-user" + (queued ? " queued" : "") + (isAnswer ? " msg-answer" : ""), text);
   m.dataset.raw = text;
   if (queued) m.appendChild(el("span", "when", "sent while the AI is working; it takes this in at its next step"));
   if (window.showAttached) window.showAttached(m, text);
@@ -941,7 +941,7 @@ function decide(decision) {
 function answer(text) {
   if (!S.question) return;
   post({ t: "cmd", cmd: { Answer: { id: S.question.id, text } } });
-  userMessage(text, false);
+  userMessage(text, false, true);
   S.question = null;
   drawSheet();
   $("input").focus();
@@ -1371,7 +1371,8 @@ function drawUsage() {
   const parts = [];
   const pct = t.context_window ? Math.min(100, Math.round((t.context_tokens * 100) / t.context_window)) : 0;
   if (t.context_window) parts.push(`${pct}% of context`);
-  parts.push(`$${t.value_usd.toFixed(t.value_usd < 1 ? 3 : 2)}`);
+  const usd = Number(t.value_usd) || 0;
+  parts.push(`$${usd.toFixed(usd < 1 ? 3 : 2)}`);
   u.textContent = parts.join(" · ");
   u.style.setProperty("--pct", pct);
   u.classList.toggle("high", pct >= 70);

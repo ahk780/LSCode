@@ -1193,8 +1193,190 @@
   function getUserText(u) {
     if (u && typeof u.dataset?.raw === "string" && u.dataset.raw.trim()) return u.dataset.raw.trim();
     const clone = u.cloneNode(true);
-    clone.querySelectorAll(".turn-acts, .unfold, .pics, .files, .sent-files, .when").forEach((x) => x.remove());
+    clone.querySelectorAll(".turn-acts, .unfold, .pics, .files, .sent-files, .when, .msg-edit-box").forEach((x) => x.remove());
     return clone.innerText.trim();
+  }
+
+  function userTurnPosition(u) {
+    const all = [...document.querySelectorAll("#feed .msg-user:not(.queued):not(.msg-answer)")];
+    return { index: all.indexOf(u), total: all.length };
+  }
+
+  function openInlineUserEditor(u) {
+    if (S.busy) return toast("Stop the current task first before editing messages.");
+    if (u.classList.contains("queued")) return toast("Wait for this queued message to be sent first.");
+    if (u.classList.contains("editing")) return;
+    const { index, total } = userTurnPosition(u);
+    if (index < 0) return toast("Could not locate this message in the conversation.");
+
+    // Split optional trailing `Attached: "..."` line so editing prose preserves file attachments cleanly.
+    const fullRaw = getUserText(u);
+    const attMatch = fullRaw.match(/(?:^|\n)(Attached: ".+")\s*$/);
+    const attachedTail = attMatch ? attMatch[1] : "";
+    const editableBody = attMatch ? fullRaw.slice(0, attMatch.index).trimEnd() : fullRaw;
+
+    // Close any other open inline editor first.
+    document.querySelectorAll("#feed .msg-user.editing").forEach((other) => {
+      if (other._cancelEdit) other._cancelEdit();
+    });
+
+    const savedNodes = [];
+    for (const child of [...u.childNodes]) {
+      if (child.nodeType === 1 && child.classList.contains("turn-acts")) continue;
+      savedNodes.push(child);
+      if (child.nodeType === 1) child.hidden = true;
+      else if (child.nodeType === 3) {
+        const sp = el("span", "msg-edit-saved-txt", child.nodeValue);
+        sp.hidden = true;
+        child.replaceWith(sp);
+        savedNodes[savedNodes.length - 1] = sp;
+      }
+    }
+
+    u.classList.add("editing", "open");
+
+    const box = el("div", "msg-edit-box");
+    const ta = el("textarea", "msg-edit-input");
+    ta.value = editableBody;
+    ta.rows = Math.min(10, Math.max(2, editableBody.split("\n").length));
+    ta.setAttribute("aria-label", "Edit sent message");
+    const autoSize = () => {
+      ta.style.height = "auto";
+      ta.style.height = `${Math.min(320, Math.max(54, ta.scrollHeight))}px`;
+    };
+    ta.addEventListener("input", autoSize);
+
+    const buildFinalText = () => {
+      const body = ta.value.trimEnd();
+      if (!body.trim()) return "";
+      return attachedTail ? `${body}\n${attachedTail}` : body;
+    };
+
+    const restore = () => {
+      box.remove();
+      u.classList.remove("editing");
+      for (const n of savedNodes) {
+        if (n.classList && n.classList.contains("msg-edit-saved-txt")) {
+          n.replaceWith(document.createTextNode(n.textContent || ""));
+        } else if (n.nodeType === 1) {
+          n.hidden = false;
+        }
+      }
+      delete u._cancelEdit;
+    };
+    u._cancelEdit = restore;
+
+    const submitEdit = (resend) => {
+      if (S.busy) return toast("Stop the current task first before editing messages.");
+      const nextText = buildFinalText();
+      if (!nextText) return toast("Message cannot be empty. Use Delete to remove it instead.", 3000, true);
+      if (nextText === fullRaw && !resend) {
+        restore();
+        return;
+      }
+      const pos = userTurnPosition(u);
+      if (pos.index < 0) { restore(); return; }
+      restore();
+      post({ t: "cmd", cmd: { EditMessage: { index: pos.index, text: nextText, resend: !!resend } } });
+    };
+
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        restore();
+      } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        submitEdit(true);
+      }
+    });
+
+    box.appendChild(ta);
+
+    if (attachedTail) {
+      box.appendChild(el("div", "msg-edit-att", "Attached files will be kept with this edited message."));
+    }
+
+    const foot = el("div", "msg-edit-foot");
+    const hint = el(
+      "span",
+      "msg-edit-hint",
+      index < total - 1
+        ? "Save & resend replaces this turn and later turns · Save only updates context in place"
+        : "Enter to save & resend · Shift+Enter new line · Esc cancel",
+    );
+    const btns = el("div", "msg-edit-btns");
+    const cancelBtn = el("button", "btn small", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", restore);
+
+    const saveOnlyBtn = el("button", "btn small", "Save only");
+    saveOnlyBtn.type = "button";
+    saveOnlyBtn.title = "Update this message in chat and AI context without re-running";
+    saveOnlyBtn.addEventListener("click", () => submitEdit(false));
+
+    const resendBtn = el("button", "btn small primary", "Save & resend");
+    resendBtn.type = "button";
+    resendBtn.title = "Update message in context and regenerate the AI response from here";
+    resendBtn.addEventListener("click", () => submitEdit(true));
+
+    btns.append(cancelBtn, saveOnlyBtn, resendBtn);
+    foot.append(hint, btns);
+    box.appendChild(foot);
+    u.appendChild(box);
+
+    requestAnimationFrame(() => {
+      autoSize();
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    });
+  }
+
+  function confirmDeleteUserMessage(u) {
+    if (S.busy) return toast("Stop the current task first before deleting messages.");
+    if (u.classList.contains("queued")) return toast("Wait for this queued message to be sent first.");
+    const { index, total } = userTurnPosition(u);
+    if (index < 0) return toast("Could not locate this message in the conversation.");
+    const hasAfter = index < total - 1;
+    const raw = getUserText(u);
+    const preview = raw.length > 160 ? raw.slice(0, 160).trimEnd() + "…" : raw;
+
+    const actions = [
+      [
+        hasAfter ? "Delete this turn only" : "Delete from context",
+        "bad",
+        () => {
+          closeDialog();
+          post({ t: "cmd", cmd: { DeleteMessage: { index, and_after: false } } });
+        },
+      ],
+    ];
+    if (hasAfter) {
+      const count = total - index;
+      actions.push([
+        `Delete from here (${count} turns)`,
+        "bad",
+        () => {
+          closeDialog();
+          post({ t: "cmd", cmd: { DeleteMessage: { index, and_after: true } } });
+        },
+      ]);
+    }
+
+    dialog(
+      "Delete message from chat and context",
+      (mb) => {
+        mb.appendChild(el("p", "d", "This permanently removes your message and its AI reply (including tool steps) from both the conversation and the AI's context, freeing context tokens."));
+        if (preview) {
+          mb.appendChild(el("div", "msg-del-quote", preview));
+        }
+        if (hasAfter) {
+          mb.appendChild(el("p", "d msg-del-sub", "Choose whether to remove just this turn or everything from this message onward."));
+        }
+      },
+      actions,
+    );
   }
 
   function upgradeCodeBlock(pre) {
@@ -1312,26 +1494,27 @@
           setTimeout(() => { cp.textContent = "Copy"; cp.classList.remove("copied"); }, 1200);
         });
       });
-      const ed = el("button", "", "Edit");
-      ed.title = "Copy prompt into the composer";
-      ed.addEventListener("click", () => {
-        const i = $("input");
-        if (!i) return;
-        i.value = getUserText(u);
-        if (typeof grow === "function") grow();
-        i.focus();
-      });
-      const re = el("button", "", "Retry");
-      re.title = "Send this prompt again";
-      re.addEventListener("click", () => {
-        if (S.busy) return toast("Wait for the current task to finish first.");
-        const txt = getUserText(u);
-        if (!txt) return;
-        userMessage(txt, false);
-        S.own.push(txt);
-        post({ t: "cmd", cmd: { Submit: txt } });
-      });
-      acts.append(cp, ed, re);
+      if (!u.classList.contains("msg-answer")) {
+        const ed = el("button", "", "Edit");
+        ed.title = "Edit this message in chat and AI context";
+        ed.addEventListener("click", () => openInlineUserEditor(u));
+        const re = el("button", "", "Retry");
+        re.title = "Send this prompt again";
+        re.addEventListener("click", () => {
+          if (S.busy) return toast("Wait for the current task to finish first.");
+          const txt = getUserText(u);
+          if (!txt) return;
+          userMessage(txt, false);
+          S.own.push(txt);
+          post({ t: "cmd", cmd: { Submit: txt } });
+        });
+        const del = el("button", "del", "Delete");
+        del.title = "Delete this message and its reply from chat and AI context";
+        del.addEventListener("click", () => confirmDeleteUserMessage(u));
+        acts.append(cp, ed, re, del);
+      } else {
+        acts.append(cp);
+      }
       const firstLine = getUserText(u).split(/\r?\n/)[0].trim().slice(0, 70);
       const cpMatch = (S.checkpoints || []).find((c) => c.label && firstLine && (c.label === firstLine || firstLine.startsWith(c.label.replace(/…$/, ""))));
       if (cpMatch) {

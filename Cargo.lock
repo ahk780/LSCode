@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "lscode"
-version = "0.52.12"
+version = "0.52.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

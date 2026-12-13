@@ -89,6 +89,7 @@ fn app() -> (App, UnboundedReceiver<Command>) {
         skills: Vec::new(),
         replaying: false,
         own_messages: std::collections::VecDeque::new(),
+        user_turns: Vec::new(),
         remote_available: true,
         own_allowed: true,
         local_allowed: true,

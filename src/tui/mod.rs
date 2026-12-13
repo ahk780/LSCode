@@ -97,6 +97,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "channel", about: "WhatsApp QR, Telegram, Discord, Slack, Matrix, Mattermost, Signal, Webhooks & Firewall", group: "Settings & setup", in_root: false },
     SlashCommand { name: "marketplace", about: "Browse, security-inspect & manage MCP servers, Agent Skills, and Open Plugins", group: "Settings & setup", in_root: false },
     SlashCommand { name: "team", about: "View or switch your active LessStrict Team workspace (/team use <name|personal>)", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "edit", about: "Edit a sent message in chat and AI context", group: "Session", in_root: false },
+    SlashCommand { name: "delete", about: "Delete a sent message and its reply from chat and context", group: "Session", in_root: false },
     SlashCommand { name: "rename", about: "Give this session a name, so it is easy to find under /resume", group: "Session", in_root: false },
     SlashCommand { name: "summary", about: "Show the summary so far and what LS Code has recorded", group: "Session", in_root: false },
     SlashCommand { name: "timers", about: "Timers the AI set to wake itself later in this session", group: "Workspace", in_root: false },
@@ -169,6 +171,8 @@ pub enum PromptKind {
     Budget,
     /// A name for the session.
     Rename,
+    /// Edited text for a sent user message at 0-based visible turn index.
+    EditMessage(usize),
     Temperature,
     /// A proxy address.
     Proxy,
@@ -260,6 +264,9 @@ pub enum PickKind {
     Effort,
     Mode,
     Rewind,
+    EditMessage,
+    DeleteMessage,
+    DeleteScope,
     Resume,
     /// The answers to a question the AI asked.
     Answer,
@@ -357,6 +364,8 @@ pub struct App {
     /// Messages sent from this screen that the engine has not echoed back yet. An echo of one of
     /// these is already shown; any other user message came from elsewhere (the dashboard).
     own_messages: std::collections::VecDeque<String>,
+    /// Visible user-sent turns (1:1 with engine `Event::UserMessage` indices) for `/edit` and `/delete`.
+    user_turns: Vec<String>,
     /// The site has remote control set up.
     remote_available: bool,
     /// The account may add AI providers of its own (the site's switch is on).
@@ -946,6 +955,7 @@ impl App {
                 }
             }
             Event::UserMessage(t) => {
+                self.user_turns.push(t.clone());
                 // Our own messages are already on screen. Replayed ones were typed before we attached,
                 // and anything else was typed somewhere else, such as the dashboard.
                 if !self.replaying && self.own_messages.front() == Some(&t) {
@@ -995,6 +1005,7 @@ impl App {
             }
             Event::Cleared => {
                 self.items.clear();
+                self.user_turns.clear();
                 self.push(Kind::Welcome);
                 self.scroll = 0;
                 // A message typed just before the screen was wiped is shown again when the session echoes it.
@@ -1371,6 +1382,109 @@ impl App {
                     })
                     .collect();
                 self.overlay = Some(Overlay::Picker { title: "Rewind files and conversation to".to_string(), kind: PickKind::Rewind, items, selected: 0, filter: String::new() });
+            }
+            "edit" => {
+                if self.busy {
+                    return self.flash("Stop the current task first (esc), then edit");
+                }
+                if self.user_turns.is_empty() {
+                    return self.push(Kind::Notice("There are no sent messages to edit yet.".to_string()));
+                }
+                let trimmed = arg.trim();
+                if !trimmed.is_empty() {
+                    // Optional shorthand: `/edit <n> [--only] <new text>` (1-based turn number)
+                    let mut parts = trimmed.splitn(2, char::is_whitespace);
+                    if let Ok(num) = parts.next().unwrap_or("").parse::<usize>() {
+                        if num >= 1 && num <= self.user_turns.len() {
+                            let idx = num - 1;
+                            let rest = parts.next().unwrap_or("").trim();
+                            if let Some(in_place) = rest.strip_prefix("--only").map(str::trim).filter(|s| !s.is_empty()) {
+                                self.handle.send(Command::EditMessage { index: idx, text: in_place.to_string(), resend: false });
+                                return;
+                            } else if !rest.is_empty() {
+                                self.handle.send(Command::EditMessage { index: idx, text: rest.to_string(), resend: true });
+                                return;
+                            }
+                            self.overlay = Some(Overlay::Prompt {
+                                title: format!("Edit message #{num} (updates context & resends)"),
+                                hint: "Edit the message and press Enter to replace & resend from here, or Esc to cancel.".to_string(),
+                                value: self.user_turns[idx].clone(),
+                                kind: PromptKind::EditMessage(idx),
+                            });
+                            return;
+                        }
+                    }
+                }
+                let items: Vec<PickItem> = self
+                    .user_turns
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, text)| {
+                        let first = text.lines().next().unwrap_or("").trim();
+                        let clipped = crate::tools::clip(first, 64);
+                        PickItem {
+                            label: format!("#{}: {clipped}", i + 1),
+                            hint: if i + 1 == self.user_turns.len() { "latest message".to_string() } else { format!("replaces {} turns on resend", self.user_turns.len() - i) },
+                            value: i.to_string(),
+                            current: false,
+                            section: "",
+                        }
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::Picker {
+                    title: "Edit a sent message in chat & context".to_string(),
+                    kind: PickKind::EditMessage,
+                    items,
+                    selected: 0,
+                    filter: String::new(),
+                });
+            }
+            "delete" => {
+                if self.busy {
+                    return self.flash("Stop the current task first (esc), then delete");
+                }
+                if self.user_turns.is_empty() {
+                    return self.push(Kind::Notice("There are no sent messages to delete yet.".to_string()));
+                }
+                let trimmed = arg.trim();
+                if !trimmed.is_empty() {
+                    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                    let target = if tokens[0].eq_ignore_ascii_case("last") {
+                        Some(self.user_turns.len() - 1)
+                    } else {
+                        tokens[0].parse::<usize>().ok().filter(|&n| n >= 1 && n <= self.user_turns.len()).map(|n| n - 1)
+                    };
+                    if let Some(idx) = target {
+                        let and_after = tokens.get(1).is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "all" | "from" | "after" | "--all"));
+                        self.handle.send(Command::DeleteMessage { index: idx, and_after });
+                        return;
+                    }
+                }
+                let items: Vec<PickItem> = self
+                    .user_turns
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, text)| {
+                        let first = text.lines().next().unwrap_or("").trim();
+                        let clipped = crate::tools::clip(first, 64);
+                        PickItem {
+                            label: format!("#{}: {clipped}", i + 1),
+                            hint: "removes message & AI reply from context".to_string(),
+                            value: i.to_string(),
+                            current: false,
+                            section: "",
+                        }
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::Picker {
+                    title: "Delete a sent message from chat & context".to_string(),
+                    kind: PickKind::DeleteMessage,
+                    items,
+                    selected: 0,
+                    filter: String::new(),
+                });
             }
             "compact" => {
                 if self.busy {
@@ -4465,6 +4579,60 @@ impl App {
                     self.handle.send(Command::Rewind(id));
                 }
             }
+            PickKind::EditMessage => {
+                if let Ok(idx) = value.parse::<usize>() {
+                    if let Some(orig) = self.user_turns.get(idx).cloned() {
+                        self.overlay = Some(Overlay::Prompt {
+                            title: format!("Edit message #{} (updates context & resends)", idx + 1),
+                            hint: "Edit your message and press Enter to replace & resend from here, or Esc to cancel.".to_string(),
+                            value: orig,
+                            kind: PromptKind::EditMessage(idx),
+                        });
+                    }
+                }
+            }
+            PickKind::DeleteMessage => {
+                if let Ok(idx) = value.parse::<usize>() {
+                    if idx < self.user_turns.len() {
+                        let remaining_after = self.user_turns.len().saturating_sub(idx + 1);
+                        if remaining_after == 0 {
+                            self.handle.send(Command::DeleteMessage { index: idx, and_after: false });
+                        } else {
+                            let count = self.user_turns.len() - idx;
+                            let items = vec![
+                                PickItem {
+                                    label: "Delete this turn only".to_string(),
+                                    hint: "Removes this message & its AI reply from context; keeps later turns".to_string(),
+                                    value: format!("{idx}:single"),
+                                    current: false,
+                                    section: "",
+                                },
+                                PickItem {
+                                    label: format!("Delete from here ({count} turns)"),
+                                    hint: "Removes this message and everything after it from context".to_string(),
+                                    value: format!("{idx}:all"),
+                                    current: false,
+                                    section: "",
+                                },
+                            ];
+                            self.overlay = Some(Overlay::Picker {
+                                title: format!("Delete message #{} from context", idx + 1),
+                                kind: PickKind::DeleteScope,
+                                items,
+                                selected: 0,
+                                filter: String::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            PickKind::DeleteScope => {
+                if let Some((idx_s, scope)) = value.split_once(':') {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        self.handle.send(Command::DeleteMessage { index: idx, and_after: scope == "all" });
+                    }
+                }
+            }
             PickKind::Resume => {
                 self.own_messages.clear();
                 self.resume(value);
@@ -4908,7 +5076,7 @@ impl App {
                     value.pop();
                     Act::None
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && value.len() < if *kind == PromptKind::Budget { 12 } else { 400 } => {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && value.chars().count() < match kind { PromptKind::Budget => 12, PromptKind::EditMessage(_) => 4000, _ => 400 } => {
                     value.push(c);
                     Act::None
                 }
@@ -4931,6 +5099,13 @@ impl App {
                 match kind {
                     PromptKind::Budget => self.set_budget(&v),
                     PromptKind::Rename => self.handle.send(Command::Rename(v.trim().to_string())),
+                    PromptKind::EditMessage(idx) => {
+                        if !v.trim().is_empty() {
+                            self.handle.send(Command::EditMessage { index: idx, text: v.trim_end().to_string(), resend: true });
+                        } else {
+                            self.flash("Message cannot be empty; use /delete to remove it");
+                        }
+                    }
                     PromptKind::Temperature => self.set_temperature(&v),
                     PromptKind::Limit(key) => {
                         let typed = v.trim();
@@ -5078,7 +5253,7 @@ impl App {
         };
         match self.overlay.as_mut() {
             None => self.insert(&text),
-            Some(Overlay::Prompt { value, kind, .. }) => add(value, &one_line(&text), if *kind == PromptKind::Budget { 12 } else { 400 }),
+            Some(Overlay::Prompt { value, kind, .. }) => add(value, &one_line(&text), match kind { PromptKind::Budget => 12, PromptKind::EditMessage(_) => 4000, _ => 400 }),
             Some(Overlay::Form { title, fields, index }) => {
                 let field = &mut fields[*index];
                 if long_field(title, field.label) {
@@ -5276,6 +5451,7 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         skills: Vec::new(),
         replaying: handle_is_remote,
         own_messages: std::collections::VecDeque::new(),
+        user_turns: Vec::new(),
         remote_available: remote.features.remote,
         own_allowed: remote.features.own_models,
         local_allowed: remote.local_models_allowed(),

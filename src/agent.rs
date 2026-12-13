@@ -78,6 +78,24 @@ pub enum Command {
     Rewind(u64),
     /// Take the last rewind back: the files and the conversation as they were just before it.
     Redo,
+    /// Remove a sent user message (0-based visible user turn index) and its paired assistant/tool
+    /// messages from both the live LLM context and saved history. When `and_after` is true, also
+    /// removes every subsequent turn; when false, removes only that turn.
+    DeleteMessage {
+        index: usize,
+        #[serde(default)]
+        and_after: bool,
+    },
+    /// Edit a sent user message (0-based visible user turn index) in both live LLM context and saved
+    /// history. When `resend` is true (default), removes the old reply and any later turns and
+    /// immediately runs the edited prompt from that point in context. When `resend` is false,
+    /// updates that message in place without re-running or deleting later turns.
+    EditMessage {
+        index: usize,
+        text: String,
+        #[serde(default = "default_true")]
+        resend: bool,
+    },
     /// Save the conversation as a Markdown file. The text is where; empty means the Documents folder.
     Export(String),
     /// The saved list of MCP servers changed: connect again.
@@ -129,9 +147,13 @@ pub enum Command {
     Settings { rev: u64, settings: Box<Settings> },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// What starts a turn of the model's own work, at somebody's word.
 pub fn starts_work(c: &Command) -> bool {
-    matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::RepeatSet { start_now: true, .. } | Command::Deploy { .. } | Command::Race { .. })
+    matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::RepeatSet { start_now: true, .. } | Command::Deploy { .. } | Command::Race { .. } | Command::EditMessage { resend: true, .. })
 }
 
 /// Said to a model that works with nobody there. A task written weeks ago ("restart the crew if it
@@ -142,8 +164,8 @@ const ALONE_NOTE: &str = "\n\n# Nobody is with you\nYou are working by yourself:
 pub fn record(log: &mut Vec<Event>, ev: &Event) {
     match (log.last_mut(), ev) {
         (Some(Event::Text(prev)), Event::Text(t)) => prev.push_str(t),
-        // Thinking is not shown again later, and usage only matters as its latest value.
-        (_, Event::Reasoning(_)) => {}
+        // Thinking is not shown again later, Replayed is a live boundary marker, and usage only matters as its latest value.
+        (_, Event::Reasoning(_) | Event::Replayed { .. }) => {}
         (Some(Event::Usage(prev)), Event::Usage(u)) => *prev = u.clone(),
         _ => log.push(ev.clone()),
     }
@@ -1853,7 +1875,7 @@ impl Engine {
     /// waiting behind something that changes the conversation (a /clear, a goal, a rewind): what
     /// was typed after one of those belongs after it. True when at least one message went in.
     fn take_in_messages(&mut self) -> bool {
-        let barrier = |c: &Command| matches!(c, Command::Clear | Command::Rewind(_) | Command::Resume(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Race { .. } | Command::Deploy { .. });
+        let barrier = |c: &Command| matches!(c, Command::Clear | Command::Rewind(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Resume(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Race { .. } | Command::Deploy { .. });
         let end = self.queued.iter().position(barrier).unwrap_or(self.queued.len());
         let mut taken = Vec::new();
         let mut at = 0;
@@ -2960,7 +2982,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             // A scheduled task's saved run belongs to the task: its next run is written over it. Opened
             // by the user it is only looked at. When they carry on in it, what follows is theirs, and is
             // kept as a conversation of its own from here on, so the two never write the same file.
-            if crate::history::is_scheduled(&self.session) && !self.settings.one_shot && matches!(next, Command::Wake { .. } | Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Deploy { .. } | Command::Race { .. }) {
+            if crate::history::is_scheduled(&self.session) && !self.settings.one_shot && matches!(next, Command::Wake { .. } | Command::Submit(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Deploy { .. } | Command::Race { .. }) {
                 self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
                 self.stamp = None;
                 self.emit(Event::Notice("This was a run of a scheduled task. From here on it is a conversation of your own: it is listed with your conversations, and the task's next run does not change it.".to_string()));
@@ -3436,6 +3458,216 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         self.save();
     }
 
+    /// Recomputes token count, title, last user ask, and task counter after a message edit or deletion,
+    /// persists (or removes the empty session file on disk), and replays the updated transcript so every
+    /// connected window, terminal, and daemon replay log stays identically in sync.
+    fn finish_history_mutation(&mut self, notice: Option<String>) {
+        // Drop any stray leading tool output if an older malformed session left one behind.
+        while matches!(self.messages.first(), Some(Msg::Tool { .. })) {
+            self.messages.remove(0);
+        }
+        self.external_sessions.clear();
+        self.undone = None;
+        self.warned_full = false;
+
+        let replay = self.transcript.lock().unwrap().clone();
+        let remaining_turns = replay.iter().filter(|e| matches!(e, Event::UserMessage(_))).count();
+        self.task_no = remaining_turns as u64;
+
+        let skip = usize::from(self.summary.is_some());
+        self.last_user_ask = self.messages.iter().skip(skip).rev().find_map(|m| match m {
+            Msg::User { content } | Msg::Images { content, .. } if !is_internal_user_msg(m, 1, false) => Some(tools::clip_middle(content, 8_000)),
+            _ => None,
+        });
+
+        if !self.named {
+            self.title = replay
+                .iter()
+                .find_map(|e| match e {
+                    Event::UserMessage(t) if !t.trim().is_empty() => Some(tools::clip(t.lines().next().unwrap_or("").trim(), 80)),
+                    _ => None,
+                })
+                .unwrap_or_default();
+        }
+
+        if self.messages.is_empty() && remaining_turns == 0 {
+            self.summary = None;
+            self.ledger = compact::Ledger::default();
+            self.drop_goal();
+            self.clear_repeat_slot();
+            self.checkpoints.clear();
+            self.totals.context_tokens = 0;
+            // Remove the saved file on disk so deleted messages never resurrect on restart.
+            let _ = crate::history::delete(&self.session);
+            self.stamp = None;
+            self.dirty = false;
+        } else {
+            self.totals.context_tokens = if self.messages.is_empty() {
+                0
+            } else {
+                compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools())
+            };
+            self.dirty = true;
+            self.save();
+        }
+
+        self.transcript.lock().unwrap().clear();
+        self.emit(Event::Cleared);
+        for ev in replay {
+            self.emit(ev);
+        }
+        self.emit(Event::Replayed { pending: None });
+        self.emit_checkpoints();
+        self.emit(Event::Usage(self.totals.clone()));
+        self.emit(Event::State(self.state()));
+        if let Some(msg) = notice {
+            let _ = self.events.send(Event::Notice(msg));
+        }
+    }
+
+    /// Deletes the sent user message at 0-based visible turn `index` (plus its paired assistant and
+    /// tool messages, and optionally every subsequent turn when `and_after` is true) from both the
+    /// active LLM context and persisted history.
+    fn delete_message(&mut self, index: usize, and_after: bool) {
+        let mut transcript = self.transcript.lock().unwrap().clone();
+        let has_summary = self.summary.is_some();
+        let (t_starts, m_starts, mapping) = map_user_turns(&transcript, &self.messages, has_summary);
+        if index >= t_starts.len() {
+            self.emit(Event::Error("That message could not be found in this conversation.".to_string()));
+            return;
+        }
+
+        let t_start = t_starts[index];
+        let t_end = if and_after {
+            transcript.len()
+        } else {
+            t_starts.get(index + 1).copied().unwrap_or(transcript.len())
+        };
+        transcript.drain(t_start..t_end);
+        *self.transcript.lock().unwrap() = transcript;
+
+        let mut note_compacted = false;
+        if let Some(m_pos) = mapping[index] {
+            let m_start = m_starts[m_pos];
+            let m_end = if and_after {
+                self.messages.len()
+            } else {
+                m_starts.get(m_pos + 1).copied().unwrap_or(self.messages.len())
+            };
+            let removed = m_end - m_start;
+            self.messages.drain(m_start..m_end);
+
+            if and_after {
+                self.checkpoints.retain(|cp| cp.messages_len < m_start);
+            } else {
+                self.checkpoints.retain(|cp| cp.messages_len < m_start || cp.messages_len >= m_end);
+                for cp in &mut self.checkpoints {
+                    if cp.messages_len >= m_end {
+                        cp.messages_len = cp.messages_len.saturating_sub(removed);
+                    }
+                }
+            }
+            // If only a compaction summary remains and no visible turns are left, clear the summary too.
+            if self.summary.is_some() && m_starts.len() <= 1 && (and_after || self.messages.len() <= 1) {
+                self.messages.clear();
+                self.summary = None;
+            }
+        } else if and_after {
+            if index == 0 {
+                self.messages.clear();
+                self.summary = None;
+                self.checkpoints.clear();
+            } else if let Some(first_active) = mapping[index..].iter().flatten().copied().next() {
+                let m_start = m_starts[first_active];
+                self.messages.truncate(m_start);
+                self.checkpoints.retain(|cp| cp.messages_len < m_start);
+                if has_summary {
+                    note_compacted = true;
+                }
+            } else if has_summary {
+                note_compacted = true;
+            }
+        } else if has_summary {
+            note_compacted = true;
+        }
+
+        let notice = if note_compacted {
+            Some("Removed from chat. Earlier messages before /compact remain summarized in context until you /clear.".to_string())
+        } else if and_after {
+            Some("Deleted message and following turns from chat and context.".to_string())
+        } else {
+            Some("Deleted message and its reply from chat and context.".to_string())
+        };
+        self.finish_history_mutation(notice);
+    }
+
+    /// Edits the sent user message at 0-based visible turn `index` in both live LLM context and
+    /// saved history. When `resend` is true, truncates at `index` and queues a fresh submission of
+    /// the edited prompt. When `resend` is false, replaces the message text in place.
+    fn edit_message(&mut self, index: usize, text: String, resend: bool) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.emit(Event::Error("Message cannot be empty. Use Delete to remove it instead.".to_string()));
+            return;
+        }
+        let new_text = text.trim_end().to_string();
+        let mut transcript = self.transcript.lock().unwrap().clone();
+        let has_summary = self.summary.is_some();
+        let (t_starts, m_starts, mapping) = map_user_turns(&transcript, &self.messages, has_summary);
+        if index >= t_starts.len() {
+            self.emit(Event::Error("That message could not be found in this conversation.".to_string()));
+            return;
+        }
+
+        if resend {
+            let t_start = t_starts[index];
+            transcript.truncate(t_start);
+            *self.transcript.lock().unwrap() = transcript;
+
+            if let Some(m_pos) = mapping[index] {
+                let m_start = m_starts[m_pos];
+                self.messages.truncate(m_start);
+                self.checkpoints.retain(|cp| cp.messages_len < m_start);
+            } else if index == 0 {
+                self.messages.clear();
+                self.summary = None;
+                self.checkpoints.clear();
+            } else if let Some(first_active) = mapping[index..].iter().flatten().copied().next() {
+                let m_start = m_starts[first_active];
+                self.messages.truncate(m_start);
+                self.checkpoints.retain(|cp| cp.messages_len < m_start);
+            }
+
+            self.finish_history_mutation(None);
+            self.queued.push_front(Command::Submit(new_text));
+        } else {
+            let t_start = t_starts[index];
+            transcript[t_start] = Event::UserMessage(new_text.clone());
+            *self.transcript.lock().unwrap() = transcript;
+
+            let mut note_compacted = false;
+            if let Some(m_pos) = mapping[index] {
+                let m_start = m_starts[m_pos];
+                self.messages[m_start] = self.with_images(new_text.clone());
+                let new_label = tools::clip(new_text.lines().next().unwrap_or("").trim(), 70);
+                for cp in &mut self.checkpoints {
+                    if cp.messages_len == m_start {
+                        cp.label = new_label.clone();
+                    }
+                }
+            } else if has_summary {
+                note_compacted = true;
+            }
+
+            let notice = if note_compacted {
+                Some("Updated in chat. Note: this message predated /compact, so earlier context remains summarized.".to_string())
+            } else {
+                Some("Updated message in chat and context.".to_string())
+            };
+            self.finish_history_mutation(notice);
+        }
+    }
+
     /// Saves the conversation as a Markdown file and says where.
     fn export(&self, asked: &str) {
         let events = self.transcript.lock().unwrap().clone();
@@ -3541,6 +3773,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             Command::Rewind(id) => self.rewind(id),
             Command::Redo if self.in_task => self.emit(Event::Notice("Stop the current task first, then /redo.".to_string())),
             Command::Redo => self.redo(),
+            Command::DeleteMessage { .. } if self.in_task => self.emit(Event::Notice("Stop the current task first before deleting messages.".to_string())),
+            Command::DeleteMessage { index, and_after } => self.delete_message(index, and_after),
+            Command::EditMessage { .. } if self.in_task => self.emit(Event::Notice("Stop the current task first before editing messages.".to_string())),
+            Command::EditMessage { index, text, resend } => self.edit_message(index, text, resend),
             Command::Export(place) => self.export(&place),
             Command::Clear => {
                 // Keep any unsaved changes from the outgoing conversation without touching clean
@@ -6688,6 +6924,111 @@ fn not_free_notice(u: &Usage) -> Option<String> {
     Some(format!("{note} So this request was {how}, not free. Requests like it are too, until that changes."))
 }
 
+/// Identifies synthetic `Msg::User` / `Msg::Images` entries injected by LS Code itself (compaction
+/// summary, cut-off continuation nudges, tool-requested images, judge prompts, rewind notes, wake
+/// prompts) so they are never mistaken for user-sent chat turns.
+fn is_internal_user_msg(m: &Msg, idx: usize, has_summary: bool) -> bool {
+    if idx == 0 && has_summary {
+        return true;
+    }
+    match m {
+        Msg::User { content } => {
+            content.starts_with("(LS Code: ")
+                || content.starts_with("Your reply was cut off at the output limit.")
+                || content.starts_with("Note: the user rewound the project's files")
+                || content.starts_with("The judge read your report")
+                || content.starts_with("Before checking the project, the judge read your report")
+                || content.starts_with("The judge checked the project")
+                || content.contains(ALONE_NOTE)
+        }
+        Msg::Images { content, .. } => {
+            content.starts_with("(Here is the image you asked to look at:")
+                || content.starts_with("(Here are the images you asked to look at:")
+        }
+        _ => false,
+    }
+}
+
+fn msg_user_text(m: &Msg) -> Option<&str> {
+    match m {
+        Msg::User { content } | Msg::Images { content, .. } => Some(content.as_str()),
+        _ => None,
+    }
+}
+
+fn user_turn_matches_msg(transcript_text: &str, msg_text: &str) -> bool {
+    let t = transcript_text.trim();
+    let m = msg_text.trim();
+    if t.is_empty() || m.is_empty() {
+        return false;
+    }
+    if m == t || m.starts_with(t) {
+        return true;
+    }
+    // Mid-task prompts, `/goal ...`, and expanded skills include the user's text inside the message.
+    if let Some(goal_body) = t.strip_prefix("/goal ").map(str::trim) {
+        if !goal_body.is_empty() && m.starts_with(goal_body) {
+            return true;
+        }
+    }
+    if t == "/goal resume" && m.starts_with("Carry on with the goal from where it stopped:") {
+        return true;
+    }
+    let first_line = t.lines().next().unwrap_or("").trim();
+    first_line.len() >= 6 && m.contains(first_line)
+}
+
+/// Maps each visible `Event::UserMessage` in `transcript` (by 0-based turn index) to its starting
+/// index in `messages`, skipping internal synthetic user prompts and handling compacted sessions.
+///
+/// Returns `(transcript_starts, message_starts, mapping)` where `mapping[t_i] = Some(m_i)` means
+/// visible turn `t_i` (`transcript[t_starts[t_i]]`) begins at `messages[m_starts[m_i]]`.
+fn map_user_turns(transcript: &[Event], messages: &[Msg], has_summary: bool) -> (Vec<usize>, Vec<usize>, Vec<Option<usize>>) {
+    let t_starts: Vec<usize> = transcript
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e, Event::UserMessage(_)).then_some(i))
+        .collect();
+    let m_starts: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (msg_user_text(m).is_some() && !is_internal_user_msg(m, i, has_summary)).then_some(i))
+        .collect();
+
+    let mut mapping = vec![None; t_starts.len()];
+    if t_starts.is_empty() || m_starts.is_empty() {
+        return (t_starts, m_starts, mapping);
+    }
+    if t_starts.len() == m_starts.len() {
+        for (i, slot) in mapping.iter_mut().enumerate() {
+            *slot = Some(i);
+        }
+        return (t_starts, m_starts, mapping);
+    }
+    if t_starts.len() > m_starts.len() {
+        // Walk newest-to-oldest so recent uncompacted turns match their exact context messages first.
+        let mut t_hi = t_starts.len();
+        for m_i in (0..m_starts.len()).rev() {
+            let m_txt = msg_user_text(&messages[m_starts[m_i]]).unwrap_or("");
+            let matched = (m_i..t_hi).rev().find(|&t_i| {
+                matches!(&transcript[t_starts[t_i]], Event::UserMessage(t_txt) if user_turn_matches_msg(t_txt, m_txt))
+            });
+            let pick = matched.unwrap_or_else(|| t_hi.saturating_sub(1).max(m_i));
+            if pick < t_starts.len() && mapping[pick].is_none() {
+                mapping[pick] = Some(m_i);
+                t_hi = pick;
+            }
+        }
+    } else {
+        // Rare case: transcript was capped at MAX_TRANSCRIPT while more messages exist; align suffixes.
+        let offset = m_starts.len() - t_starts.len();
+        for (i, slot) in mapping.iter_mut().enumerate() {
+            *slot = Some(offset + i);
+        }
+    }
+    (t_starts, m_starts, mapping)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7287,5 +7628,169 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert!(!bodies[0].contains("Short replies (enabled by user)"), "must NOT inject short replies note when off");
         assert!(bodies[1].contains("Short replies (enabled by user)"), "must inject short replies note immediately when enabled");
+    }
+
+    #[test]
+    fn map_user_turns_skips_internal_messages_and_handles_compaction() {
+        let transcript = vec![
+            Event::UserMessage("old turn 0".into()),
+            Event::Text("old reply 0".into()),
+            Event::UserMessage("keep turn 1".into()),
+            Event::Text("reply 1".into()),
+            Event::UserMessage("keep turn 2".into()),
+            Event::Text("reply 2".into()),
+        ];
+        // Compaction folded turn 0 into summary at index 0, plus an internal continuation nudge in turn 1.
+        let messages = vec![
+            Msg::User { content: "Summary of earlier conversation...".into() },
+            Msg::User { content: "keep turn 1".into() },
+            Msg::Assistant { content: "partial".into(), tool_calls: vec![], reasoning_details: vec![] },
+            Msg::User { content: "Your reply was cut off at the output limit. Continue exactly where you stopped, without repeating what you already wrote.".into() },
+            Msg::Assistant { content: "rest".into(), tool_calls: vec![], reasoning_details: vec![] },
+            Msg::Images { content: "(Here is the image you asked to look at: shot.png.)".into(), images: vec!["data:image/png;base64,AA==".into()] },
+            Msg::User { content: "keep turn 2".into() },
+            Msg::Assistant { content: "reply 2".into(), tool_calls: vec![], reasoning_details: vec![] },
+        ];
+        let (t_starts, m_starts, mapping) = map_user_turns(&transcript, &messages, true);
+        assert_eq!(t_starts, vec![0, 2, 4]);
+        assert_eq!(m_starts, vec![1, 6]);
+        assert_eq!(mapping, vec![None, Some(0), Some(1)]);
+    }
+
+    #[tokio::test]
+    async fn delete_and_edit_message_update_live_llm_context_and_disk_history() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen_bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen_c = seen_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(Duration::from_millis(80), sock.read(&mut chunk)).await {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(h_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&buf[..h_end]);
+                                    let want = head
+                                        .lines()
+                                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                        .unwrap_or(0);
+                                    if buf.len() >= h_end + 4 + want {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    seen_c.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Noted.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("lscode_edit_del_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(base, Some("tok".into())),
+            cwd: tmp.clone(),
+            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, ..Settings::default() },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        async fn wait_turn(events: &mut mpsc::UnboundedReceiver<Event>) {
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+                if matches!(ev, Event::TurnFinished(TurnEnd::Done)) {
+                    break;
+                }
+            }
+        }
+        async fn wait_replayed(events: &mut mpsc::UnboundedReceiver<Event>) -> Vec<String> {
+            let mut users = Vec::new();
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+                match ev {
+                    Event::UserMessage(u) => users.push(u),
+                    Event::Replayed { .. } => break,
+                    _ => {}
+                }
+            }
+            users
+        }
+
+        // 1. Send 3 turns.
+        handle.send(Command::Submit("alpha_token_0".into()));
+        wait_turn(&mut events).await;
+        handle.send(Command::Submit("beta_delete_me_1".into()));
+        wait_turn(&mut events).await;
+        handle.send(Command::Submit("gamma_token_2".into()));
+        wait_turn(&mut events).await;
+
+        // 2. Delete middle turn (index 1) ONLY: beta must vanish from context, alpha & gamma stay!
+        handle.send(Command::DeleteMessage { index: 1, and_after: false });
+        let after_del = wait_replayed(&mut events).await;
+        assert_eq!(after_del, vec!["alpha_token_0", "gamma_token_2"]);
+
+        handle.send(Command::Submit("delta_verify_3".into()));
+        wait_turn(&mut events).await;
+        {
+            let bodies = seen_bodies.lock().unwrap();
+            let req = bodies.last().unwrap();
+            assert!(req.contains("alpha_token_0"), "turn 0 must stay in context");
+            assert!(!req.contains("beta_delete_me_1"), "deleted turn 1 must be completely removed from LLM context");
+            assert!(req.contains("gamma_token_2"), "turn 2 must stay in context");
+            assert!(req.contains("delta_verify_3"));
+        }
+
+        // 3. Edit turn 1 ("gamma_token_2") in-place (resend = false) without dropping turn 2!
+        handle.send(Command::EditMessage { index: 1, text: "gamma_edited_in_place".into(), resend: false });
+        let after_inplace = wait_replayed(&mut events).await;
+        assert_eq!(after_inplace, vec!["alpha_token_0", "gamma_edited_in_place", "delta_verify_3"]);
+
+        handle.send(Command::Submit("epsilon_verify_4".into()));
+        wait_turn(&mut events).await;
+        {
+            let bodies = seen_bodies.lock().unwrap();
+            let req = bodies.last().unwrap();
+            assert!(req.contains("gamma_edited_in_place"), "edited text must appear in LLM context");
+            assert!(!req.contains("gamma_token_2"), "old pre-edit text must be gone from LLM context");
+            assert!(req.contains("delta_verify_3"), "later turn must stay when resend=false");
+        }
+
+        // 4. Edit turn 0 with resend = true -> truncates everything after and immediately re-runs!
+        handle.send(Command::EditMessage { index: 0, text: "fresh_start_prompt".into(), resend: true });
+        wait_turn(&mut events).await;
+        {
+            let bodies = seen_bodies.lock().unwrap();
+            let req = bodies.last().unwrap();
+            assert!(req.contains("fresh_start_prompt"), "new resent prompt must be sent");
+            assert!(!req.contains("alpha_token_0"), "old turn 0 must be gone");
+            assert!(!req.contains("gamma_edited_in_place"), "truncated later turns must be gone");
+            assert!(!req.contains("delta_verify_3"), "truncated later turns must be gone");
+        }
+
+        // 5. Delete turn 0 with and_after = true -> empties conversation cleanly.
+        handle.send(Command::DeleteMessage { index: 0, and_after: true });
+        let after_empty = wait_replayed(&mut events).await;
+        assert!(after_empty.is_empty(), "deleting all turns must leave replay empty");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

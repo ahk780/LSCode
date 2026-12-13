@@ -479,6 +479,9 @@ body {
   color: var(--ink);
   line-height: 1.62;
 }
+/* Keep user message action bars unclipped (app.css sets content-visibility: auto which implies contain: paint). */
+#feed > .msg-user { content-visibility: visible; margin-bottom: 14px; }
+#feed > .msg-ai:hover, #feed > .msg-ai:focus-within { content-visibility: visible; }
 .msg-user:hover .turn-acts, .msg-ai:hover .turn-acts, .turn-acts:focus-within {
   opacity: 1;
   pointer-events: auto;
@@ -490,17 +493,27 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
+  padding: 2px 3px;
   border-radius: var(--r-2);
   border: 1px solid var(--line);
   background: var(--bg-2);
+  box-shadow: var(--shadow-sm);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
-  z-index: 4;
+  z-index: 6;
 }
-.msg-user > .turn-acts { top: -26px; right: 0; }
-.msg-user > .turn-acts::after, .msg-ai > .turn-acts::after {
+.msg-user > .turn-acts { top: auto; bottom: -26px; right: 0; }
+.msg-user > .turn-acts::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -10px;
+  height: 10px;
+}
+.msg-ai > .turn-acts { top: -24px; right: 0; }
+.msg-ai > .turn-acts::after {
   content: "";
   position: absolute;
   left: 0;
@@ -508,7 +521,6 @@ body {
   bottom: -8px;
   height: 8px;
 }
-.msg-ai > .turn-acts { top: -24px; right: 0; }
 .turn-acts button {
   height: 22px;
   padding: 0 7px;
@@ -522,6 +534,76 @@ body {
 }
 .turn-acts button:hover { background: var(--bg-3); color: var(--ink); }
 .turn-acts button.copied { color: var(--ok); }
+.turn-acts button.del:hover { background: var(--bad-soft); color: var(--bad); }
+
+/* Inline message editor & delete quote inside user messages */
+.msg-user.editing {
+  width: min(680px, 100%);
+  max-width: 100%;
+  white-space: normal;
+  padding: 10px 12px;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.msg-user.editing > .turn-acts { display: none; }
+.msg-edit-box { display: grid; gap: 8px; }
+.msg-edit-input {
+  width: 100%;
+  min-height: 54px;
+  max-height: 320px;
+  resize: vertical;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--bg-1);
+  color: var(--ink);
+  font: inherit;
+  line-height: 1.5;
+  padding: 8px 10px;
+  outline: none;
+}
+.msg-edit-input:focus { border-color: var(--accent); }
+.msg-edit-att {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+}
+.msg-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.msg-edit-hint {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  flex: 1 1 200px;
+}
+.msg-edit-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.msg-del-quote {
+  margin: 10px 0 4px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--bad);
+  background: var(--bg-1);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg-del-sub { margin-top: 8px; font-size: 12.5px; color: var(--ink-3); }
+:root[data-theme="light"] .msg-edit-input { background: #ffffff; }
+:root[data-theme="light"] .msg-del-quote { background: #faf8f4; }
 
 /* Markdown strikethrough & task lists */
 .msg-ai del { color: var(--ink-3); text-decoration: line-through; }
