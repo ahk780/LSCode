@@ -1684,13 +1684,15 @@ pub async fn deliver_file_raw(channel: &str, target: &str, path: &Path, caption:
                     res
                 }
                 WhatsAppMode::CloudApi => Err(
-                    "File uploads are currently supported in WhatsApp QR mode and Telegram (not WhatsApp Business Cloud API).".to_string(),
+                    "File uploads are supported on WhatsApp (QR mode), Telegram, Discord, and Slack (not WhatsApp Business Cloud API).".to_string(),
                 ),
             }
         }
         "telegram" => telegram::send_file_to(target, path, caption).await,
+        "discord" => discord::send_file_to(target, path, caption).await,
+        "slack" => slack::send_file_to(target, path, caption).await,
         other => Err(format!(
-            "File attachments are currently supported on WhatsApp and Telegram (not {other}). Send text without `file`, or switch to WhatsApp/Telegram."
+            "File attachments are supported on WhatsApp, Telegram, Discord, and Slack (not {other}). Send text without `file`, or use one of those channels."
         )),
     }
 }
@@ -1810,6 +1812,7 @@ pub fn view(cwd: &Path) -> Value {
         load_side_state()
     };
     let node_ver = whatsapp::node_version();
+    let (stt_backend, stt_label) = media::stt_backend_status();
     let today = today_key();
     let sent_today = |ch: &str| -> u32 {
         side.daily_sent.get(ch).filter(|(d, _)| *d == today).map(|(_, n)| *n).unwrap_or(0)
@@ -1857,6 +1860,11 @@ pub fn view(cwd: &Path) -> Value {
     json!({
         "cwd": cwd.display().to_string(),
         "node_version": node_ver,
+        "stt": {
+            "ready": stt_backend != "none",
+            "backend": stt_backend,
+            "label": stt_label,
+        },
         "live_count": live_count,
         "pending_count": side.pending_pairs.len(),
         "whatsapp": {

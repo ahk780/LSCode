@@ -328,7 +328,37 @@ pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
     }
 }
 
+fn tg_bot_commands_payload() -> Value {
+    json!({
+        "commands": [
+            { "command": "new", "description": "Start a fresh coding session" },
+            { "command": "model", "description": "Switch AI model or list models" },
+            { "command": "effort", "description": "Set reasoning effort (low/medium/high/max)" },
+            { "command": "mode", "description": "Set permission mode (ask/auto-edit/plan/full)" },
+            { "command": "short", "description": "Toggle short concise replies" },
+            { "command": "goal", "description": "Start a verified multi-step goal" },
+            { "command": "repeat", "description": "Auto-repeat a prompt after each turn" },
+            { "command": "cd", "description": "Change project working folder" },
+            { "command": "pwd", "description": "Show current working folder" },
+            { "command": "sessions", "description": "List recent sessions" },
+            { "command": "use", "description": "Switch to a session by number or id" },
+            { "command": "rewind", "description": "Undo file edits from last turn" },
+            { "command": "cost", "description": "Show active session tokens and cost" },
+            { "command": "status", "description": "Show active session status" },
+            { "command": "stop", "description": "Stop the current task" },
+            { "command": "help", "description": "Show all mobile cockpit commands" }
+        ]
+    })
+}
+
 async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str, wake: &Arc<tokio::sync::Notify>) {
+    // Register native `/` slash command menu in Telegram (non-blocking).
+    {
+        let tg_cmd = tg.clone();
+        tokio::spawn(async move {
+            let _ = tg_cmd.call("setMyCommands", tg_bot_commands_payload()).await;
+        });
+    }
     let (up_tx, mut up_rx) = mpsc::unbounded_channel::<Value>();
     let poller = {
         let tg = tg.clone();
@@ -503,6 +533,37 @@ fn extract_tg_media(msg: &Value) -> Option<TgMediaRef> {
     None
 }
 
+fn extract_tg_reply(msg: &Value) -> Option<(Option<String>, String)> {
+    let r = msg.get("reply_to_message")?;
+    let mut quoted = r
+        .get("text")
+        .or_else(|| r.get("caption"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if quoted.is_empty() {
+        quoted = match extract_tg_media(r).map(|m| m.kind) {
+            Some("image") => "[Photo]".to_string(),
+            Some("audio") => "[Voice note]".to_string(),
+            Some("video") => "[Video]".to_string(),
+            Some(_) => "[File]".to_string(),
+            None => String::new(),
+        };
+    }
+    if quoted.is_empty() {
+        return None;
+    }
+    let who = r
+        .pointer("/from/first_name")
+        .and_then(Value::as_str)
+        .or_else(|| r.pointer("/from/username").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((who, quoted))
+}
+
 async fn on_update(
     sessions: &Sessions,
     tg: &Tg,
@@ -669,11 +730,15 @@ async fn on_update(
                     }
                 }
             }
-            let final_prompt = if attachments.is_empty() {
+            let base_prompt = if attachments.is_empty() {
                 stripped_text
             } else {
                 let caption = if raw_text.is_empty() { "" } else { stripped_text.as_str() };
                 compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
+            };
+            let final_prompt = match extract_tg_reply(msg) {
+                Some((ref who, ref quoted)) => media::prepend_quoted_reply(&base_prompt, who.as_deref(), quoted),
+                None => base_prompt,
             };
             record_log("telegram", "in", &sender_s, &sender_name, &final_prompt, true);
             let outs = bridge
@@ -807,5 +872,32 @@ mod tests {
         let img_doc = json!({ "document": { "file_id": "d2", "file_name": "ui.png", "mime_type": "image/png" } });
         let id = extract_tg_media(&img_doc).unwrap();
         assert_eq!(id.kind, "image");
+    }
+
+    #[test]
+    fn extracts_telegram_quoted_reply_and_registers_command_menu() {
+        let msg = json!({
+            "text": "Explain this error",
+            "reply_to_message": {
+                "from": { "first_name": "LS Code" },
+                "text": "cargo test failed with exit code 101"
+            }
+        });
+        let (who, quoted) = extract_tg_reply(&msg).unwrap();
+        assert_eq!(who.as_deref(), Some("LS Code"));
+        assert_eq!(quoted, "cargo test failed with exit code 101");
+
+        let photo_reply = json!({
+            "reply_to_message": { "from": { "username": "dev" }, "photo": [{ "file_id": "p1" }] }
+        });
+        let (who2, quoted2) = extract_tg_reply(&photo_reply).unwrap();
+        assert_eq!(who2.as_deref(), Some("dev"));
+        assert_eq!(quoted2, "[Photo]");
+
+        let cmds = tg_bot_commands_payload();
+        let arr = cmds["commands"].as_array().unwrap();
+        assert!(arr.len() >= 15);
+        assert!(arr.iter().any(|c| c["command"] == "model"));
+        assert!(arr.iter().any(|c| c["command"] == "rewind"));
     }
 }

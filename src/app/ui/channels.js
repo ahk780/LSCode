@@ -334,6 +334,7 @@
       waMode: Ch.waMode,
       logFilter: Ch.logFilter,
       live: d.live_count,
+      stt: d.stt,
       pending: (d.pending_pairs || []).map((p) => [p.id, p.code]),
       wa: [
         w.configured,
@@ -497,6 +498,16 @@
     livePill.id = "ch-live-pill";
     livePill.append(el("i"), document.createTextNode(liveN > 0 ? `${liveN} connected` : "None connected"));
     pills.append(livePill);
+    const stt = Ch.data?.stt;
+    if (stt) {
+      const sttPill = el("span", `ch-pill${stt.ready ? " ok" : ""}`);
+      sttPill.id = "ch-stt-pill";
+      sttPill.title = stt.ready
+        ? `Voice notes on WhatsApp, Telegram, Discord & Slack auto-transcribe using ${stt.label}`
+        : "Voice note transcription is off. Connect Groq or OpenAI in Settings → Providers (or install whisper CLI) to auto-transcribe voice notes.";
+      sttPill.append(el("i"), document.createTextNode(stt.ready ? `Voice: ${stt.label}` : "Voice STT: Off"));
+      pills.append(sttPill);
+    }
     const pendN = Number(Ch.data?.pending_count || 0);
     if (pendN > 0) {
       const pp = el("button", "ch-pill warn");
@@ -666,11 +677,53 @@
     return hero;
   }
 
-  // Reusable modal for sending a custom test message on any connected channel.
+  function appendCapabilitiesStrip(hero, channel) {
+    const stt = Ch.data?.stt || { ready: false, label: "Off" };
+    const bar = el("div", "ch-cap-bar");
+    const chips = el("div", "ch-cap-chips");
+    const items = [
+      { label: "Photos & Files (15 MB)", on: true },
+      { label: stt.ready ? `Voice STT · ${stt.label}` : "Voice STT · Add Groq/OpenAI key", on: !!stt.ready },
+      { label: "Live Progress Cards", on: true },
+    ];
+    if (channel === "whatsapp" || channel === "telegram" || channel === "discord") {
+      items.push({ label: "Quoted Replies", on: true });
+    }
+    if (channel === "telegram") {
+      items.push({ label: "Native / Menu", on: true });
+    }
+    for (const it of items) {
+      const sp = el("span", `ch-cap-chip${it.on ? " on" : ""}`);
+      sp.append(el("i"), document.createTextNode(it.label));
+      chips.append(sp);
+    }
+    const cmds = el("div", "ch-cap-cmds");
+    cmds.append(
+      el("span", "ch-cap-lbl", "Chat commands:"),
+      el("code", "", "/model"),
+      el("code", "", "/effort"),
+      el("code", "", "/cd"),
+      el("code", "", "/short"),
+      el("code", "", "/repeat"),
+      el("code", "", "/rewind"),
+      el("code", "", "/cost"),
+      el("code", "", "/stop"),
+      el("code", "", "/help")
+    );
+    bar.append(chips, cmds);
+    hero.append(bar);
+  }
+
+  // Reusable modal for sending a custom test message (and optional file) on any connected channel.
   function openSendTestDialog(channel, platformName, policy, opts) {
     const o = opts || {};
     const contacts = policy?.outbound_contacts || [];
-    let targetIn, msgIn;
+    const supportsFiles =
+      channel === "telegram" ||
+      channel === "discord" ||
+      channel === "slack" ||
+      (channel === "whatsapp" && Ch.data?.whatsapp?.mode !== "cloud_api");
+    let targetIn, msgIn, fileIn;
     dialog(`Send test message · ${platformName}`, (body) => {
       const wrap = el("div", "ch-modal-form");
       if (contacts.length || o.selfTarget) {
@@ -715,7 +768,7 @@
 
       const fMsg = el("div", "ch-field");
       const msgId = nextId("test-msg");
-      const mLbl = el("label", "", "Message");
+      const mLbl = el("label", "", supportsFiles ? "Message or caption" : "Message");
       mLbl.htmlFor = msgId;
       msgIn = el("textarea", "ch-in");
       msgIn.id = msgId;
@@ -723,23 +776,38 @@
       fMsg.append(mLbl, msgIn);
 
       wrap.append(fTgt, fMsg);
+
+      if (supportsFiles) {
+        const fFile = el("div", "ch-field");
+        const fileId = nextId("test-file");
+        const fLbl = el("label", "", "Attach local file (optional, max 15 MB)");
+        fLbl.htmlFor = fileId;
+        fileIn = el("input", "ch-in");
+        fileIn.id = fileId;
+        fileIn.placeholder = "Full path to image, PDF, audio, or code file…";
+        fFile.append(fLbl, fileIn);
+        wrap.append(fFile);
+      }
       body.append(wrap);
     }, [
       ["Send Test", "primary", () => {
         const target = targetIn.value.trim();
         const message = msgIn.value.trim();
+        const file = fileIn ? fileIn.value.trim() : "";
         if (!target) {
           toast("Enter a recipient target first.", 3200, true);
           targetIn.focus();
           return;
         }
-        if (!message) {
-          toast("Enter a message to send.", 3200, true);
+        if (!message && !file) {
+          toast("Enter a message or attach a file path.", 3200, true);
           msgIn.focus();
           return;
         }
         closeDialog();
-        doAct("channel_test_send", { channel, target, message });
+        const payload = { channel, target, message };
+        if (file) payload.file = file;
+        doAct("channel_test_send", payload);
       }],
     ]);
   }
@@ -1110,6 +1178,9 @@
       }
       addPolicyToggle(toggles, "Receive Crew & Schedule alerts", wa.policy?.send_alerts, "whatsapp", "send_alerts");
       hero.append(toggles);
+      if (wa.mode !== "cloud_api") {
+        appendCapabilitiesStrip(hero, "whatsapp");
+      }
     }
 
     into.append(hero);
@@ -1220,6 +1291,7 @@
       const toggles = el("div", "ch-toggles");
       addPolicyToggle(toggles, "Receive Crew & Schedule alerts", t.policy?.send_alerts, "telegram", "send_alerts");
       hero.append(toggles);
+      appendCapabilitiesStrip(hero, "telegram");
     }
     into.append(hero);
 
@@ -1292,6 +1364,7 @@
       addPolicyToggle(toggles, "Reply in threads for server messages", d.thread_replies, "discord", "thread_replies");
       addPolicyToggle(toggles, "Receive Crew & Schedule alerts", d.policy?.send_alerts, "discord", "send_alerts");
       hero.append(toggles);
+      appendCapabilitiesStrip(hero, "discord");
     }
     into.append(hero);
 
@@ -1328,7 +1401,7 @@
       for (const line of [
         "At api.slack.com/apps create an app and enable Socket Mode → generate an App-Level Token (xapp-...) with connections:write.",
         "Under Event Subscriptions enable message.im & app_mention; enable Interactivity for approval buttons.",
-        "Under OAuth & Permissions add chat:write, im:history, app_mentions:read, im:write → Install to Workspace and copy Bot Token (xoxb-...).",
+        "Under OAuth & Permissions add chat:write, im:history, app_mentions:read, im:write (plus files:read & files:write for screenshots/attachments) → Install to Workspace and copy Bot Token (xoxb-...).",
       ]) {
         const li = document.createElement("li");
         li.textContent = line;
@@ -1383,6 +1456,7 @@
       addPolicyToggle(toggles, "Reply inside threads", s.thread_replies, "slack", "thread_replies");
       addPolicyToggle(toggles, "Receive Crew & Schedule alerts", s.policy?.send_alerts, "slack", "send_alerts");
       hero.append(toggles);
+      appendCapabilitiesStrip(hero, "slack");
     }
     into.append(hero);
 

@@ -3824,7 +3824,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             });
             defs.push(ToolDef {
                 name: "channel_send".into(),
-                description: "Send a message (and optional image, audio, PDF, or file attachment up to 15 MB on WhatsApp/Telegram) through one of the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, or an AI-enabled Webhook). Only recipients listed in the user's Allowed Outbound Contacts are accepted; unlisted recipients are blocked by the firewall.".into(),
+                description: "Send a message (and optional image, audio, PDF, or file attachment up to 15 MB on WhatsApp, Telegram, Discord, and Slack) through one of the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, or an AI-enabled Webhook). Only recipients listed in the user's Allowed Outbound Contacts are accepted; unlisted recipients are blocked by the firewall.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {

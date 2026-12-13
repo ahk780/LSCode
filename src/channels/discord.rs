@@ -11,6 +11,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
+use super::media::{
+    self, InboundAttachment, MAX_MEDIA_BYTES, MultipartBody, classify_path,
+    compose_prompt_with_attachments, guess_mime, prepend_quoted_reply,
+};
 use super::session_bridge::{OutMsg, PeerBridge, chunks};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DiscordConfig, DmPolicy, InboundDecision, check_inbound,
@@ -108,6 +112,40 @@ async fn rest_get(http: &reqwest::Client, token: &str, path: &str) -> Result<Val
     res.json().await.map_err(|_| "Unreadable Discord JSON".to_string())
 }
 
+async fn rest_patch(http: &reqwest::Client, token: &str, path: &str, body: Value) -> Result<Value, String> {
+    let res = http
+        .patch(format!("{DISCORD_API}{path}"))
+        .header("Authorization", format!("Bot {token}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| "Could not reach Discord API".to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("Discord API HTTP {}", res.status().as_u16()));
+    }
+    Ok(res.json().await.unwrap_or(Value::Null))
+}
+
+async fn rest_delete(http: &reqwest::Client, token: &str, path: &str) {
+    let _ = http
+        .delete(format!("{DISCORD_API}{path}"))
+        .header("Authorization", format!("Bot {token}"))
+        .send()
+        .await;
+}
+
+async fn resolve_channel_id(http: &reqwest::Client, token: &str, target: &str) -> Result<String, String> {
+    if let Some(uid) = target.strip_prefix("user:").or_else(|| target.strip_prefix("dm:")) {
+        let dm = rest_post(http, token, "/users/@me/channels", json!({ "recipient_id": uid.trim() })).await?;
+        dm.get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Could not open Discord DM channel.".to_string())
+            .map(str::to_string)
+    } else {
+        Ok(target.trim().to_string())
+    }
+}
+
 /// Sends a message to either a Discord channel ID or `user:<user_id>` (auto-opens DM channel).
 pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
     let token = tokio::task::spawn_blocking(|| load_secret("discord"))
@@ -117,15 +155,7 @@ pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
         .ok_or_else(|| "Discord bot is not connected.".to_string())?;
     let http = client()?;
     let res = async {
-        let channel_id = if let Some(uid) = target.strip_prefix("user:").or_else(|| target.strip_prefix("dm:")) {
-            let dm = rest_post(&http, &token, "/users/@me/channels", json!({ "recipient_id": uid.trim() })).await?;
-            dm.get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Could not open Discord DM channel.".to_string())?
-                .to_string()
-        } else {
-            target.trim().to_string()
-        };
+        let channel_id = resolve_channel_id(&http, &token, target).await?;
         for part in chunks(text, DISCORD_CHUNK) {
             rest_post(&http, &token, &format!("/channels/{channel_id}/messages"), json!({ "content": part })).await?;
         }
@@ -133,6 +163,76 @@ pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
     }
     .await;
     record_log("discord", "out", target, target, text, res.is_ok());
+    res
+}
+
+/// Uploads a local image, audio, video, or document (up to 15 MB) to a Discord channel or DM (`user:<id>`).
+pub async fn send_file_to(target: &str, path: &Path, caption: &str) -> Result<(), String> {
+    let token = tokio::task::spawn_blocking(|| load_secret("discord"))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "Discord bot is not connected.".to_string())?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("Could not read attachment {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("Attachment file is empty.".to_string());
+    }
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err(format!(
+            "File is too large ({}, max {}).",
+            media::format_size(bytes.len() as u64),
+            media::format_size(MAX_MEDIA_BYTES as u64)
+        ));
+    }
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let mime = guess_mime(path);
+    let http = client()?;
+
+    let res = async {
+        let channel_id = resolve_channel_id(&http, &token, target).await?;
+        let cap_trimmed = caption.trim();
+        let inline_cap = cap_trimmed.chars().count() <= DISCORD_CHUNK;
+        let payload = if inline_cap && !cap_trimmed.is_empty() {
+            json!({ "content": cap_trimmed })
+        } else {
+            json!({})
+        };
+        let mut mp = MultipartBody::new();
+        mp.add_text("payload_json", &payload.to_string());
+        mp.add_file("files[0]", &filename, mime, &bytes);
+        let (ct, body) = mp.finish();
+        let resp = http
+            .post(format!("{DISCORD_API}/channels/{channel_id}/messages"))
+            .header("Authorization", format!("Bot {token}"))
+            .header("Content-Type", ct)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| "Could not reach Discord API".to_string())?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let err = resp.text().await.unwrap_or_default();
+            return Err(format!("Discord upload HTTP {code}: {}", crate::tools::clip(&err, 180)));
+        }
+        if !inline_cap {
+            for part in chunks(cap_trimmed, DISCORD_CHUNK) {
+                rest_post(&http, &token, &format!("/channels/{channel_id}/messages"), json!({ "content": part })).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let note = format!(
+        "[file: {filename}]{}",
+        if caption.trim().is_empty() { String::new() } else { format!(" {}", caption.trim()) }
+    );
+    record_log("discord", "out", target, target, &note, res.is_ok());
     res
 }
 
@@ -229,6 +329,7 @@ async fn serve_gateway(
     let mut beats = 0u32;
     // Cache thread_id -> parent_channel_id so threads inherit parent channel allowlist rules.
     let mut thread_parents: HashMap<String, Option<String>> = HashMap::new();
+    let mut progress_msgs: HashMap<String, String> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -391,9 +492,21 @@ async fn serve_gateway(
                                 let message_id = d.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                 let is_group = d.get("guild_id").and_then(Value::as_str).is_some();
                                 let raw_text = d.get("content").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                                if raw_text.is_empty() || channel_id.is_empty() {
+                                let att_refs = extract_discord_attachments(&d);
+                                let reply_to = extract_discord_reply(&d);
+                                if (raw_text.is_empty() && att_refs.is_empty()) || channel_id.is_empty() {
                                     continue;
                                 }
+                                let policy_text_raw = if raw_text.is_empty() {
+                                    match att_refs.first().map(|a| a.kind) {
+                                        Some("image") => "[Photo]".to_string(),
+                                        Some("audio") => "[Voice note]".to_string(),
+                                        Some("video") => "[Video]".to_string(),
+                                        _ => "[File]".to_string(),
+                                    }
+                                } else {
+                                    raw_text.clone()
+                                };
                                 let mentioned = d.get("mentions")
                                     .and_then(Value::as_array)
                                     .map(|arr| arr.iter().any(|m| m.get("id").and_then(Value::as_str) == Some(dcfg.bot_id.as_str())))
@@ -434,7 +547,7 @@ async fn serve_gateway(
                                     }
                                 }
 
-                                let cleaned_for_policy = raw_text
+                                let cleaned_for_policy = policy_text_raw
                                     .replace(&format!("<@{}>", cur.bot_id), "")
                                     .replace(&format!("<@!{}>", cur.bot_id), "")
                                     .trim()
@@ -482,11 +595,49 @@ async fn serve_gateway(
                                         } else {
                                             channel_id.clone()
                                         };
-                                        record_log("discord", "in", &author_id, &author_name, &stripped_text, true);
+                                        // Only download attachments AFTER sender passed inbound policy checks!
+                                        let mut attachments = Vec::new();
+                                        let mut transcript = None;
+                                        if !att_refs.is_empty() {
+                                            send_typing(&http, token, &target_channel).await;
+                                            for aref in att_refs.iter().take(4) {
+                                                match download_discord_attachment(&http, aref).await {
+                                                    Ok(att) => {
+                                                        if att.kind == "audio" && transcript.is_none() {
+                                                            transcript = media::transcribe_audio(&att.path).await;
+                                                        }
+                                                        attachments.push(att);
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = rest_post(
+                                                            &http,
+                                                            token,
+                                                            &format!("/channels/{target_channel}/messages"),
+                                                            json!({ "content": format!("Could not download attachment `{}`: {e}", aref.filename) }),
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            }
+                                            if attachments.is_empty() && raw_text.is_empty() {
+                                                continue;
+                                            }
+                                        }
+                                        let base_prompt = if attachments.is_empty() {
+                                            stripped_text
+                                        } else {
+                                            let caption = if raw_text.is_empty() { "" } else { stripped_text.as_str() };
+                                            compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
+                                        };
+                                        let final_prompt = match reply_to {
+                                            Some((ref who, ref quoted)) => prepend_quoted_reply(&base_prompt, who.as_deref(), quoted),
+                                            None => base_prompt,
+                                        };
+                                        record_log("discord", "in", &author_id, &author_name, &final_prompt, true);
                                         let outs = bridge
-                                            .handle_message(sessions, &target_channel, &stripped_text, &cur.policy, None, false)
+                                            .handle_message(sessions, &target_channel, &final_prompt, &cur.policy, None, false)
                                             .await;
-                                        dispatch_discord_outs(&http, token, outs).await;
+                                        dispatch_discord_outs(&http, token, &mut progress_msgs, outs).await;
                                     }
                                     InboundDecision::PairRequired { code, send_notice, .. } => {
                                         record_log("discord", "blocked", &author_id, &author_name, &format!("Pairing required ({code})"), false);
@@ -560,24 +711,159 @@ async fn serve_gateway(
             ev = bridge.ev_rx.recv() => {
                 let Some((peer, sid, event)) = ev else { return false };
                 let outs = bridge.handle_event(&peer, &sid, event);
-                dispatch_discord_outs(&http, token, outs).await;
+                dispatch_discord_outs(&http, token, &mut progress_msgs, outs).await;
             }
         }
     }
 }
 
-async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<OutMsg>) {
+struct DiscordAttachmentRef {
+    url: String,
+    filename: String,
+    mime: String,
+    size: u64,
+    kind: &'static str,
+}
+
+fn extract_discord_attachments(d: &Value) -> Vec<DiscordAttachmentRef> {
+    let Some(arr) = d.get("attachments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|a| {
+            let url = a.get("url").and_then(Value::as_str)?.trim().to_string();
+            if url.is_empty() {
+                return None;
+            }
+            let filename = a
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("attachment.bin")
+                .to_string();
+            let mime = a
+                .get("content_type")
+                .and_then(Value::as_str)
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+                .unwrap_or_else(|| guess_mime(Path::new(&filename)).to_string());
+            let size = a.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let kind = if mime.starts_with("image/") {
+                "image"
+            } else if mime.starts_with("audio/") {
+                "audio"
+            } else if mime.starts_with("video/") {
+                "video"
+            } else {
+                classify_path(Path::new(&filename))
+            };
+            Some(DiscordAttachmentRef { url, filename, mime, size, kind })
+        })
+        .collect()
+}
+
+fn extract_discord_reply(d: &Value) -> Option<(Option<String>, String)> {
+    let r = d.get("referenced_message")?;
+    if r.is_null() {
+        return None;
+    }
+    let mut quoted = r.get("content").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if quoted.is_empty() {
+        let atts = extract_discord_attachments(r);
+        if let Some(first) = atts.first() {
+            quoted = match first.kind {
+                "image" => "[Photo]".to_string(),
+                "audio" => "[Voice note]".to_string(),
+                "video" => "[Video]".to_string(),
+                _ => format!("[File: {}]", first.filename),
+            };
+        }
+    }
+    if quoted.is_empty() {
+        return None;
+    }
+    let who = r
+        .pointer("/author/global_name")
+        .and_then(Value::as_str)
+        .or_else(|| r.pointer("/author/username").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((who, quoted))
+}
+
+async fn download_discord_attachment(http: &reqwest::Client, aref: &DiscordAttachmentRef) -> Result<InboundAttachment, String> {
+    if aref.size as usize > MAX_MEDIA_BYTES {
+        return Err(format!(
+            "too large ({}, max {})",
+            media::format_size(aref.size),
+            media::format_size(MAX_MEDIA_BYTES as u64)
+        ));
+    }
+    let res = http
+        .get(&aref.url)
+        .send()
+        .await
+        .map_err(|_| "could not download Discord attachment".to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("HTTP {}", res.status().as_u16()));
+    }
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|_| "failed reading Discord attachment".to_string())?;
+    let saved = media::save_inbound("discord", &aref.filename, &aref.mime, &bytes)?;
+    let saved_name = saved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&aref.filename)
+        .to_string();
+    Ok(InboundAttachment {
+        kind: aref.kind.to_string(),
+        path: saved,
+        filename: saved_name,
+        mime: aref.mime.clone(),
+        size: bytes.len() as u64,
+    })
+}
+
+async fn clear_discord_progress(http: &reqwest::Client, token: &str, progress_msgs: &mut HashMap<String, String>, peer: &str) {
+    if let Some(mid) = progress_msgs.remove(peer) {
+        rest_delete(http, token, &format!("/channels/{peer}/messages/{mid}")).await;
+    }
+}
+
+async fn dispatch_discord_outs(
+    http: &reqwest::Client,
+    token: &str,
+    progress_msgs: &mut HashMap<String, String>,
+    outs: Vec<OutMsg>,
+) {
     for msg in outs {
         match msg {
             OutMsg::Typing { peer, on } if on => send_typing(http, token, &peer).await,
-            OutMsg::Typing { .. } | OutMsg::Progress { .. } => {}
+            OutMsg::Typing { peer, .. } => {
+                clear_discord_progress(http, token, progress_msgs, &peer).await;
+            }
+            OutMsg::Progress { peer, text } => {
+                let clipped = crate::tools::clip(&text, DISCORD_CHUNK);
+                if let Some(mid) = progress_msgs.get(&peer).cloned() {
+                    if rest_patch(http, token, &format!("/channels/{peer}/messages/{mid}"), json!({ "content": clipped })).await.is_err() {
+                        progress_msgs.remove(&peer);
+                    }
+                } else if let Ok(res) = rest_post(http, token, &format!("/channels/{peer}/messages"), json!({ "content": clipped })).await {
+                    if let Some(mid) = res.get("id").and_then(Value::as_str) {
+                        progress_msgs.insert(peer, mid.to_string());
+                    }
+                }
+            }
             OutMsg::Text { peer, text } => {
+                clear_discord_progress(http, token, progress_msgs, &peer).await;
                 for part in chunks(&text, DISCORD_CHUNK) {
                     let ok = rest_post(http, token, &format!("/channels/{peer}/messages"), json!({ "content": part })).await.is_ok();
                     record_log("discord", "out", &peer, &peer, &part, ok);
                 }
             }
             OutMsg::Permission { peer, session_id, perm_id, title, summary, detail, allow_always } => {
+                clear_discord_progress(http, token, progress_msgs, &peer).await;
                 let det = if detail.is_empty() { String::new() } else { format!("\n```\n{}\n```", crate::tools::clip(&detail, 1200)) };
                 let content = crate::tools::clip(&format!("**{title}**\n{summary}{det}"), 1950);
                 let mut btns = vec![json!({ "type": 2, "style": 3, "label": "Yes", "custom_id": format!("{session_id}:{perm_id}:once") })];
@@ -597,6 +883,7 @@ async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<Ou
                 .await;
             }
             OutMsg::Question { peer, session_id, qid, question, options } => {
+                clear_discord_progress(http, token, progress_msgs, &peer).await;
                 let content = crate::tools::clip(
                     &format!("{question}\n*(Pick a button or type your own reply.)*"),
                     1950,
@@ -615,6 +902,7 @@ async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<Ou
                 let _ = rest_post(http, token, &format!("/channels/{peer}/messages"), body).await;
             }
             OutMsg::GoalReview { peer, session_id, perm_id, criteria } => {
+                clear_discord_progress(http, token, progress_msgs, &peer).await;
                 let list: String = criteria.iter().map(|c| format!("- {c}\n")).collect();
                 let content = crate::tools::clip(&format!("**Goal Criteria**\n{list}"), 1950);
                 let btns = vec![
@@ -630,5 +918,35 @@ async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<Ou
                 .await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_discord_attachments_and_quoted_reply() {
+        let d = json!({
+            "content": "Fix this crash",
+            "attachments": [
+                { "url": "https://cdn.discordapp.com/attachments/1/2/bug.png", "filename": "bug.png", "content_type": "image/png; charset=utf-8", "size": 2048 },
+                { "url": "https://cdn.discordapp.com/attachments/1/3/voice-message.ogg", "filename": "voice-message.ogg", "content_type": "audio/ogg", "size": 8192 },
+                { "url": "https://cdn.discordapp.com/attachments/1/4/trace.log", "filename": "trace.log", "size": 512 }
+            ],
+            "referenced_message": {
+                "content": "Build failed in parser.rs:14",
+                "author": { "global_name": "Sam", "username": "samdev" }
+            }
+        });
+        let atts = extract_discord_attachments(&d);
+        assert_eq!(atts.len(), 3);
+        assert_eq!((atts[0].kind, atts[0].mime.as_str()), ("image", "image/png"));
+        assert_eq!(atts[1].kind, "audio");
+        assert_eq!(atts[2].kind, "document");
+
+        let (who, q) = extract_discord_reply(&d).unwrap();
+        assert_eq!(who.as_deref(), Some("Sam"));
+        assert_eq!(q, "Build failed in parser.rs:14");
     }
 }

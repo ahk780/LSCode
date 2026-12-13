@@ -274,16 +274,31 @@ pub async fn act(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate:
         "channel_test_send" => {
             let channel = text(msg, "channel").to_lowercase();
             let target = text(msg, "target").to_string();
-            let body = msg
-                .get("message")
+            let file_opt = msg
+                .get("file")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Test message from LS Code Channels — connection verified!")
-                .to_string();
-            let payload = json!({ "channel": channel, "target": target, "message": body, "bypass_policy": true });
+                .map(str::to_string);
+            let raw_body = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let body = if raw_body.is_empty() && file_opt.is_none() {
+                "Test message from LS Code Channels — connection verified!".to_string()
+            } else {
+                raw_body.to_string()
+            };
+            let mut payload = json!({ "channel": channel, "target": target, "message": body, "bypass_policy": true });
+            if let Some(ref f) = file_opt {
+                payload["file"] = json!(f);
+            }
             match crate::daemon::channel_rpc("send_outbound", payload, true).await {
-                Ok(_) => return Ok(format!("Sent test message via {channel} to {target}.")),
+                Ok(_) => {
+                    let kind = if file_opt.is_some() { "test attachment" } else { "test message" };
+                    return Ok(format!("Sent {kind} via {channel} to {target}."));
+                }
                 Err(e) => return Err(e),
             }
         }

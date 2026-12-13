@@ -677,6 +677,68 @@ button.ch-mode-btn:active { transform: scale(0.97); }
 .ch-guide ol { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .ch-guide code { font-family: var(--mono); font-size: 11.5px; padding: 1px 5px; border-radius: 4px; background: var(--bg-2); color: var(--ink); }
 
+/* Capabilities & mobile cockpit quick-reference strip */
+.ch-cap-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+}
+.ch-cap-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ch-cap-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+}
+.ch-cap-chip > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-3, #6b7280);
+  display: inline-block;
+}
+.ch-cap-chip.on {
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+}
+.ch-cap-chip.on > i {
+  background: var(--ok);
+}
+.ch-cap-cmds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.ch-cap-lbl {
+  margin-right: 2px;
+  font-weight: 500;
+}
+.ch-cap-cmds code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
 /* Clean dialog forms (Send Test, Edit Contact) */
 .ch-modal-form { display: flex; flex-direction: column; gap: 11px; }
 .ch-modal-form textarea.ch-in { min-height: 76px; padding: 8px 10px; resize: vertical; }

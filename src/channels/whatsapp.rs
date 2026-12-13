@@ -28,9 +28,9 @@ use crate::proc::Quiet;
 use crate::settings::{Settings, home_dir};
 
 const WA_CHUNK: usize = 3500;
-const BRIDGE_VER: &str = "// lscode-wa-bridge v3";
+const BRIDGE_VER: &str = "// lscode-wa-bridge v4";
 
-const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v3
+const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v4
 import makeWASocketPkg, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -207,16 +207,38 @@ function detectMedia(message) {
   return null;
 }
 
-function extractMentions(message) {
+function getContextInfo(message) {
   const m = unwrapMessage(message);
-  if (!m) return [];
-  const ctx =
+  if (!m) return null;
+  return (
     m.extendedTextMessage?.contextInfo ||
     m.imageMessage?.contextInfo ||
     m.videoMessage?.contextInfo ||
     m.documentMessage?.contextInfo ||
-    null;
+    m.audioMessage?.contextInfo ||
+    null
+  );
+}
+
+function extractMentions(message) {
+  const ctx = getContextInfo(message);
   return Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : [];
+}
+
+function extractQuoted(message) {
+  const ctx = getContextInfo(message);
+  if (!ctx?.quotedMessage) return null;
+  let qtext = extractText(ctx.quotedMessage).trim();
+  if (!qtext) {
+    const qmedia = detectMedia(ctx.quotedMessage);
+    if (qmedia) {
+      qtext = qmedia.kind === 'image' ? '[Photo]' : qmedia.kind === 'audio' ? '[Voice note]' : qmedia.kind === 'video' ? '[Video]' : `[File: ${qmedia.filename}]`;
+    }
+  }
+  if (!qtext) return null;
+  const rawSender = ctx.participant ? stripDevice(ctx.participant) : '';
+  const sender = rawSender && (rawSender === ownPhone || rawSender === ownLid) ? 'LS Code' : rawSender;
+  return { text: qtext.slice(0, 600), sender };
 }
 
 async function fetchGroups() {
@@ -394,6 +416,8 @@ async function connect() {
           cacheMediaMsg(msgId, msg);
         }
 
+        const replyTo = extractQuoted(msg.message);
+
         emit({
           type: 'message',
           id: msgId,
@@ -408,6 +432,7 @@ async function connect() {
           mentions_me: mentionsMe,
           text,
           media: media || undefined,
+          reply_to: replyTo || undefined,
         });
       }
     });
@@ -593,40 +618,135 @@ pub fn has_saved_auth() -> bool {
 /// Cached `(node_path, version_string)` so periodic UI polls never spawn `node -v` every 1.5s.
 static NODE_CACHE: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
 
+fn parse_node_semver(ver: &str) -> (u32, u32, u32) {
+    let mut parts = ver
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|s| {
+            s.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(0)
+        });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn probe_node(bin: &Path) -> Option<(PathBuf, String)> {
+    if bin.is_absolute() && !bin.is_file() {
+        return None;
+    }
+    let out = std::process::Command::new(bin)
+        .arg("-v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .quiet()
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!ver.is_empty()).then(|| (bin.to_path_buf(), ver))
+}
+
+fn collect_versioned_nodes(base: &Path, sub: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(base) else { return };
+    for entry in rd.flatten() {
+        let mut p = entry.path();
+        for s in sub {
+            p.push(s);
+        }
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn extra_node_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        out.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
+        out.push(PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"));
+        if let Ok(nvm_home) = std::env::var("NVM_HOME") {
+            collect_versioned_nodes(Path::new(&nvm_home), &["node.exe"], &mut out);
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            collect_versioned_nodes(&PathBuf::from(&appdata).join("nvm"), &["node.exe"], &mut out);
+            collect_versioned_nodes(
+                &PathBuf::from(&appdata).join("fnm").join("node-versions"),
+                &["installation", "node.exe"],
+                &mut out,
+            );
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            out.push(PathBuf::from(&local).join("Volta").join("bin").join("node.exe"));
+            collect_versioned_nodes(&PathBuf::from(&local).join("fnm_multishells"), &["node.exe"], &mut out);
+            collect_versioned_nodes(
+                &PathBuf::from(&local).join("fnm").join("node-versions"),
+                &["installation", "node.exe"],
+                &mut out,
+            );
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            out.push(PathBuf::from(&home).join("scoop").join("shims").join("node.exe"));
+            out.push(PathBuf::from(&home).join("scoop").join("apps").join("nodejs").join("current").join("node.exe"));
+            out.push(PathBuf::from(&home).join("scoop").join("apps").join("nodejs-lts").join("current").join("node.exe"));
+            out.push(PathBuf::from(&home).join(".volta").join("bin").join("node.exe"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        out.push(PathBuf::from("/usr/local/bin/node"));
+        out.push(PathBuf::from("/opt/homebrew/bin/node"));
+        out.push(PathBuf::from("/usr/bin/node"));
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(&home);
+            out.push(h.join(".volta/bin/node"));
+            collect_versioned_nodes(&h.join(".nvm/versions/node"), &["bin", "node"], &mut out);
+            collect_versioned_nodes(&h.join(".local/share/fnm/node-versions"), &["installation", "bin", "node"], &mut out);
+            collect_versioned_nodes(&h.join(".fnm/node-versions"), &["installation", "bin", "node"], &mut out);
+            collect_versioned_nodes(&h.join(".asdf/installs/nodejs"), &["bin", "node"], &mut out);
+            collect_versioned_nodes(&h.join(".local/share/mise/installs/node"), &["bin", "node"], &mut out);
+        }
+    }
+    out
+}
+
 fn detect_node_once() -> Option<(PathBuf, String)> {
-    let candidates = if cfg!(windows) {
-        vec![
-            PathBuf::from("node.exe"),
-            PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
-        ]
-    } else {
-        vec![
-            PathBuf::from("node"),
-            PathBuf::from("/usr/local/bin/node"),
-            PathBuf::from("/opt/homebrew/bin/node"),
-        ]
-    };
-    for c in candidates {
-        if c.is_absolute() && !c.is_file() {
+    let mut best: Option<(PathBuf, String)> = None;
+    let path_bin = PathBuf::from(if cfg!(windows) { "node.exe" } else { "node" });
+    if let Some((bin, ver)) = probe_node(&path_bin) {
+        // Fast path: if PATH already resolves to Node 20+, return immediately without extra disk scans.
+        if node_major(&ver) >= 20 {
+            return Some((bin, ver));
+        }
+        best = Some((bin, ver));
+    }
+    // Scan standard installers + NVM / fnm / Volta / Scoop / asdf / mise and pick the highest Node version.
+    let mut seen = std::collections::HashSet::new();
+    for c in extra_node_candidates() {
+        if !seen.insert(c.clone()) {
             continue;
         }
-        let out = std::process::Command::new(&c)
-            .arg("-v")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .quiet()
-            .output()
-            .ok();
-        if let Some(o) = out.filter(|o| o.status.success()) {
-            let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if !ver.is_empty() {
-                return Some((c, ver));
+        if let Some((bin, ver)) = probe_node(&c) {
+            let better = best
+                .as_ref()
+                .map(|(_, cur)| parse_node_semver(&ver) > parse_node_semver(cur))
+                .unwrap_or(true);
+            if better {
+                best = Some((bin, ver));
             }
         }
     }
-    None
+    best
 }
 
 pub fn node_version() -> Option<String> {
@@ -1326,6 +1446,14 @@ async fn run_bridge_process(
                         let is_self = ev.get("is_self_chat").and_then(Value::as_bool).unwrap_or(false);
                         let mentions_me = ev.get("mentions_me").and_then(Value::as_bool).unwrap_or(false);
                         let raw_text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let reply_to = ev.get("reply_to").and_then(|r| {
+                            let q = r.get("text")?.as_str()?.trim();
+                            if q.is_empty() {
+                                return None;
+                            }
+                            let s = r.get("sender").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                            Some((s, q.to_string()))
+                        });
                         let media_meta = ev.get("media").and_then(|m| {
                             let kind = m.get("kind")?.as_str()?.to_string();
                             let mime = m.get("mime").and_then(Value::as_str).unwrap_or("application/octet-stream").to_string();
@@ -1393,11 +1521,15 @@ async fn run_bridge_process(
                                         }
                                     }
                                 }
-                                let final_prompt = if attachments.is_empty() {
+                                let base_prompt = if attachments.is_empty() {
                                     stripped_text
                                 } else {
                                     let caption = if raw_text.is_empty() { "" } else { stripped_text.as_str() };
                                     compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
+                                };
+                                let final_prompt = match reply_to {
+                                    Some((ref who, ref quoted)) => media::prepend_quoted_reply(&base_prompt, who.as_deref(), quoted),
+                                    None => base_prompt,
                                 };
                                 record_log("whatsapp", "in", &sender_phone, &sender_name, &final_prompt, true);
                                 let outs = bridge_state
@@ -1498,5 +1630,13 @@ mod tests {
             "bridge.mjs syntax error: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn parses_node_semver_for_highest_version_selection() {
+        assert_eq!(parse_node_semver("v22.14.0"), (22, 14, 0));
+        assert_eq!(parse_node_semver("v20.11.1-rc1"), (20, 11, 1));
+        assert!(parse_node_semver("v22.2.0") > parse_node_semver("v20.19.0"));
+        assert!(parse_node_semver("v20.19.0") > parse_node_semver("v18.20.4"));
     }
 }

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -273,6 +274,27 @@ pub fn compose_prompt_with_attachments(
     parts.join("\n\n")
 }
 
+/// Prepends quoted-reply context (when the user swipe-replies to an earlier message in chat)
+/// so the AI sees what they are referring to. Leaves slash commands (`/model`, `/stop`, etc.)
+/// untouched so command routing still triggers cleanly.
+pub fn prepend_quoted_reply(prompt: &str, sender: Option<&str>, quoted: &str) -> String {
+    let q = quoted.trim();
+    if q.is_empty() || prompt.trim_start().starts_with('/') {
+        return prompt.to_string();
+    }
+    let clipped = crate::tools::clip(&q.replace('\n', " "), 500);
+    let who = sender.map(str::trim).filter(|s| !s.is_empty());
+    let prefix = match who {
+        Some(name) => format!("[Replying to {name}: \"{clipped}\"]"),
+        None => format!("[Replying to message: \"{clipped}\"]"),
+    };
+    if prompt.trim().is_empty() {
+        prefix
+    } else {
+        format!("{prefix}\n\n{prompt}")
+    }
+}
+
 // ---------- Pure-Rust RFC 7578 multipart/form-data builder ----------
 
 pub struct MultipartBody {
@@ -323,6 +345,40 @@ impl MultipartBody {
 }
 
 // ---------- Voice Note Speech-to-Text (Groq -> OpenAI -> Local Whisper) ----------
+
+static LOCAL_WHISPER_OK: OnceLock<bool> = OnceLock::new();
+
+fn has_local_whisper() -> bool {
+    *LOCAL_WHISPER_OK.get_or_init(|| {
+        std::process::Command::new("whisper")
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .quiet()
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Fast, poll-safe report of which voice-note transcription backend is currently available.
+/// Returns `(backend_id, human_label)` where `backend_id` is `"groq"`, `"openai"`, `"whisper"`, or `"none"`.
+pub fn stt_backend_status() -> (&'static str, &'static str) {
+    if crate::providers::has_configured_preset("groq")
+        || std::env::var("GROQ_API_KEY").ok().is_some_and(|s| !s.trim().is_empty())
+    {
+        return ("groq", "Groq Whisper");
+    }
+    if crate::providers::has_configured_preset("openai")
+        || std::env::var("OPENAI_API_KEY").ok().is_some_and(|s| !s.trim().is_empty())
+    {
+        return ("openai", "OpenAI Whisper");
+    }
+    if has_local_whisper() {
+        return ("whisper", "Local Whisper");
+    }
+    ("none", "Not configured")
+}
 
 /// Best-effort automatic transcription for inbound voice notes & audio clips.
 /// Returns `None` silently if no STT backend is configured or transcription fails.
@@ -676,5 +732,18 @@ mod tests {
         let wa = markdown_to_whatsapp(md);
         assert!(wa.contains("*Summary*") && wa.contains("*bug*") && wa.contains("`a < b && c > d`"), "{wa}");
         assert!(wa.contains("```\nlet x = a < b;\n```"), "{wa}");
+    }
+
+    #[test]
+    fn quoted_reply_prepends_context_without_breaking_slash_commands() {
+        let p = prepend_quoted_reply("Fix that line", Some("Alice"), "TypeError at app.js:42\non click");
+        assert_eq!(p, "[Replying to Alice: \"TypeError at app.js:42 on click\"]\n\nFix that line");
+
+        let p_anon = prepend_quoted_reply("Why?", None, "Build failed");
+        assert_eq!(p_anon, "[Replying to message: \"Build failed\"]\n\nWhy?");
+
+        // Slash commands MUST stay untouched so PeerBridge routes them as commands.
+        assert_eq!(prepend_quoted_reply("/stop", Some("LS Code"), "Running task..."), "/stop");
+        assert_eq!(prepend_quoted_reply("Hello", Some("Bob"), "   "), "Hello");
     }
 }

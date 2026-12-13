@@ -182,6 +182,14 @@ pub(crate) fn saved_key_for_preset(preset_id: &str) -> Option<String> {
     load_key(p).filter(|k| !k.trim().is_empty())
 }
 
+/// Fast local check (no OS keychain lookup) for whether a preset provider is configured.
+pub(crate) fn has_configured_preset(preset_id: &str) -> bool {
+    load()
+        .providers
+        .iter()
+        .any(|p| p.preset.eq_ignore_ascii_case(preset_id) || p.id.eq_ignore_ascii_case(preset_id))
+}
+
 fn secret_entry(id: &str) -> Option<keyring::Entry> {
     // Tests have a home of their own, so they never read or write a real key.
     #[cfg(test)]
