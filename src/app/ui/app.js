@@ -1842,7 +1842,7 @@ document.addEventListener("keydown", (e) => {
     if (S.busy) { if (Date.now() - S.lastEsc < 1500) { stop(); S.lastEsc = 0; } else { S.lastEsc = Date.now(); toast("Press Esc again to stop the task", 1500); } }
     return;
   }
-  if (S.permission && (!typing || $("input").value === "")) {
+  if (S.permission && !window.channelsPage?.state?.open && !window.crewPage?.state?.open && (!typing || (document.activeElement === $("input") && $("input").value === ""))) {
     const k = e.key.toLowerCase();
     if (k === "y") { e.preventDefault(); return decide("Once"); }
     if (k === "a" && $("sheet").dataset.always) { e.preventDefault(); return decide("Always"); }

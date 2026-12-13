@@ -2814,6 +2814,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         | "provider_add"
                                         | "provider_refresh"
                                         | "provider_login"
+                                        | "channel_pick_folder"
                                 );
                                 if !part.is_empty() && part != "team" && !(self_refreshed && said.is_ok()) {
                                     let part_s = part.to_string();

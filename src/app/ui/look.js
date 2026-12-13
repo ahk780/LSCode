@@ -310,10 +310,11 @@ function paletteCommands() {
   for (const [name, about, fn] of MORE) if (!list.some((x) => x.name === name)) list.push({ kind: "Do", name: name.replace(/…$/, ""), about, run: fn });
   // The user's own commands and skills: choosing one writes its name into the message box, ready for the words after it.
   for (const k of S.skills || []) list.push({ kind: k[2] === "command" ? "Command" : "Skill", name: `/${k[0]}`, about: k[1] || "", run: () => { const i = $("input"); i.value = `/${k[0]} `; grow(); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } });
-  for (const p of projectList()) list.push({ kind: "Project", name: `New conversation in ${nameOf(p.cwd)}`, about: short(p.cwd), run: () => post({ t: "new_in", cwd: p.cwd }) });
-  for (const r of S.running) list.push({ kind: "Running", name: r.title || "(no title)", about: nameOf(r.cwd), run: () => post({ t: "attach", id: r.id }) });
+  const leavePages = () => { if (window.channelsPage?.state?.open) window.channelsPage.show(false); if (window.crewPage?.state?.open) window.crewPage.show(false); };
+  for (const p of projectList()) list.push({ kind: "Project", name: `New conversation in ${nameOf(p.cwd)}`, about: short(p.cwd), run: () => { leavePages(); post({ t: "new_in", cwd: p.cwd }); } });
+  for (const r of S.running) list.push({ kind: "Running", name: r.title || "(no title)", about: nameOf(r.cwd), run: () => { leavePages(); post({ t: "attach", id: r.id }); } });
   const current = S.state ? S.state.session : "";
-  for (const s of S.sessions.slice(0, 200)) if (s.id !== current) list.push({ kind: "Conversation", name: s.title || "(no title)", about: `${nameOf(s.cwd)} · ${ago(s.updated)}`, run: () => post({ t: "resume", id: s.id }) });
+  for (const s of S.sessions.slice(0, 200)) if (s.id !== current) list.push({ kind: "Conversation", name: s.title || "(no title)", about: `${nameOf(s.cwd)} · ${ago(s.updated)}`, run: () => { leavePages(); post({ t: "resume", id: s.id }); } });
   for (const c of list) c._q = `${c.kind} ${c.name} ${c.about}`.toLowerCase();
   return list;
 }

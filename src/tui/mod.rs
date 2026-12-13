@@ -1820,7 +1820,10 @@ impl App {
         match words.as_slice() {
             [] => self.push(Kind::Notice(channels::describe())),
             ["telegram", "off"] => match channels::telegram_off() {
-                Ok(true) => self.push(Kind::Notice("Telegram is disconnected and the bot token is removed from this computer.".to_string())),
+                Ok(true) => {
+                    tokio::spawn(async { let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), false).await; });
+                    self.push(Kind::Notice("Telegram is disconnected and the bot token is removed from this computer.".to_string()));
+                }
                 Ok(false) => self.push(Kind::Notice("Telegram was not connected.".to_string())),
                 Err(e) => self.push(Kind::Error(e)),
             },
@@ -1839,7 +1842,10 @@ impl App {
                 self.push(Kind::Notice("Checking the token with Telegram...".to_string()));
                 tokio::spawn(async move {
                     let _ = notes.send(match channels::telegram_connect(&token, &cwd).await {
-                        Ok((bot, code)) => Kind::Notice(pairing(&bot, &code)),
+                        Ok((bot, code)) => {
+                            let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            Kind::Notice(pairing(&bot, &code))
+                        }
                         Err(e) => Kind::Error(e),
                     });
                 });
@@ -1856,13 +1862,26 @@ impl App {
                 }
                 Err(e) => self.push(Kind::Error(e)),
             },
-            ["whatsapp", "off"] => match channels::whatsapp::wipe_and_disable() {
-                Ok(()) => self.push(Kind::Notice("WhatsApp unlinked and local auth removed.".to_string())),
-                Err(e) => self.push(Kind::Error(e)),
-            },
+            ["whatsapp", "off"] => {
+                let notes = self.notes.clone();
+                tokio::spawn(async move {
+                    let res = if crate::daemon::channel_rpc("wa_disconnect", serde_json::json!({}), false).await.is_ok() {
+                        Ok(())
+                    } else {
+                        channels::whatsapp::wipe_and_disable()
+                    };
+                    let _ = notes.send(match res {
+                        Ok(()) => Kind::Notice("WhatsApp unlinked and local auth removed.".to_string()),
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
             ["whatsapp"] => self.push(Kind::Notice("To link WhatsApp with QR scan or phone pairing code, open LS Code Desktop → Channels → WhatsApp, or run in a terminal:\n  lscode channels whatsapp pair\n  lscode channels whatsapp pair --phone +15551234567".to_string())),
             ["discord", "off"] => match channels::discord::disconnect() {
-                Ok(true) => self.push(Kind::Notice("Discord disconnected and bot token removed.".to_string())),
+                Ok(true) => {
+                    tokio::spawn(async { let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), false).await; });
+                    self.push(Kind::Notice("Discord disconnected and bot token removed.".to_string()));
+                }
                 Ok(false) => self.push(Kind::Notice("Discord was not connected.".to_string())),
                 Err(e) => self.push(Kind::Error(e)),
             },
@@ -1880,7 +1899,10 @@ impl App {
                 });
             }
             ["slack", "off"] => match channels::slack::disconnect() {
-                Ok(true) => self.push(Kind::Notice("Slack disconnected and tokens removed.".to_string())),
+                Ok(true) => {
+                    tokio::spawn(async { let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), false).await; });
+                    self.push(Kind::Notice("Slack disconnected and tokens removed.".to_string()));
+                }
                 Ok(false) => self.push(Kind::Notice("Slack was not connected.".to_string())),
                 Err(e) => self.push(Kind::Error(e)),
             },
@@ -1898,7 +1920,10 @@ impl App {
                 });
             }
             ["matrix", "off"] => match channels::matrix::disconnect() {
-                Ok(true) => self.push(Kind::Notice("Matrix disconnected and token removed.".to_string())),
+                Ok(true) => {
+                    tokio::spawn(async { let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), false).await; });
+                    self.push(Kind::Notice("Matrix disconnected and token removed.".to_string()));
+                }
                 Ok(false) => self.push(Kind::Notice("Matrix was not connected.".to_string())),
                 Err(e) => self.push(Kind::Error(e)),
             },
@@ -1916,7 +1941,10 @@ impl App {
                 });
             }
             ["mattermost", "off"] => match channels::mattermost::disconnect() {
-                Ok(true) => self.push(Kind::Notice("Mattermost disconnected and token removed.".to_string())),
+                Ok(true) => {
+                    tokio::spawn(async { let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), false).await; });
+                    self.push(Kind::Notice("Mattermost disconnected and token removed.".to_string()));
+                }
                 Ok(false) => self.push(Kind::Notice("Mattermost was not connected.".to_string())),
                 Err(e) => self.push(Kind::Error(e)),
             },
@@ -1934,7 +1962,10 @@ impl App {
                 });
             }
             ["signal", "off"] => match channels::signal::disconnect() {
-                Ok(true) => self.push(Kind::Notice("Signal disconnected.".to_string())),
+                Ok(true) => {
+                    tokio::spawn(async { let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), false).await; });
+                    self.push(Kind::Notice("Signal disconnected.".to_string()));
+                }
                 Ok(false) => self.push(Kind::Notice("Signal was not connected.".to_string())),
                 Err(e) => self.push(Kind::Error(e)),
             },
@@ -2963,6 +2994,14 @@ impl App {
             }
             "channels" => {
                 let cfg = crate::channels::Config::load();
+                match &cfg.whatsapp {
+                    Some(w) if w.enabled => {
+                        let who = w.linked_phone.as_deref().map(|p| format!("+{p}")).unwrap_or_else(|| "linking".to_string());
+                        items.push(row("WhatsApp", format!("{who}  ·  {} outbound contacts", w.policy.outbound_contacts.len()), "noop:", true));
+                        items.push(row("Unlink WhatsApp", "removes local WhatsApp auth from this computer".to_string(), "stay:channel whatsapp off", false));
+                    }
+                    _ => items.push(row("WhatsApp", "run `lscode channels whatsapp pair` or open LS Code Desktop → Channels".to_string(), "close:channel whatsapp", false)),
+                }
                 match &cfg.telegram {
                     None => items.push(row("Connect Telegram", "talk to LS Code from your phone through your own bot; choose to paste the bot token".to_string(), "ask:telegram", false)),
                     Some(t) => {
@@ -2971,10 +3010,25 @@ impl App {
                         items.push(row("Disconnect Telegram", "removes the bot token from this computer".to_string(), "stay:channel telegram off", false));
                     }
                 }
-                for n in &cfg.notify {
-                    items.push(row(&format!("Remove notification {}", n.name), "stops sending a message there when a task finishes".to_string(), &format!("stay:channel notify remove {}", n.name), false));
+                if let Some(d) = &cfg.discord {
+                    items.push(row("Disconnect Discord", format!("connected as {}", d.bot_name), "stay:channel discord off", true));
                 }
-                items.push(row("Add a notification", "a Slack, Discord or other webhook that hears when a task finishes".to_string(), "ask:notify", false));
+                if let Some(s) = &cfg.slack {
+                    items.push(row("Disconnect Slack", format!("{} ({})", s.bot_name, s.team_name), "stay:channel slack off", true));
+                }
+                if let Some(m) = &cfg.matrix {
+                    items.push(row("Disconnect Matrix", m.user_id.clone(), "stay:channel matrix off", true));
+                }
+                if let Some(m) = &cfg.mattermost {
+                    items.push(row("Disconnect Mattermost", format!("@{}", m.username), "stay:channel mattermost off", true));
+                }
+                if let Some(s) = &cfg.signal {
+                    items.push(row("Disconnect Signal", s.phone_number.clone(), "stay:channel signal off", true));
+                }
+                for n in &cfg.notify {
+                    items.push(row(&format!("Remove webhook {}", n.name), "stops sending a message there when a task finishes".to_string(), &format!("stay:channel notify remove {}", n.name), false));
+                }
+                items.push(row("Add a webhook", "Teams, Google Chat, Slack, Discord, ntfy, or JSON webhook".to_string(), "ask:notify", false));
                 "Settings · Channels"
             }
             "proxy" => {

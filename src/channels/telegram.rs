@@ -12,9 +12,10 @@ use super::session_bridge::{HELP, OutMsg, PeerBridge, chunks};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DmPolicy, InboundDecision, PAIR_SECS, Telegram,
     check_inbound, delete_secret, load_secret, now, record_log, save_secret, set_runtime,
-    update_runtime,
+    strip_mention_ci, update_runtime,
 };
 use crate::daemon::Sessions;
+use crate::settings::Settings;
 
 const TG_CHUNK: usize = 3900;
 
@@ -26,10 +27,7 @@ pub struct Tg {
 impl Tg {
     pub fn new(token: &str) -> Result<Tg, String> {
         let api = std::env::var("LSCODE_TELEGRAM_API").unwrap_or_else(|_| "https://api.telegram.org".to_string());
-        let http = crate::settings::http_client()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(60))
-            .build()
+        let http = crate::settings::http_client_cached(Settings::load().proxy_mode, 20, None, Some(60))
             .map_err(|e| e.to_string())?;
         Ok(Tg { http, base: format!("{}/bot{token}", api.trim_end_matches('/')) })
     }
@@ -42,14 +40,19 @@ impl Tg {
             .send()
             .await
             .map_err(|_| "could not reach Telegram".to_string())?;
+        let status = res.status().as_u16();
         let v: Value = res
             .json()
             .await
-            .map_err(|_| "Telegram sent an answer that could not be read".to_string())?;
+            .map_err(|_| format!("Telegram returned unreadable HTTP {status}"))?;
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(v.get("result").cloned().unwrap_or(Value::Null))
         } else {
-            Err(v.get("description").and_then(Value::as_str).unwrap_or("Telegram refused the request").to_string())
+            let desc = v
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Telegram refused the request");
+            Err(format!("HTTP {status}: {desc}"))
         }
     }
 
@@ -128,7 +131,6 @@ pub fn disconnect() -> Result<bool, String> {
     let had = cfg.telegram.take().is_some();
     delete_secret("telegram");
     cfg.save()?;
-    set_runtime("telegram", ChannelRuntime::off());
     Ok(had)
 }
 
@@ -175,7 +177,10 @@ pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
             ..Default::default()
         });
         serve_bot(&sessions, Arc::new(tg), &token, &tcfg.bot, &wake).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
     }
 }
 
@@ -183,9 +188,11 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
     let (up_tx, mut up_rx) = mpsc::unbounded_channel::<Value>();
     let poller = {
         let tg = tg.clone();
+        let bot = bot_name.to_string();
         tokio::spawn(async move {
             let mut offset = 0i64;
             let mut wait = 2u64;
+            let mut had_err = false;
             loop {
                 match tg
                     .call("getUpdates", json!({ "offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"] }))
@@ -193,6 +200,15 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
                 {
                     Ok(Value::Array(list)) => {
                         wait = 2;
+                        if had_err {
+                            had_err = false;
+                            set_runtime("telegram", ChannelRuntime {
+                                state: "connected".to_string(),
+                                detail: format!("Listening as @{bot}"),
+                                linked_as: Some(format!("@{bot}")),
+                                ..Default::default()
+                            });
+                        }
                         for u in list {
                             offset = offset.max(u.get("update_id").and_then(Value::as_i64).unwrap_or(0) + 1);
                             if up_tx.send(u).is_err() {
@@ -200,7 +216,19 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
                             }
                         }
                     }
-                    _ => {
+                    Ok(_) => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Err(e) => {
+                        had_err = true;
+                        let msg = if e.contains("401") {
+                            "Telegram bot token was revoked or invalid (401). Reconnect your bot.".to_string()
+                        } else if e.contains("409") {
+                            "Conflict (409): another bot instance or webhook is using this token.".to_string()
+                        } else {
+                            format!("Telegram polling error: {e}")
+                        };
+                        set_runtime("telegram", ChannelRuntime::error(msg));
                         tokio::time::sleep(Duration::from_secs(wait)).await;
                         wait = (wait * 2).min(60);
                     }
@@ -248,6 +276,9 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
                 for peer in bridge.busy_peers_needing_typing() {
                     let _ = tg.call("sendChatAction", json!({ "chat_id": peer, "action": "typing" })).await;
                 }
+                if beats % 15 == 0 {
+                    bridge.prune_idle(sessions);
+                }
             }
             update = up_rx.recv() => {
                 let Some(u) = update else { break };
@@ -266,15 +297,23 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
 async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_name: &str, u: Value) {
     if let Some(cb) = u.get("callback_query") {
         let from_chat = cb.pointer("/message/chat/id").and_then(Value::as_i64).unwrap_or(0);
+        let chat_type = cb.pointer("/message/chat/type").and_then(Value::as_str).unwrap_or("private");
+        let is_group = chat_type != "private";
         let sender_id = cb.pointer("/from/id").and_then(Value::as_i64).unwrap_or(from_chat);
         let cb_id = cb.get("id").and_then(Value::as_str).unwrap_or("");
         let data = cb.get("data").and_then(Value::as_str).unwrap_or("");
         let peer = from_chat.to_string();
+        let sender_s = sender_id.to_string();
         let cfg = Config::load();
         let allowed = cfg.telegram.as_ref().is_some_and(|t| {
-            t.chat_id == Some(from_chat)
-                || t.policy.allowed_senders.iter().any(|c| c.id == sender_id.to_string() || c.id == peer)
-                || t.policy.dm_policy == DmPolicy::Open
+            if is_group {
+                t.policy.allowed_groups.iter().any(|g| g.id == peer)
+                    || t.policy.allowed_senders.iter().any(|c| c.id == sender_s)
+            } else {
+                t.chat_id == Some(from_chat)
+                    || t.policy.allowed_senders.iter().any(|c| c.id == sender_s || c.id == peer)
+                    || t.policy.dm_policy == DmPolicy::Open
+            }
         });
         let note = if !allowed {
             "Not allowed"
@@ -319,7 +358,7 @@ async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_na
     let mut cfg = Config::load();
     let Some(t) = cfg.telegram.as_mut() else { return };
 
-    // Classic `/pair <code>` flow for primary chat pairing (preserves original LSCode UX!).
+    // Classic `/pair <code>` flow for primary chat pairing.
     let code_try = text.strip_prefix("/pair").unwrap_or(&text).trim();
     if !is_group && t.pair_code.is_some() && now() < t.pair_expires && !code_try.is_empty() && Some(code_try) == t.pair_code.as_deref() {
         t.chat_id = Some(chat_id);
@@ -347,9 +386,19 @@ async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_na
 
     let is_primary = !is_group && t.chat_id == Some(chat_id);
     let mention_tag = format!("@{}", bot_name.to_lowercase());
-    let mentioned = text.to_lowercase().contains(&mention_tag)
-        || msg.pointer("/reply_to_message/from/is_bot").and_then(Value::as_bool) == Some(true);
+    let reply_is_our_bot = msg
+        .pointer("/reply_to_message/from/username")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.eq_ignore_ascii_case(bot_name));
+    let mentioned = text.to_lowercase().contains(&mention_tag) || reply_is_our_bot;
 
+    let text_for_policy = if is_group {
+        strip_mention_ci(&text, &format!("@{bot_name}"))
+    } else {
+        text.clone()
+    };
+
+    let has_prompt = bridge.has_pending_prompt(&peer);
     let decision = check_inbound(
         "telegram",
         &t.policy,
@@ -359,36 +408,38 @@ async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_na
         &sender_s,
         &sender_name,
         if is_group { Some(peer.as_str()) } else { None },
-        &text,
+        &peer,
+        &text_for_policy,
         true,
+        has_prompt,
     );
 
     match decision {
         InboundDecision::Allow { stripped_text } => {
-            let clean = if is_group {
-                stripped_text.replace(&format!("@{bot_name}"), "").trim().to_string()
-            } else {
-                stripped_text
-            };
-            record_log("telegram", "in", &sender_s, &sender_name, &clean, true);
+            record_log("telegram", "in", &sender_s, &sender_name, &stripped_text, true);
             let outs = bridge
-                .handle_message(sessions, &peer, &clean, &t.policy, Some(&t.folder))
+                .handle_message(sessions, &peer, &stripped_text, &t.policy, Some(&t.folder), is_primary)
                 .await;
             dispatch_tg_outs(tg, outs).await;
         }
-        InboundDecision::PairRequired { code, .. } => {
+        InboundDecision::PairRequired { code, send_notice, .. } => {
             record_log("telegram", "blocked", &sender_s, &sender_name, &format!("Pairing required ({code}): {text}"), false);
-            let _ = tg
-                .say_str(
-                    &peer,
-                    &format!("Access requires approval.\nYour pairing code: {code}\n\nApprove this chat in LS Code → Channels → Telegram (or send the /pair code shown in LS Code)."),
-                )
-                .await;
+            if send_notice {
+                let _ = tg
+                    .say_str(
+                        &peer,
+                        &format!("Access requires approval.\nYour pairing code: {code}\n\nApprove this chat in LS Code → Channels → Telegram (or send the /pair code shown in LS Code)."),
+                    )
+                    .await;
+            }
         }
         InboundDecision::Drop(why) => {
             if !is_group {
                 record_log("telegram", "blocked", &sender_s, &sender_name, &format!("{why}: {text}"), false);
-                let _ = tg.say_str(&peer, "This LS Code bot is private.").await;
+                // Respect Allowlist "silent drop" and never scold allowed senders who just omitted a trigger prefix.
+                if t.policy.dm_policy == DmPolicy::SelfOnly && why != "Missing required trigger prefix" {
+                    let _ = tg.say_str(&peer, "This LS Code bot is private.").await;
+                }
             }
         }
     }
@@ -415,15 +466,19 @@ async fn dispatch_tg_outs(tg: &Tg, outs: Vec<OutMsg>) {
                 tg.ask(&peer, &format!("{title}\n{summary}{det}"), buttons).await;
             }
             OutMsg::Question { peer, session_id, qid, question, options } => {
-                let rows: Vec<Value> = options
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| json!([{ "text": crate::tools::clip(o, 60), "callback_data": format!("q:{session_id}:{qid}:{i}") }]))
-                    .collect();
-                let text: String = format!("{question}\n\n(Pick one, or type your own answer.)").chars().take(TG_CHUNK).collect();
-                let _ = tg
-                    .call("sendMessage", json!({ "chat_id": peer, "text": text, "reply_markup": { "inline_keyboard": rows } }))
-                    .await;
+                if options.is_empty() {
+                    let _ = tg.say_str(&peer, &format!("{question}\n\n(Type your answer.)")).await;
+                } else {
+                    let rows: Vec<Value> = options
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| json!([{ "text": crate::tools::clip(o, 60), "callback_data": format!("q:{session_id}:{qid}:{i}") }]))
+                        .collect();
+                    let text: String = format!("{question}\n\n(Pick one, or type your own answer.)").chars().take(TG_CHUNK).collect();
+                    let _ = tg
+                        .call("sendMessage", json!({ "chat_id": peer, "text": text, "reply_markup": { "inline_keyboard": rows } }))
+                        .await;
+                }
             }
             OutMsg::GoalReview { peer, session_id, perm_id, criteria } => {
                 let list: String = criteria.iter().map(|c| format!("- {c}\n")).collect();

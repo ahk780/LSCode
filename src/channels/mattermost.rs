@@ -1,9 +1,10 @@
 //! Mattermost Bot two-way channel using Mattermost WebSocket (`/api/v4/websocket`)
-//! + REST API v4 (`/api/v4/posts`) with threaded replies.
+//! + REST API v4 (`/api/v4/posts`) with auth confirmation, keepalive pings, bot/system
+//! filtering, direct-message creation (`user:<id>`), and threaded replies.
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, InboundDecision, MattermostConfig, check_inbound,
-    delete_secret, load_secret, record_log, save_secret, set_runtime,
+    delete_secret, load_secret, record_log, save_secret, set_runtime, strip_mention_ci,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -79,7 +80,6 @@ pub fn disconnect() -> Result<bool, String> {
     let had = cfg.mattermost.take().is_some();
     delete_secret("mattermost");
     cfg.save()?;
-    set_runtime("mattermost", ChannelRuntime::off());
     Ok(had)
 }
 
@@ -107,7 +107,8 @@ async fn post_mm(http: &reqwest::Client, server_url: &str, token: &str, peer: &s
     Ok(())
 }
 
-pub async fn send_to(channel_id: &str, text: &str) -> Result<(), String> {
+/// Sends a message to a Mattermost channel ID or `user:<user_id>` (auto-opens direct message channel).
+pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
     let cfg = Config::load();
     let mcfg = cfg.mattermost.ok_or_else(|| "Mattermost is not connected.".to_string())?;
     let token = tokio::task::spawn_blocking(|| load_secret("mattermost"))
@@ -116,8 +117,30 @@ pub async fn send_to(channel_id: &str, text: &str) -> Result<(), String> {
         .flatten()
         .ok_or_else(|| "Mattermost token missing from keychain.".to_string())?;
     let http = client()?;
-    let res = post_mm(&http, &mcfg.server_url, &token, channel_id, text).await;
-    record_log("mattermost", "out", channel_id, channel_id, text, res.is_ok());
+    let res = async {
+        let channel_id = if let Some(uid) = target.trim().strip_prefix("user:").or_else(|| target.trim().strip_prefix("dm:")) {
+            let dm = http
+                .post(format!("{}/api/v4/channels/direct", mcfg.server_url))
+                .bearer_auth(&token)
+                .json(&json!([mcfg.user_id, uid.trim()]))
+                .send()
+                .await
+                .map_err(|_| "Could not reach Mattermost server".to_string())?;
+            if !dm.status().is_success() {
+                return Err(format!("Could not open Mattermost DM channel (HTTP {}).", dm.status().as_u16()));
+            }
+            let v: Value = dm.json().await.map_err(|_| "Invalid Mattermost DM response.".to_string())?;
+            v.get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Mattermost DM response missing channel id.".to_string())?
+                .to_string()
+        } else {
+            target.trim().to_string()
+        };
+        post_mm(&http, &mcfg.server_url, &token, &channel_id, text).await
+    }
+    .await;
+    record_log("mattermost", "out", target, target, text, res.is_ok());
     res
 }
 
@@ -141,6 +164,12 @@ pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
             }
             continue;
         };
+        set_runtime("mattermost", ChannelRuntime {
+            state: "connecting".to_string(),
+            detail: format!("Connecting to {} as @{}...", mcfg.server_url, mcfg.username),
+            linked_as: Some(format!("@{}", mcfg.username)),
+            ..Default::default()
+        });
         serve_ws(&sessions, &mcfg, &token, &wake).await;
         tokio::select! {
             _ = wake.notified() => {}
@@ -167,40 +196,103 @@ async fn serve_ws(sessions: &Sessions, mcfg: &MattermostConfig, token: &str, wak
     if write.send(WsMsg::Text(auth.to_string().into())).await.is_err() {
         return;
     }
-    set_runtime("mattermost", ChannelRuntime {
-        state: "connected".to_string(),
-        detail: format!("Connected as @{}", mcfg.username),
-        linked_as: Some(format!("@{}", mcfg.username)),
-        ..Default::default()
-    });
 
+    let mut seq = 2u64;
+    let mut authed = false;
+    let mut last_rx = Instant::now();
     let mut bridge = PeerBridge::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    let mut beats = 0u32;
 
     loop {
         tokio::select! {
             _ = wake.notified() => {
-                if !Config::load().mattermost.is_some_and(|m| m.enabled) {
+                let exp_tok = token.to_string();
+                let exp_url = mcfg.server_url.clone();
+                let changed = tokio::task::spawn_blocking(move || {
+                    !Config::load().mattermost.is_some_and(|m| m.enabled && m.server_url == exp_url)
+                        || load_secret("mattermost").as_deref() != Some(exp_tok.as_str())
+                })
+                .await
+                .unwrap_or(false);
+                if changed {
                     break;
                 }
             }
             _ = tick.tick() => {
+                beats = beats.wrapping_add(1);
                 if !Config::load().mattermost.is_some_and(|m| m.enabled) {
                     break;
+                }
+                if !authed && last_rx.elapsed() > Duration::from_secs(20) {
+                    set_runtime("mattermost", ChannelRuntime::error("Mattermost WebSocket authentication timed out."));
+                    break;
+                }
+                if beats % 2 == 0 {
+                    // Keepalive ping every 30s so reverse proxies (nginx, Caddy) never drop idle sockets.
+                    let ping = json!({ "seq": seq, "action": "ping" });
+                    seq += 1;
+                    if write.send(WsMsg::Text(ping.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                if last_rx.elapsed() > Duration::from_secs(90) {
+                    break;
+                }
+                if beats % 4 == 0 {
+                    bridge.prune_idle(sessions);
                 }
             }
             frame = read.next() => {
                 let Some(Ok(msg)) = frame else { break };
+                last_rx = Instant::now();
                 match msg {
                     WsMsg::Ping(p) => { let _ = write.send(WsMsg::Pong(p)).await; }
+                    WsMsg::Pong(_) => {}
                     WsMsg::Close(_) => break,
                     WsMsg::Text(raw) => {
                         let Ok(ev) = serde_json::from_str::<Value>(&raw) else { continue };
+                        // Confirm authentication challenge result before declaring connected!
+                        if ev.get("seq_reply").and_then(Value::as_u64) == Some(1) {
+                            if ev.get("status").and_then(Value::as_str) == Some("OK") {
+                                authed = true;
+                                set_runtime("mattermost", ChannelRuntime {
+                                    state: "connected".to_string(),
+                                    detail: format!("Connected as @{}", mcfg.username),
+                                    linked_as: Some(format!("@{}", mcfg.username)),
+                                    ..Default::default()
+                                });
+                            } else {
+                                let err = ev.pointer("/error/message").and_then(Value::as_str).unwrap_or("authentication failed");
+                                set_runtime("mattermost", ChannelRuntime::error(format!("Mattermost auth failed: {err}")));
+                                break;
+                            }
+                            continue;
+                        }
+                        if ev.get("event").and_then(Value::as_str) == Some("hello") && !authed {
+                            authed = true;
+                            set_runtime("mattermost", ChannelRuntime {
+                                state: "connected".to_string(),
+                                detail: format!("Connected as @{}", mcfg.username),
+                                linked_as: Some(format!("@{}", mcfg.username)),
+                                ..Default::default()
+                            });
+                            continue;
+                        }
                         if ev.get("event").and_then(Value::as_str) != Some("posted") {
                             continue;
                         }
                         let Some(post_str) = ev.pointer("/data/post").and_then(Value::as_str) else { continue };
                         let Ok(post) = serde_json::from_str::<Value>(post_str) else { continue };
+                        // Ignore Mattermost system events (channel joins, header updates) and other bots!
+                        if !post.get("type").and_then(Value::as_str).unwrap_or("").is_empty() {
+                            continue;
+                        }
+                        if post.pointer("/props/from_bot").and_then(Value::as_str) == Some("true")
+                            || post.pointer("/props/from_webhook").and_then(Value::as_str) == Some("true")
+                        {
+                            continue;
+                        }
                         let uid = post.get("user_id").and_then(Value::as_str).unwrap_or("").to_string();
                         if uid.is_empty() || uid == mcfg.user_id {
                             continue;
@@ -222,6 +314,8 @@ async fn serve_ws(sessions: &Sessions, mcfg: &MattermostConfig, token: &str, wak
                         } else {
                             channel_id.clone()
                         };
+                        let clean = strip_mention_ci(&text, &format!("@{}", cur.username));
+                        let has_prompt = bridge.has_pending_prompt(&peer);
                         let decision = check_inbound(
                             "mattermost",
                             &cur.policy,
@@ -231,19 +325,22 @@ async fn serve_ws(sessions: &Sessions, mcfg: &MattermostConfig, token: &str, wak
                             &uid,
                             &sender_name,
                             if is_group { Some(channel_id.as_str()) } else { None },
-                            &text,
+                            &channel_id,
+                            &clean,
                             false,
+                            has_prompt,
                         );
                         match decision {
                             InboundDecision::Allow { stripped_text } => {
-                                let clean = stripped_text.replace(&format!("@{}", cur.username), "").trim().to_string();
-                                record_log("mattermost", "in", &uid, &sender_name, &clean, true);
-                                let outs = bridge.handle_message(sessions, &peer, &clean, &cur.policy, None).await;
+                                record_log("mattermost", "in", &uid, &sender_name, &stripped_text, true);
+                                let outs = bridge.handle_message(sessions, &peer, &stripped_text, &cur.policy, None, false).await;
                                 dispatch_mm_outs(&http, &cur.server_url, token, outs).await;
                             }
-                            InboundDecision::PairRequired { code, .. } => {
+                            InboundDecision::PairRequired { code, send_notice, .. } => {
                                 record_log("mattermost", "blocked", &uid, &sender_name, &format!("Pairing required ({code})"), false);
-                                let _ = post_mm(&http, &cur.server_url, token, &peer, &format!("Approval required before chatting with LS Code.\nPairing code: `{code}`\nApprove in LS Code → Channels → Mattermost.")).await;
+                                if send_notice {
+                                    let _ = post_mm(&http, &cur.server_url, token, &peer, &format!("Approval required before chatting with LS Code.\nPairing code: `{code}`\nApprove in LS Code → Channels → Mattermost.")).await;
+                                }
                             }
                             InboundDecision::Drop(_) => {}
                         }

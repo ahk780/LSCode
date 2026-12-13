@@ -2358,6 +2358,7 @@ function syncStageBindings(root, sp) {
     "keydown",
     (e) => {
       if (e.key !== "Escape" || !Crew.open || !$("settings").hidden) return;
+      if (document.querySelector(".palette:not([hidden]), .acct-pop:not([hidden])") || $("shell")?.classList.contains("side-open")) return;
       e.stopImmediatePropagation();
       e.preventDefault();
       if (!$("modal").hidden) {

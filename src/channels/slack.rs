@@ -1,9 +1,10 @@
 //! Slack Bot two-way channel via Slack Socket Mode WebSocket (`xapp-` App-Level Token)
-//! + Slack Web API (`xoxb-` Bot Token) with Block Kit interactive approval buttons & threads.
+//! + Slack Web API (`xoxb-` Bot Token) with event deduplication, Block Kit interactive buttons & threads.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -89,7 +90,6 @@ pub fn disconnect() -> Result<bool, String> {
     delete_secret("slack:bot");
     delete_secret("slack:app");
     cfg.save()?;
-    set_runtime("slack", ChannelRuntime::off());
     Ok(had)
 }
 
@@ -101,27 +101,31 @@ pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
         .flatten()
         .ok_or_else(|| "Slack bot is not connected.".to_string())?;
     let http = client()?;
-    let mut channel = target.trim().to_string();
-    let mut thread_ts: Option<String> = None;
-    if let Some((ch, ts)) = channel.split_once('|') {
-        thread_ts = Some(ts.to_string());
-        channel = ch.to_string();
-    }
-    if channel.starts_with('U') || channel.starts_with('W') {
-        let open = api_call(&http, &bot_token, "conversations.open", json!({ "users": channel })).await?;
-        if let Some(cid) = open.pointer("/channel/id").and_then(Value::as_str) {
-            channel = cid.to_string();
+    let res = async {
+        let mut channel = target.trim().to_string();
+        let mut thread_ts: Option<String> = None;
+        if let Some((ch, ts)) = channel.split_once('|') {
+            thread_ts = Some(ts.to_string());
+            channel = ch.to_string();
         }
-    }
-    for part in chunks(text, SLACK_CHUNK) {
-        let mut body = json!({ "channel": channel, "text": part });
-        if let Some(ts) = &thread_ts {
-            body["thread_ts"] = json!(ts);
+        if channel.starts_with('U') || channel.starts_with('W') {
+            let open = api_call(&http, &bot_token, "conversations.open", json!({ "users": channel })).await?;
+            if let Some(cid) = open.pointer("/channel/id").and_then(Value::as_str) {
+                channel = cid.to_string();
+            }
         }
-        api_call(&http, &bot_token, "chat.postMessage", body).await?;
+        for part in chunks(text, SLACK_CHUNK) {
+            let mut body = json!({ "channel": channel, "text": part });
+            if let Some(ts) = &thread_ts {
+                body["thread_ts"] = json!(ts);
+            }
+            api_call(&http, &bot_token, "chat.postMessage", body).await?;
+        }
+        Ok(())
     }
-    record_log("slack", "out", target, target, text, true);
-    Ok(())
+    .await;
+    record_log("slack", "out", target, target, text, res.is_ok());
+    res
 }
 
 pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
@@ -169,9 +173,12 @@ async fn serve_socket(
     wake: &Arc<tokio::sync::Notify>,
 ) {
     let Ok(http) = client() else { return };
-    let Ok(open) = api_call(&http, app_token, "apps.connections.open", json!({})).await else {
-        set_runtime("slack", ChannelRuntime::error("Could not open Slack Socket Mode connection."));
-        return;
+    let open = match api_call(&http, app_token, "apps.connections.open", json!({})).await {
+        Ok(v) => v,
+        Err(e) => {
+            set_runtime("slack", ChannelRuntime::error(format!("Slack Socket Mode error: {e}")));
+            return;
+        }
     };
     let Some(ws_url) = open.get("url").and_then(Value::as_str) else { return };
     let Ok((ws, _)) = tokio_tungstenite::connect_async(ws_url).await else {
@@ -180,7 +187,10 @@ async fn serve_socket(
     };
     let (mut write, mut read) = ws.split();
     let mut bridge = PeerBridge::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(8));
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    let mut beats = 0u32;
+    let mut last_rx = Instant::now();
+    let mut seen_events: VecDeque<String> = VecDeque::new();
 
     set_runtime("slack", ChannelRuntime {
         state: "connected".to_string(),
@@ -192,22 +202,46 @@ async fn serve_socket(
     loop {
         tokio::select! {
             _ = wake.notified() => {
-                if !Config::load().slack.is_some_and(|s| s.enabled) {
+                let exp_bot = bot_token.to_string();
+                let exp_app = app_token.to_string();
+                let changed = tokio::task::spawn_blocking(move || {
+                    !Config::load().slack.is_some_and(|s| s.enabled)
+                        || load_secret("slack:bot").as_deref() != Some(exp_bot.as_str())
+                        || load_secret("slack:app").as_deref() != Some(exp_app.as_str())
+                })
+                .await
+                .unwrap_or(false);
+                if changed {
                     break;
                 }
             }
             _ = tick.tick() => {
+                beats = beats.wrapping_add(1);
                 if !Config::load().slack.is_some_and(|s| s.enabled) {
                     break;
+                }
+                if last_rx.elapsed() > Duration::from_secs(90) {
+                    // Send a WebSocket ping to detect silent socket drops.
+                    if write.send(WsMsg::Ping(vec![1].into())).await.is_err() {
+                        break;
+                    }
+                    if last_rx.elapsed() > Duration::from_secs(150) {
+                        break;
+                    }
+                }
+                if beats % 4 == 0 {
+                    bridge.prune_idle(sessions);
                 }
             }
             frame = read.next() => {
                 let Some(Ok(msg)) = frame else { break };
+                last_rx = Instant::now();
                 match msg {
                     WsMsg::Ping(p) => {
                         let _ = write.send(WsMsg::Pong(p)).await;
                         continue;
                     }
+                    WsMsg::Pong(_) => continue,
                     WsMsg::Close(_) => break,
                     WsMsg::Text(raw) => {
                         let Ok(env) = serde_json::from_str::<Value>(&raw) else { continue };
@@ -222,26 +256,50 @@ async fn serve_socket(
                             if let Some(payload) = env.get("payload") {
                                 let uid = payload.pointer("/user/id").and_then(Value::as_str).unwrap_or("");
                                 let channel = payload.pointer("/channel/id").and_then(Value::as_str).unwrap_or("");
+                                let is_group = !channel.starts_with('D');
                                 let thread_ts = payload.pointer("/message/thread_ts")
                                     .or_else(|| payload.pointer("/message/ts"))
                                     .and_then(Value::as_str);
                                 let action_val = payload.pointer("/actions/0/value").and_then(Value::as_str).unwrap_or("");
+                                let cfg = Config::load();
+                                let thread_on = cfg.slack.as_ref().map(|c| c.thread_replies).unwrap_or(true);
                                 let peer = match thread_ts {
-                                    Some(ts) if scfg.thread_replies && !channel.starts_with('D') => format!("{channel}|{ts}"),
+                                    Some(ts) if thread_on && is_group => format!("{channel}|{ts}"),
                                     _ => channel.to_string(),
                                 };
-                                let cfg = Config::load();
                                 let allowed = cfg.slack.as_ref().is_some_and(|c| {
-                                    c.policy.dm_policy == DmPolicy::Open || c.policy.allowed_senders.iter().any(|s| s.id == uid)
+                                    c.policy.dm_policy == DmPolicy::Open
+                                        || c.policy.allowed_senders.iter().any(|s| s.id == uid)
+                                        || (is_group && c.policy.allowed_groups.iter().any(|g| g.id == channel))
                                 });
-                                let note = if allowed {
-                                    let r = bridge.handle_button(sessions, &peer, action_val);
-                                    if r == "Unknown action" { bridge.handle_button(sessions, channel, action_val) } else { r }
-                                } else {
-                                    "Not allowed"
-                                };
                                 if let Some(resp_url) = payload.get("response_url").and_then(Value::as_str) {
-                                    let _ = http.post(resp_url).json(&json!({ "replace_original": false, "text": format!("_{note}_") })).send().await;
+                                    if !allowed {
+                                        let _ = http
+                                            .post(resp_url)
+                                            .json(&json!({ "response_type": "ephemeral", "replace_original": false, "text": "You are not authorized to answer this prompt." }))
+                                            .send()
+                                            .await;
+                                    } else {
+                                        let mut note = bridge.handle_button(sessions, &peer, action_val);
+                                        if matches!(note, "Already answered" | "Unknown action") && peer != channel {
+                                            note = bridge.handle_button(sessions, channel, action_val);
+                                        }
+                                        let orig_text = payload
+                                            .pointer("/message/blocks/0/text/text")
+                                            .or_else(|| payload.pointer("/message/text"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Prompt");
+                                        let updated = crate::tools::clip(&format!("{orig_text}\n\n_→ {note}_"), 2900);
+                                        let _ = http
+                                            .post(resp_url)
+                                            .json(&json!({
+                                                "replace_original": true,
+                                                "text": updated,
+                                                "blocks": [{ "type": "section", "text": { "type": "mrkdwn", "text": updated } }]
+                                            }))
+                                            .send()
+                                            .await;
+                                    }
                                 }
                             }
                             continue;
@@ -262,25 +320,37 @@ async fn serve_socket(
                             continue;
                         }
                         let channel = ev.get("channel").and_then(Value::as_str).unwrap_or("").to_string();
+                        let ts = ev.get("ts").and_then(Value::as_str).unwrap_or("");
                         let text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
                         if text.is_empty() || channel.is_empty() {
                             continue;
                         }
+                        // Deduplicate both Socket Mode retries AND paired `message` + `app_mention` deliveries cleanly!
+                        let dedup_key = format!("{channel}:{ts}");
+                        if !ts.is_empty() {
+                            if seen_events.iter().any(|k| k == &dedup_key) {
+                                continue;
+                            }
+                            seen_events.push_back(dedup_key);
+                            if seen_events.len() > 200 {
+                                seen_events.pop_front();
+                            }
+                        }
+
                         let is_dm = ev.get("channel_type").and_then(Value::as_str) == Some("im") || channel.starts_with('D');
                         let is_group = !is_dm;
                         let mentioned = ev_type == "app_mention" || text.contains(&format!("<@{}>", scfg.bot_user_id));
-                        // Avoid double-handling when Slack sends both `message` and `app_mention` in channels.
-                        if is_group && ev_type == "message" && mentioned {
-                            continue;
-                        }
                         let thread_ts = ev.get("thread_ts").or_else(|| ev.get("ts")).and_then(Value::as_str);
                         let cfg = Config::load();
                         let Some(cur) = cfg.slack else { continue };
                         let peer = if is_group && cur.thread_replies {
-                            thread_ts.map(|ts| format!("{channel}|{ts}")).unwrap_or_else(|| channel.clone())
+                            thread_ts.map(|t| format!("{channel}|{t}")).unwrap_or_else(|| channel.clone())
                         } else {
                             channel.clone()
                         };
+                        let cleaned_for_policy = text.replace(&format!("<@{}>", cur.bot_user_id), "").trim().to_string();
+                        let has_prompt = bridge.has_pending_prompt(&peer);
+                        let reply_target = if is_group { channel.clone() } else { user_id.clone() };
                         let decision = check_inbound(
                             "slack",
                             &cur.policy,
@@ -290,19 +360,22 @@ async fn serve_socket(
                             &user_id,
                             &user_id,
                             if is_group { Some(channel.as_str()) } else { None },
-                            &text,
+                            &reply_target,
+                            &cleaned_for_policy,
                             false,
+                            has_prompt,
                         );
                         match decision {
                             InboundDecision::Allow { stripped_text } => {
-                                let clean = stripped_text.replace(&format!("<@{}>", cur.bot_user_id), "").trim().to_string();
-                                record_log("slack", "in", &user_id, &user_id, &clean, true);
-                                let outs = bridge.handle_message(sessions, &peer, &clean, &cur.policy, None).await;
+                                record_log("slack", "in", &user_id, &user_id, &stripped_text, true);
+                                let outs = bridge.handle_message(sessions, &peer, &stripped_text, &cur.policy, None, false).await;
                                 dispatch_slack_outs(&http, bot_token, outs).await;
                             }
-                            InboundDecision::PairRequired { code, .. } => {
+                            InboundDecision::PairRequired { code, send_notice, .. } => {
                                 record_log("slack", "blocked", &user_id, &user_id, &format!("Pairing required ({code})"), false);
-                                let _ = post_slack(&http, bot_token, &peer, &format!("Approval required before chatting with LS Code.\nPairing code: `{code}`\nApprove in LS Code → Channels → Slack."), None).await;
+                                if send_notice {
+                                    let _ = post_slack(&http, bot_token, &peer, &format!("Approval required before chatting with LS Code.\nPairing code: `{code}`\nApprove in LS Code → Channels → Slack."), None).await;
+                                }
                             }
                             InboundDecision::Drop(_) => {}
                         }
@@ -345,35 +418,42 @@ async fn dispatch_slack_outs(http: &reqwest::Client, bot_token: &str, outs: Vec<
                 }
             }
             OutMsg::Permission { peer, session_id, perm_id, title, summary, detail, allow_always } => {
-                let det = if detail.is_empty() { String::new() } else { format!("\n```{}\n```", crate::tools::clip(&detail, 1400)) };
+                let det = if detail.is_empty() { String::new() } else { format!("\n```\n{}\n```", crate::tools::clip(&detail, 1400)) };
+                let section_txt = crate::tools::clip(&format!("*{title}*\n{summary}{det}"), 2850);
                 let mut elems = vec![json!({ "type": "button", "style": "primary", "text": { "type": "plain_text", "text": "Yes" }, "value": format!("{session_id}:{perm_id}:once") })];
                 if allow_always {
                     elems.push(json!({ "type": "button", "text": { "type": "plain_text", "text": "Yes, always" }, "value": format!("{session_id}:{perm_id}:always") }));
                 }
                 elems.push(json!({ "type": "button", "style": "danger", "text": { "type": "plain_text", "text": "No" }, "value": format!("{session_id}:{perm_id}:deny") }));
                 let blocks = json!([
-                    { "type": "section", "text": { "type": "mrkdwn", "text": format!("*{title}*\n{summary}{det}") } },
+                    { "type": "section", "text": { "type": "mrkdwn", "text": section_txt } },
                     { "type": "actions", "elements": elems }
                 ]);
                 let _ = post_slack(http, bot_token, &peer, &format!("{title}: {summary}"), Some(blocks)).await;
             }
             OutMsg::Question { peer, session_id, qid, question, options } => {
-                let elems: Vec<Value> = options
-                    .iter()
-                    .take(5)
-                    .enumerate()
-                    .map(|(i, o)| json!({ "type": "button", "text": { "type": "plain_text", "text": crate::tools::clip(o, 70) }, "value": format!("q:{session_id}:{qid}:{i}") }))
-                    .collect();
-                let blocks = json!([
-                    { "type": "section", "text": { "type": "mrkdwn", "text": format!("{question}\n_(Pick a button or reply with your own answer.)_") } },
-                    { "type": "actions", "elements": elems }
-                ]);
-                let _ = post_slack(http, bot_token, &peer, &question, Some(blocks)).await;
+                let qtxt = crate::tools::clip(&format!("{question}\n_(Pick a button or reply with your own answer.)_"), 2850);
+                let blocks = if options.is_empty() {
+                    None
+                } else {
+                    let elems: Vec<Value> = options
+                        .iter()
+                        .take(5)
+                        .enumerate()
+                        .map(|(i, o)| json!({ "type": "button", "text": { "type": "plain_text", "text": crate::tools::clip(o, 70) }, "value": format!("q:{session_id}:{qid}:{i}") }))
+                        .collect();
+                    Some(json!([
+                        { "type": "section", "text": { "type": "mrkdwn", "text": qtxt } },
+                        { "type": "actions", "elements": elems }
+                    ]))
+                };
+                let _ = post_slack(http, bot_token, &peer, &qtxt, blocks).await;
             }
             OutMsg::GoalReview { peer, session_id, perm_id, criteria } => {
                 let list: String = criteria.iter().map(|c| format!("• {c}\n")).collect();
+                let txt = crate::tools::clip(&format!("*Goal Criteria*\n{list}"), 2850);
                 let blocks = json!([
-                    { "type": "section", "text": { "type": "mrkdwn", "text": format!("*Goal Criteria*\n{list}") } },
+                    { "type": "section", "text": { "type": "mrkdwn", "text": txt } },
                     { "type": "actions", "elements": [
                         { "type": "button", "style": "primary", "text": { "type": "plain_text", "text": "Start Goal" }, "value": format!("{session_id}:{perm_id}:once") },
                         { "type": "button", "style": "danger", "text": { "type": "plain_text", "text": "Cancel" }, "value": format!("{session_id}:{perm_id}:deny") }

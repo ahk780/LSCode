@@ -314,6 +314,8 @@
   }
 
   function openInspector(tab) {
+    if (window.channelsPage?.state?.open) window.channelsPage.show(false);
+    if (window.crewPage?.state?.open) window.crewPage.show(false);
     if (tab) ST.insTab = tab;
     const wasOpen = ST.insOpen;
     ST.insOpen = true;
@@ -1125,6 +1127,8 @@
     if (count) count.textContent = `${ST.findAt + 1} / ${n}`;
   }
   function openFind() {
+    if (window.channelsPage?.state?.open) window.channelsPage.show(false);
+    if (window.crewPage?.state?.open) window.crewPage.show(false);
     const bar = $("find-bar");
     if (!bar) return;
     bar.hidden = false;
@@ -1413,11 +1417,22 @@
     proxy: "firewall vpn corporate http socks",
     About: "version update defaults reset account",
   };
+  const CHANNEL_SEARCH_MAP = [
+    ["whatsapp", "WhatsApp QR Scan", ["whatsapp", "wa", "qr", "phone code", "baileys", "cloud api"]],
+    ["telegram", "Telegram Bot", ["telegram", "botfather"]],
+    ["discord", "Discord Bot", ["discord"]],
+    ["slack", "Slack Bot", ["slack", "socket mode"]],
+    ["matrix", "Matrix / Element", ["matrix", "element", "synapse"]],
+    ["mattermost", "Mattermost", ["mattermost"]],
+    ["signal", "Signal", ["signal"]],
+    ["webhooks", "Webhooks & Alerts", ["webhook", "teams", "google chat", "gchat", "ntfy", "alert", "notification"]],
+    ["activity", "Pairing & Activity Log", ["pairing", "outbound", "firewall", "allowlist", "channel", "social", "messaging"]],
+  ];
   let setFilterVal = "";
   function filterSettingsNav() {
     const nav = $("settings-nav");
     if (!nav) return;
-    nav.querySelectorAll(".set-empty").forEach((x) => x.remove());
+    nav.querySelectorAll(".set-empty, .set-ch-jump").forEach((x) => x.remove());
     let curHeader = null, curCount = 0, totalVisible = 0;
     for (const node of [...nav.children]) {
       if (node.classList.contains("set-group-h")) {
@@ -1432,7 +1447,25 @@
       }
     }
     if (curHeader) curHeader.hidden = curCount === 0;
-    if (totalVisible === 0 && setFilterVal) {
+    let jumped = false;
+    if (setFilterVal && window.channelsPage) {
+      const hit = CHANNEL_SEARCH_MAP.find(([, title, keys]) =>
+        title.toLowerCase().includes(setFilterVal) || keys.some((k) => k.includes(setFilterVal) || setFilterVal.includes(k))
+      );
+      if (hit) {
+        jumped = true;
+        const [tab, label] = hit;
+        const jb = el("button", "set-ch-jump");
+        jb.type = "button";
+        jb.append(el("span", "set-ch-k", "Moved to Channels Hub"), el("span", "set-ch-v", `Open ${label} →`));
+        jb.addEventListener("click", () => {
+          $("settings").hidden = true;
+          window.channelsPage.show(true, tab);
+        });
+        nav.appendChild(jb);
+      }
+    }
+    if (totalVisible === 0 && !jumped && setFilterVal) {
       nav.appendChild(el("div", "set-empty", "No settings match that search."));
     }
   }

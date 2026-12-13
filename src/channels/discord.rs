@@ -1,6 +1,8 @@
 //! Discord Bot two-way channel using Discord Gateway v10 WebSocket (`tokio-tungstenite`)
-//! + Discord REST API v10 (`reqwest`) with native ActionRow buttons for approvals & questions.
+//! + Discord REST API v10 (`reqwest`) with Heartbeat ACK monitoring, Gateway Resume (Op 6),
+//! thread replies, and native ActionRow buttons for approvals & questions.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,7 +76,6 @@ pub fn disconnect() -> Result<bool, String> {
     let had = cfg.discord.take().is_some();
     delete_secret("discord");
     cfg.save()?;
-    set_runtime("discord", ChannelRuntime::off());
     Ok(had)
 }
 
@@ -94,6 +95,19 @@ async fn rest_post(http: &reqwest::Client, token: &str, path: &str, body: Value)
     Ok(res.json().await.unwrap_or(Value::Null))
 }
 
+async fn rest_get(http: &reqwest::Client, token: &str, path: &str) -> Result<Value, String> {
+    let res = http
+        .get(format!("{DISCORD_API}{path}"))
+        .header("Authorization", format!("Bot {token}"))
+        .send()
+        .await
+        .map_err(|_| "Could not reach Discord API".to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("Discord API HTTP {}", res.status().as_u16()));
+    }
+    res.json().await.map_err(|_| "Unreadable Discord JSON".to_string())
+}
+
 /// Sends a message to either a Discord channel ID or `user:<user_id>` (auto-opens DM channel).
 pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
     let token = tokio::task::spawn_blocking(|| load_secret("discord"))
@@ -102,20 +116,24 @@ pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
         .flatten()
         .ok_or_else(|| "Discord bot is not connected.".to_string())?;
     let http = client()?;
-    let channel_id = if let Some(uid) = target.strip_prefix("user:").or_else(|| target.strip_prefix("dm:")) {
-        let dm = rest_post(&http, &token, "/users/@me/channels", json!({ "recipient_id": uid.trim() })).await?;
-        dm.get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Could not open Discord DM channel.".to_string())?
-            .to_string()
-    } else {
-        target.trim().to_string()
-    };
-    for part in chunks(text, DISCORD_CHUNK) {
-        rest_post(&http, &token, &format!("/channels/{channel_id}/messages"), json!({ "content": part })).await?;
+    let res = async {
+        let channel_id = if let Some(uid) = target.strip_prefix("user:").or_else(|| target.strip_prefix("dm:")) {
+            let dm = rest_post(&http, &token, "/users/@me/channels", json!({ "recipient_id": uid.trim() })).await?;
+            dm.get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Could not open Discord DM channel.".to_string())?
+                .to_string()
+        } else {
+            target.trim().to_string()
+        };
+        for part in chunks(text, DISCORD_CHUNK) {
+            rest_post(&http, &token, &format!("/channels/{channel_id}/messages"), json!({ "content": part })).await?;
+        }
+        Ok(())
     }
-    record_log("discord", "out", target, target, text, true);
-    Ok(())
+    .await;
+    record_log("discord", "out", target, target, text, res.is_ok());
+    res
 }
 
 async fn send_typing(http: &reqwest::Client, token: &str, channel_id: &str) {
@@ -126,11 +144,25 @@ async fn send_typing(http: &reqwest::Client, token: &str, channel_id: &str) {
         .await;
 }
 
+struct ResumeState {
+    gateway_url: String,
+    session_id: Option<String>,
+    seq: Option<u64>,
+}
+
 pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
+    let mut resume = ResumeState {
+        gateway_url: DISCORD_GW.to_string(),
+        session_id: None,
+        seq: None,
+    };
+    let mut last_token = String::new();
     loop {
         let cfg = Config::load();
         let Some(dcfg) = cfg.discord.filter(|d| d.enabled) else {
             set_runtime("discord", ChannelRuntime::off());
+            resume.session_id = None;
+            resume.seq = None;
             tokio::select! {
                 _ = wake.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -146,103 +178,199 @@ pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
             }
             continue;
         };
+        if token != last_token {
+            last_token = token.clone();
+            resume.session_id = None;
+            resume.seq = None;
+            resume.gateway_url = DISCORD_GW.to_string();
+        }
         set_runtime("discord", ChannelRuntime {
             state: "connecting".to_string(),
             detail: format!("Connecting Gateway for {}...", dcfg.bot_name),
             linked_as: Some(dcfg.bot_name.clone()),
             ..Default::default()
         });
-        serve_gateway(&sessions, &token, &dcfg, &wake).await;
+        let fatal = serve_gateway(&sessions, &token, &dcfg, &wake, &mut resume).await;
+        let backoff = if fatal { 30 } else { 4 };
         tokio::select! {
             _ = wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
         }
     }
 }
 
-async fn serve_gateway(sessions: &Sessions, token: &str, dcfg: &DiscordConfig, wake: &Arc<tokio::sync::Notify>) {
-    let Ok(http) = client() else { return };
-    let Ok((ws, _)) = tokio_tungstenite::connect_async(DISCORD_GW).await else {
+/// Returns `true` if Discord closed with a non-recoverable configuration error (e.g., 4014 Disallowed Intent).
+async fn serve_gateway(
+    sessions: &Sessions,
+    token: &str,
+    dcfg: &DiscordConfig,
+    wake: &Arc<tokio::sync::Notify>,
+    resume: &mut ResumeState,
+) -> bool {
+    let Ok(http) = client() else { return false };
+    let url = if resume.session_id.is_some() && !resume.gateway_url.is_empty() {
+        resume.gateway_url.as_str()
+    } else {
+        DISCORD_GW
+    };
+    let Ok((ws, _)) = tokio_tungstenite::connect_async(url).await else {
         set_runtime("discord", ChannelRuntime::error("Could not connect to Discord Gateway."));
-        return;
+        resume.session_id = None;
+        return false;
     };
     let (mut write, mut read) = ws.split();
-    let mut seq: Option<u64> = None;
     let mut hb_ms = 41_250u64;
     let mut hb_interval = tokio::time::interval(Duration::from_millis(hb_ms));
     hb_interval.reset();
     let mut identified = false;
+    let mut waiting_ack = false;
     let mut bridge = PeerBridge::new();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut beats = 0u32;
+    // Cache thread_id -> parent_channel_id so threads inherit parent channel allowlist rules.
+    let mut thread_parents: HashMap<String, Option<String>> = HashMap::new();
 
     loop {
         tokio::select! {
             _ = wake.notified() => {
-                if !Config::load().discord.is_some_and(|d| d.enabled) {
-                    break;
+                let expected = token.to_string();
+                let changed = tokio::task::spawn_blocking(move || {
+                    !Config::load().discord.is_some_and(|d| d.enabled) || load_secret("discord").as_deref() != Some(expected.as_str())
+                })
+                .await
+                .unwrap_or(false);
+                if changed {
+                    return false;
                 }
             }
             _ = hb_interval.tick() => {
                 if identified {
-                    let hb = json!({ "op": 1, "d": seq });
+                    if waiting_ack {
+                        // Missed previous Heartbeat ACK -> zombie socket; reconnect & resume.
+                        return false;
+                    }
+                    waiting_ack = true;
+                    let hb = json!({ "op": 1, "d": resume.seq });
                     if write.send(WsMsg::Text(hb.to_string().into())).await.is_err() {
-                        break;
+                        return false;
                     }
                 }
             }
             _ = tick.tick() => {
+                beats = beats.wrapping_add(1);
                 if !Config::load().discord.is_some_and(|d| d.enabled) {
-                    break;
+                    return false;
                 }
                 for peer in bridge.busy_peers_needing_typing() {
                     send_typing(&http, token, &peer).await;
                 }
+                if beats % 12 == 0 {
+                    bridge.prune_idle(sessions);
+                }
             }
             frame = read.next() => {
-                let Some(Ok(msg)) = frame else { break };
+                let Some(Ok(msg)) = frame else { return false };
                 let text = match msg {
                     WsMsg::Text(t) => t.to_string(),
-                    WsMsg::Close(_) => break,
+                    WsMsg::Ping(p) => {
+                        let _ = write.send(WsMsg::Pong(p)).await;
+                        continue;
+                    }
+                    WsMsg::Close(cf) => {
+                        if let Some(code) = cf.map(|f| u16::from(f.code)) {
+                            match code {
+                                4004 => {
+                                    resume.session_id = None;
+                                    set_runtime("discord", ChannelRuntime::error("Discord authentication failed (4004): bot token is invalid or revoked."));
+                                    return true;
+                                }
+                                4014 => {
+                                    resume.session_id = None;
+                                    set_runtime("discord", ChannelRuntime::error("Discord Disallowed Intent (4014): enable Message Content Intent in Discord Developer Portal → Bot → Privileged Gateway Intents."));
+                                    return true;
+                                }
+                                4010 | 4011 | 4012 | 4013 => {
+                                    resume.session_id = None;
+                                    set_runtime("discord", ChannelRuntime::error(format!("Discord Gateway rejected connection (close code {code}).")));
+                                    return true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        return false;
+                    }
                     _ => continue,
                 };
                 let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                 if let Some(s) = v.get("s").and_then(Value::as_u64) {
-                    seq = Some(s);
+                    resume.seq = Some(s);
                 }
                 let op = v.get("op").and_then(Value::as_u64).unwrap_or(99);
                 match op {
                     10 => {
-                        // Hello -> start heartbeat & IDENTIFY
                         hb_ms = v.pointer("/d/heartbeat_interval").and_then(Value::as_u64).unwrap_or(41_250).max(5_000);
                         hb_interval = tokio::time::interval(Duration::from_millis(hb_ms));
                         hb_interval.reset();
-                        let ident = json!({
-                            "op": 2,
-                            "d": {
-                                "token": token,
-                                "intents": INTENTS,
-                                "properties": { "os": std::env::consts::OS, "browser": "lscode", "device": "lscode" }
-                            }
-                        });
-                        if write.send(WsMsg::Text(ident.to_string().into())).await.is_err() {
-                            break;
+                        waiting_ack = false;
+                        let auth_frame = if let Some(sid) = &resume.session_id {
+                            json!({
+                                "op": 6,
+                                "d": { "token": token, "session_id": sid, "seq": resume.seq }
+                            })
+                        } else {
+                            json!({
+                                "op": 2,
+                                "d": {
+                                    "token": token,
+                                    "intents": INTENTS,
+                                    "properties": { "os": std::env::consts::OS, "browser": "lscode", "device": "lscode" }
+                                }
+                            })
+                        };
+                        if write.send(WsMsg::Text(auth_frame.to_string().into())).await.is_err() {
+                            return false;
                         }
                         identified = true;
                     }
-                    1 => {
-                        let _ = write.send(WsMsg::Text(json!({ "op": 1, "d": seq }).to_string().into())).await;
+                    11 => {
+                        waiting_ack = false;
                     }
-                    7 | 9 => break, // Reconnect / Invalid Session
+                    1 => {
+                        let _ = write.send(WsMsg::Text(json!({ "op": 1, "d": resume.seq }).to_string().into())).await;
+                    }
+                    7 => return false, // Reconnect & resume
+                    9 => {
+                        // Invalid Session: clear session_id if not resumable
+                        if v.get("d").and_then(Value::as_bool) != Some(true) {
+                            resume.session_id = None;
+                            resume.seq = None;
+                        }
+                        return false;
+                    }
                     0 => {
                         let ev_type = v.get("t").and_then(Value::as_str).unwrap_or("");
                         let d = v.get("d").cloned().unwrap_or(Value::Null);
                         match ev_type {
                             "READY" => {
+                                if let Some(sid) = d.get("session_id").and_then(Value::as_str) {
+                                    resume.session_id = Some(sid.to_string());
+                                }
+                                if let Some(rurl) = d.get("resume_gateway_url").and_then(Value::as_str) {
+                                    resume.gateway_url = format!("{}/?v=10&encoding=json", rurl.trim_end_matches('/'));
+                                }
                                 let uname = d.pointer("/user/username").and_then(Value::as_str).unwrap_or(&dcfg.bot_name);
                                 set_runtime("discord", ChannelRuntime {
                                     state: "connected".to_string(),
                                     detail: format!("Connected to Discord as {uname}"),
                                     linked_as: Some(uname.to_string()),
+                                    ..Default::default()
+                                });
+                            }
+                            "RESUMED" => {
+                                set_runtime("discord", ChannelRuntime {
+                                    state: "connected".to_string(),
+                                    detail: format!("Connected to Discord as {} (resumed)", dcfg.bot_name),
+                                    linked_as: Some(dcfg.bot_name.clone()),
                                     ..Default::default()
                                 });
                             }
@@ -260,6 +388,7 @@ async fn serve_gateway(sessions: &Sessions, token: &str, dcfg: &DiscordConfig, w
                                     .unwrap_or(&author_id)
                                     .to_string();
                                 let channel_id = d.get("channel_id").and_then(Value::as_str).unwrap_or("").to_string();
+                                let message_id = d.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                                 let is_group = d.get("guild_id").and_then(Value::as_str).is_some();
                                 let raw_text = d.get("content").and_then(Value::as_str).unwrap_or("").trim().to_string();
                                 if raw_text.is_empty() || channel_id.is_empty() {
@@ -272,6 +401,47 @@ async fn serve_gateway(sessions: &Sessions, token: &str, dcfg: &DiscordConfig, w
 
                                 let cfg = Config::load();
                                 let Some(cur) = cfg.discord else { continue };
+
+                                // If message is inside a Discord thread, check parent channel ID against `allowed_groups` too!
+                                let mut effective_group_id = channel_id.clone();
+                                let mut is_existing_thread = false;
+                                if is_group {
+                                    let directly_allowed = cur.policy.allowed_groups.iter().any(|g| g.id == channel_id);
+                                    if !directly_allowed {
+                                        let parent = if let Some(cached) = thread_parents.get(&channel_id) {
+                                            cached.clone()
+                                        } else {
+                                            let p = rest_get(&http, token, &format!("/channels/{channel_id}")).await.ok().and_then(|ch| {
+                                                let ch_type = ch.get("type").and_then(Value::as_u64).unwrap_or(0);
+                                                if matches!(ch_type, 10 | 11 | 12) {
+                                                    ch.get("parent_id").and_then(Value::as_str).map(str::to_string)
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                            if thread_parents.len() > 256 {
+                                                thread_parents.clear();
+                                            }
+                                            thread_parents.insert(channel_id.clone(), p.clone());
+                                            p
+                                        };
+                                        if let Some(pid) = parent {
+                                            is_existing_thread = true;
+                                            if cur.policy.allowed_groups.iter().any(|g| g.id == pid) {
+                                                effective_group_id = pid;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let cleaned_for_policy = raw_text
+                                    .replace(&format!("<@{}>", cur.bot_id), "")
+                                    .replace(&format!("<@!{}>", cur.bot_id), "")
+                                    .trim()
+                                    .to_string();
+
+                                let has_prompt = bridge.has_pending_prompt(&channel_id);
+                                let reply_target = if is_group { channel_id.clone() } else { format!("user:{author_id}") };
                                 let decision = check_inbound(
                                     "discord",
                                     &cur.policy,
@@ -280,63 +450,106 @@ async fn serve_gateway(sessions: &Sessions, token: &str, dcfg: &DiscordConfig, w
                                     mentioned,
                                     &author_id,
                                     &author_name,
-                                    if is_group { Some(channel_id.as_str()) } else { None },
-                                    &raw_text,
+                                    if is_group { Some(effective_group_id.as_str()) } else { None },
+                                    &reply_target,
+                                    &cleaned_for_policy,
                                     false,
+                                    has_prompt,
                                 );
                                 match decision {
                                     InboundDecision::Allow { stripped_text } => {
-                                        let cleaned = stripped_text
-                                            .replace(&format!("<@{}>", cur.bot_id), "")
-                                            .replace(&format!("<@!{}>", cur.bot_id), "")
-                                            .trim()
-                                            .to_string();
-                                        record_log("discord", "in", &author_id, &author_name, &cleaned, true);
+                                        // Optionally spin up a clean Discord thread in guild channels when `thread_replies` is enabled.
+                                        let target_channel = if is_group && cur.thread_replies && !is_existing_thread && !message_id.is_empty() && !has_prompt {
+                                            let thread_title = crate::tools::clip(&stripped_text, 80);
+                                            match rest_post(
+                                                &http,
+                                                token,
+                                                &format!("/channels/{channel_id}/messages/{message_id}/threads"),
+                                                json!({ "name": if thread_title.is_empty() { "LS Code Task".to_string() } else { thread_title }, "auto_archive_duration": 1440 }),
+                                            )
+                                            .await
+                                            {
+                                                Ok(th) => {
+                                                    if let Some(tid) = th.get("id").and_then(Value::as_str) {
+                                                        thread_parents.insert(tid.to_string(), Some(channel_id.clone()));
+                                                        tid.to_string()
+                                                    } else {
+                                                        channel_id.clone()
+                                                    }
+                                                }
+                                                Err(_) => channel_id.clone(),
+                                            }
+                                        } else {
+                                            channel_id.clone()
+                                        };
+                                        record_log("discord", "in", &author_id, &author_name, &stripped_text, true);
                                         let outs = bridge
-                                            .handle_message(sessions, &channel_id, &cleaned, &cur.policy, None)
+                                            .handle_message(sessions, &target_channel, &stripped_text, &cur.policy, None, false)
                                             .await;
                                         dispatch_discord_outs(&http, token, outs).await;
                                     }
-                                    InboundDecision::PairRequired { code, .. } => {
+                                    InboundDecision::PairRequired { code, send_notice, .. } => {
                                         record_log("discord", "blocked", &author_id, &author_name, &format!("Pairing required ({code})"), false);
-                                        let _ = rest_post(
-                                            &http,
-                                            token,
-                                            &format!("/channels/{channel_id}/messages"),
-                                            json!({ "content": format!("Approval required before chatting with LS Code.\nPairing code: `{code}`\nApprove in LS Code → Channels → Discord.") }),
-                                        )
-                                        .await;
+                                        if send_notice {
+                                            let _ = rest_post(
+                                                &http,
+                                                token,
+                                                &format!("/channels/{channel_id}/messages"),
+                                                json!({ "content": format!("Approval required before chatting with LS Code.\nPairing code: `{code}`\nApprove in LS Code → Channels → Discord.") }),
+                                            )
+                                            .await;
+                                        }
                                     }
                                     InboundDecision::Drop(_) => {}
                                 }
                             }
                             "INTERACTION_CREATE" => {
+                                // Only handle Message Component (Button) interactions (type == 3).
+                                if d.get("type").and_then(Value::as_u64) != Some(3) {
+                                    continue;
+                                }
                                 let iid = d.get("id").and_then(Value::as_str).unwrap_or("");
                                 let itoken = d.get("token").and_then(Value::as_str).unwrap_or("");
                                 let custom_id = d.pointer("/data/custom_id").and_then(Value::as_str).unwrap_or("");
                                 let channel_id = d.get("channel_id").and_then(Value::as_str).unwrap_or("");
+                                let is_group = d.get("guild_id").and_then(Value::as_str).is_some();
                                 let uid = d.pointer("/member/user/id")
                                     .or_else(|| d.pointer("/user/id"))
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
                                 let cfg = Config::load();
+                                let parent_id = thread_parents.get(channel_id).and_then(|p| p.as_deref());
                                 let allowed = cfg.discord.as_ref().is_some_and(|c| {
                                     c.policy.dm_policy == DmPolicy::Open
                                         || c.policy.allowed_senders.iter().any(|s| s.id == uid)
+                                        || (is_group
+                                            && c.policy.allowed_groups.iter().any(|g| {
+                                                g.id == channel_id || parent_id == Some(g.id.as_str())
+                                            }))
                                 });
-                                let note = if allowed {
-                                    bridge.handle_button(sessions, channel_id, custom_id)
+                                if !allowed {
+                                    // Ephemeral refusal: NEVER wipe original prompt/buttons for unauthorized clickers!
+                                    let _ = http
+                                        .post(format!("{DISCORD_API}/interactions/{iid}/{itoken}/callback"))
+                                        .json(&json!({
+                                            "type": 4,
+                                            "data": { "content": "You are not authorized to answer this prompt.", "flags": 64 }
+                                        }))
+                                        .send()
+                                        .await;
                                 } else {
-                                    "Not allowed"
-                                };
-                                let _ = http
-                                    .post(format!("{DISCORD_API}/interactions/{iid}/{itoken}/callback"))
-                                    .json(&json!({
-                                        "type": 7,
-                                        "data": { "content": format!("*{note}*"), "components": [] }
-                                    }))
-                                    .send()
-                                    .await;
+                                    let note = bridge.handle_button(sessions, channel_id, custom_id);
+                                    let orig = d.pointer("/message/content").and_then(Value::as_str).unwrap_or("");
+                                    let updated = crate::tools::clip(&format!("{orig}\n\n*→ {note}*"), 1950);
+                                    let _ = http
+                                        .post(format!("{DISCORD_API}/interactions/{iid}/{itoken}/callback"))
+                                        .json(&json!({
+                                            "type": 7,
+                                            "data": { "content": updated, "components": [] }
+                                        }))
+                                        .send()
+                                        .await;
+                                }
                             }
                             _ => {}
                         }
@@ -345,7 +558,7 @@ async fn serve_gateway(sessions: &Sessions, token: &str, dcfg: &DiscordConfig, w
                 }
             }
             ev = bridge.ev_rx.recv() => {
-                let Some((peer, sid, event)) = ev else { break };
+                let Some((peer, sid, event)) = ev else { return false };
                 let outs = bridge.handle_event(&peer, &sid, event);
                 dispatch_discord_outs(&http, token, outs).await;
             }
@@ -366,6 +579,7 @@ async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<Ou
             }
             OutMsg::Permission { peer, session_id, perm_id, title, summary, detail, allow_always } => {
                 let det = if detail.is_empty() { String::new() } else { format!("\n```\n{}\n```", crate::tools::clip(&detail, 1200)) };
+                let content = crate::tools::clip(&format!("**{title}**\n{summary}{det}"), 1950);
                 let mut btns = vec![json!({ "type": 2, "style": 3, "label": "Yes", "custom_id": format!("{session_id}:{perm_id}:once") })];
                 if allow_always {
                     btns.push(json!({ "type": 2, "style": 1, "label": "Yes, always", "custom_id": format!("{session_id}:{perm_id}:always") }));
@@ -376,32 +590,33 @@ async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<Ou
                     token,
                     &format!("/channels/{peer}/messages"),
                     json!({
-                        "content": format!("**{title}**\n{summary}{det}"),
+                        "content": content,
                         "components": [{ "type": 1, "components": btns }]
                     }),
                 )
                 .await;
             }
             OutMsg::Question { peer, session_id, qid, question, options } => {
-                let btns: Vec<Value> = options
-                    .iter()
-                    .take(5)
-                    .enumerate()
-                    .map(|(i, o)| json!({ "type": 2, "style": 2, "label": crate::tools::clip(o, 75), "custom_id": format!("q:{session_id}:{qid}:{i}") }))
-                    .collect();
-                let _ = rest_post(
-                    http,
-                    token,
-                    &format!("/channels/{peer}/messages"),
-                    json!({
-                        "content": format!("{question}\n*(Pick a button or type your own reply.)*"),
-                        "components": [{ "type": 1, "components": btns }]
-                    }),
-                )
-                .await;
+                let content = crate::tools::clip(
+                    &format!("{question}\n*(Pick a button or type your own reply.)*"),
+                    1950,
+                );
+                let body = if options.is_empty() {
+                    json!({ "content": content })
+                } else {
+                    let btns: Vec<Value> = options
+                        .iter()
+                        .take(5)
+                        .enumerate()
+                        .map(|(i, o)| json!({ "type": 2, "style": 2, "label": crate::tools::clip(o, 75), "custom_id": format!("q:{session_id}:{qid}:{i}") }))
+                        .collect();
+                    json!({ "content": content, "components": [{ "type": 1, "components": btns }] })
+                };
+                let _ = rest_post(http, token, &format!("/channels/{peer}/messages"), body).await;
             }
             OutMsg::GoalReview { peer, session_id, perm_id, criteria } => {
                 let list: String = criteria.iter().map(|c| format!("- {c}\n")).collect();
+                let content = crate::tools::clip(&format!("**Goal Criteria**\n{list}"), 1950);
                 let btns = vec![
                     json!({ "type": 2, "style": 3, "label": "Start Goal", "custom_id": format!("{session_id}:{perm_id}:once") }),
                     json!({ "type": 2, "style": 4, "label": "Cancel", "custom_id": format!("{session_id}:{perm_id}:deny") }),
@@ -410,10 +625,7 @@ async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<Ou
                     http,
                     token,
                     &format!("/channels/{peer}/messages"),
-                    json!({
-                        "content": format!("**Goal Criteria**\n{list}"),
-                        "components": [{ "type": 1, "components": btns }]
-                    }),
+                    json!({ "content": content, "components": [{ "type": 1, "components": btns }] }),
                 )
                 .await;
             }

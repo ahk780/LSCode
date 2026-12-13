@@ -181,9 +181,55 @@ pub async fn act(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate:
             return Ok("Refreshing your WhatsApp groups…".to_string());
         }
         "wa_disconnect" => {
-            let _ = crate::daemon::channel_rpc("wa_disconnect", json!({}), false).await;
-            crate::channels::whatsapp::wipe_and_disable()?;
+            if crate::daemon::channel_rpc("wa_disconnect", json!({}), false).await.is_err() {
+                crate::channels::whatsapp::wipe_and_disable()?;
+            }
             return Ok("WhatsApp is unlinked and local auth keys were removed.".to_string());
+        }
+        "telegram_off" => {
+            let had = crate::channels::telegram_off()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had {
+                Ok("Telegram is disconnected. The bot's token is removed from this computer.".to_string())
+            } else {
+                Err("Telegram was not connected.".to_string())
+            };
+        }
+        "discord_off" => {
+            let had = crate::channels::discord::disconnect()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had { Ok("Discord disconnected and bot token removed.".to_string()) } else { Err("Discord was not connected.".to_string()) };
+        }
+        "slack_off" => {
+            let had = crate::channels::slack::disconnect()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had { Ok("Slack disconnected and tokens removed.".to_string()) } else { Err("Slack was not connected.".to_string()) };
+        }
+        "matrix_off" => {
+            let had = crate::channels::matrix::disconnect()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had { Ok("Matrix disconnected and access token removed.".to_string()) } else { Err("Matrix was not connected.".to_string()) };
+        }
+        "mattermost_off" => {
+            let had = crate::channels::mattermost::disconnect()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had { Ok("Mattermost disconnected and token removed.".to_string()) } else { Err("Mattermost was not connected.".to_string()) };
+        }
+        "signal_off" => {
+            let had = crate::channels::signal::disconnect()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had { Ok("Signal disconnected.".to_string()) } else { Err("Signal was not connected.".to_string()) };
+        }
+        "wa_cloud_save" => {
+            crate::channels::whatsapp::save_cloud_api(text(msg, "phone_id"), msg.get("token").and_then(Value::as_str).unwrap_or(""), cwd)?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return Ok("WhatsApp Business Cloud API saved. Add allowed outbound numbers below.".to_string());
+        }
+        "channel_save_policy" => {
+            let ch = text(msg, "channel");
+            crate::channels::save_policy(ch, msg)?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return Ok(format!("Saved {ch} settings."));
         }
         "telegram_connect" => {
             let (bot, code) = crate::channels::telegram_connect(msg.get("token").and_then(Value::as_str).unwrap_or("").trim(), cwd).await?;
@@ -252,19 +298,27 @@ pub async fn act(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate:
         "channel_pair_approve" => {
             let id = text(msg, "id");
             let also_outbound = msg["also_outbound"].as_bool().unwrap_or(false);
+            if let Ok(v) = crate::daemon::channel_rpc("pair_approve", json!({ "id": id, "also_outbound": also_outbound }), false).await {
+                let sname = v.get("sender_name").and_then(Value::as_str).unwrap_or("sender");
+                let sid = v.get("sender_id").and_then(Value::as_str).unwrap_or("");
+                let ch = v.get("channel").and_then(Value::as_str).unwrap_or("channel");
+                return Ok(format!("Approved {sname} ({sid}) on {ch}."));
+            }
             let pair = crate::channels::approve_pair(id, also_outbound)?;
-            let _ = crate::daemon::channel_rpc(
-                "send_outbound",
-                json!({
-                    "channel": pair.channel,
-                    "target": pair.sender_id,
-                    "message": "Approved! You can now send tasks to LS Code. Send /help to see commands.",
-                    "bypass_policy": true,
-                }),
-                false,
-            )
-            .await;
             return Ok(format!("Approved {} ({}) on {}.", pair.sender_name, pair.sender_id, pair.channel));
+        }
+        "channel_pair_deny" => {
+            let id = text(msg, "id");
+            if crate::daemon::channel_rpc("pair_deny", json!({ "id": id }), false).await.is_err() {
+                crate::channels::deny_pair(id)?;
+            }
+            return Ok("Pairing request dismissed.".to_string());
+        }
+        "channels_clear_log" => {
+            if crate::daemon::channel_rpc("clear_log", json!({}), false).await.is_err() {
+                crate::channels::clear_log();
+            }
+            return Ok("Activity log cleared.".to_string());
         }
         _ => {}
     }
@@ -318,39 +372,6 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             let (bot, code) = crate::channels::telegram_new_code()?;
             Ok(format!("Send this code to @{bot} in Telegram to pair your chat: {code}"))
         }
-        "telegram_off" => match crate::channels::telegram_off()? {
-            true => Ok("Telegram is disconnected. The bot's token is removed from this computer.".to_string()),
-            false => Err("Telegram was not connected.".to_string()),
-        },
-        "wa_cloud_save" => {
-            crate::channels::whatsapp::save_cloud_api(text(msg, "phone_id"), msg.get("token").and_then(Value::as_str).unwrap_or(""), cwd)?;
-            Ok("WhatsApp Business Cloud API saved. Add allowed outbound numbers below.".to_string())
-        }
-        "discord_off" => match crate::channels::discord::disconnect()? {
-            true => Ok("Discord disconnected and bot token removed.".to_string()),
-            false => Err("Discord was not connected.".to_string()),
-        },
-        "slack_off" => match crate::channels::slack::disconnect()? {
-            true => Ok("Slack disconnected and tokens removed.".to_string()),
-            false => Err("Slack was not connected.".to_string()),
-        },
-        "matrix_off" => match crate::channels::matrix::disconnect()? {
-            true => Ok("Matrix disconnected and access token removed.".to_string()),
-            false => Err("Matrix was not connected.".to_string()),
-        },
-        "mattermost_off" => match crate::channels::mattermost::disconnect()? {
-            true => Ok("Mattermost disconnected and token removed.".to_string()),
-            false => Err("Mattermost was not connected.".to_string()),
-        },
-        "signal_off" => match crate::channels::signal::disconnect()? {
-            true => Ok("Signal disconnected.".to_string()),
-            false => Err("Signal was not connected.".to_string()),
-        },
-        "channel_save_policy" => {
-            let ch = text(msg, "channel");
-            crate::channels::save_policy(ch, msg)?;
-            Ok(format!("Saved {ch} settings."))
-        }
         "channel_contact_add" => {
             let ch = text(msg, "channel");
             let list = text(msg, "list");
@@ -359,7 +380,7 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             let note = text(msg, "note");
             let mode = text(msg, "mode");
             crate::channels::add_contact(ch, list, id, label, note, mode)?;
-            Ok(format!("Added {id} to {ch} {list} list."))
+            Ok(format!("Saved {id} in {ch} {list} list."))
         }
         "channel_contact_remove" => {
             let ch = text(msg, "channel");
@@ -368,20 +389,11 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             crate::channels::remove_contact(ch, list, id)?;
             Ok(format!("Removed {id} from {ch}."))
         }
-        "channel_pair_deny" => {
-            crate::channels::deny_pair(text(msg, "id"))?;
-            Ok("Pairing request dismissed.".to_string())
-        }
-        "channels_clear_log" => {
-            crate::channels::clear_log();
-            Ok("Activity log cleared.".to_string())
-        }
         "notify_add" => {
-            let events: Vec<String> = msg
+            let events = msg
                 .get("events")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
             let kind_opt = msg.get("kind").and_then(Value::as_str).filter(|s| !s.trim().is_empty() && *s != "auto");
             let allow_ai = msg["allow_ai_send"].as_bool().unwrap_or(false);
             let note = text(msg, "note");

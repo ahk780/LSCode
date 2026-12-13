@@ -582,14 +582,25 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
             return;
         }
         Hello::Channel { action, payload } => {
-            let reply = match crate::channels::handle_rpc(&action, payload).await {
-                Ok(data) => ToClient::Channel { ok: true, data, error: None },
-                Err(e) => ToClient::Channel { ok: false, data: serde_json::Value::Null, error: Some(e) },
+            // Gate sensitive channel mutations/sends to LS Code itself (matching Hello::Crew) so
+            // arbitrary local scripts/shell commands cannot bypass the outbound firewall via daemon.lock.
+            let reply = if action != "status" && !is_lscode(ends).await {
+                ToClient::Channel {
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: Some("Not permitted: channel actions can only be initiated by LS Code itself. If LS Code just updated, close and reopen it.".to_string()),
+                }
+            } else {
+                match crate::channels::handle_rpc(&action, payload).await {
+                    Ok(data) => ToClient::Channel { ok: true, data, error: None },
+                    Err(e) => ToClient::Channel { ok: false, data: serde_json::Value::Null, error: Some(e) },
+                }
             };
             let _ = send(&mut write, &reply).await;
             return;
         }
         Hello::Stop => {
+            crate::channels::shutdown_all().await;
             let all: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
             for s in &all {
                 s.handle.cancel();
@@ -801,6 +812,9 @@ async fn hand_over_when_replaced(sessions: Sessions, clients: Clients, lock: Loc
         if shut_gate(true) > 0 {
             continue;
         }
+        // Release channel connections (WhatsApp auth / Telegram getUpdates) BEFORE starting the replacement daemon
+        // so two copies never collide with 440 connectionReplaced or 409 Conflict.
+        crate::channels::shutdown_all().await;
         if !bring_up_new_copy(&lock).await {
             // It did not start. The file the service is found by is put back, in case the new copy
             // got as far as writing its own.
@@ -808,6 +822,7 @@ async fn hand_over_when_replaced(sessions: Sessions, clients: Clients, lock: Loc
             if read_lock().map(|l| l.pid != lock.pid).unwrap_or(true) {
                 let _ = write_lock(&lock);
             }
+            tokio::spawn(crate::channels::run_all(sessions.clone()));
             shut_gate(false);
             continue;
         }
@@ -879,6 +894,7 @@ pub async fn serve() -> Result<()> {
                 };
                 empty_since = if idle && !listening { empty_since.or(Some(Instant::now())) } else { None };
                 if replaced && idle || empty_since.map(|t| t.elapsed() > IDLE_EXIT).unwrap_or(false) {
+                    crate::channels::shutdown_all().await;
                     crate::local::stop_managed_server();
                     if !replaced {
                         let _ = std::fs::remove_file(lock_path());
@@ -1109,6 +1125,29 @@ async fn ensure(keep: bool) -> Result<(Lock, Option<Kept>)> {
         }
     }
     bail!("the background service did not start")
+}
+
+/// Fast synchronous check whether the daemon owning `pid` is currently reachable on loopback.
+pub fn is_daemon_pid_alive(pid: u32) -> bool {
+    let Some(lock) = read_lock() else { return false };
+    if lock.pid != pid {
+        return false;
+    }
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], lock.port)),
+        Duration::from_millis(120),
+    )
+    .is_ok()
+}
+
+/// Fast synchronous check whether any LS Code daemon is currently reachable on loopback.
+pub fn is_running_sync() -> bool {
+    let Some(lock) = read_lock() else { return false };
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], lock.port)),
+        Duration::from_millis(120),
+    )
+    .is_ok()
 }
 
 /// Brings the background service up if it is not running. Crews and scheduled tasks are run by it.

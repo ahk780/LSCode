@@ -37,16 +37,92 @@
     logFilter: "all",
     data: null,
     timer: null,
+    tickTimer: null,
+    busyTimer: null,
     lastSig: "",
+    drafts: {}, // { [formKey]: { [field]: value } }
+    pendingFormKey: "",
+    busyAct: "",
+    idSeq: 0,
   };
+
+  function nextId(prefix) {
+    Ch.idSeq += 1;
+    return `ch-${prefix}-${Ch.idSeq}`;
+  }
+
+  function draftGet(formKey, field, fallback) {
+    const bag = Ch.drafts[formKey];
+    if (bag && Object.prototype.hasOwnProperty.call(bag, field)) return bag[field];
+    return fallback;
+  }
+
+  function draftSet(formKey, field, val) {
+    if (!Ch.drafts[formKey]) Ch.drafts[formKey] = {};
+    Ch.drafts[formKey][field] = val;
+  }
+
+  function clearDraft(formKey) {
+    if (formKey && Ch.drafts[formKey]) delete Ch.drafts[formKey];
+  }
+
+  function hasDirtyDraft() {
+    for (const bag of Object.values(Ch.drafts)) {
+      if (!bag) continue;
+      for (const v of Object.values(bag)) {
+        if (typeof v === "string" && v.trim() !== "") return true;
+      }
+    }
+    return false;
+  }
+
+  function bindDraft(control, formKey, field, initialVal) {
+    const isCheck = control.type === "checkbox";
+    const cur = draftGet(formKey, field, initialVal);
+    if (isCheck) control.checked = !!cur;
+    else if (cur !== undefined && cur !== null) control.value = String(cur);
+    const ev = isCheck || control.tagName === "SELECT" ? "change" : "input";
+    control.addEventListener(ev, () => {
+      draftSet(formKey, field, isCheck ? control.checked : control.value);
+    });
+    return control;
+  }
 
   function ask() {
     if (document.hidden || !S.boot || !(S.boot.ready || S.boot.signedIn)) return;
     post({ t: "q", what: "channels" });
   }
 
-  function doAct(what, extra) {
+  function doAct(what, extra, opts) {
+    const o = opts || {};
+    if (o.formKey) Ch.pendingFormKey = o.formKey;
+    if (o.busyKey) {
+      Ch.busyAct = o.busyKey;
+      clearTimeout(Ch.busyTimer);
+      Ch.busyTimer = setTimeout(() => {
+        if (Ch.busyAct === o.busyKey) {
+          Ch.busyAct = "";
+          syncBusyButtons();
+        }
+      }, 15000);
+      syncBusyButtons();
+    }
     post({ t: "do", what, ...(extra || {}) });
+  }
+
+  function syncBusyButtons() {
+    const page = $("channels");
+    if (!page) return;
+    page.querySelectorAll("button[data-busy-key]").forEach((b) => {
+      const busy = !!Ch.busyAct && b.dataset.busyKey === Ch.busyAct;
+      b.disabled = busy;
+      if (busy) {
+        if (!b.dataset.origText) b.dataset.origText = b.textContent;
+        b.textContent = "Working…";
+      } else if (b.dataset.origText) {
+        b.textContent = b.dataset.origText;
+      }
+    });
   }
 
   function schedulePoll() {
@@ -55,6 +131,49 @@
     const linking = ["starting", "installing", "qr_ready", "pair_code_ready", "connecting"].includes(waState);
     const ms = Ch.open ? (linking ? 1500 : 3500) : 30000;
     Ch.timer = setInterval(ask, ms);
+  }
+
+  function scheduleClock() {
+    clearInterval(Ch.tickTimer);
+    if (!Ch.open) return;
+    Ch.tickTimer = setInterval(updateCountdowns, 1000);
+  }
+
+  function updateCountdowns() {
+    const page = $("channels");
+    if (!page || !Ch.open || !Ch.data) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    // WhatsApp QR rotation countdown (~20s typical Baileys QR window)
+    const wr = Ch.data.whatsapp?.runtime || {};
+    const exp = Number(wr.qr_expires_at || 0);
+    const timerTxt = page.querySelector("#wa-qr-timer-txt");
+    const barFill = page.querySelector("#wa-qr-bar-fill");
+    const timerWrap = page.querySelector("#wa-qr-timer");
+    if (timerWrap && timerTxt && barFill) {
+      if (wr.qr_svg && exp > 0) {
+        timerWrap.hidden = false;
+        const left = Math.max(0, exp - nowSec);
+        const pct = Math.max(0, Math.min(100, Math.round((left / 20) * 100)));
+        timerTxt.textContent = left > 0 ? `QR refreshes in ${left}s` : "Refreshing QR code…";
+        barFill.style.width = `${pct}%`;
+        barFill.classList.toggle("low", left <= 6);
+      } else {
+        timerWrap.hidden = true;
+      }
+    }
+    // Telegram pairing code expiry countdown
+    const tgExpEl = page.querySelector("#tg-pair-exp");
+    const tgExp = Number(Ch.data.telegram?.pair_expires || 0);
+    if (tgExpEl && tgExp > 0) {
+      const left = Math.max(0, tgExp - nowSec);
+      if (left > 0) {
+        const m = Math.floor(left / 60);
+        const s = left % 60;
+        tgExpEl.textContent = m > 0 ? `Expires in ${m}m ${String(s).padStart(2, "0")}s` : `Expires in ${s}s`;
+      } else {
+        tgExpEl.textContent = "Code expired — click New Pair Code";
+      }
+    }
   }
 
   // Safely injects a static SVG string (our pure-Rust QR code or static icon) using DOMParser.
@@ -80,16 +199,57 @@
     return sp;
   }
 
+  function copyText(text, btn, okLabel) {
+    if (!text) return;
+    const finish = () => {
+      if (btn) {
+        const prev = btn.dataset.copyOrig || btn.textContent;
+        btn.dataset.copyOrig = prev;
+        btn.textContent = okLabel || "Copied";
+        setTimeout(() => { btn.textContent = prev; }, 1500);
+      }
+      toast("Copied to clipboard.", 2200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(finish).catch(() => {
+        toast("Select and press Ctrl+C to copy.", 3000, true);
+      });
+    } else {
+      toast("Select and press Ctrl+C to copy.", 3000, true);
+    }
+  }
+
+  // 2-step inline confirmation button for destructive actions (unlink / disconnect / remove / clear).
+  function confirmBtn(label, confirmLabel, cls, onConfirm) {
+    const b = el("button", cls, label);
+    b.type = "button";
+    let armed = false;
+    let t = null;
+    const reset = () => {
+      armed = false;
+      clearTimeout(t);
+      b.textContent = label;
+      b.classList.remove("sure");
+    };
+    b.addEventListener("click", () => {
+      if (!armed) {
+        armed = true;
+        b.textContent = confirmLabel || `Confirm ${label}?`;
+        b.classList.add("sure");
+        clearTimeout(t);
+        t = setTimeout(reset, 4000);
+        return;
+      }
+      reset();
+      onConfirm();
+    });
+    return b;
+  }
+
   function runtimeOf(id) {
     if (!Ch.data) return { state: "off", detail: "" };
     if (id === "whatsapp") return Ch.data.whatsapp?.runtime || { state: "off", detail: "" };
     return Ch.data[id]?.runtime || { state: "off", detail: "" };
-  }
-
-  function isConnected(id) {
-    if (!Ch.data) return false;
-    if (id === "whatsapp") return !!(Ch.data.whatsapp?.enabled && (runtimeOf("whatsapp").state === "connected" || Ch.data.whatsapp?.mode === "cloud_api"));
-    return !!(Ch.data[id] && Ch.data[id].enabled);
   }
 
   function statusSummary(id) {
@@ -107,6 +267,7 @@
     if (id === "telegram") {
       const t = Ch.data?.telegram;
       if (!t) return { dot: "", label: "Not set up" };
+      if (rt.state === "error") return { dot: "err", label: "Error" };
       if (t.paired) return { dot: "on", label: `@${t.bot}` };
       return { dot: "wait", label: "Pair chat" };
     }
@@ -147,6 +308,7 @@
     $("channels").hidden = !Ch.open;
     drawSidebarButton();
     schedulePoll();
+    scheduleClock();
     if (Ch.open) {
       Ch.lastSig = "";
       render(true);
@@ -156,18 +318,39 @@
     }
   }
 
-  // Computes a structural signature so polling never blows away focused forms unnecessarily.
+  // Computes a complete structural signature so background polls never rebuild unchanged DOM.
   function dataSig(d) {
     if (!d) return "";
     const w = d.whatsapp || {};
     const wr = w.runtime || {};
+    const topLog = d.log?.[0];
     return JSON.stringify({
       tab: Ch.tab,
       waMode: Ch.waMode,
       logFilter: Ch.logFilter,
       live: d.live_count,
-      pending: (d.pending_pairs || []).map((p) => p.id),
-      wa: [w.enabled, w.mode, w.linked_phone, w.self_chat, w.read_receipts, w.typing_indicator, wr.state, wr.detail, wr.pair_code, !!wr.qr_svg, (wr.qr_raw || "").slice(-10), (wr.recent_groups || []).length, w.policy],
+      pending: (d.pending_pairs || []).map((p) => [p.id, p.code]),
+      wa: [
+        w.configured,
+        w.enabled,
+        w.mode,
+        w.linked_phone,
+        w.linked_name,
+        w.cloud_phone_id,
+        w.has_auth,
+        w.self_chat,
+        w.read_receipts,
+        w.typing_indicator,
+        wr.state,
+        wr.detail,
+        wr.linked_as,
+        wr.pair_code,
+        wr.qr_expires_at,
+        !!wr.qr_svg,
+        (wr.qr_raw || "").slice(-12),
+        (wr.recent_groups || []).length,
+        w.policy,
+      ],
       tg: d.telegram,
       dc: d.discord,
       sl: d.slack,
@@ -176,17 +359,18 @@
       sg: d.signal,
       wh: d.notify,
       logLen: (d.log || []).length,
-      logTop: d.log?.[0]?.at || 0,
+      logTop: topLog ? [topLog.at, topLog.direction, topLog.peer_id, (topLog.text || "").slice(0, 24)] : null,
     });
   }
 
-  // Surgically updates live QR box & status lines while the user is typing in an input.
+  // Surgically updates live QR box, countdown, pairing code, status lines, rail dots & header pills
+  // while the user is actively typing or editing a form so focus and drafts are never disturbed.
   function patchLiveNodes() {
     const page = $("channels");
     if (!page || !Ch.data) return;
+    const wr = Ch.data.whatsapp?.runtime || {};
     const qrSlot = page.querySelector("#wa-qr-live");
     if (qrSlot && Ch.tab === "whatsapp" && Ch.waMode === "qr") {
-      const wr = Ch.data.whatsapp?.runtime || {};
       const key = `${wr.state}|${(wr.qr_raw || "").slice(-12)}|${wr.detail || ""}`;
       if (qrSlot.dataset.qrKey !== key) {
         qrSlot.dataset.qrKey = key;
@@ -195,18 +379,38 @@
     }
     const stLine = page.querySelector("#wa-status-live");
     if (stLine) {
-      const wr = Ch.data.whatsapp?.runtime || {};
-      stLine.textContent = wr.detail || "Ready to link.";
+      const txt = stLine.querySelector(".wa-status-txt") || stLine;
+      txt.textContent = wr.detail || "Ready to link.";
       stLine.className = `wa-status-line${wr.state === "connected" ? " ok" : wr.state === "error" ? " err" : ""}`;
     }
-    const codeSlot = page.querySelector("#wa-code-live");
-    if (codeSlot) {
-      const code = Ch.data.whatsapp?.runtime?.pair_code || "";
+    const codeWrap = page.querySelector("#wa-code-wrap");
+    const codeVal = page.querySelector("#wa-code-val");
+    if (codeWrap && codeVal) {
+      const code = wr.pair_code || "";
       if (code) {
-        codeSlot.textContent = code;
-        codeSlot.hidden = false;
+        codeVal.textContent = code;
+        codeWrap.hidden = false;
       }
     }
+    // Patch rail dots/subtitles & header live count pill
+    for (const p of PLATFORMS) {
+      const btn = page.querySelector(`.ch-nav-btn[data-tab="${p.id}"]`);
+      if (!btn) continue;
+      const st = statusSummary(p.id);
+      const sub = btn.querySelector(".ch-nav-sub");
+      const dot = btn.querySelector(".ch-dot");
+      if (sub) sub.textContent = st.label;
+      if (dot) dot.className = `ch-dot${st.dot ? " " + st.dot : ""}`;
+    }
+    const livePill = page.querySelector("#ch-live-pill");
+    if (livePill) {
+      const liveN = Number(Ch.data.live_count || 0);
+      livePill.className = `ch-pill${liveN > 0 ? " ok" : ""}`;
+      livePill.textContent = "";
+      livePill.append(el("i"), document.createTextNode(liveN > 0 ? `${liveN} connected` : "None connected"));
+    }
+    updateCountdowns();
+    syncBusyButtons();
   }
 
   function fillQrBox(box, wr) {
@@ -229,21 +433,35 @@
     box.append(ph);
   }
 
+  function updateRailFades(wrap, rail) {
+    if (!wrap || !rail) return;
+    const max = rail.scrollWidth - rail.clientWidth;
+    wrap.classList.toggle("fade-l", max > 4 && rail.scrollLeft > 4);
+    wrap.classList.toggle("fade-r", max > 4 && rail.scrollLeft < max - 4);
+  }
+
   function render(force) {
     const page = $("channels");
     if (!page || !Ch.open) return;
     const sig = dataSig(Ch.data);
-    if (!force && sig === Ch.lastSig) return;
+    if (!force && sig === Ch.lastSig) {
+      updateCountdowns();
+      return;
+    }
 
-    // Never wipe an input the user is actively typing in during a background poll.
+    // Never wipe a focused input or an unsaved form draft during background polling.
     const active = document.activeElement;
-    if (!force && active && page.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) {
+    const editingInPage = active && page.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
+    if (!force && (editingInPage || hasDirtyDraft())) {
       patchLiveNodes();
       return;
     }
 
     const prevStage = page.querySelector(".ch-stage");
     const keepScroll = prevStage ? prevStage.scrollTop : 0;
+    const prevRail = page.querySelector(".ch-rail");
+    const keepRailX = prevRail ? prevRail.scrollLeft : 0;
+    const keepRailY = prevRail ? prevRail.scrollTop : 0;
     Ch.lastSig = sig;
     page.textContent = "";
 
@@ -271,6 +489,7 @@
     const pills = el("div", "ch-head-pills");
     const liveN = Number(Ch.data?.live_count || 0);
     const livePill = el("span", `ch-pill${liveN > 0 ? " ok" : ""}`);
+    livePill.id = "ch-live-pill";
     livePill.append(el("i"), document.createTextNode(liveN > 0 ? `${liveN} connected` : "None connected"));
     pills.append(livePill);
     const pendN = Number(Ch.data?.pending_count || 0);
@@ -287,9 +506,10 @@
     const refBtn = el("button", "btn small ghost");
     refBtn.type = "button";
     refBtn.title = "Refresh live channel status";
+    refBtn.setAttribute("aria-label", "Refresh live channel status");
     const refSvg = svgNode(CH_ICONS.refresh);
     if (refSvg) refBtn.append(refSvg);
-    refBtn.append(document.createTextNode("Refresh"));
+    refBtn.append(el("span", "ch-ref-lbl", "Refresh"));
     refBtn.addEventListener("click", () => ask());
     right.append(refBtn);
 
@@ -297,54 +517,68 @@
 
     // Body: Rail + Stage
     const body = el("div", "ch-body");
+    const railWrap = el("div", "ch-rail-wrap");
     const rail = el("nav", "ch-rail");
     rail.setAttribute("aria-label", "Messaging platforms");
+    rail.setAttribute("role", "tablist");
+
+    const tabOrder = [];
+    const addTab = (id, name, sub, icoCls, iconKey, dotCls, badgeCount) => {
+      const activeTab = Ch.tab === id;
+      const b = el("button", `ch-nav-btn${activeTab ? " on" : ""}`);
+      b.type = "button";
+      b.dataset.tab = id;
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(activeTab));
+      b.tabIndex = activeTab ? 0 : -1;
+      const meta = el("span", "ch-nav-meta");
+      meta.append(el("span", "ch-nav-name", name), el("span", "ch-nav-sub", sub));
+      b.append(iconSpan(`ch-nav-ico ${icoCls}`, CH_ICONS[iconKey]), meta);
+      if (badgeCount && badgeCount > 0) b.append(el("span", "ch-cnt", String(badgeCount)));
+      else if (dotCls !== null) b.append(el("span", `ch-dot${dotCls ? " " + dotCls : ""}`));
+      b.addEventListener("click", () => {
+        Ch.tab = id;
+        render(true);
+      });
+      tabOrder.push(b);
+      rail.append(b);
+    };
 
     rail.append(el("div", "ch-rail-sec", "Messaging Channels"));
     for (const p of PLATFORMS) {
       const st = statusSummary(p.id);
-      const b = el("button", `ch-nav-btn${Ch.tab === p.id ? " on" : ""}`);
-      b.type = "button";
-      b.dataset.tab = p.id;
-      const meta = el("span", "ch-nav-meta");
-      meta.append(el("span", "ch-nav-name", p.name), el("span", "ch-nav-sub", st.label));
-      const dot = el("span", `ch-dot${st.dot ? " " + st.dot : ""}`);
-      b.append(iconSpan(`ch-nav-ico ${p.cls}`, CH_ICONS[p.icon]), meta, dot);
-      b.addEventListener("click", () => { Ch.tab = p.id; render(true); });
-      rail.append(b);
+      addTab(p.id, p.name, st.label, p.cls, p.icon, st.dot, 0);
     }
 
     rail.append(el("div", "ch-rail-sec", "Alerts & Control"));
-    // Webhooks nav item
-    {
-      const nCount = (Ch.data?.notify || []).length;
-      const b = el("button", `ch-nav-btn${Ch.tab === "webhooks" ? " on" : ""}`);
-      b.type = "button";
-      const meta = el("span", "ch-nav-meta");
-      meta.append(el("span", "ch-nav-name", "Webhooks & Alerts"), el("span", "ch-nav-sub", nCount ? `${nCount} configured` : "Teams, GChat, Slack…"));
-      b.append(iconSpan("ch-nav-ico c-wh", CH_ICONS.wh), meta, el("span", `ch-dot${nCount ? " on" : ""}`));
-      b.addEventListener("click", () => { Ch.tab = "webhooks"; render(true); });
-      rail.append(b);
-    }
-    // Activity & Pairing Queue nav item
-    {
-      const b = el("button", `ch-nav-btn${Ch.tab === "activity" ? " on" : ""}`);
-      b.type = "button";
-      const meta = el("span", "ch-nav-meta");
-      meta.append(el("span", "ch-nav-name", "Pairing & Activity"), el("span", "ch-nav-sub", pendN ? `${pendN} awaiting approval` : `${(Ch.data?.log || []).length} events`));
-      b.append(iconSpan("ch-nav-ico", CH_ICONS.act), meta);
-      if (pendN > 0) b.append(el("span", "ch-cnt", String(pendN)));
-      b.addEventListener("click", () => { Ch.tab = "activity"; render(true); });
-      rail.append(b);
-    }
+    const nCount = (Ch.data?.notify || []).length;
+    addTab("webhooks", "Webhooks & Alerts", nCount ? `${nCount} configured` : "Teams, GChat, Slack…", "c-wh", "wh", nCount ? "on" : "", 0);
+    addTab("activity", "Pairing & Activity", pendN ? `${pendN} awaiting approval` : `${(Ch.data?.log || []).length} events`, "", "act", null, pendN);
+
+    rail.addEventListener("keydown", (e) => {
+      if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+      const idx = tabOrder.findIndex((b) => b.dataset.tab === Ch.tab);
+      if (idx < 0) return;
+      e.preventDefault();
+      let next = idx;
+      if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (idx + 1) % tabOrder.length;
+      else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (idx - 1 + tabOrder.length) % tabOrder.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabOrder.length - 1;
+      Ch.tab = tabOrder[next].dataset.tab;
+      render(true);
+      page.querySelector(`.ch-nav-btn[data-tab="${Ch.tab}"]`)?.focus();
+    });
+    rail.addEventListener("scroll", () => updateRailFades(railWrap, rail), { passive: true });
+    railWrap.append(rail);
 
     const stage = el("div", "ch-stage");
+    stage.setAttribute("role", "tabpanel");
     const stageIn = el("div", "ch-stage-in");
 
     if (!Ch.data) {
       stageIn.append(el("div", "ch-empty", "Loading Channels status…"));
     } else {
-      // Pending approvals banner for the active channel
       const chanPairs = (Ch.data.pending_pairs || []).filter((p) => Ch.tab === "activity" || p.channel === Ch.tab);
       if (chanPairs.length && Ch.tab !== "activity") {
         stageIn.append(buildPendingBanner(chanPairs));
@@ -362,9 +596,19 @@
     }
 
     stage.append(stageIn);
-    body.append(rail, stage);
+    body.append(railWrap, stage);
     page.append(head, body);
+
     stage.scrollTop = keepScroll;
+    rail.scrollLeft = keepRailX;
+    rail.scrollTop = keepRailY;
+    const activeTabBtn = rail.querySelector(`.ch-nav-btn[data-tab="${Ch.tab}"]`);
+    if (activeTabBtn && force) {
+      activeTabBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    requestAnimationFrame(() => updateRailFades(railWrap, rail));
+    updateCountdowns();
+    syncBusyButtons();
   }
 
   function buildPendingBanner(pairs) {
@@ -417,12 +661,213 @@
     return hero;
   }
 
+  // Reusable modal for sending a custom test message on any connected channel.
+  function openSendTestDialog(channel, platformName, policy, opts) {
+    const o = opts || {};
+    const contacts = policy?.outbound_contacts || [];
+    let targetIn, msgIn;
+    dialog(`Send test message · ${platformName}`, (body) => {
+      const wrap = el("div", "ch-modal-form");
+      if (contacts.length || o.selfTarget) {
+        const fPick = el("div", "ch-field");
+        const pickId = nextId("test-pick");
+        const lbl = el("label", "", "Quick pick recipient");
+        lbl.htmlFor = pickId;
+        const sel = el("select", "ch-sel");
+        sel.id = pickId;
+        const d0 = document.createElement("option");
+        d0.value = "";
+        d0.textContent = "Choose an outbound contact or type below…";
+        sel.append(d0);
+        if (o.selfTarget) {
+          const so = document.createElement("option");
+          so.value = o.selfTarget;
+          so.textContent = o.selfLabel || `Self (${o.selfTarget})`;
+          sel.append(so);
+        }
+        for (const c of contacts) {
+          const co = document.createElement("option");
+          co.value = c.target;
+          co.textContent = c.label ? `${c.label} (${c.target})` : c.target;
+          sel.append(co);
+        }
+        sel.addEventListener("change", () => {
+          if (sel.value && targetIn) targetIn.value = sel.value;
+        });
+        fPick.append(lbl, sel);
+        wrap.append(fPick);
+      }
+
+      const fTgt = el("div", "ch-field");
+      const tgtId = nextId("test-tgt");
+      const tLbl = el("label", "", "Recipient target");
+      tLbl.htmlFor = tgtId;
+      targetIn = el("input", "ch-in");
+      targetIn.id = tgtId;
+      targetIn.placeholder = o.placeholder || "Phone number, channel ID, or user ID";
+      targetIn.value = o.defaultTarget || contacts[0]?.target || o.selfTarget || "";
+      fTgt.append(tLbl, targetIn);
+
+      const fMsg = el("div", "ch-field");
+      const msgId = nextId("test-msg");
+      const mLbl = el("label", "", "Message");
+      mLbl.htmlFor = msgId;
+      msgIn = el("textarea", "ch-in");
+      msgIn.id = msgId;
+      msgIn.value = `Hello from LS Code (${platformName}) — channel test succeeded!`;
+      fMsg.append(mLbl, msgIn);
+
+      wrap.append(fTgt, fMsg);
+      body.append(wrap);
+    }, [
+      ["Send Test", "primary", () => {
+        const target = targetIn.value.trim();
+        const message = msgIn.value.trim();
+        if (!target) {
+          toast("Enter a recipient target first.", 3200, true);
+          targetIn.focus();
+          return;
+        }
+        if (!message) {
+          toast("Enter a message to send.", 3200, true);
+          msgIn.focus();
+          return;
+        }
+        closeDialog();
+        doAct("channel_test_send", { channel, target, message });
+      }],
+    ]);
+  }
+
+  // Reusable modal to update WhatsApp Cloud API credentials without unlinking.
+  function openUpdateCloudApiDialog(currentPhoneId) {
+    let pidIn, tokIn;
+    dialog("Update WhatsApp Business Cloud API", (body) => {
+      const wrap = el("div", "ch-modal-form");
+      const f1 = el("div", "ch-field");
+      const id1 = nextId("cloud-pid");
+      const l1 = el("label", "", "Phone Number ID");
+      l1.htmlFor = id1;
+      pidIn = el("input", "ch-in");
+      pidIn.id = id1;
+      pidIn.placeholder = "e.g. 109876543210987";
+      pidIn.value = currentPhoneId || "";
+      f1.append(l1, pidIn);
+
+      const f2 = el("div", "ch-field");
+      const id2 = nextId("cloud-tok");
+      const l2 = el("label", "", "Permanent Access Token");
+      l2.htmlFor = id2;
+      tokIn = el("input", "ch-in");
+      tokIn.id = id2;
+      tokIn.type = "password";
+      tokIn.placeholder = "EAAG…";
+      f2.append(l2, tokIn);
+
+      wrap.append(f1, f2);
+      body.append(wrap);
+    }, [
+      ["Save Credentials", "primary", () => {
+        const phone_id = pidIn.value.trim();
+        const token = tokIn.value.trim();
+        if (!phone_id || !token) {
+          toast("Enter both Phone Number ID and Access Token.", 3500, true);
+          (!phone_id ? pidIn : tokIn).focus();
+          return;
+        }
+        closeDialog();
+        doAct("wa_cloud_save", { phone_id, token });
+      }],
+    ]);
+  }
+
+  // Reusable modal to edit an existing outbound contact (label, note, mode).
+  function openEditContactDialog(channel, contact) {
+    let lblIn, noteIn, modeSel;
+    dialog(`Edit contact · ${contact.target}`, (body) => {
+      const wrap = el("div", "ch-modal-form");
+      const f1 = el("div", "ch-field");
+      const id1 = nextId("ec-lbl");
+      const l1 = el("label", "", "Label");
+      l1.htmlFor = id1;
+      lblIn = el("input", "ch-in");
+      lblIn.id = id1;
+      lblIn.placeholder = "e.g. Ops Lead";
+      lblIn.value = contact.label || "";
+      f1.append(l1, lblIn);
+
+      const f2 = el("div", "ch-field");
+      const id2 = nextId("ec-note");
+      const l2 = el("label", "", "Note for AI");
+      l2.htmlFor = id2;
+      noteIn = el("input", "ch-in");
+      noteIn.id = id2;
+      noteIn.placeholder = "Optional context for the AI";
+      noteIn.value = contact.note || "";
+      f2.append(l2, noteIn);
+
+      const f3 = el("div", "ch-field");
+      const id3 = nextId("ec-mode");
+      const l3 = el("label", "", "Send mode");
+      l3.htmlFor = id3;
+      modeSel = el("select", "ch-sel");
+      modeSel.id = id3;
+      for (const [mv, ml] of [["ask", "Ask first"], ["auto", "Auto-send (when policy is Allowlist Auto)"]]) {
+        const o = document.createElement("option");
+        o.value = mv;
+        o.textContent = ml;
+        o.selected = (contact.mode || "ask") === mv;
+        modeSel.append(o);
+      }
+      f3.append(l3, modeSel);
+
+      wrap.append(f1, f2, f3);
+      body.append(wrap);
+    }, [
+      ["Save Contact", "primary", () => {
+        closeDialog();
+        doAct("channel_contact_add", {
+          channel,
+          list: "outbound",
+          id: contact.target,
+          label: lblIn.value.trim(),
+          note: noteIn.value.trim(),
+          mode: modeSel.value,
+        });
+      }],
+    ]);
+  }
+
+  function appendRuntimeBanner(hero, rt, extraText) {
+    if (!rt) return;
+    if (rt.state === "error") {
+      const box = el("div", "wa-status-line err", rt.detail || "Connection error — check credentials and click Refresh.");
+      hero.append(box);
+    } else if (rt.state === "connecting" || rt.state === "starting") {
+      const box = el("div", "wa-status-line", rt.detail || "Connecting…");
+      hero.append(box);
+    } else if (extraText) {
+      hero.append(el("div", "wa-status-line ok", extraText));
+    }
+  }
+
+  function addPolicyToggle(toggles, label, checked, channel, key) {
+    const l = el("label", "ch-check");
+    const c = document.createElement("input");
+    c.type = "checkbox";
+    c.checked = !!checked;
+    c.addEventListener("change", () => doAct("channel_save_policy", { channel, [key]: c.checked }));
+    l.append(c, document.createTextNode(label));
+    toggles.append(l);
+  }
+
   // ---- 1. WHATSAPP STUDIO ----
   function buildWhatsAppView(into) {
     const p = PLATFORMS[0];
     const wa = Ch.data.whatsapp || {};
     const rt = wa.runtime || { state: "off", detail: "" };
     const connected = !!(wa.enabled && (rt.state === "connected" || wa.mode === "cloud_api"));
+    const reconnecting = !connected && !!(wa.enabled && (wa.linked_phone || wa.has_auth) && (rt.state === "connecting" || rt.state === "starting"));
 
     const rightBtns = [];
     if (connected) {
@@ -431,26 +876,28 @@
         gBtn.type = "button";
         gBtn.addEventListener("click", () => doAct("wa_list_groups"));
         rightBtns.push(gBtn);
+      } else if (wa.mode === "cloud_api") {
+        const updBtn = el("button", "btn small", "Update Cloud API");
+        updBtn.type = "button";
+        updBtn.addEventListener("click", () => openUpdateCloudApiDialog(wa.cloud_phone_id));
+        rightBtns.push(updBtn);
       }
-      if (wa.linked_phone) {
-        const testBtn = el("button", "btn small", "Test Myself");
-        testBtn.type = "button";
-        testBtn.addEventListener("click", () => doAct("channel_test_send", { channel: "whatsapp", target: wa.linked_phone, message: "Hello from LS Code WhatsApp — your link works!" }));
-        rightBtns.push(testBtn);
-      }
-      const offBtn = el("button", "btn small quiet", "Unlink Device");
-      offBtn.type = "button";
-      offBtn.addEventListener("click", () => doAct("wa_disconnect"));
-      rightBtns.push(offBtn);
+      const sendTestBtn = el("button", "btn small", "Send Test…");
+      sendTestBtn.type = "button";
+      sendTestBtn.addEventListener("click", () => openSendTestDialog("whatsapp", "WhatsApp", wa.policy, {
+        placeholder: "+15551234567 or group JID",
+        selfTarget: wa.linked_phone ? wa.linked_phone : "",
+        selfLabel: wa.linked_phone ? `Myself (+${wa.linked_phone})` : "",
+      }));
+      rightBtns.push(sendTestBtn);
+      rightBtns.push(confirmBtn("Unlink Device", "Confirm Unlink?", "btn small quiet", () => doAct("wa_disconnect")));
     } else if (wa.enabled) {
-      const stopBtn = el("button", "btn small quiet", "Cancel");
-      stopBtn.type = "button";
-      stopBtn.addEventListener("click", () => doAct("wa_disconnect"));
-      rightBtns.push(stopBtn);
+      rightBtns.push(confirmBtn("Cancel Link", "Confirm Cancel?", "btn small quiet", () => doAct("wa_disconnect")));
     }
 
     const stLabel = connected
       ? (rt.linked_as || (wa.linked_phone ? `+${wa.linked_phone}` : "Connected"))
+      : reconnecting ? "Reconnecting…"
       : rt.state === "qr_ready" ? "Ready to scan"
       : rt.state === "pair_code_ready" ? "Pairing code ready"
       : rt.state === "installing" ? "Installing engine…"
@@ -460,8 +907,22 @@
 
     const hero = makeHero(p, connected ? "connected" : rt.state, stLabel, rightBtns);
 
-    if (!connected) {
-      // Segmented mode switcher: Scan QR | Phone Code | Cloud API
+    if (reconnecting) {
+      const box = el("div", "wa-status-line");
+      box.id = "wa-status-live";
+      const txt = el("span", "wa-status-txt", rt.detail || `Reconnecting saved WhatsApp session${wa.linked_phone ? " (+" + wa.linked_phone + ")" : ""}…`);
+      const acts = el("div", "ch-row");
+      const retry = el("button", "btn small", "Reconnect");
+      retry.type = "button";
+      retry.addEventListener("click", () => doAct("wa_start_link", { fresh: false }));
+      const freshQr = confirmBtn("New QR", "Wipe & New QR?", "btn small quiet", () => {
+        Ch.waMode = "qr";
+        doAct("wa_start_link", { fresh: true });
+      });
+      acts.append(retry, freshQr);
+      box.append(txt, acts);
+      hero.append(box);
+    } else if (!connected) {
       const seg = el("div", "ch-seg");
       for (const [m, label] of [["qr", "Scan QR Code"], ["pair_code", "Phone Pairing Code"], ["cloud", "Business Cloud API"]]) {
         const b = el("button", Ch.waMode === m ? "on" : "", label);
@@ -473,9 +934,22 @@
 
       if (Ch.waMode === "qr") {
         const studio = el("div", "wa-qr-studio");
+        const qrCol = el("div", "wa-qr-col");
         const qrBox = el("div", "wa-qr-box");
         qrBox.id = "wa-qr-live";
         fillQrBox(qrBox, rt);
+
+        const timerWrap = el("div", "wa-qr-timer");
+        timerWrap.id = "wa-qr-timer";
+        timerWrap.hidden = !(rt.qr_svg && rt.qr_expires_at);
+        const timerTxt = el("span", "", "");
+        timerTxt.id = "wa-qr-timer-txt";
+        const bar = el("div", "wa-qr-bar");
+        const barFill = el("i");
+        barFill.id = "wa-qr-bar-fill";
+        bar.append(barFill);
+        timerWrap.append(timerTxt, bar);
+        qrCol.append(qrBox, timerWrap);
 
         const steps = el("div", "wa-qr-steps");
         const ol = document.createElement("ol");
@@ -492,22 +966,29 @@
 
         const stLine = el("div", `wa-status-line${rt.state === "error" ? " err" : ""}`);
         stLine.id = "wa-status-live";
-        stLine.textContent = rt.detail || (Ch.data.node_version ? `Node.js ${Ch.data.node_version} detected — ready for instant QR scan.` : "Node.js 18+ is needed for QR scan (or use Business Cloud API tab).");
+        stLine.append(el("span", "wa-status-txt", rt.detail || (Ch.data.node_version ? `Node.js ${Ch.data.node_version} detected — ready for instant QR scan.` : "Node.js 20+ is needed for QR scan (or use Business Cloud API tab).")));
         steps.append(stLine);
 
         const btnRow = el("div", "ch-row");
-        const linkBtn = el("button", "btn primary", wa.enabled ? "Refresh QR Code" : "Link WhatsApp (Show QR)");
-        linkBtn.type = "button";
-        linkBtn.addEventListener("click", () => doAct("wa_start_link", { fresh: !!wa.enabled }));
-        btnRow.append(linkBtn);
         if (wa.has_auth && !wa.enabled) {
-          const reconBtn = el("button", "btn", "Reconnect Saved Session");
+          const reconBtn = el("button", "btn primary", "Reconnect Saved Session");
           reconBtn.type = "button";
-          reconBtn.addEventListener("click", () => doAct("wa_start_link", { fresh: false }));
-          btnRow.append(reconBtn);
+          reconBtn.dataset.busyKey = "wa_recon";
+          reconBtn.addEventListener("click", () => doAct("wa_start_link", { fresh: false }, { busyKey: "wa_recon" }));
+          const freshBtn = el("button", "btn", "Link WhatsApp (New QR)");
+          freshBtn.type = "button";
+          freshBtn.dataset.busyKey = "wa_qr";
+          freshBtn.addEventListener("click", () => doAct("wa_start_link", { fresh: true }, { busyKey: "wa_qr" }));
+          btnRow.append(reconBtn, freshBtn);
+        } else {
+          const linkBtn = el("button", "btn primary", wa.enabled ? "Generate New QR" : "Link WhatsApp (Show QR)");
+          linkBtn.type = "button";
+          linkBtn.dataset.busyKey = "wa_qr";
+          linkBtn.addEventListener("click", () => doAct("wa_start_link", { fresh: true }, { busyKey: "wa_qr" }));
+          btnRow.append(linkBtn);
         }
         steps.append(btnRow);
-        studio.append(qrBox, steps);
+        studio.append(qrCol, steps);
         hero.append(studio);
       } else if (Ch.waMode === "pair_code") {
         const box = el("div", "ch-guide");
@@ -525,24 +1006,38 @@
         box.append(ol);
         hero.append(box);
 
-        const row = el("div", "ch-row-grow");
+        const form = el("form", "ch-row-grow");
         const ph = el("input", "ch-in");
         ph.type = "tel";
         ph.placeholder = "+1 555 123 4567";
         ph.autocomplete = "off";
+        ph.setAttribute("aria-label", "WhatsApp phone number with country code");
+        bindDraft(ph, "wa_pair", "phone", "");
         const go = el("button", "btn primary", "Get 8-Digit Code");
-        go.type = "button";
-        go.addEventListener("click", () => {
-          if (!ph.value.trim()) return toast("Enter your WhatsApp phone number with country code.", 3500, true);
-          doAct("wa_request_pair_code", { phone: ph.value.trim() });
+        go.type = "submit";
+        go.dataset.busyKey = "wa_pair";
+        form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          if (!ph.value.trim()) {
+            toast("Enter your WhatsApp phone number with country code.", 3500, true);
+            ph.focus();
+            return;
+          }
+          doAct("wa_request_pair_code", { phone: ph.value.trim() }, { formKey: "wa_pair", busyKey: "wa_pair" });
         });
-        row.append(ph, go);
-        hero.append(row);
+        form.append(ph, go);
+        hero.append(form);
 
-        const codeEl = el("div", "wa-code-display", rt.pair_code || "");
-        codeEl.id = "wa-code-live";
-        codeEl.hidden = !rt.pair_code;
-        hero.append(codeEl);
+        const codeWrap = el("div", "wa-code-wrap");
+        codeWrap.id = "wa-code-wrap";
+        codeWrap.hidden = !rt.pair_code;
+        const codeVal = el("span", "wa-code-val", rt.pair_code || "");
+        codeVal.id = "wa-code-val";
+        const copyCodeBtn = el("button", "btn small", "Copy Code");
+        copyCodeBtn.type = "button";
+        copyCodeBtn.addEventListener("click", () => copyText(codeVal.textContent.trim(), copyCodeBtn, "Copied!"));
+        codeWrap.append(codeVal, copyCodeBtn);
+        hero.append(codeWrap);
 
         const pairHint =
           rt.state === "pair_code_ready" || rt.state === "error" || rt.state === "installing"
@@ -550,8 +1045,9 @@
             : rt.pair_code
               ? "On your phone: WhatsApp → Linked Devices → Link with phone number instead → enter this code."
               : "Enter your full phone number with country code above and click Get 8-Digit Code.";
-        const st = el("div", `wa-status-line${rt.state === "error" ? " err" : ""}`, pairHint);
+        const st = el("div", `wa-status-line${rt.state === "error" ? " err" : ""}`);
         st.id = "wa-status-live";
+        st.append(el("span", "wa-status-txt", pairHint));
         hero.append(st);
       } else {
         const box = el("div", "ch-guide");
@@ -559,64 +1055,75 @@
         box.append(el("p", "ch-card-desc", "Ideal for teams or devices without Node.js. Sends outbound messages via Meta's official Cloud API; token is stored in your OS keychain."));
         hero.append(box);
 
+        const form = el("form", "ch-form");
         const grid = el("div", "ch-grid");
         const f1 = el("div", "ch-field");
-        f1.append(el("label", "", "Phone Number ID"));
+        const id1 = nextId("wa-pid");
+        const l1 = el("label", "", "Phone Number ID");
+        l1.htmlFor = id1;
         const pid = el("input", "ch-in");
+        pid.id = id1;
         pid.placeholder = "e.g. 109876543210987";
-        pid.value = wa.cloud_phone_id || "";
-        f1.append(pid);
+        bindDraft(pid, "wa_cloud", "phone_id", wa.cloud_phone_id || "");
+        f1.append(l1, pid);
 
         const f2 = el("div", "ch-field");
-        f2.append(el("label", "", "Permanent Access Token"));
+        const id2 = nextId("wa-tok");
+        const l2 = el("label", "", "Permanent Access Token");
+        l2.htmlFor = id2;
         const tok = el("input", "ch-in");
+        tok.id = id2;
         tok.type = "password";
         tok.placeholder = "EAAG…";
-        f2.append(tok);
+        bindDraft(tok, "wa_cloud", "token", "");
+        f2.append(l2, tok);
         grid.append(f1, f2);
-        hero.append(grid);
 
         const saveBtn = el("button", "btn primary", "Save Cloud API");
-        saveBtn.type = "button";
+        saveBtn.type = "submit";
         saveBtn.style.alignSelf = "flex-start";
-        saveBtn.addEventListener("click", () => doAct("wa_cloud_save", { phone_id: pid.value.trim(), token: tok.value.trim() }));
-        hero.append(saveBtn);
+        saveBtn.dataset.busyKey = "wa_cloud";
+        form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          if (!pid.value.trim() || !tok.value.trim()) {
+            toast("Enter both Phone Number ID and Access Token.", 3500, true);
+            (!pid.value.trim() ? pid : tok).focus();
+            return;
+          }
+          doAct("wa_cloud_save", { phone_id: pid.value.trim(), token: tok.value.trim() }, { formKey: "wa_cloud", busyKey: "wa_cloud" });
+        });
+        form.append(grid, saveBtn);
+        hero.append(form);
       }
     } else {
-      // Connected quick toggles
+      // Connected quick toggles (hide Baileys-only switches when using Cloud API)
       const toggles = el("div", "ch-toggles");
-      const addToggle = (label, checked, key) => {
-        const l = el("label", "ch-check");
-        const c = document.createElement("input");
-        c.type = "checkbox";
-        c.checked = !!checked;
-        c.addEventListener("change", () => doAct("channel_save_policy", { channel: "whatsapp", [key]: c.checked }));
-        l.append(c, document.createTextNode(label));
-        toggles.append(l);
-      };
-      addToggle("Allow messaging myself (Message Yourself chat)", wa.self_chat, "self_chat");
-      addToggle("Show typing indicator", wa.typing_indicator, "typing_indicator");
-      addToggle("Send read receipts", wa.read_receipts, "read_receipts");
-      addToggle("Receive Crew & Schedule alerts", wa.policy?.send_alerts, "send_alerts");
+      if (wa.mode !== "cloud_api") {
+        addPolicyToggle(toggles, "Allow messaging myself (Message Yourself chat)", wa.self_chat, "whatsapp", "self_chat");
+        addPolicyToggle(toggles, "Show typing indicator", wa.typing_indicator, "whatsapp", "typing_indicator");
+        addPolicyToggle(toggles, "Send read receipts", wa.read_receipts, "whatsapp", "read_receipts");
+      }
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", wa.policy?.send_alerts, "whatsapp", "send_alerts");
       hero.append(toggles);
     }
 
     into.append(hero);
 
-    // Always show Outbound Firewall, Inbound Access & Workspace sections once enabled or configured!
     if (wa.configured || wa.enabled) {
       buildOutboundCard(into, "whatsapp", wa.policy || {}, {
-        idPlaceholder: "+15551234567 or group JID",
+        idPlaceholder: "+15551234567 or group",
         idHint: "Phone number with country code (e.g. +15551234567) or WhatsApp group",
         groups: rt.recent_groups || [],
         selfHint: wa.linked_phone ? `Your linked number (+${wa.linked_phone}) can also be reached via target "self".` : "",
       });
-      buildInboundCard(into, "whatsapp", wa.policy || {}, {
-        senderPlaceholder: "+15551234567",
-        groupPlaceholder: "1203630...@g.us",
-        groups: rt.recent_groups || [],
-      });
-      buildWorkspaceCard(into, "whatsapp", wa.policy || {});
+      if (wa.mode !== "cloud_api") {
+        buildInboundCard(into, "whatsapp", wa.policy || {}, {
+          senderPlaceholder: "+15551234567",
+          groupPlaceholder: "1203630...@g.us",
+          groups: rt.recent_groups || [],
+        });
+        buildWorkspaceCard(into, "whatsapp", wa.policy || {});
+      }
     }
   }
 
@@ -627,16 +1134,24 @@
     const rt = runtimeOf("telegram");
     const btns = [];
     if (t) {
+      const openBotBtn = el("button", "btn small", `Open @${t.bot}`);
+      openBotBtn.type = "button";
+      openBotBtn.addEventListener("click", () => post({ t: "open", url: `https://t.me/${encodeURIComponent(t.bot)}` }));
       const codeBtn = el("button", "btn small", "New Pair Code");
       codeBtn.type = "button";
       codeBtn.addEventListener("click", () => doAct("telegram_code"));
-      const offBtn = el("button", "btn small quiet", "Disconnect");
-      offBtn.type = "button";
-      offBtn.addEventListener("click", () => doAct("telegram_off"));
-      btns.push(codeBtn, offBtn);
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("telegram", "Telegram", t.policy, {
+        placeholder: "Telegram Chat ID (e.g. 123456789)",
+        selfTarget: t.chat_id ? String(t.chat_id) : "",
+        selfLabel: t.chat_id ? `Paired chat (${t.chat || t.chat_id})` : "",
+      }));
+      btns.push(openBotBtn, codeBtn, testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("telegram_off")));
     }
-    const stLabel = !t ? "Not connected" : t.paired ? `Paired with ${t.chat || "your chat"}` : "Waiting to pair";
-    const hero = makeHero(p, t ? (t.paired ? "connected" : "connecting") : "off", stLabel, btns);
+    const stKey = !t ? "off" : rt.state === "error" ? "error" : t.paired ? "connected" : "connecting";
+    const stLabel = !t ? "Not connected" : rt.state === "error" ? "Needs attention" : t.paired ? `Paired with ${t.chat || "your chat"}` : "Waiting to pair";
+    const hero = makeHero(p, stKey, stLabel, btns);
 
     if (!t) {
       const guide = el("div", "ch-guide");
@@ -654,25 +1169,52 @@
       guide.append(ol);
       hero.append(guide);
 
-      const row = el("div", "ch-row-grow");
+      const form = el("form", "ch-row-grow");
       const inp = el("input", "ch-in");
       inp.type = "password";
       inp.placeholder = "123456789:AAE… (BotFather token)";
+      inp.setAttribute("aria-label", "Telegram BotFather token");
+      bindDraft(inp, "tg_connect", "token", "");
       const go = el("button", "btn primary", "Connect Telegram");
-      go.type = "button";
-      go.addEventListener("click", () => doAct("telegram_connect", { token: inp.value.trim() }));
-      row.append(inp, go);
-      hero.append(row);
+      go.type = "submit";
+      go.dataset.busyKey = "tg_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!inp.value.trim()) {
+          toast("Paste your Telegram BotFather token first.", 3500, true);
+          inp.focus();
+          return;
+        }
+        doAct("telegram_connect", { token: inp.value.trim() }, { formKey: "tg_connect", busyKey: "tg_connect" });
+      });
+      form.append(inp, go);
+      hero.append(form);
     } else {
-      const info = el("div", "wa-status-line" + (t.paired ? " ok" : ""));
-      if (t.paired) {
-        info.textContent = `Bot @${t.bot} · Primary chat: ${t.chat || t.chat_id} · ${rt.detail || "Listening"}`;
+      if (rt.state === "error") {
+        appendRuntimeBanner(hero, rt);
+      } else if (t.paired) {
+        hero.append(el("div", "wa-status-line ok", `Bot @${t.bot} · Primary chat: ${t.chat || t.chat_id} · ${rt.detail || "Listening"}`));
       } else if (t.code) {
-        info.textContent = `Open @${t.bot} in Telegram and send:  /pair ${t.code}`;
+        const pairBar = el("div", "wa-status-line");
+        const leftTxt = el("span", "", `Open @${t.bot} in Telegram and send:`);
+        const pill = el("span", "ch-copy-pill");
+        const cmd = `/pair ${t.code}`;
+        pill.append(el("code", "", cmd));
+        const cp = el("button", "btn small", "Copy");
+        cp.type = "button";
+        cp.addEventListener("click", () => copyText(cmd, cp, "Copied!"));
+        pill.append(cp);
+        const expSpan = el("span", "hint", "");
+        expSpan.id = "tg-pair-exp";
+        pairBar.append(leftTxt, pill, expSpan);
+        hero.append(pairBar);
       } else {
-        info.textContent = `Bot @${t.bot} connected. Click "New Pair Code" above to pair a chat.`;
+        hero.append(el("div", "wa-status-line", `Bot @${t.bot} connected. Click "New Pair Code" above to pair a chat.`));
       }
-      hero.append(info);
+
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", t.policy?.send_alerts, "telegram", "send_alerts");
+      hero.append(toggles);
     }
     into.append(hero);
 
@@ -686,7 +1228,7 @@
         senderPlaceholder: "Telegram User ID (e.g. 123456789)",
         groupPlaceholder: "Group Chat ID (e.g. -100123456789)",
       });
-      buildWorkspaceCard(into, "telegram", t.policy || {});
+      buildWorkspaceCard(into, "telegram", t.policy || {}, t.folder);
     }
   }
 
@@ -697,12 +1239,12 @@
     const rt = runtimeOf("discord");
     const btns = [];
     if (d) {
-      const offBtn = el("button", "btn small quiet", "Disconnect");
-      offBtn.type = "button";
-      offBtn.addEventListener("click", () => doAct("discord_off"));
-      btns.push(offBtn);
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("discord", "Discord", d.policy, { placeholder: "Channel ID or user:<user_id>" }));
+      btns.push(testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("discord_off")));
     }
-    const hero = makeHero(p, d ? rt.state || "connected" : "off", d ? (rt.detail || d.bot_name) : "Not connected", btns);
+    const hero = makeHero(p, d ? rt.state || "connected" : "off", d ? (rt.state === "error" ? "Needs attention" : (d.bot_name || "Connected")) : "Not connected", btns);
     if (!d) {
       const guide = el("div", "ch-guide");
       guide.append(el("strong", "", "Connect a Discord Bot (Gateway v10 — zero public server needed)"));
@@ -719,15 +1261,32 @@
       guide.append(ol);
       hero.append(guide);
 
-      const row = el("div", "ch-row-grow");
+      const form = el("form", "ch-row-grow");
       const inp = el("input", "ch-in");
       inp.type = "password";
       inp.placeholder = "Discord Bot Token";
+      inp.setAttribute("aria-label", "Discord Bot Token");
+      bindDraft(inp, "dc_connect", "token", "");
       const go = el("button", "btn primary", "Connect Discord");
-      go.type = "button";
-      go.addEventListener("click", () => doAct("discord_connect", { token: inp.value.trim() }));
-      row.append(inp, go);
-      hero.append(row);
+      go.type = "submit";
+      go.dataset.busyKey = "dc_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!inp.value.trim()) {
+          toast("Paste your Discord Bot Token first.", 3500, true);
+          inp.focus();
+          return;
+        }
+        doAct("discord_connect", { token: inp.value.trim() }, { formKey: "dc_connect", busyKey: "dc_connect" });
+      });
+      form.append(inp, go);
+      hero.append(form);
+    } else {
+      appendRuntimeBanner(hero, rt, rt.state === "connected" && rt.detail ? rt.detail : "");
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Reply in threads for server messages", d.thread_replies, "discord", "thread_replies");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", d.policy?.send_alerts, "discord", "send_alerts");
+      hero.append(toggles);
     }
     into.append(hero);
 
@@ -751,12 +1310,12 @@
     const rt = runtimeOf("slack");
     const btns = [];
     if (s) {
-      const offBtn = el("button", "btn small quiet", "Disconnect");
-      offBtn.type = "button";
-      offBtn.addEventListener("click", () => doAct("slack_off"));
-      btns.push(offBtn);
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("slack", "Slack", s.policy, { placeholder: "Channel ID (C0123…) or User ID (U0123…)" }));
+      btns.push(testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("slack_off")));
     }
-    const hero = makeHero(p, s ? rt.state || "connected" : "off", s ? `${s.bot_name} (${s.team_name})` : "Not connected", btns);
+    const hero = makeHero(p, s ? rt.state || "connected" : "off", s ? (rt.state === "error" ? "Needs attention" : `${s.bot_name} (${s.team_name})`) : "Not connected", btns);
     if (!s) {
       const guide = el("div", "ch-guide");
       guide.append(el("strong", "", "Connect a Slack App using Socket Mode (works behind NAT/firewalls)"));
@@ -773,28 +1332,52 @@
       guide.append(ol);
       hero.append(guide);
 
+      const form = el("form", "ch-form");
       const grid = el("div", "ch-grid");
       const f1 = el("div", "ch-field");
-      f1.append(el("label", "", "Bot User OAuth Token (xoxb-)"));
+      const id1 = nextId("sl-bt");
+      const l1 = el("label", "", "Bot User OAuth Token (xoxb-)");
+      l1.htmlFor = id1;
       const bt = el("input", "ch-in");
+      bt.id = id1;
       bt.type = "password";
       bt.placeholder = "xoxb-…";
-      f1.append(bt);
+      bindDraft(bt, "sl_connect", "bot_token", "");
+      f1.append(l1, bt);
 
       const f2 = el("div", "ch-field");
-      f2.append(el("label", "", "App-Level Token (xapp-)"));
+      const id2 = nextId("sl-at");
+      const l2 = el("label", "", "App-Level Token (xapp-)");
+      l2.htmlFor = id2;
       const at = el("input", "ch-in");
+      at.id = id2;
       at.type = "password";
       at.placeholder = "xapp-1-…";
-      f2.append(at);
+      bindDraft(at, "sl_connect", "app_token", "");
+      f2.append(l2, at);
       grid.append(f1, f2);
-      hero.append(grid);
 
       const go = el("button", "btn primary", "Connect Slack");
-      go.type = "button";
+      go.type = "submit";
       go.style.alignSelf = "flex-start";
-      go.addEventListener("click", () => doAct("slack_connect", { bot_token: bt.value.trim(), app_token: at.value.trim() }));
-      hero.append(go);
+      go.dataset.busyKey = "sl_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!bt.value.trim() || !at.value.trim()) {
+          toast("Enter both Bot Token (xoxb-) and App-Level Token (xapp-).", 3500, true);
+          (!bt.value.trim() ? bt : at).focus();
+          return;
+        }
+        doAct("slack_connect", { bot_token: bt.value.trim(), app_token: at.value.trim() }, { formKey: "sl_connect", busyKey: "sl_connect" });
+      });
+      form.append(grid, go);
+      hero.append(form);
+    } else {
+      appendRuntimeBanner(hero, rt, rt.state === "connected" && rt.detail ? rt.detail : "");
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Reply inside threads", s.thread_replies, "slack", "thread_replies");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", s.policy?.send_alerts, "slack", "send_alerts");
+      hero.append(toggles);
     }
     into.append(hero);
 
@@ -818,42 +1401,70 @@
     const rt = runtimeOf("matrix");
     const btns = [];
     if (m) {
-      const offBtn = el("button", "btn small quiet", "Disconnect");
-      offBtn.type = "button";
-      offBtn.addEventListener("click", () => doAct("matrix_off"));
-      btns.push(offBtn);
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("matrix", "Matrix", m.policy, { placeholder: "Room ID (!abc:matrix.org) or @user:server" }));
+      btns.push(testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("matrix_off")));
     }
-    const hero = makeHero(p, m ? rt.state || "connected" : "off", m ? m.user_id : "Not connected", btns);
+    const hero = makeHero(p, m ? rt.state || "connected" : "off", m ? (rt.state === "error" ? "Needs attention" : m.user_id) : "Not connected", btns);
     if (!m) {
+      const form = el("form", "ch-form");
       const grid = el("div", "ch-grid");
       const f1 = el("div", "ch-field");
-      f1.append(el("label", "", "Homeserver URL"));
+      const id1 = nextId("mx-hs");
+      const l1 = el("label", "", "Homeserver URL");
+      l1.htmlFor = id1;
       const hs = el("input", "ch-in");
+      hs.id = id1;
       hs.placeholder = "https://matrix.org";
-      hs.value = "https://matrix.org";
-      f1.append(hs);
+      bindDraft(hs, "mx_connect", "homeserver", "https://matrix.org");
+      f1.append(l1, hs);
 
       const f2 = el("div", "ch-field");
-      f2.append(el("label", "", "Access Token"));
+      const id2 = nextId("mx-tok");
+      const l2 = el("label", "", "Access Token");
+      l2.htmlFor = id2;
       const tok = el("input", "ch-in");
+      tok.id = id2;
       tok.type = "password";
       tok.placeholder = "syt_… (Element → Settings → Help & About)";
-      f2.append(tok);
+      bindDraft(tok, "mx_connect", "token", "");
+      f2.append(l2, tok);
       grid.append(f1, f2);
-      hero.append(grid);
 
       const go = el("button", "btn primary", "Connect Matrix");
-      go.type = "button";
+      go.type = "submit";
       go.style.alignSelf = "flex-start";
-      go.addEventListener("click", () => doAct("matrix_connect", { homeserver: hs.value.trim(), token: tok.value.trim() }));
-      hero.append(go);
+      go.dataset.busyKey = "mx_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!hs.value.trim() || !tok.value.trim()) {
+          toast("Enter your Matrix homeserver URL and access token.", 3500, true);
+          (!hs.value.trim() ? hs : tok).focus();
+          return;
+        }
+        doAct("matrix_connect", { homeserver: hs.value.trim(), token: tok.value.trim() }, { formKey: "mx_connect", busyKey: "mx_connect" });
+      });
+      form.append(grid, go);
+      hero.append(form);
+    } else {
+      if (m.homeserver) {
+        const meta = el("div", "ch-hero-meta");
+        meta.append(document.createTextNode("Homeserver:"), el("code", "", m.homeserver));
+        hero.append(meta);
+      }
+      appendRuntimeBanner(hero, rt, rt.state === "connected" && rt.detail ? rt.detail : "");
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Auto-join authorized room invites", m.auto_join_allowed, "matrix", "auto_join_allowed");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", m.policy?.send_alerts, "matrix", "send_alerts");
+      hero.append(toggles);
     }
     into.append(hero);
 
     if (m) {
       buildOutboundCard(into, "matrix", m.policy || {}, {
-        idPlaceholder: "Room ID (!abc123:matrix.org)",
-        idHint: "Internal Matrix Room ID (Room Settings → Advanced)",
+        idPlaceholder: "Room ID (!abc:matrix.org) or @user:matrix.org",
+        idHint: "Internal Matrix Room ID or @user:server handle",
       });
       buildInboundCard(into, "matrix", m.policy || {}, {
         senderPlaceholder: "@user:matrix.org",
@@ -870,41 +1481,70 @@
     const rt = runtimeOf("mattermost");
     const btns = [];
     if (m) {
-      const offBtn = el("button", "btn small quiet", "Disconnect");
-      offBtn.type = "button";
-      offBtn.addEventListener("click", () => doAct("mattermost_off"));
-      btns.push(offBtn);
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("mattermost", "Mattermost", m.policy, { placeholder: "Channel ID or user:<user_id>" }));
+      btns.push(testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("mattermost_off")));
     }
-    const hero = makeHero(p, m ? rt.state || "connected" : "off", m ? `@${m.username}` : "Not connected", btns);
+    const hero = makeHero(p, m ? rt.state || "connected" : "off", m ? (rt.state === "error" ? "Needs attention" : `@${m.username}`) : "Not connected", btns);
     if (!m) {
+      const form = el("form", "ch-form");
       const grid = el("div", "ch-grid");
       const f1 = el("div", "ch-field");
-      f1.append(el("label", "", "Mattermost Server URL"));
+      const id1 = nextId("mm-url");
+      const l1 = el("label", "", "Mattermost Server URL");
+      l1.htmlFor = id1;
       const url = el("input", "ch-in");
+      url.id = id1;
       url.placeholder = "https://chat.company.com";
-      f1.append(url);
+      bindDraft(url, "mm_connect", "server_url", "");
+      f1.append(l1, url);
 
       const f2 = el("div", "ch-field");
-      f2.append(el("label", "", "Bot / Personal Access Token"));
+      const id2 = nextId("mm-tok");
+      const l2 = el("label", "", "Bot / Personal Access Token");
+      l2.htmlFor = id2;
       const tok = el("input", "ch-in");
+      tok.id = id2;
       tok.type = "password";
       tok.placeholder = "Mattermost access token";
-      f2.append(tok);
+      bindDraft(tok, "mm_connect", "token", "");
+      f2.append(l2, tok);
       grid.append(f1, f2);
-      hero.append(grid);
 
       const go = el("button", "btn primary", "Connect Mattermost");
-      go.type = "button";
+      go.type = "submit";
       go.style.alignSelf = "flex-start";
-      go.addEventListener("click", () => doAct("mattermost_connect", { server_url: url.value.trim(), token: tok.value.trim() }));
-      hero.append(go);
+      go.dataset.busyKey = "mm_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!url.value.trim() || !tok.value.trim()) {
+          toast("Enter your Mattermost server URL and access token.", 3500, true);
+          (!url.value.trim() ? url : tok).focus();
+          return;
+        }
+        doAct("mattermost_connect", { server_url: url.value.trim(), token: tok.value.trim() }, { formKey: "mm_connect", busyKey: "mm_connect" });
+      });
+      form.append(grid, go);
+      hero.append(form);
+    } else {
+      if (m.server_url) {
+        const meta = el("div", "ch-hero-meta");
+        meta.append(document.createTextNode("Server:"), el("code", "", m.server_url));
+        hero.append(meta);
+      }
+      appendRuntimeBanner(hero, rt, rt.state === "connected" && rt.detail ? rt.detail : "");
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Reply inside threads", m.thread_replies, "mattermost", "thread_replies");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", m.policy?.send_alerts, "mattermost", "send_alerts");
+      hero.append(toggles);
     }
     into.append(hero);
 
     if (m) {
       buildOutboundCard(into, "mattermost", m.policy || {}, {
-        idPlaceholder: "Mattermost Channel ID",
-        idHint: "26-character channel ID",
+        idPlaceholder: "Channel ID or user:<user_id>",
+        idHint: "26-character Mattermost Channel ID, or user:<user_id> for a direct message",
       });
       buildInboundCard(into, "mattermost", m.policy || {}, {
         senderPlaceholder: "Mattermost User ID",
@@ -921,39 +1561,70 @@
     const rt = runtimeOf("signal");
     const btns = [];
     if (s) {
-      const offBtn = el("button", "btn small quiet", "Disconnect");
-      offBtn.type = "button";
-      offBtn.addEventListener("click", () => doAct("signal_off"));
-      btns.push(offBtn);
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("signal", "Signal", s.policy, {
+        placeholder: "+15551234567 or group.<id>",
+        selfTarget: s.phone_number || "",
+        selfLabel: s.phone_number ? `Note to Self (${s.phone_number})` : "",
+      }));
+      btns.push(testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("signal_off")));
     }
-    const hero = makeHero(p, s ? rt.state || "connected" : "off", s ? s.phone_number : "Not connected", btns);
+    const hero = makeHero(p, s ? rt.state || "connected" : "off", s ? (rt.state === "error" ? "Needs attention" : s.phone_number) : "Not connected", btns);
     if (!s) {
       const guide = el("div", "ch-guide");
       guide.append(el("strong", "", "Connect Signal via local signal-cli-rest-api"));
-      guide.append(el("p", "ch-card-desc", "Run bbernhard/signal-cli-rest-api locally (e.g. Docker on port 8080), register or link your Signal number there, then connect below."));
+      guide.append(el("p", "ch-card-desc", "Run bbernhard/signal-cli-rest-api locally (e.g. Docker on port 8080 in normal or native mode), register or link your Signal number there, then connect below."));
       hero.append(guide);
 
+      const form = el("form", "ch-form");
       const grid = el("div", "ch-grid");
       const f1 = el("div", "ch-field");
-      f1.append(el("label", "", "signal-cli-rest-api URL"));
+      const id1 = nextId("sg-url");
+      const l1 = el("label", "", "signal-cli-rest-api URL");
+      l1.htmlFor = id1;
       const url = el("input", "ch-in");
+      url.id = id1;
       url.placeholder = "http://127.0.0.1:8080";
-      url.value = "http://127.0.0.1:8080";
-      f1.append(url);
+      bindDraft(url, "sg_connect", "api_url", "http://127.0.0.1:8080");
+      f1.append(l1, url);
 
       const f2 = el("div", "ch-field");
-      f2.append(el("label", "", "Registered Signal Phone Number"));
+      const id2 = nextId("sg-ph");
+      const l2 = el("label", "", "Registered Signal Phone Number");
+      l2.htmlFor = id2;
       const ph = el("input", "ch-in");
+      ph.id = id2;
       ph.placeholder = "+15551234567";
-      f2.append(ph);
+      bindDraft(ph, "sg_connect", "phone", "");
+      f2.append(l2, ph);
       grid.append(f1, f2);
-      hero.append(grid);
 
       const go = el("button", "btn primary", "Connect Signal");
-      go.type = "button";
+      go.type = "submit";
       go.style.alignSelf = "flex-start";
-      go.addEventListener("click", () => doAct("signal_connect", { api_url: url.value.trim(), phone: ph.value.trim() }));
-      hero.append(go);
+      go.dataset.busyKey = "sg_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!url.value.trim() || !ph.value.trim()) {
+          toast("Enter the signal-cli-rest-api URL and registered phone number.", 3500, true);
+          (!url.value.trim() ? url : ph).focus();
+          return;
+        }
+        doAct("signal_connect", { api_url: url.value.trim(), phone: ph.value.trim() }, { formKey: "sg_connect", busyKey: "sg_connect" });
+      });
+      form.append(grid, go);
+      hero.append(form);
+    } else {
+      if (s.api_url) {
+        const meta = el("div", "ch-hero-meta");
+        meta.append(document.createTextNode("REST API:"), el("code", "", s.api_url));
+        hero.append(meta);
+      }
+      appendRuntimeBanner(hero, rt, rt.state === "connected" && rt.detail ? rt.detail : "");
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", s.policy?.send_alerts, "signal", "send_alerts");
+      hero.append(toggles);
     }
     into.append(hero);
 
@@ -979,15 +1650,23 @@
       el("h2", "", "Where AI Can Contact (Outbound Firewall)"),
       el("p", "ch-card-desc", "Strict recipient allowlist: the AI can ONLY send messages to contacts listed here. Unlisted numbers or channels are always blocked.")
     );
-    const meter = el("span", "ch-badge", `${policy.sent_today || 0} / ${policy.daily_outbound_limit || 25} sent today`);
+    const lim = policy.daily_outbound_limit ?? 25;
+    const sent = policy.sent_today || 0;
+    const meterText = lim === 0 ? `${sent} sent today · unlimited` : `${sent} / ${lim} sent today`;
+    const meter = el("span", "ch-badge", meterText);
     head.append(left, meter);
     card.append(head);
+
+    const outPolicy = policy.outbound_policy || "ask_first";
 
     // Policy + Daily Limit + Quiet Hours
     const grid = el("div", "ch-grid-3");
     const fPol = el("div", "ch-field");
-    fPol.append(el("label", "", "Outbound permission"));
+    const polId = nextId("pol");
+    const polLbl = el("label", "", "Outbound permission");
+    polLbl.htmlFor = polId;
     const selPol = el("select", "ch-sel");
+    selPol.id = polId;
     for (const [v, t] of [
       ["disabled", "Disabled — AI cannot send"],
       ["ask_first", "Ask before every message"],
@@ -996,38 +1675,54 @@
       const o = document.createElement("option");
       o.value = v;
       o.textContent = t;
-      o.selected = (policy.outbound_policy || "ask_first") === v;
+      o.selected = outPolicy === v;
       selPol.append(o);
     }
     selPol.addEventListener("change", () => doAct("channel_save_policy", { channel, outbound_policy: selPol.value }));
-    fPol.append(selPol);
+    fPol.append(polLbl, selPol);
 
     const fLim = el("div", "ch-field");
-    fLim.append(el("label", "", "Daily limit (messages/day)"));
+    const limId = nextId("lim");
+    const limLbl = el("label", "", "Daily limit (messages/day)");
+    limLbl.htmlFor = limId;
     const limIn = el("input", "ch-in");
+    limIn.id = limId;
     limIn.type = "number";
     limIn.min = "0";
     limIn.max = "500";
-    limIn.value = String(policy.daily_outbound_limit ?? 25);
-    limIn.addEventListener("change", () => doAct("channel_save_policy", { channel, daily_outbound_limit: Number(limIn.value) || 0 }));
-    fLim.append(limIn);
+    limIn.value = String(lim);
+    limIn.addEventListener("change", () => {
+      const v = Math.max(0, Math.min(500, parseInt(limIn.value, 10) || 0));
+      limIn.value = String(v);
+      doAct("channel_save_policy", { channel, daily_outbound_limit: v });
+    });
+    fLim.append(limLbl, limIn, el("span", "hint", "0 = unlimited (up to 500/day when capped)"));
 
     const fQuiet = el("div", "ch-field");
-    fQuiet.append(el("label", "", "Quiet hours (HH:MM – HH:MM)"));
+    const q1Id = nextId("q1");
+    const qLbl = el("label", "", "Quiet hours (HH:MM – HH:MM)");
+    qLbl.htmlFor = q1Id;
     const qRow = el("div", "ch-row");
     const q1 = el("input", "ch-in");
+    q1.id = q1Id;
     q1.style.width = "88px";
     q1.placeholder = "22:00";
+    q1.setAttribute("aria-label", "Quiet hours start");
     q1.value = policy.quiet_start || "";
     const q2 = el("input", "ch-in");
     q2.style.width = "88px";
     q2.placeholder = "07:00";
+    q2.setAttribute("aria-label", "Quiet hours end");
     q2.value = policy.quiet_end || "";
     const saveQ = () => doAct("channel_save_policy", { channel, quiet_start: q1.value.trim(), quiet_end: q2.value.trim() });
     q1.addEventListener("change", saveQ);
     q2.addEventListener("change", saveQ);
     qRow.append(q1, el("span", "muted", "to"), q2);
-    fQuiet.append(qRow);
+    fQuiet.append(qLbl, qRow);
+    const hasOneQuiet = (!!policy.quiet_start) !== (!!policy.quiet_end);
+    if (hasOneQuiet) {
+      fQuiet.append(el("span", "hint", "Enter both start and end times (HH:MM) to activate quiet hours."));
+    }
     grid.append(fPol, fLim, fQuiet);
     card.append(grid);
 
@@ -1045,46 +1740,93 @@
         const row = el("div", "ch-item");
         const info = el("div", "ch-item-info");
         const top = el("div", "ch-item-top");
+
+        const isAuto = c.mode === "auto";
+        let tagCls = isAuto ? "auto" : "ask";
+        let tagText = isAuto ? "Auto-send" : "Ask first";
+        let tagTitle = `Click to switch to ${isAuto ? "Ask first" : "Auto-send"}`;
+        if (isAuto && outPolicy !== "allowlist_auto") {
+          tagCls = "muted";
+          tagText = outPolicy === "disabled" ? "Auto (outbound off)" : "Auto (asks first)";
+          tagTitle = `Contact is set to Auto, but channel outbound permission is "${outPolicy}". Click to toggle contact mode.`;
+        }
+        const modeBtn = el("button", `ch-mode-tag ch-mode-btn ${tagCls}`, tagText);
+        modeBtn.type = "button";
+        modeBtn.title = tagTitle;
+        modeBtn.addEventListener("click", () => {
+          doAct("channel_contact_add", {
+            channel,
+            list: "outbound",
+            id: c.target,
+            label: c.label || "",
+            note: c.note || "",
+            mode: isAuto ? "ask" : "auto",
+          });
+        });
+
         top.append(
           el("span", "ch-item-name", c.label || c.target),
           el("span", "ch-item-id", c.target),
-          el("span", `ch-mode-tag ${c.mode === "auto" ? "auto" : "ask"}`, c.mode === "auto" ? "Auto-send" : "Ask first")
+          modeBtn
         );
         info.append(top);
         if (c.note) info.append(el("div", "ch-item-note", c.note));
+
         const acts = el("div", "ch-item-acts");
+        const editBtn = el("button", "btn small", "Edit");
+        editBtn.type = "button";
+        editBtn.addEventListener("click", () => openEditContactDialog(channel, c));
         const test = el("button", "btn small", "Test");
         test.type = "button";
-        test.addEventListener("click", () => doAct("channel_test_send", { channel, target: c.target, message: `Hello ${c.label || ""}! Test message from LS Code.`.trim() }));
+        test.addEventListener("click", () => doAct("channel_test_send", {
+          channel,
+          target: c.target,
+          message: c.label ? `Hello ${c.label}! Test message from LS Code.` : "Hello! Test message from LS Code.",
+        }));
         const rm = el("button", "btn small quiet", "Remove");
         rm.type = "button";
         rm.addEventListener("click", () => doAct("channel_contact_remove", { channel, list: "outbound", id: c.target }));
-        acts.append(test, rm);
+        acts.append(editBtn, test, rm);
         row.append(info, acts);
         list.append(row);
       }
     }
     card.append(list);
 
-    // Add Outbound Contact Bar
-    const addBar = el("div", "ch-add-bar");
+    // Add Outbound Contact Form
+    const formKey = `out_${channel}`;
+    const addBar = el("form", "ch-add-bar");
     const idIn = el("input", "ch-in");
     idIn.placeholder = opts.idPlaceholder || "Phone or ID";
+    idIn.setAttribute("aria-label", "Outbound contact target");
+    bindDraft(idIn, formKey, "id", "");
     const lblIn = el("input", "ch-in");
     lblIn.placeholder = "Label (e.g. Ops Lead)";
+    lblIn.setAttribute("aria-label", "Contact label");
+    bindDraft(lblIn, formKey, "label", "");
     const noteIn = el("input", "ch-in");
     noteIn.placeholder = "Note for AI (optional)";
+    noteIn.setAttribute("aria-label", "Contact note for AI");
+    bindDraft(noteIn, formKey, "note", "");
     const modeSel = el("select", "ch-sel");
+    modeSel.setAttribute("aria-label", "Contact approval mode");
     for (const [mv, ml] of [["ask", "Ask first"], ["auto", "Auto"]]) {
       const o = document.createElement("option");
       o.value = mv;
       o.textContent = ml;
       modeSel.append(o);
     }
+    bindDraft(modeSel, formKey, "mode", "ask");
     const addBtn = el("button", "btn small primary", "Add contact");
-    addBtn.type = "button";
-    addBtn.addEventListener("click", () => {
-      if (!idIn.value.trim()) return toast("Enter a phone number or ID first.", 3200, true);
+    addBtn.type = "submit";
+    addBtn.dataset.busyKey = formKey;
+    addBar.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!idIn.value.trim()) {
+        toast("Enter a phone number or ID first.", 3200, true);
+        idIn.focus();
+        return;
+      }
       doAct("channel_contact_add", {
         channel,
         list: "outbound",
@@ -1092,7 +1834,7 @@
         label: lblIn.value.trim(),
         note: noteIn.value.trim(),
         mode: modeSel.value,
-      });
+      }, { formKey, busyKey: formKey });
     });
     addBar.append(idIn, lblIn, noteIn, modeSel, addBtn);
     card.append(addBar);
@@ -1102,6 +1844,7 @@
       const gRow = el("div", "ch-row");
       const gSel = el("select", "ch-sel");
       gSel.style.maxWidth = "290px";
+      gSel.setAttribute("aria-label", "Pick from your WhatsApp groups");
       const defOpt = document.createElement("option");
       defOpt.value = "";
       defOpt.textContent = "Or pick one of your WhatsApp groups…";
@@ -1114,8 +1857,12 @@
       }
       gSel.addEventListener("change", () => {
         if (!gSel.value) return;
+        const name = gSel.options[gSel.selectedIndex]?.textContent || "";
         idIn.value = gSel.value;
-        lblIn.value = gSel.options[gSel.selectedIndex]?.textContent || "";
+        lblIn.value = name;
+        draftSet(formKey, "id", idIn.value);
+        draftSet(formKey, "label", lblIn.value);
+        gSel.value = "";
       });
       gRow.append(gSel);
       card.append(gRow);
@@ -1134,8 +1881,11 @@
 
     const grid = el("div", "ch-grid-3");
     const fDm = el("div", "ch-field");
-    fDm.append(el("label", "", "Direct messages"));
+    const dmId = nextId("dm");
+    const dmLbl = el("label", "", "Direct messages");
+    dmLbl.htmlFor = dmId;
     const dmSel = el("select", "ch-sel");
+    dmSel.id = dmId;
     for (const [v, t] of [
       ["self_only", "Self-chat & allowlist only"],
       ["pairing", "Pairing approval (unknowns get code)"],
@@ -1149,11 +1899,14 @@
       dmSel.append(o);
     }
     dmSel.addEventListener("change", () => doAct("channel_save_policy", { channel, dm_policy: dmSel.value }));
-    fDm.append(dmSel);
+    fDm.append(dmLbl, dmSel);
 
     const fGrp = el("div", "ch-field");
-    fGrp.append(el("label", "", "Group chats"));
+    const grpId = nextId("grp");
+    const grpLbl = el("label", "", "Group chats");
+    grpLbl.htmlFor = grpId;
     const grpSel = el("select", "ch-sel");
+    grpSel.id = grpId;
     for (const [v, t] of [
       ["disabled", "Disabled (ignore all groups)"],
       ["allowlist_mention", "Allowed groups (@mention only)"],
@@ -1166,21 +1919,24 @@
       grpSel.append(o);
     }
     grpSel.addEventListener("change", () => doAct("channel_save_policy", { channel, group_policy: grpSel.value }));
-    fGrp.append(grpSel);
+    fGrp.append(grpLbl, grpSel);
 
     const fPre = el("div", "ch-field");
-    fPre.append(el("label", "", "Trigger prefix (optional)"));
+    const preId = nextId("pre");
+    const preLbl = el("label", "", "Trigger prefix (optional)");
+    preLbl.htmlFor = preId;
     const preIn = el("input", "ch-in");
+    preIn.id = preId;
     preIn.placeholder = "e.g. !ai (blank = all)";
     preIn.value = policy.trigger_prefix || "";
     preIn.addEventListener("change", () => doAct("channel_save_policy", { channel, trigger_prefix: preIn.value.trim() }));
-    fPre.append(preIn);
+    fPre.append(preLbl, preIn);
 
     grid.append(fDm, fGrp, fPre);
     card.append(grid);
 
     // Allowed Senders list
-    card.append(el("label", "", "Allowed inbound senders"));
+    card.append(el("h3", "ch-subhead", "Allowed inbound senders"));
     const sList = el("div", "ch-list");
     const senders = policy.allowed_senders || [];
     if (!senders.length) {
@@ -1202,25 +1958,44 @@
     }
     card.append(sList);
 
-    const addS = el("div", "ch-add-bar simple");
+    const sKey = `in_${channel}`;
+    const addS = el("form", "ch-add-bar");
     const sId = el("input", "ch-in");
     sId.placeholder = opts.senderPlaceholder || "Sender phone / ID";
+    sId.setAttribute("aria-label", "Allowed sender phone or ID");
+    bindDraft(sId, sKey, "id", "");
     const sLbl = el("input", "ch-in");
     sLbl.placeholder = "Name (e.g. Ali)";
+    sLbl.setAttribute("aria-label", "Sender name");
+    bindDraft(sLbl, sKey, "label", "");
     const sNote = el("input", "ch-in");
     sNote.placeholder = "Note (optional)";
+    sNote.setAttribute("aria-label", "Sender note");
+    bindDraft(sNote, sKey, "note", "");
     const sBtn = el("button", "btn small", "Allow sender");
-    sBtn.type = "button";
-    sBtn.addEventListener("click", () => {
-      if (!sId.value.trim()) return;
-      doAct("channel_contact_add", { channel, list: "inbound", id: sId.value.trim(), label: sLbl.value.trim(), note: sNote.value.trim() });
+    sBtn.type = "submit";
+    sBtn.dataset.busyKey = sKey;
+    addS.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!sId.value.trim()) {
+        toast("Enter a sender phone number or ID first.", 3200, true);
+        sId.focus();
+        return;
+      }
+      doAct("channel_contact_add", {
+        channel,
+        list: "inbound",
+        id: sId.value.trim(),
+        label: sLbl.value.trim(),
+        note: sNote.value.trim(),
+      }, { formKey: sKey, busyKey: sKey });
     });
     addS.append(sId, sLbl, sNote, sBtn);
     card.append(addS);
 
     // Allowed Groups list (when group_policy != disabled)
     if (policy.group_policy && policy.group_policy !== "disabled") {
-      card.append(el("label", "", "Allowed groups / channels"));
+      card.append(el("h3", "ch-subhead", "Allowed groups / channels"));
       const gList = el("div", "ch-list");
       const groups = policy.allowed_groups || [];
       if (!groups.length) {
@@ -1232,6 +2007,7 @@
           const top = el("div", "ch-item-top");
           top.append(el("span", "ch-item-name", g.label || g.id), el("span", "ch-item-id", g.id));
           info.append(top);
+          if (g.note) info.append(el("div", "ch-item-note", g.note));
           const rm = el("button", "btn small quiet", "Remove");
           rm.type = "button";
           rm.addEventListener("click", () => doAct("channel_contact_remove", { channel, list: "groups", id: g.id }));
@@ -1241,18 +2017,37 @@
       }
       card.append(gList);
 
-      const addG = el("div", "ch-add-bar simple");
+      const gKey = `grp_${channel}`;
+      const addG = el("form", "ch-add-bar");
       const gId = el("input", "ch-in");
       gId.placeholder = opts.groupPlaceholder || "Group ID";
+      gId.setAttribute("aria-label", "Allowed group ID");
+      bindDraft(gId, gKey, "id", "");
       const gLbl = el("input", "ch-in");
       gLbl.placeholder = "Group name";
+      gLbl.setAttribute("aria-label", "Group name");
+      bindDraft(gLbl, gKey, "label", "");
       const gNote = el("input", "ch-in");
       gNote.placeholder = "Note (optional)";
+      gNote.setAttribute("aria-label", "Group note");
+      bindDraft(gNote, gKey, "note", "");
       const gBtn = el("button", "btn small", "Allow group");
-      gBtn.type = "button";
-      gBtn.addEventListener("click", () => {
-        if (!gId.value.trim()) return;
-        doAct("channel_contact_add", { channel, list: "groups", id: gId.value.trim(), label: gLbl.value.trim(), note: gNote.value.trim() });
+      gBtn.type = "submit";
+      gBtn.dataset.busyKey = gKey;
+      addG.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!gId.value.trim()) {
+          toast("Enter a group ID first.", 3200, true);
+          gId.focus();
+          return;
+        }
+        doAct("channel_contact_add", {
+          channel,
+          list: "groups",
+          id: gId.value.trim(),
+          label: gLbl.value.trim(),
+          note: gNote.value.trim(),
+        }, { formKey: gKey, busyKey: gKey });
       });
       addG.append(gId, gLbl, gNote, gBtn);
       card.append(addG);
@@ -1260,6 +2055,7 @@
       if (opts.groups && opts.groups.length) {
         const pick = el("select", "ch-sel");
         pick.style.maxWidth = "290px";
+        pick.setAttribute("aria-label", "Pick from your synced WhatsApp groups");
         const d0 = document.createElement("option");
         d0.value = "";
         d0.textContent = "Pick from your synced WhatsApp groups…";
@@ -1272,8 +2068,12 @@
         }
         pick.addEventListener("change", () => {
           if (!pick.value) return;
+          const name = pick.options[pick.selectedIndex]?.textContent || "";
           gId.value = pick.value;
-          gLbl.value = pick.options[pick.selectedIndex]?.textContent || "";
+          gLbl.value = name;
+          draftSet(gKey, "id", gId.value);
+          draftSet(gKey, "label", gLbl.value);
+          pick.value = "";
         });
         card.append(pick);
       }
@@ -1283,7 +2083,7 @@
   }
 
   // ---- SHARED CARD 3: WORKSPACE & PERMISSION MODE ----
-  function buildWorkspaceCard(into, channel, policy) {
+  function buildWorkspaceCard(into, channel, policy, fallbackFolder) {
     const card = el("section", "ch-card");
     card.append(
       el("h2", "", "Workspace & Execution Mode"),
@@ -1291,20 +2091,26 @@
     );
     const grid = el("div", "ch-grid");
     const fDir = el("div", "ch-field");
-    fDir.append(el("label", "", "Project folder"));
+    const dirId = nextId("dir");
+    const dirLbl = el("label", "", "Project folder");
+    dirLbl.htmlFor = dirId;
     const dRow = el("div", "ch-row-grow");
     const dirIn = el("input", "ch-in");
-    dirIn.value = policy.folder || Ch.data?.cwd || "";
+    dirIn.id = dirId;
+    dirIn.value = policy.folder || fallbackFolder || Ch.data?.cwd || "";
     dirIn.addEventListener("change", () => doAct("channel_save_policy", { channel, folder: dirIn.value.trim() }));
     const pickBtn = el("button", "btn small", "Choose…");
     pickBtn.type = "button";
     pickBtn.addEventListener("click", () => doAct("channel_pick_folder", { channel }));
     dRow.append(dirIn, pickBtn);
-    fDir.append(dRow);
+    fDir.append(dirLbl, dRow);
 
     const fMode = el("div", "ch-field");
-    fMode.append(el("label", "", "Default permission mode"));
+    const modeId = nextId("mode");
+    const modeLbl = el("label", "", "Default permission mode");
+    modeLbl.htmlFor = modeId;
     const mSel = el("select", "ch-sel");
+    mSel.id = modeId;
     for (const [mv, ml] of [
       ["ask", "Ask (asks before edits & commands — recommended)"],
       ["auto-edit", "Auto-edit (edits project files, asks before commands)"],
@@ -1318,7 +2124,7 @@
       mSel.append(o);
     }
     mSel.addEventListener("change", () => doAct("channel_save_policy", { channel, permission_mode: mSel.value }));
-    fMode.append(mSel);
+    fMode.append(modeLbl, mSel);
     grid.append(fDir, fMode);
     card.append(grid);
     into.append(card);
@@ -1350,7 +2156,12 @@
           el("span", "ch-item-id", n.kind_label || n.kind),
           el("span", `ch-mode-tag${n.allow_ai_send ? " auto" : ""}`, n.allow_ai_send ? "AI send enabled" : "Alerts only")
         );
-        const evText = (n.events && n.events.length) ? `Events: ${n.events.join(", ")}` : "Events: done, failed, budget";
+        const evs = n.events || [];
+        const evText = evs.length === 0
+          ? "Events: done, failed, budget"
+          : evs.includes("none")
+            ? "Events: none (AI send only)"
+            : `Events: ${evs.join(", ")}`;
         info.append(top, el("div", "ch-item-note", n.note ? `${evText} · ${n.note}` : evText));
 
         const acts = el("div", "ch-item-acts");
@@ -1360,9 +2171,7 @@
         const tBtn = el("button", "btn small", "Test");
         tBtn.type = "button";
         tBtn.addEventListener("click", () => doAct("notify_test", { name: n.name }));
-        const rm = el("button", "btn small quiet", "Remove");
-        rm.type = "button";
-        rm.addEventListener("click", () => doAct("notify_remove", { name: n.name }));
+        const rm = confirmBtn("Remove", "Confirm?", "btn small quiet", () => doAct("notify_remove", { name: n.name }));
         acts.append(aiBtn, tBtn, rm);
         row.append(info, acts);
         list.append(row);
@@ -1377,16 +2186,24 @@
       el("h2", "", "Add Webhook"),
       el("p", "ch-card-desc", "Webhook URLs are stored securely in your OS keychain and never exposed back to the AI.")
     );
+    const form = el("form", "ch-form");
     const grid = el("div", "ch-grid-3");
     const fName = el("div", "ch-field");
-    fName.append(el("label", "", "Short name"));
+    const idN = nextId("wh-name");
+    const lN = el("label", "", "Short name");
+    lN.htmlFor = idN;
     const nIn = el("input", "ch-in");
+    nIn.id = idN;
     nIn.placeholder = "e.g. deploy-alerts";
-    fName.append(nIn);
+    bindDraft(nIn, "wh_add", "name", "");
+    fName.append(lN, nIn);
 
     const fKind = el("div", "ch-field");
-    fKind.append(el("label", "", "Platform format"));
+    const idK = nextId("wh-kind");
+    const lK = el("label", "", "Platform format");
+    lK.htmlFor = idK;
     const kSel = el("select", "ch-sel");
+    kSel.id = idK;
     for (const [kv, kl] of [
       ["auto", "Auto-detect from URL"],
       ["teams", "Microsoft Teams (Adaptive Card)"],
@@ -1401,23 +2218,32 @@
       o.textContent = kl;
       kSel.append(o);
     }
-    fKind.append(kSel);
+    bindDraft(kSel, "wh_add", "kind", "auto");
+    fKind.append(lK, kSel);
 
     const fNote = el("div", "ch-field");
-    fNote.append(el("label", "", "Note (optional)"));
+    const idNt = nextId("wh-note");
+    const lNt = el("label", "", "Note (optional)");
+    lNt.htmlFor = idNt;
     const noteIn = el("input", "ch-in");
+    noteIn.id = idNt;
     noteIn.placeholder = "e.g. #engineering-deploys";
-    fNote.append(noteIn);
+    bindDraft(noteIn, "wh_add", "note", "");
+    fNote.append(lNt, noteIn);
     grid.append(fName, fKind, fNote);
-    addCard.append(grid);
+    form.append(grid);
 
     const fUrl = el("div", "ch-field");
-    fUrl.append(el("label", "", "Webhook URL"));
+    const idU = nextId("wh-url");
+    const lU = el("label", "", "Webhook URL");
+    lU.htmlFor = idU;
     const urlIn = el("input", "ch-in");
+    urlIn.id = idU;
     urlIn.type = "password";
     urlIn.placeholder = "https://hooks.slack.com/services/…  or  https://chat.googleapis.com/…  or  https://ntfy.sh/…";
-    fUrl.append(urlIn);
-    addCard.append(fUrl);
+    bindDraft(urlIn, "wh_add", "url", "");
+    fUrl.append(lU, urlIn);
+    form.append(fUrl);
 
     const evWrap = el("div", "ch-toggles");
     const evChecks = {};
@@ -1431,7 +2257,7 @@
       const l = el("label", "ch-check");
       const c = document.createElement("input");
       c.type = "checkbox";
-      c.checked = def;
+      bindDraft(c, "wh_add", `ev_${ek}`, def);
       evChecks[ek] = c;
       l.append(c, document.createTextNode(elbl));
       evWrap.append(l);
@@ -1439,14 +2265,22 @@
     const aiLbl = el("label", "ch-check");
     const aiChk = document.createElement("input");
     aiChk.type = "checkbox";
+    bindDraft(aiChk, "wh_add", "allow_ai_send", false);
     aiLbl.append(aiChk, document.createTextNode("Allow AI to send messages here (asks confirmation)"));
     evWrap.append(aiLbl);
-    addCard.append(evWrap);
+    form.append(evWrap);
 
     const saveBtn = el("button", "btn primary", "Save Webhook");
-    saveBtn.type = "button";
+    saveBtn.type = "submit";
     saveBtn.style.alignSelf = "flex-start";
-    saveBtn.addEventListener("click", () => {
+    saveBtn.dataset.busyKey = "wh_add";
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!nIn.value.trim() || !urlIn.value.trim()) {
+        toast("Enter a short name and webhook URL first.", 3500, true);
+        (!nIn.value.trim() ? nIn : urlIn).focus();
+        return;
+      }
       const events = Object.entries(evChecks).filter(([, c]) => c.checked).map(([k]) => k);
       doAct("notify_add", {
         name: nIn.value.trim(),
@@ -1455,19 +2289,28 @@
         events,
         allow_ai_send: aiChk.checked,
         note: noteIn.value.trim(),
-      });
+      }, { formKey: "wh_add", busyKey: "wh_add" });
     });
-    addCard.append(saveBtn);
+    form.append(saveBtn);
+    addCard.append(form);
     into.append(addCard);
+  }
+
+  function isAlreadyAllowedSender(channel, peerId) {
+    if (!channel || !peerId || !Ch.data) return false;
+    const sec = Ch.data[channel];
+    const senders = sec?.policy?.allowed_senders || [];
+    const norm = String(peerId).trim().toLowerCase();
+    return senders.some((s) => String(s.id || "").trim().toLowerCase() === norm);
   }
 
   // ---- 9. PAIRING QUEUE & ACTIVITY LOG ----
   function buildActivityView(into) {
     const p = { name: "Pairing Queue & Activity Log", icon: "act", cls: "", tagline: "Approve unknown senders requesting access, and audit every inbound, outbound, and blocked message" };
-    const clearBtn = el("button", "btn small quiet", "Clear Log");
-    clearBtn.type = "button";
-    clearBtn.addEventListener("click", () => doAct("channels_clear_log"));
-    into.append(makeHero(p, "off", `${(Ch.data.log || []).length} recorded`, [clearBtn]));
+    const totalLogs = (Ch.data.log || []).length;
+    const clearBtn = confirmBtn("Clear Log", "Confirm Clear?", "btn small quiet", () => doAct("channels_clear_log"));
+    clearBtn.disabled = totalLogs === 0;
+    into.append(makeHero(p, "off", `${totalLogs} recorded`, [clearBtn]));
 
     const pairs = Ch.data.pending_pairs || [];
     if (pairs.length) {
@@ -1504,11 +2347,13 @@
         );
         const mid = el("div", "ch-log-text");
         mid.append(el("span", "ch-log-peer", e.peer_name && e.peer_name !== e.peer_id ? `${e.peer_name} (${e.peer_id})` : (e.peer_id || e.channel)));
-        mid.append(el("span", "ch-log-msg", e.text || ""));
+        const msgSpan = el("span", "ch-log-msg", e.text || "");
+        if (e.text) msgSpan.title = e.text;
+        mid.append(msgSpan);
         row.append(mid);
 
         const right = el("div", "ch-row");
-        if (e.direction === "blocked" && e.peer_id && e.channel && e.channel !== "webhook") {
+        if (e.direction === "blocked" && e.peer_id && e.channel && e.channel !== "webhook" && !isAlreadyAllowedSender(e.channel, e.peer_id)) {
           const allow = el("button", "btn small", "Allow");
           allow.type = "button";
           allow.title = `Add ${e.peer_id} to ${e.channel} allowed senders`;
@@ -1532,7 +2377,14 @@
     Ch.data = m.data || null;
     drawSidebarButton();
     schedulePoll();
-    if (Ch.open) render(false);
+    const isActionReply = typeof m.ok === "boolean";
+    if (isActionReply) {
+      clearTimeout(Ch.busyTimer);
+      Ch.busyAct = "";
+      if (m.ok && Ch.pendingFormKey) clearDraft(Ch.pendingFormKey);
+      Ch.pendingFormKey = "";
+    }
+    if (Ch.open) render(isActionReply);
   };
 
   // ---- Mount Sidebar Button & Page Section ----
@@ -1558,11 +2410,21 @@
   $("main").append(section);
 
   $("new-session")?.addEventListener("click", () => { if (Ch.open) show(false); });
-  $("sessions")?.addEventListener("click", () => { if (Ch.open) show(false); });
+  $("sessions")?.addEventListener("click", (e) => {
+    if (!Ch.open) return;
+    if (e.target && e.target.closest(".session .open, button.session")) show(false);
+  });
 
   window.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || !Ch.open || !$("settings").hidden) return;
-    if (!$("modal").hidden) return;
+    if (e.key !== "Escape" || !Ch.open || !$("settings").hidden || !$("modal").hidden) return;
+    if (document.querySelector(".palette:not([hidden]), .acct-pop:not([hidden])") || $("shell")?.classList.contains("side-open")) return;
+    const active = document.activeElement;
+    if (active && section.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      active.blur();
+      return;
+    }
     e.stopImmediatePropagation();
     e.preventDefault();
     show(false);

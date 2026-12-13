@@ -1,7 +1,7 @@
 // The rest of LS Code's window: attaching files, the "more" menu (goal, rewind, saved tasks,
 // publishing, racing two models, background commands, usage), and the parts of Settings that
 // manage what is saved on this computer (skills, MCP servers, memory, servers, databases,
-// channels, schedules, hooks, remote control, the proxy). It builds on app.js.
+// schedules, hooks, remote control, the proxy). Channels live in their own Channels Hub (channels.js). It builds on app.js.
 "use strict";
 
 S.data = {};

@@ -1,6 +1,11 @@
 //! Matrix Client-Server API v3 two-way channel (supports any Matrix homeserver: matrix.org,
 //! Element, Synapse, Dendrite, Conduit, self-hosted).
+//!
+//! Tracks room membership & `m.direct` account data across incremental `/sync` calls (fail-closed
+//! to group room when unknown), checks invite authorization before auto-joining, ignores `m.notice`
+//! bot echoes, and applies exponential backoff on HTTP 401/429/5xx errors.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,8 +14,8 @@ use serde_json::{Value, json};
 
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
-    ChannelPolicy, ChannelRuntime, Config, InboundDecision, MatrixConfig, check_inbound,
-    delete_secret, load_secret, record_log, save_secret, set_runtime,
+    ChannelPolicy, ChannelRuntime, Config, DmPolicy, InboundDecision, MatrixConfig, check_inbound,
+    delete_secret, ids_match, load_secret, record_log, save_secret, set_runtime, strip_mention_ci,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -79,7 +84,6 @@ pub fn disconnect() -> Result<bool, String> {
     let had = cfg.matrix.take().is_some();
     delete_secret("matrix");
     cfg.save()?;
-    set_runtime("matrix", ChannelRuntime::off());
     Ok(had)
 }
 
@@ -114,7 +118,8 @@ async fn send_room(http: &reqwest::Client, hs: &str, token: &str, room_id: &str,
     Ok(())
 }
 
-pub async fn send_to(room_id: &str, text: &str) -> Result<(), String> {
+/// Sends a message to a Matrix Room ID (`!room:server`) or opens/creates a DM if given `@user:server`.
+pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
     let cfg = Config::load();
     let mcfg = cfg.matrix.ok_or_else(|| "Matrix is not connected.".to_string())?;
     let token = tokio::task::spawn_blocking(|| load_secret("matrix"))
@@ -123,8 +128,30 @@ pub async fn send_to(room_id: &str, text: &str) -> Result<(), String> {
         .flatten()
         .ok_or_else(|| "Matrix access token missing from keychain.".to_string())?;
     let http = client(20)?;
-    let res = send_room(&http, &mcfg.homeserver, &token, room_id, text).await;
-    record_log("matrix", "out", room_id, room_id, text, res.is_ok());
+    let res = async {
+        let room_id = if target.trim().starts_with('@') {
+            let create = http
+                .post(format!("{}/_matrix/client/v3/createRoom", mcfg.homeserver))
+                .bearer_auth(&token)
+                .json(&json!({ "is_direct": true, "invite": [target.trim()] }))
+                .send()
+                .await
+                .map_err(|_| "Could not reach Matrix homeserver".to_string())?;
+            if !create.status().is_success() {
+                return Err(format!("Could not create Matrix DM room for {} (HTTP {}).", target.trim(), create.status().as_u16()));
+            }
+            let v: Value = create.json().await.map_err(|_| "Invalid Matrix createRoom response.".to_string())?;
+            v.get("room_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Matrix createRoom response missing room_id.".to_string())?
+                .to_string()
+        } else {
+            target.trim().to_string()
+        };
+        send_room(&http, &mcfg.homeserver, &token, &room_id, text).await
+    }
+    .await;
+    record_log("matrix", "out", target, target, text, res.is_ok());
     res
 }
 
@@ -149,8 +176,8 @@ pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
             continue;
         };
         set_runtime("matrix", ChannelRuntime {
-            state: "connected".to_string(),
-            detail: format!("Syncing as {}", mcfg.user_id),
+            state: "connecting".to_string(),
+            detail: format!("Connecting to {} as {}...", mcfg.homeserver, mcfg.user_id),
             linked_as: Some(mcfg.user_id.clone()),
             ..Default::default()
         });
@@ -162,22 +189,30 @@ pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
     }
 }
 
-async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake: &Arc<tokio::sync::Notify>) {
-    let Ok(http) = client(45) else { return };
-    let mut since: Option<String> = None;
-    let mut bridge = PeerBridge::new();
-
-    // Prime `since` token so we don't replay historical messages on startup.
-    if let Ok(r) = http
-        .get(format!("{}/_matrix/client/v3/sync?timeout=0&filter=%7B%22room%22%3A%7B%22timeline%22%3A%7B%22limit%22%3A0%7D%7D%7D", mcfg.homeserver))
-        .bearer_auth(token)
-        .send()
-        .await
-    {
-        if let Ok(v) = r.json::<Value>().await {
-            since = v.get("next_batch").and_then(Value::as_str).map(str::to_string);
+fn update_direct_rooms(v: &Value, direct_rooms: &mut HashSet<String>) {
+    let Some(events) = v.pointer("/account_data/events").and_then(Value::as_array) else { return };
+    for ev in events {
+        if ev.get("type").and_then(Value::as_str) != Some("m.direct") {
+            continue;
+        }
+        if let Some(map) = ev.get("content").and_then(Value::as_object) {
+            direct_rooms.clear();
+            for rooms in map.values() {
+                if let Some(arr) = rooms.as_array() {
+                    for r in arr {
+                        if let Some(rid) = r.as_str() {
+                            direct_rooms.insert(rid.to_string());
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake: &Arc<tokio::sync::Notify>) {
+    let Ok(http) = client(45) else { return };
+    let mut bridge = PeerBridge::new();
 
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, String, bool)>();
     let poller = {
@@ -185,45 +220,164 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
         let hs = mcfg.homeserver.clone();
         let tok = token.to_string();
         let own_uid = mcfg.user_id.clone();
-        let auto_join = mcfg.auto_join_allowed;
         tokio::spawn(async move {
-            let mut next = since;
+            let mut room_members: HashMap<String, u64> = HashMap::new();
+            let mut direct_rooms: HashSet<String> = HashSet::new();
+            let mut next: Option<String> = None;
+            let mut wait = 2u64;
+
+            // Prime `since`, room member counts, and `m.direct` BEFORE processing timelines (prevents history replay!).
+            while next.is_none() {
+                let prime_url = format!("{hs}/_matrix/client/v3/sync?timeout=0&filter=%7B%22room%22%3A%7B%22timeline%22%3A%7B%22limit%22%3A0%7D%7D%7D");
+                match http.get(&prime_url).bearer_auth(&tok).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        if let Ok(v) = r.json::<Value>().await {
+                            update_direct_rooms(&v, &mut direct_rooms);
+                            if let Some(joined) = v.pointer("/rooms/join").and_then(Value::as_object) {
+                                for (rid, room) in joined {
+                                    if let Some(cnt) = room.pointer("/summary/m.joined_member_count").and_then(Value::as_u64) {
+                                        room_members.insert(rid.clone(), cnt);
+                                    }
+                                }
+                            }
+                            if let Some(nb) = v.get("next_batch").and_then(Value::as_str) {
+                                next = Some(nb.to_string());
+                                set_runtime("matrix", ChannelRuntime {
+                                    state: "connected".to_string(),
+                                    detail: format!("Syncing as {own_uid}"),
+                                    linked_as: Some(own_uid.clone()),
+                                    ..Default::default()
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        let code = r.status().as_u16();
+                        set_runtime("matrix", ChannelRuntime::error(format!("Matrix sync failed (HTTP {code}). Check access token or homeserver.")));
+                        if code == 401 || code == 403 {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(wait)).await;
+                            wait = (wait * 2).min(60);
+                        }
+                    }
+                    Err(_) => {
+                        set_runtime("matrix", ChannelRuntime::error(format!("Could not reach Matrix homeserver {hs}")));
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        wait = (wait * 2).min(60);
+                    }
+                }
+            }
+
+            wait = 2;
             loop {
                 let mut url = format!("{hs}/_matrix/client/v3/sync?timeout=25000");
                 if let Some(s) = &next {
                     url.push_str("&since=");
                     url.push_str(&url_encode_room(s));
                 }
-                let Ok(res) = http.get(&url).bearer_auth(&tok).send().await else {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
-                    continue;
+                let res = match http.get(&url).bearer_auth(&tok).send().await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        set_runtime("matrix", ChannelRuntime::error("Lost connection to Matrix homeserver; retrying…"));
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        wait = (wait * 2).min(60);
+                        continue;
+                    }
                 };
+                let status = res.status();
                 let Ok(v) = res.json::<Value>().await else {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    wait = (wait * 2).min(60);
                     continue;
                 };
+                if !status.is_success() || v.get("errcode").is_some() {
+                    let err_msg = v.get("error").and_then(Value::as_str).unwrap_or("sync error");
+                    let retry_ms = v.get("retry_after_ms").and_then(Value::as_u64).unwrap_or(wait * 1000).clamp(2000, 60_000);
+                    set_runtime("matrix", ChannelRuntime::error(format!("Matrix ({}): {err_msg}", status.as_u16())));
+                    tokio::time::sleep(Duration::from_millis(retry_ms)).await;
+                    wait = (wait * 2).min(60);
+                    continue;
+                }
+                if wait > 2 {
+                    wait = 2;
+                    set_runtime("matrix", ChannelRuntime {
+                        state: "connected".to_string(),
+                        detail: format!("Syncing as {own_uid}"),
+                        linked_as: Some(own_uid.clone()),
+                        ..Default::default()
+                    });
+                }
                 if let Some(nb) = v.get("next_batch").and_then(Value::as_str) {
                     next = Some(nb.to_string());
                 }
-                // Auto-join invited rooms if enabled
-                if auto_join {
-                    if let Some(invites) = v.pointer("/rooms/invite").and_then(Value::as_object) {
-                        for room_id in invites.keys() {
-                            let enc = url_encode_room(room_id);
-                            let _ = http.post(format!("{hs}/_matrix/client/v3/rooms/{enc}/join")).bearer_auth(&tok).json(&json!({})).send().await;
+                update_direct_rooms(&v, &mut direct_rooms);
+
+                // Authorized auto-join only: verify inviter or room against current policy!
+                if let Some(invites) = v.pointer("/rooms/invite").and_then(Value::as_object) {
+                    let cur = Config::load().matrix;
+                    if let Some(cur) = cur.filter(|m| m.enabled && m.auto_join_allowed) {
+                        for (room_id, invite_room) in invites {
+                            let invite_events = invite_room
+                                .pointer("/invite_state/events")
+                                .and_then(Value::as_array);
+                            let mut inviter = "";
+                            let mut is_direct_invite = false;
+                            if let Some(evs) = invite_events {
+                                for ev in evs {
+                                    if ev.get("type").and_then(Value::as_str) == Some("m.room.member")
+                                        && ev.get("state_key").and_then(Value::as_str) == Some(own_uid.as_str())
+                                    {
+                                        inviter = ev.get("sender").and_then(Value::as_str).unwrap_or("");
+                                        is_direct_invite = ev.pointer("/content/is_direct").and_then(Value::as_bool).unwrap_or(false);
+                                    }
+                                }
+                            }
+                            let inviter_allowed = !inviter.is_empty()
+                                && cur.policy.allowed_senders.iter().any(|s| ids_match("matrix", &s.id, inviter));
+                            let room_allowed = cur.policy.allowed_groups.iter().any(|g| ids_match("matrix", &g.id, room_id));
+                            let dm_open = is_direct_invite && cur.policy.dm_policy == DmPolicy::Open;
+                            if inviter_allowed || room_allowed || dm_open {
+                                let enc = url_encode_room(room_id);
+                                if http
+                                    .post(format!("{hs}/_matrix/client/v3/rooms/{enc}/join"))
+                                    .bearer_auth(&tok)
+                                    .json(&json!({}))
+                                    .send()
+                                    .await
+                                    .is_ok_and(|r| r.status().is_success())
+                                {
+                                    if is_direct_invite {
+                                        direct_rooms.insert(room_id.clone());
+                                    }
+                                    record_log("matrix", "system", room_id, inviter, "Auto-joined authorized Matrix room", true);
+                                }
+                            } else {
+                                record_log("matrix", "blocked", room_id, inviter, "Ignored Matrix invite from unlisted sender/room", false);
+                            }
                         }
                     }
                 }
+
                 if let Some(joined) = v.pointer("/rooms/join").and_then(Value::as_object) {
                     for (room_id, room) in joined {
-                        let member_count = room
-                            .pointer("/summary/m.joined_member_count")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(2);
-                        let is_group = member_count > 2;
+                        if let Some(cnt) = room.pointer("/summary/m.joined_member_count").and_then(Value::as_u64) {
+                            room_members.insert(room_id.clone(), cnt);
+                        }
+                        // Fail-closed: only treat as DM if marked in `m.direct` OR known member count <= 2!
+                        let is_group = if direct_rooms.contains(room_id) {
+                            false
+                        } else {
+                            room_members.get(room_id).copied().map(|c| c > 2).unwrap_or(true)
+                        };
                         let Some(events) = room.pointer("/timeline/events").and_then(Value::as_array) else { continue };
                         for ev in events {
                             if ev.get("type").and_then(Value::as_str) != Some("m.room.message") {
+                                continue;
+                            }
+                            // Matrix bot spec: ignore m.notice to prevent bot-to-bot loops!
+                            if ev.pointer("/content/msgtype").and_then(Value::as_str) == Some("m.notice") {
                                 continue;
                             }
                             let sender = ev.get("sender").and_then(Value::as_str).unwrap_or("");
@@ -245,16 +399,29 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
     };
 
     let mut tick = tokio::time::interval(Duration::from_secs(6));
+    let mut beats = 0u32;
     loop {
         tokio::select! {
             _ = wake.notified() => {
-                if !Config::load().matrix.is_some_and(|m| m.enabled) {
+                let exp_tok = token.to_string();
+                let exp_hs = mcfg.homeserver.clone();
+                let changed = tokio::task::spawn_blocking(move || {
+                    !Config::load().matrix.is_some_and(|m| m.enabled && m.homeserver == exp_hs)
+                        || load_secret("matrix").as_deref() != Some(exp_tok.as_str())
+                })
+                .await
+                .unwrap_or(false);
+                if changed {
                     break;
                 }
             }
             _ = tick.tick() => {
+                beats = beats.wrapping_add(1);
                 if !Config::load().matrix.is_some_and(|m| m.enabled) {
                     break;
+                }
+                if beats % 10 == 0 {
+                    bridge.prune_idle(sessions);
                 }
             }
             incoming = msg_rx.recv() => {
@@ -262,7 +429,13 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
                 let cfg = Config::load();
                 let Some(cur) = cfg.matrix else { continue };
                 let localpart = cur.user_id.trim_start_matches('@').split(':').next().unwrap_or("");
-                let mentioned = text.contains(&cur.user_id) || (!localpart.is_empty() && text.to_lowercase().contains(&format!("@{localpart}")));
+                let mentioned = text.to_lowercase().contains(&cur.user_id.to_lowercase())
+                    || (!localpart.is_empty() && text.to_lowercase().contains(&format!("@{localpart}")));
+                let mut clean = strip_mention_ci(&text, &cur.user_id);
+                if !localpart.is_empty() {
+                    clean = strip_mention_ci(&clean, &format!("@{localpart}"));
+                }
+                let has_prompt = bridge.has_pending_prompt(&room_id);
                 let decision = check_inbound(
                     "matrix",
                     &cur.policy,
@@ -272,18 +445,22 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
                     &sender,
                     &sender,
                     if is_group { Some(room_id.as_str()) } else { None },
-                    &text,
+                    &room_id,
+                    &clean,
                     false,
+                    has_prompt,
                 );
                 match decision {
                     InboundDecision::Allow { stripped_text } => {
                         record_log("matrix", "in", &sender, &sender, &stripped_text, true);
-                        let outs = bridge.handle_message(sessions, &room_id, &stripped_text, &cur.policy, None).await;
+                        let outs = bridge.handle_message(sessions, &room_id, &stripped_text, &cur.policy, None, false).await;
                         dispatch_matrix_outs(&http, &cur.homeserver, token, outs).await;
                     }
-                    InboundDecision::PairRequired { code, .. } => {
+                    InboundDecision::PairRequired { code, send_notice, .. } => {
                         record_log("matrix", "blocked", &sender, &sender, &format!("Pairing required ({code})"), false);
-                        let _ = send_room(&http, &cur.homeserver, token, &room_id, &format!("Approval required before chatting with LS Code.\nPairing code: {code}\nApprove in LS Code → Channels → Matrix.")).await;
+                        if send_notice {
+                            let _ = send_room(&http, &cur.homeserver, token, &room_id, &format!("Approval required before chatting with LS Code.\nPairing code: {code}\nApprove in LS Code → Channels → Matrix.")).await;
+                        }
                     }
                     InboundDecision::Drop(_) => {}
                 }

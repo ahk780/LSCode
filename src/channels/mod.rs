@@ -6,11 +6,12 @@
 //! in `~/.lscode/whatsapp/auth`).
 //!
 //! Every two-way channel shares a strict policy engine:
-//! - **Inbound Access Control**: Self-only, Pairing approval queue, Allowlist, or Open DM policy;
-//!   group allowlist with optional @mention-only gating; optional command prefix.
+//! - **Inbound Access Control**: Self-only, Pairing approval queue (with anti-spam cooldown),
+//!   Allowlist, or Open DM policy; strict group allowlists with optional @mention gating;
+//!   optional case-insensitive trigger prefix.
 //! - **Outbound AI Contact Firewall**: Configure exact phone numbers, user IDs, channels, or
 //!   webhooks that the AI is allowed to contact — with per-contact `Ask before sending` vs `Auto`,
-//!   daily rate limits, quiet hours, and a rolling audit log.
+//!   daily rate limits (`0 = unlimited`), quiet hours, and a rolling audit log.
 
 pub mod discord;
 pub mod matrix;
@@ -24,8 +25,8 @@ pub mod whatsapp;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Timelike;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,7 @@ pub const PAIR_SECS: u64 = 10 * 60;
 /// Tasks shorter than this do not send a webhook notification unless they failed.
 const NOTIFY_MIN_SECS: u64 = 30;
 const MAX_LOG_ENTRIES: usize = 120;
+const PAIR_NOTICE_COOLDOWN: Duration = Duration::from_secs(60);
 
 fn default_true() -> bool {
     true
@@ -127,6 +129,7 @@ pub struct ChannelPolicy {
     pub outbound_policy: OutboundPolicy,
     #[serde(default)]
     pub outbound_contacts: Vec<OutboundContact>,
+    /// Daily cap on AI outbound messages (`0` = unlimited).
     #[serde(default = "default_daily_limit")]
     pub daily_outbound_limit: u32,
     #[serde(default)]
@@ -353,10 +356,18 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        let path = Self::path();
+        for attempt in 0..3 {
+            match std::fs::read_to_string(&path) {
+                Ok(t) => match serde_json::from_str::<Config>(&t) {
+                    Ok(c) => return c,
+                    Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(15)),
+                    Err(_) => return Config::default(),
+                },
+                Err(_) => return Config::default(),
+            }
+        }
+        Config::default()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -390,14 +401,40 @@ impl Config {
     }
 }
 
+/// Truly atomic file replacement (uses unique temp file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows).
 fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let uniq = uuid::Uuid::new_v4().simple();
+    let tmp = path.with_extension(format!("tmp.{uniq}"));
     std::fs::write(&tmp, content)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        std::fs::write(path, content)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        for _ in 0..4 {
+            // SAFETY: both pointers are valid NUL-terminated UTF-16 paths.
+            if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
         let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, content)
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, content)?;
+        }
+        Ok(())
+    }
 }
 
 // ---------- Keychain secrets ----------
@@ -462,12 +499,25 @@ impl ChannelRuntime {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RuntimeFile {
+    #[serde(default)]
+    daemon_pid: u32,
+    #[serde(default)]
+    updated_at: u64,
+    #[serde(default)]
+    channels: HashMap<String, ChannelRuntime>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingPair {
     pub id: String,
     pub channel: String,
     pub sender_id: String,
     pub sender_name: String,
+    /// Platform-native target for replying / outbound contact (e.g. `user:<discord_id>`, `!room`, DM channel_id).
+    #[serde(default)]
+    pub reply_target: String,
     pub code: String,
     pub preview: String,
     pub at: u64,
@@ -497,6 +547,7 @@ struct SideState {
 
 static STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static RUNTIME_MEM: LazyLock<Mutex<HashMap<String, ChannelRuntime>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PAIR_COOLDOWN: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn state_path() -> PathBuf {
     home_dir().join("channels-state.json")
@@ -521,17 +572,41 @@ fn save_side_state(st: &SideState) {
 }
 
 fn flush_runtime(map: &HashMap<String, ChannelRuntime>) {
+    // Only the daemon process owns `channels-runtime.json` so Desktop UI / TUI / CLI
+    // can never clobber other channels' live status!
+    if HUB.lock().unwrap().is_none() {
+        return;
+    }
     let _ = std::fs::create_dir_all(home_dir());
-    if let Ok(s) = serde_json::to_string(map) {
+    let file = RuntimeFile {
+        daemon_pid: std::process::id(),
+        updated_at: now(),
+        channels: map.clone(),
+    };
+    if let Ok(s) = serde_json::to_string(&file) {
         let _ = atomic_write(&runtime_path(), &s);
     }
 }
 
+/// Removes `channels-runtime.json` when the daemon exits cleanly so dead daemons never leave stale status.
+pub fn clear_runtime_file() {
+    let _ = std::fs::remove_file(runtime_path());
+}
+
+/// Loads live runtime status written by the daemon. If the daemon is no longer alive, returns an empty map
+/// so stale `"connected"` badges or expired QR codes never mislead the user.
 pub fn load_runtime_map() -> HashMap<String, ChannelRuntime> {
-    std::fs::read_to_string(runtime_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(raw) = std::fs::read_to_string(runtime_path()) else {
+        return HashMap::new();
+    };
+    let Ok(file) = serde_json::from_str::<RuntimeFile>(&raw) else {
+        return HashMap::new();
+    };
+    // Verify the owning daemon lock matches and is still alive (skip check if we ARE that daemon).
+    if file.daemon_pid != std::process::id() && !crate::daemon::is_daemon_pid_alive(file.daemon_pid) {
+        return HashMap::new();
+    }
+    file.channels
 }
 
 pub(crate) fn set_runtime(channel: &str, mut rt: ChannelRuntime) {
@@ -603,7 +678,19 @@ fn bump_daily_outbound(channel: &str) {
     save_side_state(&st);
 }
 
-fn queue_pending_pair(channel: &str, sender_id: &str, sender_name: &str, preview: &str) -> String {
+fn queue_pending_pair(channel: &str, sender_id: &str, sender_name: &str, reply_target: &str, preview: &str) -> (String, bool) {
+    let send_notice = {
+        let mut cd = PAIR_COOLDOWN.lock().unwrap();
+        let key = format!("{channel}:{sender_id}");
+        let due = cd.get(&key).map(|t| t.elapsed() >= PAIR_NOTICE_COOLDOWN).unwrap_or(true);
+        if due {
+            cd.insert(key, Instant::now());
+            if cd.len() > 256 {
+                cd.retain(|_, t| t.elapsed() < PAIR_NOTICE_COOLDOWN);
+            }
+        }
+        due
+    };
     let _g = STATE_LOCK.lock().unwrap();
     let mut st = load_side_state();
     let cutoff = now().saturating_sub(24 * 3600);
@@ -614,10 +701,13 @@ fn queue_pending_pair(channel: &str, sender_id: &str, sender_name: &str, preview
         .find(|p| p.channel == channel && ids_match(channel, &p.sender_id, sender_id))
     {
         existing.preview = crate::tools::clip(preview, 120);
+        if !reply_target.is_empty() {
+            existing.reply_target = reply_target.to_string();
+        }
         existing.at = now();
         let code = existing.code.clone();
         save_side_state(&st);
-        return code;
+        return (code, send_notice);
     }
     let code = format!("{:06}", uuid::Uuid::new_v4().as_u128() % 1_000_000);
     st.pending_pairs.push(PendingPair {
@@ -625,6 +715,7 @@ fn queue_pending_pair(channel: &str, sender_id: &str, sender_name: &str, preview
         channel: channel.to_string(),
         sender_id: sender_id.to_string(),
         sender_name: sender_name.to_string(),
+        reply_target: reply_target.to_string(),
         code: code.clone(),
         preview: crate::tools::clip(preview, 120),
         at: now(),
@@ -633,12 +724,46 @@ fn queue_pending_pair(channel: &str, sender_id: &str, sender_name: &str, preview
         st.pending_pairs.remove(0);
     }
     save_side_state(&st);
-    code
+    (code, send_notice)
 }
 
-// ---------- Phone & ID Normalization + Policy Engine ----------
+// ---------- Phone, Mention & ID Helpers + Policy Engine ----------
 
-/// Normalizes a phone number or WhatsApp JID to pure E.164 digits (`+1 (555) 123-4567` -> `15551234567`).
+/// Case-insensitive removal of a `@bot` mention token.
+pub(crate) fn strip_mention_ci(text: &str, mention: &str) -> String {
+    if mention.is_empty() {
+        return text.trim().to_string();
+    }
+    let lower = text.to_lowercase();
+    let needle = mention.to_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0usize;
+    while let Some(pos) = lower[idx..].find(&needle) {
+        let abs = idx + pos;
+        out.push_str(&text[idx..abs]);
+        idx = abs + needle.len();
+    }
+    out.push_str(&text[idx..]);
+    out.trim().to_string()
+}
+
+fn is_opaque_id(s: &str) -> bool {
+    let t = s.trim();
+    if t.starts_with("group.") {
+        return true;
+    }
+    if let Some((local, domain)) = t.split_once('@') {
+        // Only WhatsApp phone-number JIDs (`@s.whatsapp.net`, `@c.us`) represent phones;
+        // `@g.us`, `@lid`, `@newsletter`, and `@broadcast` are opaque identifiers.
+        if !domain.eq_ignore_ascii_case("s.whatsapp.net") && !domain.eq_ignore_ascii_case("c.us") {
+            return true;
+        }
+        return local.split(':').next().unwrap_or("").chars().any(|c| c.is_ascii_alphabetic());
+    }
+    t.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Normalizes a phone number or WhatsApp PN JID to pure E.164 digits (`+1 (555) 123-4567` -> `15551234567`).
 pub fn normalize_phone(raw: &str) -> String {
     let base = raw.trim().split('@').next().unwrap_or("").split(':').next().unwrap_or("");
     let digits: String = base.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -654,7 +779,7 @@ pub fn ids_match(channel: &str, a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if matches!(channel, "whatsapp" | "signal") && !a.contains("@g.us") && !b.contains("@g.us") && !a.starts_with("group.") && !b.starts_with("group.") {
+    if matches!(channel, "whatsapp" | "signal") && !is_opaque_id(a) && !is_opaque_id(b) {
         let na = normalize_phone(a);
         let nb = normalize_phone(b);
         !na.is_empty() && na == nb
@@ -680,7 +805,6 @@ pub fn in_quiet_hours_at(start: &str, end: &str, now_mins: u32) -> bool {
     if s < e {
         now_mins >= s && now_mins < e
     } else {
-        // Overnight window e.g. 22:00 -> 07:00
         now_mins >= s || now_mins < e
     }
 }
@@ -690,13 +814,35 @@ fn in_quiet_hours(start: &str, end: &str) -> bool {
     in_quiet_hours_at(start, end, t.hour() * 60 + t.minute())
 }
 
+/// Case-insensitive trigger-prefix stripping with boundary check so `"ai"` never eats `"airline"`.
+fn strip_trigger_prefix(text: &str, prefix: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let p = prefix.trim();
+    if p.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    let tl = trimmed.to_lowercase();
+    let pl = p.to_lowercase();
+    if !tl.starts_with(&pl) {
+        return None;
+    }
+    let rest = &trimmed[p.len()..];
+    // If prefix ends with an alphanumeric character, require whitespace or punctuation after it.
+    let ends_alnum = p.chars().last().is_some_and(|c| c.is_alphanumeric());
+    if ends_alnum && !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '!')) {
+        return None;
+    }
+    Some(rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == ',').trim().to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundDecision {
     Allow { stripped_text: String },
-    PairRequired { code: String, sender_id: String },
+    PairRequired { code: String, sender_id: String, send_notice: bool },
     Drop(&'static str),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn check_inbound(
     channel: &str,
     policy: &ChannelPolicy,
@@ -706,10 +852,13 @@ pub fn check_inbound(
     sender_id: &str,
     sender_name: &str,
     group_id: Option<&str>,
+    reply_target: &str,
     text: &str,
     self_chat_allowed: bool,
+    has_pending_prompt: bool,
 ) -> InboundDecision {
     let sender_allowed = policy.allowed_senders.iter().any(|c| ids_match(channel, &c.id, sender_id));
+    let is_stop_cmd = text.trim().eq_ignore_ascii_case("/stop");
 
     if is_group {
         let gid = group_id.unwrap_or("");
@@ -717,10 +866,11 @@ pub fn check_inbound(
         match policy.group_policy {
             GroupPolicy::Disabled => return InboundDecision::Drop("Groups disabled"),
             GroupPolicy::AllowlistMention => {
-                if !group_allowed && !sender_allowed {
+                // Strictly require the group to be in `allowed_groups` (never leak into unlisted groups!).
+                if !group_allowed {
                     return InboundDecision::Drop("Group not in allowlist");
                 }
-                if !mentioned && policy.trigger_prefix.trim().is_empty() {
+                if !mentioned && !has_pending_prompt && !is_stop_cmd && policy.trigger_prefix.trim().is_empty() {
                     return InboundDecision::Drop("Group message did not mention bot");
                 }
             }
@@ -730,40 +880,37 @@ pub fn check_inbound(
                 }
             }
         }
+    } else if is_self {
+        if !self_chat_allowed {
+            return InboundDecision::Drop("Self-chat disabled");
+        }
     } else {
-        if is_self {
-            if !self_chat_allowed {
-                return InboundDecision::Drop("Self-chat disabled");
+        match policy.dm_policy {
+            DmPolicy::SelfOnly => {
+                // Strictly self-chat only! Use `DmPolicy::Allowlist` to accept additional senders.
+                return InboundDecision::Drop("Self-chat only mode");
             }
-        } else {
-            match policy.dm_policy {
-                DmPolicy::SelfOnly => {
-                    if !sender_allowed {
-                        return InboundDecision::Drop("Self-only mode (sender not in allowlist)");
-                    }
+            DmPolicy::Allowlist => {
+                if !sender_allowed {
+                    return InboundDecision::Drop("Sender not in allowlist");
                 }
-                DmPolicy::Allowlist => {
-                    if !sender_allowed {
-                        return InboundDecision::Drop("Sender not in allowlist");
-                    }
-                }
-                DmPolicy::Pairing => {
-                    if !sender_allowed {
-                        let code = queue_pending_pair(channel, sender_id, sender_name, text);
-                        return InboundDecision::PairRequired { code, sender_id: sender_id.to_string() };
-                    }
-                }
-                DmPolicy::Open => {}
             }
+            DmPolicy::Pairing => {
+                if !sender_allowed {
+                    let (code, send_notice) = queue_pending_pair(channel, sender_id, sender_name, reply_target, text);
+                    return InboundDecision::PairRequired { code, sender_id: sender_id.to_string(), send_notice };
+                }
+            }
+            DmPolicy::Open => {}
         }
     }
 
     let prefix = policy.trigger_prefix.trim();
-    let stripped = if !prefix.is_empty() && !is_self {
-        let Some(rest) = text.trim().strip_prefix(prefix) else {
+    let stripped = if !prefix.is_empty() && !is_self && !has_pending_prompt && !is_stop_cmd {
+        let Some(rest) = strip_trigger_prefix(text, prefix) else {
             return InboundDecision::Drop("Missing required trigger prefix");
         };
-        rest.trim().to_string()
+        rest
     } else {
         text.trim().to_string()
     };
@@ -796,7 +943,10 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
             return OutboundDecision::Denied(format!("No webhook named \"{target_trim}\" is configured in Channels."));
         };
         if !n.allow_ai_send {
-            return OutboundDecision::Denied(format!("Webhook \"{}\" is not enabled for AI sending. Enable \"Allow AI to send\" in LS Code → Channels → Webhooks.", n.name));
+            return OutboundDecision::Denied(format!("Webhook \"{}\" is not enabled for AI sending. Enable \"Allow AI\" in LS Code → Channels → Webhooks.", n.name));
+        }
+        if daily_outbound_count("webhook") >= 50 {
+            return OutboundDecision::Denied("Daily outbound limit (50/day) reached for AI webhook sends.".to_string());
         }
         return OutboundDecision::AskUser {
             channel: "webhook".to_string(),
@@ -805,42 +955,40 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
         };
     }
 
-    let (enabled, policy, self_target) = match ch.as_str() {
+    let (policy, self_target) = match ch.as_str() {
         "whatsapp" => match &cfg.whatsapp {
             Some(w) if w.enabled => (
-                true,
                 &w.policy,
-                w.linked_phone.as_ref().filter(|_| w.self_chat).cloned(),
+                w.linked_phone.as_ref().filter(|_| w.self_chat && w.mode == WhatsAppMode::Qr).cloned(),
             ),
             _ => return OutboundDecision::Denied("WhatsApp is not connected.".to_string()),
         },
         "telegram" => match &cfg.telegram {
-            Some(t) if t.enabled => (true, &t.policy, t.chat_id.map(|id| id.to_string())),
+            Some(t) if t.enabled => (&t.policy, t.chat_id.map(|id| id.to_string())),
             _ => return OutboundDecision::Denied("Telegram is not connected.".to_string()),
         },
         "discord" => match &cfg.discord {
-            Some(d) if d.enabled => (true, &d.policy, None),
+            Some(d) if d.enabled => (&d.policy, None),
             _ => return OutboundDecision::Denied("Discord is not connected.".to_string()),
         },
         "slack" => match &cfg.slack {
-            Some(s) if s.enabled => (true, &s.policy, None),
+            Some(s) if s.enabled => (&s.policy, None),
             _ => return OutboundDecision::Denied("Slack is not connected.".to_string()),
         },
         "matrix" => match &cfg.matrix {
-            Some(m) if m.enabled => (true, &m.policy, None),
+            Some(m) if m.enabled => (&m.policy, None),
             _ => return OutboundDecision::Denied("Matrix is not connected.".to_string()),
         },
         "mattermost" => match &cfg.mattermost {
-            Some(m) if m.enabled => (true, &m.policy, None),
+            Some(m) if m.enabled => (&m.policy, None),
             _ => return OutboundDecision::Denied("Mattermost is not connected.".to_string()),
         },
         "signal" => match &cfg.signal {
-            Some(s) if s.enabled => (true, &s.policy, Some(s.phone_number.clone())),
+            Some(s) if s.enabled => (&s.policy, Some(s.phone_number.clone())),
             _ => return OutboundDecision::Denied("Signal is not connected.".to_string()),
         },
         _ => return OutboundDecision::Denied(format!("Unknown channel \"{channel}\". Use whatsapp, telegram, discord, slack, matrix, mattermost, signal, or webhook.")),
     };
-    let _ = enabled;
 
     if policy.outbound_policy == OutboundPolicy::Disabled {
         return OutboundDecision::Denied(format!("Outbound AI messaging is disabled for {ch}. Change Outbound Policy in LS Code → Channels → {ch}."));
@@ -860,9 +1008,16 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
         ));
     }
 
+    let is_self_alias = target_trim.eq_ignore_ascii_case("self") || target_trim.eq_ignore_ascii_case("me");
+    let effective_query = if is_self_alias {
+        self_target.as_deref().unwrap_or(target_trim)
+    } else {
+        target_trim
+    };
+
     // Match by explicit Outbound Contact (exact ID, normalized phone, or case-insensitive label).
     if let Some(c) = policy.outbound_contacts.iter().find(|c| {
-        ids_match(&ch, &c.target, target_trim)
+        ids_match(&ch, &c.target, effective_query)
             || (!c.label.is_empty() && c.label.eq_ignore_ascii_case(target_trim))
     }) {
         let label = if c.label.is_empty() { c.target.clone() } else { format!("{} ({})", c.label, c.target) };
@@ -874,7 +1029,7 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
 
     // Convenience: allow messaging "self" / own paired chat if configured.
     if let Some(own) = self_target {
-        if target_trim.eq_ignore_ascii_case("self") || target_trim.eq_ignore_ascii_case("me") || ids_match(&ch, &own, target_trim) {
+        if is_self_alias || ids_match(&ch, &own, target_trim) {
             return OutboundDecision::AskUser {
                 channel: ch,
                 resolved_target: own.clone(),
@@ -888,13 +1043,13 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
     ))
 }
 
-/// True when at least one channel or webhook allows AI outbound contact (so tools add 0 tokens otherwise!).
+/// True when at least one channel or webhook allows AI outbound contact (0 token overhead otherwise).
 pub fn has_ai_outbound_configured() -> bool {
     let cfg = Config::load();
     let check_pol = |enabled: bool, p: &ChannelPolicy, has_self: bool| {
         enabled && p.outbound_policy != OutboundPolicy::Disabled && (!p.outbound_contacts.is_empty() || has_self)
     };
-    cfg.whatsapp.as_ref().is_some_and(|w| check_pol(w.enabled, &w.policy, w.self_chat && w.linked_phone.is_some()))
+    cfg.whatsapp.as_ref().is_some_and(|w| check_pol(w.enabled, &w.policy, w.self_chat && w.linked_phone.is_some() && w.mode == WhatsAppMode::Qr))
         || cfg.telegram.as_ref().is_some_and(|t| check_pol(t.enabled, &t.policy, t.chat_id.is_some()))
         || cfg.discord.as_ref().is_some_and(|d| check_pol(d.enabled, &d.policy, false))
         || cfg.slack.as_ref().is_some_and(|s| check_pol(s.enabled, &s.policy, false))
@@ -924,16 +1079,21 @@ pub fn describe_outbound_contacts_for_ai() -> String {
         }
         if !items.is_empty() {
             let sent = daily_outbound_count(name);
+            let lim_str = if p.daily_outbound_limit == 0 {
+                format!("{sent} sent today · unlimited")
+            } else {
+                format!("{sent}/{} sent today", p.daily_outbound_limit)
+            };
             let quiet = if !p.quiet_start.is_empty() && !p.quiet_end.is_empty() {
                 format!(" · quiet {}–{}", p.quiet_start, p.quiet_end)
             } else {
                 String::new()
             };
-            lines.push(format!("{name} ({sent}/{} sent today{quiet}):\n{}", p.daily_outbound_limit, items.join("\n")));
+            lines.push(format!("{name} ({lim_str}{quiet}):\n{}", items.join("\n")));
         }
     };
     if let Some(w) = &cfg.whatsapp {
-        push_ch("whatsapp", w.enabled, &w.policy, if w.self_chat { w.linked_phone.as_deref() } else { None });
+        push_ch("whatsapp", w.enabled, &w.policy, if w.self_chat && w.mode == WhatsAppMode::Qr { w.linked_phone.as_deref() } else { None });
     }
     if let Some(t) = &cfg.telegram {
         let self_s = t.chat_id.map(|id| id.to_string());
@@ -986,7 +1146,6 @@ pub fn wa_enable_qr(folder: &Path) -> Result<(), String> {
 
 pub fn save_policy(channel: &str, patch: &Value) -> Result<(), String> {
     let mut cfg = Config::load();
-    // Handle WhatsApp-specific booleans too.
     if channel == "whatsapp" {
         if let Some(wa) = cfg.whatsapp.as_mut() {
             if let Some(v) = patch.get("self_chat").and_then(Value::as_bool) {
@@ -1073,7 +1232,7 @@ pub fn save_policy(channel: &str, patch: &Value) -> Result<(), String> {
         };
     }
     if let Some(lim) = patch.get("daily_outbound_limit").and_then(Value::as_u64) {
-        policy.daily_outbound_limit = (lim as u32).min(500);
+        policy.daily_outbound_limit = lim.min(500) as u32;
     }
     if let Some(qs) = patch.get("quiet_start").and_then(Value::as_str) {
         let qs = qs.trim();
@@ -1092,7 +1251,6 @@ pub fn save_policy(channel: &str, patch: &Value) -> Result<(), String> {
     if let Some(sa) = patch.get("send_alerts").and_then(Value::as_bool) {
         policy.send_alerts = sa;
     }
-    // Keep Telegram's legacy `folder` synced.
     if channel == "telegram" {
         if let Some(t) = cfg.telegram.as_mut() {
             if !t.policy.folder.is_empty() {
@@ -1108,7 +1266,7 @@ pub fn add_contact(channel: &str, list: &str, raw_id: &str, label: &str, note: &
     if id.is_empty() {
         return Err("Enter a phone number, user ID, or channel/group ID.".to_string());
     }
-    if matches!(channel, "whatsapp" | "signal") && list != "groups" && !id.contains("@g.us") && !id.starts_with("group.") {
+    if matches!(channel, "whatsapp" | "signal") && list != "groups" && !is_opaque_id(&id) {
         let digits = normalize_phone(&id);
         if digits.len() < 7 {
             return Err("Enter a full phone number with country code (e.g. +15551234567).".to_string());
@@ -1183,7 +1341,15 @@ pub fn approve_pair(pair_id: &str, also_outbound: bool) -> Result<PendingPair, S
     };
     add_contact(&pair.channel, "inbound", &pair.sender_id, &pair.sender_name, "Approved via pairing", "ask")?;
     if also_outbound {
-        let _ = add_contact(&pair.channel, "outbound", &pair.sender_id, &pair.sender_name, "Approved via pairing", "ask");
+        let out_target = if !pair.reply_target.is_empty() {
+            pair.reply_target.as_str()
+        } else if pair.channel == "discord" {
+            // Fallback for older PendingPair entries without reply_target
+            return add_contact(&pair.channel, "outbound", &format!("user:{}", pair.sender_id), &pair.sender_name, "Approved via pairing", "ask").map(|()| pair);
+        } else {
+            pair.sender_id.as_str()
+        };
+        let _ = add_contact(&pair.channel, "outbound", out_target, &pair.sender_name, "Approved via pairing", "ask");
     }
     record_log(&pair.channel, "system", &pair.sender_id, &pair.sender_name, "Approved pairing request", true);
     Ok(pair)
@@ -1203,12 +1369,29 @@ pub fn deny_pair(pair_id: &str) -> Result<bool, String> {
 struct ChannelHub {
     wa_live: Arc<AsyncMutex<Option<whatsapp::WaLive>>>,
     wake: Arc<TokioNotify>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-static HUB: OnceLock<Arc<ChannelHub>> = OnceLock::new();
+static HUB: LazyLock<Mutex<Option<Arc<ChannelHub>>>> = LazyLock::new(|| Mutex::new(None));
 
 fn hub() -> Option<Arc<ChannelHub>> {
-    HUB.get().cloned()
+    HUB.lock().unwrap().clone()
+}
+
+/// Stops all running channel listeners cleanly before daemon handover or shutdown so two daemons
+/// never run WhatsApp (`440 connectionReplaced`) or Telegram (`409 Conflict`) concurrently.
+pub async fn shutdown_all() {
+    let old = HUB.lock().unwrap().take();
+    if let Some(h) = old {
+        if let Some(live) = h.wa_live.lock().await.as_ref() {
+            live.stop();
+        }
+        let handles: Vec<_> = std::mem::take(&mut *h.tasks.lock().unwrap());
+        for t in handles {
+            t.abort();
+        }
+    }
+    clear_runtime_file();
 }
 
 /// Runs inside the background daemon for the lifetime of the service, supervising all channels.
@@ -1216,18 +1399,21 @@ pub async fn run_all(sessions: Sessions) {
     let h = Arc::new(ChannelHub {
         wa_live: Arc::new(AsyncMutex::new(None)),
         wake: Arc::new(TokioNotify::new()),
+        tasks: Mutex::new(Vec::new()),
     });
-    let _ = HUB.set(h.clone());
+    *HUB.lock().unwrap() = Some(h.clone());
 
-    tokio::spawn(whatsapp::run(sessions.clone(), h.wa_live.clone(), h.wake.clone()));
-    tokio::spawn(telegram::run(sessions.clone(), h.wake.clone()));
-    tokio::spawn(discord::run(sessions.clone(), h.wake.clone()));
-    tokio::spawn(slack::run(sessions.clone(), h.wake.clone()));
-    tokio::spawn(matrix::run(sessions.clone(), h.wake.clone()));
-    tokio::spawn(mattermost::run(sessions.clone(), h.wake.clone()));
-    tokio::spawn(signal::run(sessions, h.wake.clone()));
+    let spawned = vec![
+        tokio::spawn(whatsapp::run(sessions.clone(), h.wa_live.clone(), h.wake.clone())),
+        tokio::spawn(telegram::run(sessions.clone(), h.wake.clone())),
+        tokio::spawn(discord::run(sessions.clone(), h.wake.clone())),
+        tokio::spawn(slack::run(sessions.clone(), h.wake.clone())),
+        tokio::spawn(matrix::run(sessions.clone(), h.wake.clone())),
+        tokio::spawn(mattermost::run(sessions.clone(), h.wake.clone())),
+        tokio::spawn(signal::run(sessions, h.wake.clone())),
+    ];
+    *h.tasks.lock().unwrap() = spawned;
 
-    // Keep future alive cleanly.
     std::future::pending::<()>().await;
 }
 
@@ -1251,12 +1437,32 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                 .unwrap_or_else(home_dir);
             let fresh = payload.get("fresh").and_then(Value::as_bool).unwrap_or(false);
             if fresh {
+                // Temporarily disable, stop old Node child, wait until live_slot clears, THEN remove auth!
                 if let Some(h) = &h {
+                    let mut cfg = Config::load();
+                    if let Some(wa) = cfg.whatsapp.as_mut() {
+                        wa.enabled = false;
+                        wa.linked_phone = None;
+                        wa.linked_name = None;
+                        let _ = cfg.save();
+                    }
                     if let Some(live) = h.wa_live.lock().await.as_ref() {
                         live.stop();
                     }
+                    h.wake.notify_waiters();
+                    for _ in 0..30 {
+                        if h.wa_live.lock().await.is_none() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
                 let _ = std::fs::remove_dir_all(whatsapp::wa_auth_dir());
+                set_runtime("whatsapp", ChannelRuntime {
+                    state: "starting".to_string(),
+                    detail: "Starting fresh WhatsApp QR session…".to_string(),
+                    ..Default::default()
+                });
             }
             wa_enable_qr(&folder)?;
             if let Some(h) = h {
@@ -1272,10 +1478,25 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(home_dir);
+            // If old unconnected auth exists, wipe it cleanly first so requestPairingCode succeeds.
+            let already_linked = Config::load().whatsapp.as_ref().is_some_and(|w| w.linked_phone.is_some());
+            if !already_linked && whatsapp::has_saved_auth() {
+                if let Some(h) = &h {
+                    if let Some(live) = h.wa_live.lock().await.as_ref() {
+                        live.stop();
+                    }
+                    for _ in 0..20 {
+                        if h.wa_live.lock().await.is_none() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                let _ = std::fs::remove_dir_all(whatsapp::wa_auth_dir());
+            }
             wa_enable_qr(&folder)?;
             let h = h.ok_or_else(|| "Background service is not ready.".to_string())?;
             h.wake.notify_waiters();
-            // Wait up to 25 seconds for bridge to spawn (if just started).
             for _ in 0..50 {
                 if let Some(live) = h.wa_live.lock().await.clone() {
                     live.request_pair_code(phone)?;
@@ -1297,20 +1518,56 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
             if let Some(h) = &h {
                 if let Some(live) = h.wa_live.lock().await.clone() {
                     live.logout();
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    for _ in 0..20 {
+                        if h.wa_live.lock().await.is_none() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
             }
             whatsapp::wipe_and_disable()?;
+            set_runtime("whatsapp", ChannelRuntime::off());
             if let Some(h) = h {
                 h.wake.notify_waiters();
             }
             Ok(json!({ "disconnected": true }))
         }
+        "pair_approve" => {
+            let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+            let also_outbound = payload.get("also_outbound").and_then(Value::as_bool).unwrap_or(false);
+            let pair = approve_pair(id, also_outbound)?;
+            let target = if !pair.reply_target.is_empty() {
+                pair.reply_target.clone()
+            } else if pair.channel == "discord" {
+                format!("user:{}", pair.sender_id)
+            } else {
+                pair.sender_id.clone()
+            };
+            let _ = deliver_raw(
+                &pair.channel,
+                &target,
+                "Approved! You can now send tasks to LS Code. Send /help to see commands.",
+            )
+            .await;
+            Ok(json!({ "sender_name": pair.sender_name, "sender_id": pair.sender_id, "channel": pair.channel }))
+        }
+        "pair_deny" => {
+            let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+            let removed = deny_pair(id)?;
+            Ok(json!({ "removed": removed }))
+        }
+        "clear_log" => {
+            clear_log();
+            Ok(json!({ "cleared": true }))
+        }
         "send_outbound" => {
-            let channel = payload.get("channel").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+            let raw_ch = payload.get("channel").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+            let channel = if raw_ch == "notify" { "webhook".to_string() } else { raw_ch };
             let target = payload.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let message = payload.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let bypass_check = payload.get("bypass_policy").and_then(Value::as_bool).unwrap_or(false);
+            let count_daily = payload.get("count_daily").and_then(Value::as_bool).unwrap_or(!bypass_check);
             if message.is_empty() {
                 return Err("Message text cannot be empty.".to_string());
             }
@@ -1318,13 +1575,15 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                 target
             } else {
                 match check_outbound(&channel, &target) {
-                    OutboundDecision::AllowAuto { resolved_target, .. }
-                    | OutboundDecision::AskUser { resolved_target, .. } => resolved_target,
+                    OutboundDecision::AllowAuto { resolved_target, .. } => resolved_target,
+                    OutboundDecision::AskUser { label, .. } => {
+                        return Err(format!("Sending to {label} requires explicit user confirmation."));
+                    }
                     OutboundDecision::Denied(reason) => return Err(reason),
                 }
             };
             deliver_raw(&channel, &resolved_target, &message).await?;
-            if !bypass_check {
+            if count_daily {
                 bump_daily_outbound(&channel);
             }
             Ok(json!({ "sent": true, "channel": channel, "target": resolved_target }))
@@ -1336,29 +1595,28 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
 /// Sends an already-authorized outbound message from an agent tool call.
 /// Uses the in-process daemon hub when running inside the daemon, or routes through daemon RPC / direct REST otherwise.
 pub async fn send_from_tool(channel: &str, resolved_target: &str, message: &str) -> Result<String, String> {
+    let ch = if channel.eq_ignore_ascii_case("notify") { "webhook" } else { channel };
     let payload = json!({
-        "channel": channel,
+        "channel": ch,
         "target": resolved_target,
         "message": message,
         "bypass_policy": true,
+        "count_daily": true,
     });
     if hub().is_some() {
         handle_rpc("send_outbound", payload).await?;
-        bump_daily_outbound(channel);
-        return Ok(format!("Sent via {channel} to {resolved_target}."));
+        return Ok(format!("Sent via {ch} to {resolved_target}."));
     }
-    match crate::daemon::channel_rpc("send_outbound", payload, false).await {
-        Ok(_) => {
-            bump_daily_outbound(channel);
-            Ok(format!("Sent via {channel} to {resolved_target}."))
-        }
-        Err(_) if channel != "whatsapp" || Config::load().whatsapp.is_some_and(|w| w.mode == WhatsAppMode::CloudApi) => {
-            deliver_raw(channel, resolved_target, message).await?;
-            bump_daily_outbound(channel);
-            Ok(format!("Sent via {channel} to {resolved_target}."))
-        }
-        Err(e) => Err(e),
+    if crate::daemon::is_running_sync() {
+        crate::daemon::channel_rpc("send_outbound", payload, false).await?;
+        return Ok(format!("Sent via {ch} to {resolved_target}."));
     }
+    if ch == "whatsapp" && Config::load().whatsapp.is_some_and(|w| w.mode == WhatsAppMode::Qr) {
+        return Err("WhatsApp QR mode requires LS Code's background service to be running.".to_string());
+    }
+    deliver_raw(ch, resolved_target, message).await?;
+    bump_daily_outbound(ch);
+    Ok(format!("Sent via {ch} to {resolved_target}."))
 }
 
 /// Delivers a message directly over the live channel transport (used inside daemon AND fallback standalone).
@@ -1424,30 +1682,34 @@ pub async fn notify_all(status: &str, folder: &str, summary: &str) -> Vec<String
     webhooks::notify_all(status, folder, summary).await
 }
 
-/// Sends a system alert (from Crew or Schedules) to configured alert-enabled channels (Telegram paired chat,
-/// WhatsApp self-chat, and any alert-enabled webhooks).
+/// Sends a system alert (from Crew or Schedules) to alert-enabled connected channels & subscribed webhooks.
 pub async fn tell(text: &str) {
+    let kind = if text.starts_with("Scheduled task") { "schedule" } else { "crew" };
+    tell_kind(kind, text).await;
+}
+
+pub async fn tell_kind(event_kind: &str, text: &str) {
     let cfg = Config::load();
     if let Some(t) = &cfg.telegram {
-        if t.enabled && t.policy.send_alerts {
-            if let Some(chat) = t.chat_id {
-                let _ = telegram::send_to(&chat.to_string(), text).await;
+        if t.enabled && t.policy.send_alerts && !in_quiet_hours(&t.policy.quiet_start, &t.policy.quiet_end) {
+            let target = t
+                .chat_id
+                .map(|c| c.to_string())
+                .or_else(|| t.policy.allowed_senders.first().map(|s| s.id.clone()));
+            if let Some(chat) = target {
+                let _ = telegram::send_to(&chat, text).await;
             }
         }
     }
     if let Some(w) = &cfg.whatsapp {
-        if w.enabled && w.policy.send_alerts && w.self_chat {
+        if w.enabled && w.policy.send_alerts && w.self_chat && w.mode == WhatsAppMode::Qr && !in_quiet_hours(&w.policy.quiet_start, &w.policy.quiet_end) {
             if let Some(phone) = &w.linked_phone {
                 let _ = deliver_raw("whatsapp", phone, text).await;
             }
         }
     }
-    let has_alert_hook = cfg
-        .notify
-        .iter()
-        .any(|n| n.events.iter().any(|e| e == "crew" || e == "schedule"));
-    if has_alert_hook {
-        let _ = webhooks::notify_all("crew", "", text).await;
+    if cfg.notify.iter().any(|n| webhooks::matches_event(n, event_kind)) {
+        let _ = webhooks::notify_all(event_kind, "", text).await;
     }
 }
 
@@ -1495,7 +1757,15 @@ pub fn view(cwd: &Path) -> Value {
         })
     };
 
-    let wa_rt = rt.get("whatsapp").cloned().unwrap_or_else(ChannelRuntime::off);
+    let wa_rt = match &cfg.whatsapp {
+        Some(w) if w.enabled && w.mode == WhatsAppMode::CloudApi => ChannelRuntime {
+            state: "connected".to_string(),
+            detail: format!("WhatsApp Business Cloud API (Phone ID {})", w.cloud_phone_id),
+            linked_as: Some(format!("Cloud API #{}", w.cloud_phone_id)),
+            ..Default::default()
+        },
+        _ => rt.get("whatsapp").cloned().unwrap_or_else(ChannelRuntime::off),
+    };
     let tg_rt = rt.get("telegram").cloned().unwrap_or_else(ChannelRuntime::off);
     let dc_rt = rt.get("discord").cloned().unwrap_or_else(ChannelRuntime::off);
     let sl_rt = rt.get("slack").cloned().unwrap_or_else(ChannelRuntime::off);
@@ -1534,6 +1804,7 @@ pub fn view(cwd: &Path) -> Value {
             "paired": t.chat_id.is_some(),
             "folder": if t.policy.folder.is_empty() { &t.folder } else { &t.policy.folder },
             "code": t.pair_code.clone().filter(|_| t.pair_expires > now()),
+            "pair_expires": t.pair_expires,
             "enabled": t.enabled,
             "policy": policy_json("telegram", &t.policy),
             "runtime": tg_rt,
@@ -1598,7 +1869,11 @@ pub fn describe() -> String {
 
     match &cfg.whatsapp {
         Some(w) if w.enabled => {
-            let st = rt.get("whatsapp").map(|r| r.state.as_str()).unwrap_or("configured");
+            let st = if w.mode == WhatsAppMode::CloudApi {
+                "connected"
+            } else {
+                rt.get("whatsapp").map(|r| r.state.as_str()).unwrap_or("configured")
+            };
             let who = w.linked_phone.as_deref().map(|p| format!("+{p}")).unwrap_or_else(|| {
                 if w.mode == WhatsAppMode::CloudApi { format!("Cloud API #{}", w.cloud_phone_id) } else { "linking...".to_string() }
             });
@@ -1679,12 +1954,15 @@ mod tests {
     }
 
     #[test]
-    fn phone_normalization_and_matching_handle_all_formats() {
+    fn phone_normalization_and_matching_handle_all_formats_and_preserve_lids() {
         assert_eq!(normalize_phone("+1 (555) 234-5678"), "15552345678");
         assert_eq!(normalize_phone("0015552345678"), "15552345678");
         assert_eq!(normalize_phone("15552345678:12@s.whatsapp.net"), "15552345678");
         assert!(ids_match("whatsapp", "+1-555-234-5678", "15552345678@s.whatsapp.net"));
         assert!(!ids_match("whatsapp", "+15552345678", "+15552345679"));
+        // Opaque @lid JIDs must NEVER be treated as phone numbers!
+        assert!(!ids_match("whatsapp", "15552345678@lid", "15552345678"));
+        assert!(ids_match("whatsapp", "15552345678@lid", "15552345678@lid"));
         assert!(ids_match("matrix", "@Alice:matrix.org", "@alice:matrix.org"));
     }
 
@@ -1699,32 +1977,46 @@ mod tests {
     }
 
     #[test]
-    fn inbound_and_outbound_policies_enforce_allowlists_and_prefix() {
+    fn inbound_policies_enforce_self_only_groups_case_insensitive_prefix_and_prompt_bypass() {
         let mut pol = ChannelPolicy::default();
-        pol.dm_policy = DmPolicy::Allowlist;
-        pol.trigger_prefix = "!ai".to_string();
+        pol.dm_policy = DmPolicy::SelfOnly;
         pol.allowed_senders.push(AllowedContact { id: "15551234567".into(), label: "Boss".into(), note: String::new() });
 
-        // Unknown sender blocked
+        // SelfOnly strictly rejects non-self DMs even if in allowed_senders
         assert!(matches!(
-            check_inbound("whatsapp", &pol, false, false, false, "15559999999", "Stranger", None, "!ai hi", true),
+            check_inbound("whatsapp", &pol, false, false, false, "15551234567", "Boss", None, "15551234567", "hi", true, false),
             InboundDecision::Drop(_)
         ));
-        // Allowed sender without prefix blocked
-        assert!(matches!(
-            check_inbound("whatsapp", &pol, false, false, false, "+1 (555) 123-4567", "Boss", None, "hello", true),
-            InboundDecision::Drop(_)
-        ));
-        // Allowed sender with prefix passes and strips prefix
+        // SelfOnly allows self-chat
         assert_eq!(
-            check_inbound("whatsapp", &pol, false, false, false, "+1 (555) 123-4567", "Boss", None, "!ai run tests", true),
-            InboundDecision::Allow { stripped_text: "run tests".to_string() }
-        );
-        // Self-chat bypasses prefix when enabled
-        assert_eq!(
-            check_inbound("whatsapp", &pol, false, true, false, "15550000000", "Me", None, "check build", true),
+            check_inbound("whatsapp", &pol, false, true, false, "15550000000", "Me", None, "15550000000", "check build", true, false),
             InboundDecision::Allow { stripped_text: "check build".to_string() }
         );
+
+        // Allowlist + case-insensitive word-boundary prefix
+        pol.dm_policy = DmPolicy::Allowlist;
+        pol.trigger_prefix = "!AI".to_string();
+        assert!(matches!(
+            check_inbound("whatsapp", &pol, false, false, false, "+1 (555) 123-4567", "Boss", None, "15551234567", "!airline", true, false),
+            InboundDecision::Drop(_)
+        ));
+        assert_eq!(
+            check_inbound("whatsapp", &pol, false, false, false, "+1 (555) 123-4567", "Boss", None, "15551234567", "!ai run tests", true, false),
+            InboundDecision::Allow { stripped_text: "run tests".to_string() }
+        );
+        // Active pending prompt bypasses prefix so user can reply "yes" cleanly!
+        assert_eq!(
+            check_inbound("whatsapp", &pol, false, false, false, "+1 (555) 123-4567", "Boss", None, "15551234567", "yes", true, true),
+            InboundDecision::Allow { stripped_text: "yes".to_string() }
+        );
+
+        // GroupPolicy::AllowlistMention MUST NOT allow unlisted groups even when sender is in allowed_senders!
+        pol.group_policy = GroupPolicy::AllowlistMention;
+        pol.trigger_prefix.clear();
+        assert!(matches!(
+            check_inbound("whatsapp", &pol, true, false, true, "15551234567", "Boss", Some("999@g.us"), "999@g.us", "hello", true, false),
+            InboundDecision::Drop("Group not in allowlist")
+        ));
     }
 
     #[test]
@@ -1750,10 +2042,13 @@ mod tests {
         assert_eq!(cfg.notify.len(), 1);
         assert_eq!(cfg.notify[0].kind, NotifyKind::Slack);
         assert!(!cfg.notify[0].allow_ai_send);
+        // Legacy empty events receives done/failed/budget, not crew/schedule
+        assert!(webhooks::matches_event(&cfg.notify[0], "done"));
+        assert!(!webhooks::matches_event(&cfg.notify[0], "crew"));
     }
 
     #[test]
-    fn webhook_kinds_and_payloads_cover_all_platforms() {
+    fn webhook_kinds_events_and_payloads_cover_all_platforms() {
         assert_eq!(webhooks::kind_of("https://hooks.slack.com/services/T/B/x"), NotifyKind::Slack);
         assert_eq!(webhooks::kind_of("https://discord.com/api/webhooks/1/abc"), NotifyKind::Discord);
         assert_eq!(webhooks::kind_of("https://contoso.webhook.office.com/webhookb2/abc"), NotifyKind::Teams);
@@ -1765,6 +2060,14 @@ mod tests {
         assert!(webhooks::payload(NotifyKind::Discord, "failed", "/p", "x")["content"].as_str().unwrap().contains("could not finish"));
         assert_eq!(webhooks::payload(NotifyKind::Teams, "done", "/p", "ok")["attachments"][0]["content"]["type"], "AdaptiveCard");
         assert!(webhooks::payload(NotifyKind::GoogleChat, "done", "/p", "ok")["text"].as_str().unwrap().contains("/p"));
+        // Direct AI messages are not prefixed with "LS Code message"
+        assert_eq!(webhooks::payload(NotifyKind::Slack, "message", "", "Deploy complete")["text"], "Deploy complete");
+
+        // Explicitly disabled alert events (`["none"]`) never match task/crew alerts
+        let ai_only = Notify { name: "ai".into(), kind: NotifyKind::Slack, events: vec!["none".into()], allow_ai_send: true, note: String::new() };
+        assert!(!webhooks::matches_event(&ai_only, "done"));
+        assert!(!webhooks::matches_event(&ai_only, "crew"));
+        assert!(webhooks::matches_event(&ai_only, "test"));
     }
 
     #[test]
@@ -1793,9 +2096,7 @@ mod tests {
         let cfg = Config { whatsapp: Some(wa), ..Default::default() };
         cfg.save().unwrap();
 
-        // Unknown number is hard-denied!
         assert!(matches!(check_outbound("whatsapp", "+15550009999"), OutboundDecision::Denied(_)));
-        // Label match for auto contact returns AllowAuto with normalized target
         assert_eq!(
             check_outbound("whatsapp", "client support"),
             OutboundDecision::AllowAuto {
@@ -1804,7 +2105,6 @@ mod tests {
                 label: "Client Support (15559876543)".into(),
             }
         );
-        // Formatted phone match for ask contact returns AskUser
         assert!(matches!(check_outbound("whatsapp", "+1 (555) 111-2222"), OutboundDecision::AskUser { .. }));
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);

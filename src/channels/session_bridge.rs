@@ -1,15 +1,15 @@
 //! Shared multi-peer session bridge used across all two-way channels
 //! (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal).
 //!
-//! Isolates one LS Code session per conversation peer (sender or room), supports slash commands
-//! (`/new`, `/goal`, `/sessions`, `/use`, `/stop`, `/status`, `/mode`, `/help`), answers pending
-//! permissions & AI questions via text (`yes`, `always`, `no`, option numbers) OR native buttons,
-//! and streams finished responses cleanly back in platform-safe chunks.
+//! Isolates one LS Code session per conversation peer (sender or room), enforces permission
+//! ceilings for non-owner peers, evicts idle peers so daemon session cleanup works cleanly,
+//! and supports slash commands (`/new`, `/goal`, `/sessions`, `/use`, `/stop`, `/status`, `/mode`, `/help`)
+//! plus text or interactive button approvals.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
@@ -19,12 +19,15 @@ use crate::daemon::{Session, Sessions, info};
 use crate::settings::{PermissionMode, Settings, home_dir};
 use crate::tools::Access;
 
+/// Evict idle, non-busy peer watchers after 45 minutes so daemon session idle cleanup can reclaim them.
+const PEER_IDLE_EVICT: Duration = Duration::from_secs(45 * 60);
+
 pub const HELP: &str = "Send any message and it becomes a task on your computer.\n\n\
 /new           start a fresh conversation\n\
 /goal <text>   work until an independent judge confirms it is done\n\
-/sessions      list running sessions\n\
-/use <number>  switch to a running session\n\
-/mode <name>   set ask, auto-edit, plan, or full\n\
+/sessions      list running sessions (owner chat only)\n\
+/use <number>  switch to a running session (owner chat only)\n\
+/mode <name>   set ask, auto-edit, plan, or full (within channel ceiling)\n\
 /stop          stop the current task\n\
 /status        see what is happening now";
 
@@ -62,6 +65,15 @@ pub fn permission_title(access: &Access) -> &'static str {
         Access::Browser => "Use LS Code's browser?",
         Access::Channel => "Send this outbound message?",
         _ => "Make this change?",
+    }
+}
+
+fn mode_rank(m: PermissionMode) -> u8 {
+    match m {
+        PermissionMode::Plan => 0,
+        PermissionMode::Ask => 1,
+        PermissionMode::AutoEdit => 2,
+        PermissionMode::Full => 3,
     }
 }
 
@@ -105,12 +117,15 @@ struct PeerState {
     forwarder: Option<tokio::task::JoinHandle<()>>,
     busy: bool,
     answer: String,
-    /// Pending permission prompt ID (so users on text-only channels like WhatsApp/Matrix/Signal can reply `yes`/`always`/`no`).
+    /// Pending permission prompt `(session_id, perm_id, allow_always)`.
     pending_perm: Option<(String, u64, bool)>,
-    /// Pending AI question: `(session_id, qid, options)`.
+    /// Pending AI question `(session_id, qid, options)`.
     pending_question: Option<(String, u64, Vec<String>)>,
+    /// Optional mode override chosen via `/mode` before a session starts.
+    mode_override: Option<PermissionMode>,
     mine: VecDeque<String>,
     last_typing: Instant,
+    last_active: Instant,
 }
 
 impl PeerState {
@@ -122,8 +137,10 @@ impl PeerState {
             answer: String::new(),
             pending_perm: None,
             pending_question: None,
+            mode_override: None,
             mine: VecDeque::new(),
             last_typing: Instant::now(),
+            last_active: Instant::now(),
         }
     }
 }
@@ -146,6 +163,33 @@ impl PeerBridge {
     pub fn new() -> Self {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         Self { peers: HashMap::new(), ev_tx, ev_rx }
+    }
+
+    /// True if `peer` is currently waiting to reply to a permission prompt or AI question.
+    pub fn has_pending_prompt(&self, peer: &str) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|st| st.pending_perm.is_some() || st.pending_question.is_some())
+    }
+
+    /// Evicts idle or ended peers so their `sub_rx` closes and daemon idle reaping can reclaim sessions.
+    pub fn prune_idle(&mut self, sessions: &Sessions) {
+        let map = sessions.lock().unwrap();
+        self.peers.retain(|_, st| {
+            if st.busy || st.pending_perm.is_some() || st.pending_question.is_some() {
+                return true;
+            }
+            if st.last_active.elapsed() > PEER_IDLE_EVICT {
+                return false;
+            }
+            if let Some(s) = &st.session {
+                let ended = s.shared.lock().unwrap().ended || !map.contains_key(&s.id);
+                if ended && st.last_active.elapsed() > Duration::from_secs(120) {
+                    return false;
+                }
+            }
+            true
+        });
     }
 
     fn watch(&self, peer: &str, session: &Arc<Session>) -> tokio::task::JoinHandle<()> {
@@ -174,6 +218,7 @@ impl PeerBridge {
         st.answer.clear();
         st.pending_perm = None;
         st.pending_question = None;
+        st.last_active = Instant::now();
         st.session = Some(session);
     }
 
@@ -201,12 +246,25 @@ impl PeerBridge {
                 .and_then(|(_, _, opts)| opts.get(idx_s.parse::<usize>().unwrap_or(usize::MAX)).cloned());
             return match (session, chosen, id_s.parse::<u64>()) {
                 (Some(s), Some(text), Ok(id)) => {
-                    s.shared.lock().unwrap().pending = None;
-                    s.handle.send(Command::Answer { id, text });
+                    let still_open = {
+                        let mut sh = s.shared.lock().unwrap();
+                        let open = sh.pending == Some(id);
+                        if open {
+                            sh.pending = None;
+                            sh.last_active = Instant::now();
+                        }
+                        open
+                    };
                     if let Some(st) = self.peers.get_mut(peer) {
                         st.pending_question = None;
+                        st.last_active = Instant::now();
                     }
-                    "Answered"
+                    if still_open {
+                        s.handle.send(Command::Answer { id, text });
+                        "Answered"
+                    } else {
+                        "Already answered"
+                    }
                 }
                 _ => "Already answered",
             };
@@ -231,6 +289,7 @@ impl PeerBridge {
                     };
                     if let Some(st) = self.peers.get_mut(peer) {
                         st.pending_perm = None;
+                        st.last_active = Instant::now();
                     }
                     if still_open {
                         s.handle.send(Command::Permission { id, decision });
@@ -248,7 +307,9 @@ impl PeerBridge {
         "Unknown action"
     }
 
-    /// Handles an incoming authorized message from `peer`. Returns immediate outbound messages to send.
+    /// Handles an incoming authorized message from `peer`.
+    /// `is_owner` is true only for self-chat or the primary paired private owner chat; non-owners
+    /// cannot hijack desktop sessions (`/sessions`, `/use`) or escalate `/mode` past `policy.permission_mode`.
     pub async fn handle_message(
         &mut self,
         sessions: &Sessions,
@@ -256,6 +317,7 @@ impl PeerBridge {
         text: &str,
         policy: &ChannelPolicy,
         fallback_folder: Option<&str>,
+        is_owner: bool,
     ) -> Vec<OutMsg> {
         let mut out = Vec::new();
         let text = text.trim();
@@ -263,6 +325,9 @@ impl PeerBridge {
             return out;
         }
         let peer_s = peer.to_string();
+        if let Some(st) = self.peers.get_mut(peer) {
+            st.last_active = Instant::now();
+        }
 
         // Check if peer is replying to an open text permission prompt (`yes`, `always`, `no`).
         if let Some((sid, pid, allow_always)) = self.peers.get(peer).and_then(|s| s.pending_perm.clone()) {
@@ -271,35 +336,39 @@ impl PeerBridge {
                 "yes" | "y" | "ok" | "allow" | "once" | "1" | "start" => Some(Decision::Once),
                 "always" | "yes always" | "2" if allow_always => Some(Decision::Always),
                 "no" | "n" | "deny" | "cancel" | "stop" | "3" => Some(Decision::Deny),
+                "2" if !allow_always => Some(Decision::Deny),
                 _ => None,
             };
             if let Some(decision) = parsed {
                 if let Some(st) = self.peers.get_mut(peer) {
                     st.pending_perm = None;
                 }
-                if let Some(s) = sessions.lock().unwrap().get(&sid).cloned() {
-                    let still_open = {
-                        let mut sh = s.shared.lock().unwrap();
-                        let open = sh.pending == Some(pid);
-                        if open {
-                            sh.pending = None;
-                            sh.last_active = Instant::now();
-                        }
-                        open
-                    };
-                    if still_open {
+                let still_open = if let Some(s) = sessions.lock().unwrap().get(&sid).cloned() {
+                    let mut sh = s.shared.lock().unwrap();
+                    let open = sh.pending == Some(pid);
+                    if open {
+                        sh.pending = None;
+                        sh.last_active = Instant::now();
+                        drop(sh);
                         s.handle.send(Command::Permission { id: pid, decision });
-                        out.push(OutMsg::Text {
-                            peer: peer_s,
-                            text: match decision {
-                                Decision::Deny => "Refused.".to_string(),
-                                Decision::Always => "Allowed (won't ask again this session).".to_string(),
-                                Decision::Once => "Allowed.".to_string(),
-                            },
-                        });
-                        return out;
                     }
-                }
+                    open
+                } else {
+                    false
+                };
+                out.push(OutMsg::Text {
+                    peer: peer_s,
+                    text: if !still_open {
+                        "Already answered.".to_string()
+                    } else {
+                        match decision {
+                            Decision::Deny => "Refused.".to_string(),
+                            Decision::Always => "Allowed (won't ask again this session).".to_string(),
+                            Decision::Once => "Allowed.".to_string(),
+                        }
+                    },
+                });
+                return out;
             }
         }
 
@@ -317,6 +386,13 @@ impl PeerBridge {
                 return out;
             }
             "sessions" | "use" => {
+                if !is_owner {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Only the owner's primary/self chat can list or attach to desktop sessions.".to_string(),
+                    });
+                    return out;
+                }
                 let mut all: Vec<Arc<Session>> = sessions.lock().unwrap().values().filter(|s| !s.robot).cloned().collect();
                 all.sort_by_key(|s| info(s).idle_secs);
                 if cmd == "use" {
@@ -383,25 +459,35 @@ impl PeerBridge {
                 return out;
             }
             "mode" => {
-                let mode = match rest.to_lowercase().as_str() {
+                let requested = match rest.to_lowercase().as_str() {
                     "ask" => Some(PermissionMode::Ask),
                     "auto-edit" | "autoedit" | "edit" => Some(PermissionMode::AutoEdit),
                     "plan" => Some(PermissionMode::Plan),
                     "full" => Some(PermissionMode::Full),
                     _ => None,
                 };
-                match (mode, self.peers.get(peer).and_then(|st| st.session.as_ref())) {
-                    (Some(m), Some(s)) => {
-                        s.handle.send(Command::SetMode(m));
-                        out.push(OutMsg::Text { peer: peer_s, text: format!("Permission mode set to: {}", m.label()) });
-                    }
-                    (Some(m), None) => {
-                        out.push(OutMsg::Text { peer: peer_s, text: format!("Start a conversation first, or configure default mode ({}) in LS Code Channels.", m.label()) });
-                    }
-                    (None, _) => {
-                        out.push(OutMsg::Text { peer: peer_s, text: "Usage: /mode ask | auto-edit | plan | full".to_string() });
-                    }
+                let Some(m) = requested else {
+                    out.push(OutMsg::Text { peer: peer_s, text: "Usage: /mode plan | ask | auto-edit | full".to_string() });
+                    return out;
+                };
+                let ceiling = policy.parsed_permission_mode();
+                if !is_owner && mode_rank(m) > mode_rank(ceiling) {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: format!(
+                            "Cannot raise mode to {} here (this channel is capped at {}). Change the default permission mode in LS Code → Channels.",
+                            m.label(),
+                            ceiling.label()
+                        ),
+                    });
+                    return out;
                 }
+                let st = self.peers.entry(peer.to_string()).or_insert_with(PeerState::new);
+                st.mode_override = Some(m);
+                if let Some(s) = &st.session {
+                    s.handle.send(Command::SetMode(m));
+                }
+                out.push(OutMsg::Text { peer: peer_s, text: format!("Permission mode set to: {}", m.label()) });
                 return out;
             }
             "new" => {
@@ -445,8 +531,20 @@ impl PeerBridge {
                     st.pending_question = None;
                 }
                 if let Some(s) = sessions.lock().unwrap().get(&sid).cloned() {
-                    s.shared.lock().unwrap().pending = None;
-                    s.handle.send(Command::Answer { id: qid, text: answer_text });
+                    let still_open = {
+                        let mut sh = s.shared.lock().unwrap();
+                        let open = sh.pending == Some(qid);
+                        if open {
+                            sh.pending = None;
+                            sh.last_active = Instant::now();
+                        }
+                        open
+                    };
+                    if still_open {
+                        s.handle.send(Command::Answer { id: qid, text: answer_text });
+                        return out;
+                    }
+                    out.push(OutMsg::Text { peer: peer_s, text: "That question was already answered.".to_string() });
                     return out;
                 }
             }
@@ -479,7 +577,17 @@ impl PeerBridge {
                 return out;
             }
             let mut settings = Settings::for_new_session();
-            settings.permission_mode = policy.parsed_permission_mode();
+            let chosen_mode = self
+                .peers
+                .get(peer)
+                .and_then(|st| st.mode_override)
+                .unwrap_or_else(|| policy.parsed_permission_mode());
+            let ceiling = policy.parsed_permission_mode();
+            settings.permission_mode = if !is_owner && mode_rank(chosen_mode) > mode_rank(ceiling) {
+                ceiling
+            } else {
+                chosen_mode
+            };
             match crate::daemon::new_session(sessions, folder, settings).await {
                 Ok(s) => self.switch_to(peer, s),
                 Err(e) => {
@@ -495,6 +603,7 @@ impl PeerBridge {
         st.busy = true;
         st.answer.clear();
         st.last_typing = Instant::now();
+        st.last_active = Instant::now();
         out.push(OutMsg::Typing { peer: peer_s, on: true });
 
         if cmd == "goal" && matches!(rest.to_lowercase().as_str(), "resume" | "continue") {
@@ -507,6 +616,9 @@ impl PeerBridge {
             st.mine.push_back(rest.clone());
             session.handle.send(Command::Submit(rest));
         }
+        if st.mine.len() > 24 {
+            st.mine.pop_front();
+        }
         out
     }
 
@@ -517,6 +629,7 @@ impl PeerBridge {
         if st.session.as_ref().map(|s| s.id.as_str()) != Some(sid) {
             return out;
         }
+        st.last_active = Instant::now();
         let peer_s = peer.to_string();
         match ev {
             Event::TurnStarted => {
@@ -524,8 +637,8 @@ impl PeerBridge {
                 st.answer.clear();
             }
             Event::UserMessage(t) => {
-                if st.mine.front() == Some(&t) {
-                    st.mine.pop_front();
+                if let Some(pos) = st.mine.iter().position(|m| m == &t) {
+                    st.mine.remove(pos);
                 } else {
                     out.push(OutMsg::Text {
                         peer: peer_s,

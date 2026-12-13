@@ -572,6 +572,12 @@ mod tests {
         assert!(mat.version >= 8 && mat.version <= 11, "version={}", mat.version);
         assert_eq!(mat.size, 17 + 4 * mat.version as usize);
 
+        // Real Baileys v7 WhatsApp multi-device QR payload (278 bytes -> Version 11)
+        let wa_real = "https://wa.me/settings/linked_devices#2@QOksZhuXAtKTjD2aaJ3IBT62+rdThnv3Lt8Eb44IPEoMU+im5dmG7huCm0zFrUH+cptQi8XIrfadgKMdC4OkryxvCcxUmg7x2t0=,Jr+Sr+SdcWt842jGQYHN5DKp3/zJdM7P4aXU+4SOqxM=,xNPlgKeFEu9fu1hnrSJf0uOlg5O1x5ZCDcrtVKiQymI=,6O5Z7K4yvI6XUAj/Dx8YNU1X9rtWEx7ht8vmSVdpwM0=,9";
+        let wa_mat = encode(wa_real).unwrap();
+        assert_eq!(wa_mat.version, 11);
+        assert_eq!(wa_mat.size, 61);
+
         let svg = mat.to_svg(4);
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
         assert!(svg.contains("viewBox=\"0 0 "));

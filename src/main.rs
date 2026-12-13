@@ -848,11 +848,13 @@ async fn run() -> Result<()> {
                 }
                 ChannelAction::Whatsapp { op, phone } => {
                     if op.eq_ignore_ascii_case("unlink") || op.eq_ignore_ascii_case("off") || op.eq_ignore_ascii_case("disconnect") {
-                        let _ = daemon::channel_rpc("wa_disconnect", serde_json::json!({}), false).await;
-                        channels::whatsapp::wipe_and_disable().map_err(|e| anyhow!("{e}"))?;
+                        if daemon::channel_rpc("wa_disconnect", serde_json::json!({}), false).await.is_err() {
+                            channels::whatsapp::wipe_and_disable().map_err(|e| anyhow!("{e}"))?;
+                        }
                         println!("WhatsApp unlinked and local auth removed.");
                     } else {
                         let cwd = std::env::current_dir().unwrap_or_else(|_| settings::home_dir());
+                        let started_at = history::now();
                         println!("Starting WhatsApp link in LS Code background service...");
                         daemon::channel_rpc("wa_start_link", serde_json::json!({ "folder": cwd.display().to_string(), "fresh": false }), true)
                             .await
@@ -865,9 +867,13 @@ async fn run() -> Result<()> {
                         let mut last_qr = String::new();
                         let mut last_code = String::new();
                         let mut last_state = String::new();
+                        let mut linked = false;
                         for _ in 0..120 {
                             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                             let rt = channels::load_runtime_map().remove("whatsapp").unwrap_or_default();
+                            if rt.updated_at < started_at {
+                                continue;
+                            }
                             if rt.state != last_state && !rt.detail.is_empty() {
                                 println!("[{}] {}", rt.state, rt.detail);
                                 last_state = rt.state.clone();
@@ -887,11 +893,15 @@ async fn run() -> Result<()> {
                             }
                             if rt.state == "connected" {
                                 println!("WhatsApp connected! Manage allowed contacts & outbound firewall in LS Code → Channels.");
+                                linked = true;
                                 break;
                             }
                             if rt.state == "error" {
                                 bail!("{}", rt.detail);
                             }
+                        }
+                        if !linked {
+                            println!("Timed out waiting for WhatsApp link after 2 minutes. Run `lscode channels whatsapp pair` again or open LS Code Desktop → Channels.");
                         }
                     }
                 }

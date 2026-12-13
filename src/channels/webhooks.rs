@@ -47,14 +47,16 @@ pub fn parse_kind(raw: &str, url: &str) -> NotifyKind {
 }
 
 pub fn notify_add(name: &str, url: &str) -> Result<NotifyKind, String> {
-    notify_add_ex(name, url, None, Vec::new(), false, "")
+    notify_add_ex(name, url, None, None, false, "")
 }
 
+/// `events`: `None` keeps default task alerts (`done`, `failed`, `budget`); `Some(vec)` stores the exact
+/// chosen events (passing `Some(vec![])` stores `["none"]` so an AI-only webhook receives zero automatic alerts!).
 pub fn notify_add_ex(
     name: &str,
     url: &str,
     kind_override: Option<&str>,
-    events: Vec<String>,
+    events: Option<Vec<String>>,
     allow_ai_send: bool,
     note: &str,
 ) -> Result<NotifyKind, String> {
@@ -68,11 +70,21 @@ pub fn notify_add_ex(
     }
     save_secret(&format!("notify:{name}"), url)?;
     let kind = kind_override.map(|k| parse_kind(k, url)).unwrap_or_else(|| kind_of(url));
-    let clean_events: Vec<String> = events
-        .into_iter()
-        .map(|e| e.trim().to_lowercase())
-        .filter(|e| matches!(e.as_str(), "done" | "failed" | "budget" | "crew" | "schedule"))
-        .collect();
+    let clean_events: Vec<String> = match events {
+        None => Vec::new(),
+        Some(list) => {
+            let filtered: Vec<String> = list
+                .into_iter()
+                .map(|e| e.trim().to_lowercase())
+                .filter(|e| matches!(e.as_str(), "done" | "failed" | "budget" | "crew" | "schedule"))
+                .collect();
+            if filtered.is_empty() {
+                vec!["none".to_string()]
+            } else {
+                filtered
+            }
+        }
+    };
     let mut cfg = Config::load();
     cfg.notify.retain(|n| n.name != name);
     cfg.notify.push(Notify {
@@ -105,19 +117,38 @@ pub fn notify_remove(name: &str) -> Result<bool, String> {
     Ok(cfg.notify.len() != before)
 }
 
+/// True when webhook `n` should receive an automatic notification of event `status`.
+pub fn matches_event(n: &Notify, status: &str) -> bool {
+    if status == "test" {
+        return true;
+    }
+    if n.events.iter().any(|e| e == "none") {
+        return false;
+    }
+    if n.events.is_empty() {
+        // Legacy default: task lifecycle notifications only (never blast crew/schedule unless subscribed).
+        return matches!(status, "done" | "failed" | "budget");
+    }
+    n.events.iter().any(|e| e == status)
+}
+
 pub fn payload(kind: NotifyKind, status: &str, folder: &str, summary: &str) -> Value {
+    let is_direct_msg = status == "message";
     let head = match status {
         "done" => "LS Code finished a task",
         "failed" => "LS Code could not finish a task",
         "budget" => "LS Code stopped at its budget",
         "crew" => "LS Code Crew update",
         "schedule" => "LS Code scheduled task",
-        "message" => "LS Code message",
+        "message" => "LS Code",
         "test" => "LS Code test notification",
         _ => "LS Code update",
     };
-    let clipped = crate::tools::clip(summary, 900);
-    let text = if folder.is_empty() {
+    let max_body = if is_direct_msg { 3200 } else { 900 };
+    let clipped = crate::tools::clip(summary, max_body);
+    let text = if is_direct_msg {
+        clipped.clone()
+    } else if folder.is_empty() {
         format!("{head}\n{clipped}")
     } else {
         format!("{head} in {folder}\n{clipped}")
@@ -125,29 +156,40 @@ pub fn payload(kind: NotifyKind, status: &str, folder: &str, summary: &str) -> V
     match kind {
         NotifyKind::Slack => json!({ "text": text }),
         NotifyKind::Discord => json!({ "content": text.chars().take(1900).collect::<String>() }),
-        NotifyKind::Teams => json!({
-            "type": "message",
-            "attachments": [{
-                "contentType": "application/vnd.microsoft.card.adaptive",
-                "contentUrl": Value::Null,
-                "content": {
-                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-                    "type": "AdaptiveCard",
-                    "version": "1.4",
-                    "body": [
-                        { "type": "TextBlock", "text": head, "weight": "Bolder", "size": "Medium", "wrap": true },
-                        { "type": "TextBlock", "text": if folder.is_empty() { clipped.clone() } else { format!("{folder}\n\n{clipped}") }, "wrap": true }
-                    ]
-                }
-            }]
-        }),
+        NotifyKind::Teams => {
+            let mut body_blocks = Vec::new();
+            if !is_direct_msg {
+                body_blocks.push(json!({ "type": "TextBlock", "text": head, "weight": "Bolder", "size": "Medium", "wrap": true }));
+            }
+            body_blocks.push(json!({
+                "type": "TextBlock",
+                "text": if is_direct_msg || folder.is_empty() { clipped.clone() } else { format!("{folder}\n\n{clipped}") },
+                "wrap": true
+            }));
+            json!({
+                "type": "message",
+                "attachments": [{
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "contentUrl": Value::Null,
+                    "content": {
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "type": "AdaptiveCard",
+                        "version": "1.4",
+                        "body": body_blocks
+                    }
+                }]
+            })
+        }
         NotifyKind::GoogleChat => json!({ "text": text }),
-        NotifyKind::Ntfy => json!({ "title": head, "message": if folder.is_empty() { clipped } else { format!("{folder}\n{clipped}") } }),
+        NotifyKind::Ntfy => json!({
+            "title": head,
+            "message": if is_direct_msg || folder.is_empty() { clipped } else { format!("{folder}\n{clipped}") }
+        }),
         NotifyKind::Json => json!({
             "source": "lscode",
             "status": status,
             "folder": folder,
-            "summary": crate::tools::clip(summary, 2000)
+            "summary": crate::tools::clip(summary, 3500)
         }),
     }
 }
@@ -198,7 +240,7 @@ pub async fn notify_all(status: &str, folder: &str, summary: &str) -> Vec<String
     let matching: Vec<Notify> = cfg
         .notify
         .into_iter()
-        .filter(|n| status == "test" || n.events.is_empty() || n.events.iter().any(|e| e == status))
+        .filter(|n| matches_event(n, status))
         .collect();
     if matching.is_empty() {
         return Vec::new();
