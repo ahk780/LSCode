@@ -1,0 +1,957 @@
+//! WhatsApp channel:
+//! 1. **Multi-Device QR Scan & 8-Digit Pairing Code** (managed local `@whiskeysockets/baileys` v7 Node ESM bridge,
+//!    auto-installed into `~/.lscode/whatsapp/`, zero console windows).
+//! 2. **WhatsApp Business Cloud API** fallback (Meta Graph API v21.0 — zero Node.js dependency).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
+use super::{
+    ChannelRuntime, Config, InboundDecision, WhatsAppConfig, WhatsAppMode, check_inbound,
+    delete_secret, load_secret, normalize_phone, record_log, save_secret, set_runtime,
+    update_runtime,
+};
+use crate::daemon::Sessions;
+use crate::proc::Quiet;
+use crate::settings::{Settings, home_dir};
+
+const WA_CHUNK: usize = 3500;
+const BRIDGE_VER: &str = "// lscode-wa-bridge v1";
+
+const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v1
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers,
+  jidNormalizedUser,
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+import readline from 'node:readline';
+
+// Keep stdout strictly reserved for NDJSON protocol frames.
+const stdoutWrite = process.stdout.write.bind(process.stdout);
+console.log = (...args) => process.stderr.write(args.map(String).join(' ') + '\n');
+console.info = console.log;
+console.warn = console.log;
+console.debug = () => {};
+
+function emit(obj) {
+  try {
+    stdoutWrite(JSON.stringify(obj) + '\n');
+  } catch {}
+}
+
+const authDir = process.argv[2] || './auth';
+const sentIds = new Set();
+function rememberSent(id) {
+  if (!id) return;
+  sentIds.add(id);
+  if (sentIds.size > 500) {
+    const first = sentIds.values().next().value;
+    if (first) sentIds.delete(first);
+  }
+}
+
+let sock = null;
+let stopped = false;
+let pendingPairPhone = null;
+let ownPhone = '';
+let ownLid = '';
+let reconnectTimer = null;
+let cachedVersion = null;
+
+function stripDevice(jid) {
+  if (!jid) return '';
+  return String(jid).split('@')[0].split(':')[0];
+}
+
+function normalizeTargetJid(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.includes('@')) return s;
+  const digits = s.replace(/\D+/g, '');
+  return digits ? `${digits}@s.whatsapp.net` : s;
+}
+
+function extractText(message) {
+  if (!message) return '';
+  if (message.ephemeralMessage?.message) return extractText(message.ephemeralMessage.message);
+  if (message.viewOnceMessage?.message) return extractText(message.viewOnceMessage.message);
+  if (message.viewOnceMessageV2?.message) return extractText(message.viewOnceMessageV2.message);
+  if (message.documentWithCaptionMessage?.message) return extractText(message.documentWithCaptionMessage.message);
+  return (
+    message.conversation ||
+    message.extendedTextMessage?.text ||
+    message.imageMessage?.caption ||
+    message.videoMessage?.caption ||
+    message.documentMessage?.caption ||
+    message.buttonsResponseMessage?.selectedDisplayText ||
+    message.listResponseMessage?.title ||
+    ''
+  );
+}
+
+function extractMentions(message) {
+  if (!message) return [];
+  if (message.ephemeralMessage?.message) return extractMentions(message.ephemeralMessage.message);
+  const ctx =
+    message.extendedTextMessage?.contextInfo ||
+    message.imageMessage?.contextInfo ||
+    message.videoMessage?.contextInfo ||
+    null;
+  return Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : [];
+}
+
+async function fetchGroups() {
+  if (!sock) return;
+  try {
+    const map = await sock.groupFetchAllParticipating();
+    const list = Object.values(map || {})
+      .map((g) => ({ id: g.id, name: g.subject || g.id }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 100);
+    emit({ type: 'groups', list });
+  } catch (err) {
+    emit({ type: 'debug', message: `group list failed: ${err?.message || err}` });
+  }
+}
+
+async function tryPairCode(phone) {
+  if (!sock || !phone) return;
+  const digits = String(phone).replace(/\D+/g, '');
+  if (digits.length < 7) {
+    emit({ type: 'pair_code_error', error: 'Enter full phone number with country code (digits only, e.g. 15551234567).' });
+    return;
+  }
+  try {
+    const raw = await sock.requestPairingCode(digits);
+    const formatted = raw && raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : String(raw || '');
+    pendingPairPhone = null;
+    emit({ type: 'pair_code', code: formatted });
+  } catch (err) {
+    emit({ type: 'pair_code_error', error: String(err?.message || err) });
+  }
+}
+
+async function connect() {
+  if (stopped) return;
+  clearTimeout(reconnectTimer);
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    if (!cachedVersion) {
+      try {
+        const latest = await fetchLatestBaileysVersion();
+        cachedVersion = latest?.version || null;
+      } catch {
+        cachedVersion = null;
+      }
+    }
+    const opts = {
+      auth: state,
+      logger: pino({ level: 'silent' }),
+      browser: Browsers.macOS('LS Code'),
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      generateHighQualityLinkPreview: false,
+    };
+    if (cachedVersion) opts.version = cachedVersion;
+
+    sock = makeWASocket(opts);
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        emit({ type: 'qr', code: qr });
+        if (pendingPairPhone && !state.creds?.registered) {
+          await tryPairCode(pendingPairPhone);
+        }
+      }
+      if (connection === 'connecting') {
+        emit({ type: 'connecting' });
+      }
+      if (connection === 'open') {
+        const user = sock.user || {};
+        ownPhone = stripDevice(user.id || '');
+        ownLid = stripDevice(user.lid || '');
+        emit({
+          type: 'connected',
+          jid: user.id ? jidNormalizedUser(user.id) : '',
+          phone: ownPhone,
+          name: user.name || '',
+        });
+        setTimeout(fetchGroups, 1500);
+      }
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode || 0;
+        const reason = lastDisconnect?.error?.message || `status ${statusCode}`;
+        const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        emit({ type: 'disconnected', status: statusCode, logged_out: loggedOut, reason });
+        if (loggedOut) {
+          stopped = true;
+          process.exit(0);
+        } else if (!stopped) {
+          const delay = statusCode === DisconnectReason.restartRequired || statusCode === 515 ? 800 : 3500;
+          reconnectTimer = setTimeout(connect, delay);
+        }
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' || !Array.isArray(messages)) return;
+      for (const msg of messages) {
+        if (!msg?.key || !msg.message) continue;
+        const remoteJid = msg.key.remoteJid || '';
+        if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@newsletter')) continue;
+        const msgId = msg.key.id || '';
+        if (msgId && sentIds.has(msgId)) continue;
+
+        const text = extractText(msg.message).trim();
+        if (!text) continue;
+
+        const isGroup = remoteJid.endsWith('@g.us');
+        const fromMe = Boolean(msg.key.fromMe);
+        const remoteBase = stripDevice(msg.key.remoteJidAlt || remoteJid);
+        const isSelfChat =
+          !isGroup &&
+          fromMe &&
+          ((ownPhone && remoteBase === ownPhone) || (ownLid && stripDevice(remoteJid) === ownLid));
+
+        // Ignore outbound messages we typed to OTHER people from our phone.
+        if (fromMe && !isSelfChat) continue;
+
+        let senderJid = isGroup
+          ? msg.key.participantAlt || msg.key.participant || remoteJid
+          : msg.key.remoteJidAlt || remoteJid;
+        if (isSelfChat && ownPhone) senderJid = `${ownPhone}@s.whatsapp.net`;
+        const senderPhone = stripDevice(senderJid);
+
+        const mentions = extractMentions(msg.message).map(stripDevice);
+        const mentionsMe = Boolean(
+          (ownPhone && mentions.includes(ownPhone)) || (ownLid && mentions.includes(ownLid))
+        );
+
+        emit({
+          type: 'message',
+          id: msgId,
+          chat_jid: remoteJid,
+          sender_jid: senderJid,
+          sender_phone: senderPhone,
+          sender_name: msg.pushName || (isSelfChat ? 'You (self-chat)' : senderPhone),
+          is_group: isGroup,
+          from_me: fromMe,
+          is_self_chat: isSelfChat,
+          mentions_me: mentionsMe,
+          text,
+        });
+      }
+    });
+  } catch (err) {
+    emit({ type: 'error', message: String(err?.message || err) });
+    if (!stopped) reconnectTimer = setTimeout(connect, 5000);
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  let cmd;
+  try {
+    cmd = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (cmd.op === 'pair_code') {
+    pendingPairPhone = cmd.phone || '';
+    await tryPairCode(pendingPairPhone);
+  } else if (cmd.op === 'send') {
+    const reqId = cmd.req_id || '';
+    if (!sock) {
+      emit({ type: 'send_result', req_id: reqId, ok: false, error: 'WhatsApp is not connected.' });
+      return;
+    }
+    try {
+      const target = normalizeTargetJid(cmd.jid);
+      const sent = await sock.sendMessage(target, { text: String(cmd.text || '') });
+      if (sent?.key?.id) rememberSent(sent.key.id);
+      emit({ type: 'send_result', req_id: reqId, ok: true });
+    } catch (err) {
+      emit({ type: 'send_result', req_id: reqId, ok: false, error: String(err?.message || err) });
+    }
+  } else if (cmd.op === 'typing') {
+    if (sock && cmd.jid) {
+      try {
+        await sock.sendPresenceUpdate(cmd.on ? 'composing' : 'paused', normalizeTargetJid(cmd.jid));
+      } catch {}
+    }
+  } else if (cmd.op === 'read') {
+    if (sock && cmd.jid && cmd.id) {
+      try {
+        await sock.readMessages([{ remoteJid: cmd.jid, id: cmd.id, participant: cmd.participant || undefined }]);
+      } catch {}
+    }
+  } else if (cmd.op === 'list_groups') {
+    await fetchGroups();
+  } else if (cmd.op === 'logout') {
+    stopped = true;
+    try {
+      if (sock) await sock.logout();
+    } catch {}
+    process.exit(0);
+  } else if (cmd.op === 'stop') {
+    stopped = true;
+    try {
+      if (sock) sock.end(undefined);
+    } catch {}
+    process.exit(0);
+  }
+});
+
+rl.on('close', () => {
+  stopped = true;
+  process.exit(0);
+});
+
+emit({ type: 'boot' });
+connect();
+"#;
+
+pub fn wa_dir() -> PathBuf {
+    home_dir().join("whatsapp")
+}
+
+pub fn wa_auth_dir() -> PathBuf {
+    wa_dir().join("auth")
+}
+
+pub fn has_saved_auth() -> bool {
+    wa_auth_dir().join("creds.json").is_file()
+}
+
+pub fn find_node() -> Option<PathBuf> {
+    let candidates = if cfg!(windows) {
+        vec![
+            PathBuf::from("node.exe"),
+            PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
+        ]
+    } else {
+        vec![PathBuf::from("node"), PathBuf::from("/usr/local/bin/node"), PathBuf::from("/opt/homebrew/bin/node")]
+    };
+    for c in candidates {
+        if c.is_absolute() && c.is_file() {
+            return Some(c);
+        }
+        let ok = std::process::Command::new(&c)
+            .arg("-v")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .quiet()
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn find_npm(node: &Path) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(dir) = node.parent() {
+            let sibling = dir.join("npm.cmd");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        PathBuf::from("npm.cmd")
+    } else {
+        PathBuf::from("npm")
+    }
+}
+
+pub fn node_version() -> Option<String> {
+    let node = find_node()?;
+    let out = std::process::Command::new(node)
+        .arg("-v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .quiet()
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+/// Ensures `~/.lscode/whatsapp/bridge.mjs` and `@whiskeysockets/baileys` are installed.
+async fn ensure_bridge_installed() -> Result<(PathBuf, PathBuf), String> {
+    let node = tokio::task::spawn_blocking(find_node)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "Node.js 18+ is required for WhatsApp QR Scan. Install Node.js from nodejs.org, or use WhatsApp Business Cloud API mode instead.".to_string())?;
+
+    let dir = wa_dir();
+    let _ = std::fs::create_dir_all(wa_auth_dir());
+    let pkg = dir.join("package.json");
+    if !pkg.is_file() {
+        let _ = std::fs::write(
+            &pkg,
+            "{\n  \"name\": \"lscode-wa-bridge\",\n  \"private\": true,\n  \"type\": \"module\"\n}\n",
+        );
+    }
+    let bridge = dir.join("bridge.mjs");
+    let current = std::fs::read_to_string(&bridge).unwrap_or_default();
+    if !current.starts_with(BRIDGE_VER) || current != BRIDGE_MJS {
+        std::fs::write(&bridge, BRIDGE_MJS).map_err(|e| format!("Could not write WhatsApp bridge: {e}"))?;
+    }
+
+    let baileys_pkg = dir.join("node_modules").join("@whiskeysockets").join("baileys").join("package.json");
+    let pino_pkg = dir.join("node_modules").join("pino").join("package.json");
+    if !baileys_pkg.is_file() || !pino_pkg.is_file() {
+        update_runtime("whatsapp", |rt| {
+            rt.state = "installing".to_string();
+            rt.detail = "Installing WhatsApp Web engine (@whiskeysockets/baileys)... one-time setup (~15s)".to_string();
+            rt.qr_svg = None;
+            rt.qr_raw = None;
+        });
+        let npm = find_npm(&node);
+        let out = tokio::process::Command::new(&npm)
+            .args(["install", "--no-audit", "--no-fund", "--silent", "@whiskeysockets/baileys@^7", "pino@^9"])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .quiet()
+            .output()
+            .await
+            .map_err(|e| format!("Could not run npm to install WhatsApp engine: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "WhatsApp engine install failed: {}",
+                crate::tools::clip(if err.is_empty() { "npm returned an error" } else { &err }, 280)
+            ));
+        }
+    }
+    Ok((node, bridge))
+}
+
+/// Live handle to the running WhatsApp Baileys child process (inside daemon).
+#[derive(Clone)]
+pub struct WaLive {
+    cmd_tx: mpsc::UnboundedSender<Value>,
+    pending_sends: Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>,
+}
+
+impl WaLive {
+    pub fn request_pair_code(&self, phone: &str) -> Result<(), String> {
+        let digits = normalize_phone(phone);
+        if digits.len() < 7 {
+            return Err("Enter your full phone number including country code (e.g. 15551234567).".to_string());
+        }
+        self.cmd_tx
+            .send(json!({ "op": "pair_code", "phone": digits }))
+            .map_err(|_| "WhatsApp bridge is not running yet. Click Link WhatsApp first.".to_string())
+    }
+
+    pub fn list_groups(&self) {
+        let _ = self.cmd_tx.send(json!({ "op": "list_groups" }));
+    }
+
+    pub fn typing(&self, jid: &str, on: bool) {
+        let _ = self.cmd_tx.send(json!({ "op": "typing", "jid": jid, "on": on }));
+    }
+
+    pub fn mark_read(&self, jid: &str, id: &str) {
+        let _ = self.cmd_tx.send(json!({ "op": "read", "jid": jid, "id": id }));
+    }
+
+    pub fn logout(&self) {
+        let _ = self.cmd_tx.send(json!({ "op": "logout" }));
+    }
+
+    pub fn stop(&self) {
+        let _ = self.cmd_tx.send(json!({ "op": "stop" }));
+    }
+
+    pub async fn send_text(&self, jid_or_phone: &str, text: &str) -> Result<(), String> {
+        for part in chunks(text, WA_CHUNK) {
+            let req_id = uuid::Uuid::new_v4().simple().to_string();
+            let (tx, rx) = oneshot::channel();
+            self.pending_sends.lock().await.insert(req_id.clone(), tx);
+            if self.cmd_tx.send(json!({ "op": "send", "req_id": req_id, "jid": jid_or_phone, "text": part })).is_err() {
+                self.pending_sends.lock().await.remove(&req_id);
+                return Err("WhatsApp is not connected.".to_string());
+            }
+            match tokio::time::timeout(Duration::from_secs(20), rx).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => return Err(e),
+                Ok(Err(_)) => return Err("WhatsApp disconnected while sending.".to_string()),
+                Err(_) => {
+                    self.pending_sends.lock().await.remove(&req_id);
+                    return Err("Timed out waiting for WhatsApp send confirmation.".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Saves WhatsApp Cloud API credentials (alternative mode that doesn't require Node.js).
+pub fn save_cloud_api(phone_id: &str, token: &str, folder: &Path) -> Result<(), String> {
+    let phone_id = phone_id.trim();
+    let token = token.trim();
+    if phone_id.is_empty() || !phone_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Enter the numeric Phone Number ID from Meta for Developers → WhatsApp → API Setup.".to_string());
+    }
+    if token.len() < 20 {
+        return Err("Paste the WhatsApp Cloud API permanent access token.".to_string());
+    }
+    save_secret("whatsapp:cloud_token", token)?;
+    let mut cfg = Config::load();
+    let mut wa = cfg.whatsapp.unwrap_or_else(|| WhatsAppConfig::default_with_folder(folder));
+    wa.enabled = true;
+    wa.mode = WhatsAppMode::CloudApi;
+    wa.cloud_phone_id = phone_id.to_string();
+    if wa.policy.folder.is_empty() {
+        wa.policy.folder = folder.display().to_string();
+    }
+    cfg.whatsapp = Some(wa);
+    cfg.save()?;
+    set_runtime("whatsapp", ChannelRuntime {
+        state: "connected".to_string(),
+        detail: format!("WhatsApp Business Cloud API ready (Phone ID {phone_id})"),
+        linked_as: Some(format!("Cloud API #{phone_id}")),
+        ..Default::default()
+    });
+    Ok(())
+}
+
+/// Sends an outbound message via Meta WhatsApp Business Cloud API v21.0.
+pub async fn cloud_send(phone_id: &str, to_phone: &str, text: &str) -> Result<(), String> {
+    let token = tokio::task::spawn_blocking(|| load_secret("whatsapp:cloud_token"))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "WhatsApp Cloud API token is missing from keychain.".to_string())?;
+    let to = normalize_phone(to_phone);
+    if to.len() < 7 {
+        return Err("Invalid recipient phone number (include country code).".to_string());
+    }
+    let http = crate::settings::http_client_cached(Settings::load().proxy_mode, 15, None, Some(25))
+        .map_err(|e| e.to_string())?;
+    let url = format!("https://graph.facebook.com/v21.0/{phone_id}/messages");
+    for part in chunks(text, WA_CHUNK) {
+        let res = http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "messaging_product": "whatsapp",
+                "to": to,
+                "type": "text",
+                "text": { "body": part }
+            }))
+            .send()
+            .await
+            .map_err(|_| "Could not reach graph.facebook.com".to_string())?;
+        if !res.status().is_success() {
+            let status = res.status().as_u16();
+            let body: Value = res.json().await.unwrap_or(Value::Null);
+            let msg = body.pointer("/error/message").and_then(Value::as_str).unwrap_or("request refused");
+            return Err(format!("WhatsApp Cloud API ({status}): {msg}"));
+        }
+    }
+    Ok(())
+}
+
+/// Wipes saved WhatsApp Web auth and disables WhatsApp.
+pub fn wipe_and_disable() -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(wa_auth_dir());
+    delete_secret("whatsapp:cloud_token");
+    let mut cfg = Config::load();
+    if let Some(wa) = cfg.whatsapp.as_mut() {
+        wa.enabled = false;
+        wa.linked_phone = None;
+        wa.linked_name = None;
+    }
+    cfg.save()?;
+    set_runtime("whatsapp", ChannelRuntime::off());
+    Ok(())
+}
+
+/// Daemon supervisor loop for WhatsApp QR/Baileys mode.
+pub async fn run(
+    sessions: Sessions,
+    live_slot: Arc<Mutex<Option<WaLive>>>,
+    wake: Arc<tokio::sync::Notify>,
+) {
+    loop {
+        let cfg = Config::load();
+        let wa = cfg.whatsapp.clone();
+        let should_run = wa
+            .as_ref()
+            .is_some_and(|w| w.enabled && w.mode == WhatsAppMode::Qr);
+        if !should_run {
+            if let Some(w) = wa.as_ref().filter(|w| w.enabled && w.mode == WhatsAppMode::CloudApi) {
+                set_runtime("whatsapp", ChannelRuntime {
+                    state: "connected".to_string(),
+                    detail: format!("WhatsApp Business Cloud API (Phone ID {})", w.cloud_phone_id),
+                    linked_as: Some(format!("Cloud API #{}", w.cloud_phone_id)),
+                    ..Default::default()
+                });
+            } else {
+                set_runtime("whatsapp", ChannelRuntime::off());
+            }
+            tokio::select! {
+                _ = wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            continue;
+        }
+
+        update_runtime("whatsapp", |rt| {
+            if rt.state == "off" || rt.state == "error" {
+                rt.state = "starting".to_string();
+                rt.detail = "Starting WhatsApp bridge...".to_string();
+            }
+        });
+
+        let (node, bridge) = match ensure_bridge_installed().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                set_runtime("whatsapp", ChannelRuntime::error(e));
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                }
+                continue;
+            }
+        };
+
+        run_bridge_process(&sessions, &node, &bridge, &live_slot, &wake).await;
+
+        *live_slot.lock().await = None;
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+    }
+}
+
+async fn run_bridge_process(
+    sessions: &Sessions,
+    node: &Path,
+    bridge: &Path,
+    live_slot: &Arc<Mutex<Option<WaLive>>>,
+    wake: &Arc<tokio::sync::Notify>,
+) {
+    let auth = wa_auth_dir();
+    let _ = std::fs::create_dir_all(&auth);
+
+    let mut child = match tokio::process::Command::new(node)
+        .arg(bridge)
+        .arg(&auth)
+        .current_dir(wa_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .quiet()
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            set_runtime("whatsapp", ChannelRuntime::error(format!("Could not start Node.js bridge: {e}")));
+            return;
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else { return };
+    let Some(stdout) = child.stdout.take() else { return };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
+    let pending_sends: Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let live = WaLive { cmd_tx: cmd_tx.clone(), pending_sends: pending_sends.clone() };
+    *live_slot.lock().await = Some(live.clone());
+
+    let writer = tokio::spawn(async move {
+        while let Some(v) = cmd_rx.recv().await {
+            let mut line = v.to_string();
+            line.push('\n');
+            if stdin.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stdin.flush().await;
+        }
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut bridge_state = PeerBridge::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(4));
+
+    loop {
+        tokio::select! {
+            _ = wake.notified() => {
+                let cfg = Config::load();
+                let still_on = cfg.whatsapp.as_ref().is_some_and(|w| w.enabled && w.mode == WhatsAppMode::Qr);
+                if !still_on {
+                    live.stop();
+                    break;
+                }
+            }
+            _ = tick.tick() => {
+                let cfg = Config::load();
+                let Some(wa) = cfg.whatsapp.filter(|w| w.enabled && w.mode == WhatsAppMode::Qr) else {
+                    live.stop();
+                    break;
+                };
+                if wa.typing_indicator {
+                    for peer in bridge_state.busy_peers_needing_typing() {
+                        live.typing(&peer, true);
+                    }
+                }
+            }
+            line = lines.next_line() => {
+                let Ok(Some(raw)) = line else { break };
+                let Ok(ev) = serde_json::from_str::<Value>(&raw) else { continue };
+                let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "boot" | "connecting" => {
+                        update_runtime("whatsapp", |rt| {
+                            if rt.state != "qr_ready" && rt.state != "pair_code_ready" {
+                                rt.state = "connecting".to_string();
+                                rt.detail = "Connecting to WhatsApp...".to_string();
+                            }
+                        });
+                    }
+                    "qr" => {
+                        if let Some(code) = ev.get("code").and_then(Value::as_str) {
+                            let svg = crate::qr::encode(code).ok().map(|m| m.to_svg(4));
+                            update_runtime("whatsapp", |rt| {
+                                rt.state = "qr_ready".to_string();
+                                rt.detail = "Open WhatsApp on your phone → Linked Devices → Link a Device and scan this QR code.".to_string();
+                                rt.qr_svg = svg;
+                                rt.qr_raw = Some(code.to_string());
+                                rt.qr_expires_at = crate::history::now() + 60;
+                            });
+                        }
+                    }
+                    "pair_code" => {
+                        if let Some(code) = ev.get("code").and_then(Value::as_str) {
+                            update_runtime("whatsapp", |rt| {
+                                rt.state = "pair_code_ready".to_string();
+                                rt.detail = "On your phone: WhatsApp → Linked Devices → Link with phone number instead → enter this code.".to_string();
+                                rt.pair_code = Some(code.to_string());
+                            });
+                        }
+                    }
+                    "pair_code_error" => {
+                        let msg = ev.get("error").and_then(Value::as_str).unwrap_or("Pairing code failed");
+                        update_runtime("whatsapp", |rt| {
+                            rt.detail = format!("Pairing code error: {msg}");
+                        });
+                    }
+                    "connected" => {
+                        let phone = ev.get("phone").and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = ev.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let mut cfg = Config::load();
+                        if let Some(wa) = cfg.whatsapp.as_mut() {
+                            if !phone.is_empty() {
+                                wa.linked_phone = Some(phone.clone());
+                            }
+                            if !name.is_empty() {
+                                wa.linked_name = Some(name.clone());
+                            }
+                            let _ = cfg.save();
+                        }
+                        let linked_as = match (name.is_empty(), phone.is_empty()) {
+                            (false, false) => format!("{name} (+{phone})"),
+                            (true, false) => format!("+{phone}"),
+                            (false, true) => name.clone(),
+                            (true, true) => "Linked device".to_string(),
+                        };
+                        update_runtime("whatsapp", |rt| {
+                            rt.state = "connected".to_string();
+                            rt.detail = format!("Connected as {linked_as}");
+                            rt.linked_as = Some(linked_as);
+                            rt.qr_svg = None;
+                            rt.qr_raw = None;
+                            rt.pair_code = None;
+                        });
+                        record_log("whatsapp", "system", &phone, &name, "WhatsApp linked and connected", true);
+                    }
+                    "groups" => {
+                        let groups: Vec<(String, String)> = ev
+                            .get("list")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|g| {
+                                        Some((
+                                            g.get("id")?.as_str()?.to_string(),
+                                            g.get("name")?.as_str()?.to_string(),
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        update_runtime("whatsapp", |rt| {
+                            rt.recent_groups = groups;
+                        });
+                    }
+                    "disconnected" => {
+                        let logged_out = ev.get("logged_out").and_then(Value::as_bool).unwrap_or(false);
+                        let reason = ev.get("reason").and_then(Value::as_str).unwrap_or("disconnected");
+                        if logged_out {
+                            let _ = std::fs::remove_dir_all(wa_auth_dir());
+                            let mut cfg = Config::load();
+                            if let Some(wa) = cfg.whatsapp.as_mut() {
+                                wa.enabled = false;
+                                wa.linked_phone = None;
+                                wa.linked_name = None;
+                                let _ = cfg.save();
+                            }
+                            set_runtime("whatsapp", ChannelRuntime {
+                                state: "off".to_string(),
+                                detail: "Logged out from phone. Click Link WhatsApp to pair again.".to_string(),
+                                ..Default::default()
+                            });
+                            break;
+                        } else {
+                            update_runtime("whatsapp", |rt| {
+                                rt.state = "connecting".to_string();
+                                rt.detail = format!("Reconnecting to WhatsApp ({reason})...");
+                            });
+                        }
+                    }
+                    "error" => {
+                        let msg = ev.get("message").and_then(Value::as_str).unwrap_or("WhatsApp bridge error");
+                        update_runtime("whatsapp", |rt| {
+                            rt.state = "error".to_string();
+                            rt.detail = msg.to_string();
+                        });
+                    }
+                    "send_result" => {
+                        if let Some(req_id) = ev.get("req_id").and_then(Value::as_str) {
+                            if let Some(tx) = pending_sends.lock().await.remove(req_id) {
+                                let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                                let res = if ok {
+                                    Ok(())
+                                } else {
+                                    Err(ev.get("error").and_then(Value::as_str).unwrap_or("send failed").to_string())
+                                };
+                                let _ = tx.send(res);
+                            }
+                        }
+                    }
+                    "message" => {
+                        let chat_jid = ev.get("chat_jid").and_then(Value::as_str).unwrap_or("").to_string();
+                        let msg_id = ev.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let sender_phone = ev.get("sender_phone").and_then(Value::as_str).unwrap_or("").to_string();
+                        let sender_name = ev.get("sender_name").and_then(Value::as_str).unwrap_or(&sender_phone).to_string();
+                        let is_group = ev.get("is_group").and_then(Value::as_bool).unwrap_or(false);
+                        let is_self = ev.get("is_self_chat").and_then(Value::as_bool).unwrap_or(false);
+                        let mentions_me = ev.get("mentions_me").and_then(Value::as_bool).unwrap_or(false);
+                        let text = ev.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+
+                        let cfg = Config::load();
+                        let Some(wa) = cfg.whatsapp else { continue };
+                        let decision = check_inbound(
+                            "whatsapp",
+                            &wa.policy,
+                            is_group,
+                            is_self,
+                            mentions_me,
+                            &sender_phone,
+                            &sender_name,
+                            if is_group { Some(chat_jid.as_str()) } else { None },
+                            &text,
+                            wa.self_chat,
+                        );
+                        match decision {
+                            InboundDecision::Allow { stripped_text } => {
+                                if wa.read_receipts && !is_self && !msg_id.is_empty() {
+                                    live.mark_read(&chat_jid, &msg_id);
+                                }
+                                record_log("whatsapp", "in", &sender_phone, &sender_name, &stripped_text, true);
+                                let outs = bridge_state
+                                    .handle_message(sessions, &chat_jid, &stripped_text, &wa.policy, None)
+                                    .await;
+                                dispatch_wa_outs(&live, wa.typing_indicator, outs).await;
+                            }
+                            InboundDecision::PairRequired { code, .. } => {
+                                record_log("whatsapp", "blocked", &sender_phone, &sender_name, &format!("Pairing required ({code}): {text}"), false);
+                                let _ = live
+                                    .send_text(
+                                        &chat_jid,
+                                        &format!(
+                                            "This LS Code assistant requires approval before chatting.\nYour pairing code: {code}\n\nAsk the owner to approve your number in LS Code → Channels → WhatsApp."
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            InboundDecision::Drop(why) => {
+                                if !is_group || mentions_me {
+                                    record_log("whatsapp", "blocked", &sender_phone, &sender_name, &format!("{why}: {text}"), false);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ev = bridge_state.ev_rx.recv() => {
+                let Some((peer, sid, event)) = ev else { break };
+                let typing_on = Config::load().whatsapp.map(|w| w.typing_indicator).unwrap_or(true);
+                let outs = bridge_state.handle_event(&peer, &sid, event);
+                dispatch_wa_outs(&live, typing_on, outs).await;
+            }
+        }
+    }
+
+    writer.abort();
+    let _ = child.kill().await;
+}
+
+async fn dispatch_wa_outs(live: &WaLive, typing_enabled: bool, outs: Vec<OutMsg>) {
+    for msg in outs {
+        match &msg {
+            OutMsg::Typing { peer, on } => {
+                if typing_enabled {
+                    live.typing(peer, *on);
+                }
+            }
+            _ => {
+                let peer = match &msg {
+                    OutMsg::Text { peer, .. }
+                    | OutMsg::Permission { peer, .. }
+                    | OutMsg::Question { peer, .. }
+                    | OutMsg::GoalReview { peer, .. }
+                    | OutMsg::Typing { peer, .. } => peer.clone(),
+                };
+                if let Some(body) = format_text_prompt(&msg) {
+                    let ok = live.send_text(&peer, &body).await.is_ok();
+                    record_log("whatsapp", "out", &peer, &peer, &body, ok);
+                }
+            }
+        }
+    }
+}

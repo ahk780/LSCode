@@ -1650,7 +1650,7 @@ fn mode_gate(mode: PermissionMode, access: &Access) -> Gate {
         (PermissionMode::Full, _) => Gate::Allow,
         (PermissionMode::AutoEdit, Access::Write { inside_project: true }) => Gate::Allow,
         // MCP calls are decided in run_extension, which knows which tool it is.
-        (_, Access::Mcp) | (_, Access::Server) | (_, Access::Publish) | (_, Access::Database) | (_, Access::Schedule) | (_, Access::Browser) | (_, Access::Write { .. }) | (_, Access::Shell) => Gate::Ask,
+        (_, Access::Mcp) | (_, Access::Server) | (_, Access::Publish) | (_, Access::Database) | (_, Access::Schedule) | (_, Access::Browser) | (_, Access::Channel) | (_, Access::Write { .. }) | (_, Access::Shell) => Gate::Ask,
     }
 }
 
@@ -3816,6 +3816,26 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             defs.push(timer_tool());
             defs.push(schedule_tool());
         }
+        if !self.settings.worker && !self.settings.one_shot && crate::channels::has_ai_outbound_configured() {
+            defs.push(ToolDef {
+                name: "channel_contacts".into(),
+                description: "List the messaging channels and exact contacts/phone numbers/webhooks that the user has allowed you to message, along with daily limits and quiet hours. Call this before channel_send if you are unsure of the contact name or number.".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            });
+            defs.push(ToolDef {
+                name: "channel_send".into(),
+                description: "Send a message through one of the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, or an AI-enabled Webhook). Only recipients listed in the user's Allowed Outbound Contacts are accepted; unlisted recipients are blocked by the firewall.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "channel": { "type": "string", "enum": ["whatsapp", "telegram", "discord", "slack", "matrix", "mattermost", "signal", "webhook"], "description": "Which connected channel to send through." },
+                        "target": { "type": "string", "description": "Contact label, phone number, user/channel ID, \"self\", or webhook name from channel_contacts." },
+                        "message": { "type": "string", "description": "The message text to send." }
+                    },
+                    "required": ["channel", "target", "message"]
+                }),
+            });
+        }
         if self.sees_images() {
             defs.push(ToolDef {
                 name: "view_image".into(),
@@ -5201,6 +5221,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if call.name == "server_exec" {
             return self.run_on_server(call, args, cancel).await;
         }
+        if call.name == "channel_contacts" {
+            return finish(self, "Check allowed messaging contacts".to_string(), Access::Read, ToolOutput { ok: true, content: crate::channels::describe_outbound_contacts_for_ai() });
+        }
+        if call.name == "channel_send" {
+            return self.run_channel_send(call, args, cancel).await;
+        }
         let Some(label) = self.mcp.label(&call.name) else {
             return finish(self, call.name.clone(), Access::Mcp, ToolOutput::err(format!("There is no tool called {}.", call.name)));
         };
@@ -5864,6 +5890,55 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             Err(e) => ToolOutput::err(e),
         };
         self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: if out.ok { String::new() } else { out.content.clone() } });
+        out
+    }
+
+    async fn run_channel_send(&mut self, call: &ToolCall, args: &Value, cancel: &CancellationToken) -> ToolOutput {
+        let channel = args.get("channel").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+        let target = args.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let message = args.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let summary = format!("Send {channel} message to {target}");
+        let refuse = |me: &Self, shown: &str, out: ToolOutput| {
+            me.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: Access::Channel });
+            me.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: shown.to_string() });
+            out
+        };
+        if self.mode == PermissionMode::Plan {
+            return refuse(self, "Not allowed in plan mode.", ToolOutput::err("Not done: plan mode is on, so outbound messages cannot be sent."));
+        }
+        if message.is_empty() {
+            return refuse(self, "Message is empty.", ToolOutput::err("Message text cannot be empty."));
+        }
+        let (resolved_target, label, needs_ask) = match crate::channels::check_outbound(&channel, &target) {
+            crate::channels::OutboundDecision::AllowAuto { resolved_target, label, .. } => (resolved_target, label, false),
+            crate::channels::OutboundDecision::AskUser { resolved_target, label, .. } => (resolved_target, label, true),
+            crate::channels::OutboundDecision::Denied(why) => {
+                let shown = why.clone();
+                return refuse(self, &shown, ToolOutput::err(why));
+            }
+        };
+        if needs_ask {
+            let id = self.next_permission_id;
+            self.next_permission_id += 1;
+            let detail = format!("Channel: {channel}\nTo: {label}\n\n{message}");
+            self.emit(Event::PermissionNeeded {
+                id,
+                summary: format!("Send {channel} message to {label}"),
+                detail: Some(detail),
+                access: Access::Channel,
+                call: Some(call.id.clone()).filter(|c| !c.is_empty()),
+                guarded: true,
+            });
+            if let Decision::Deny = self.wait_gate(id, cancel).await {
+                return refuse(self, "You said no.", ToolOutput::err("The user refused to send this message. Do not retry sending it."));
+            }
+        }
+        self.emit(Event::ToolStarted { id: call.id.clone(), summary: format!("Send {channel} message to {label}"), detail: Some(tools::clip(&message, 300)), access: Access::Channel });
+        let out = match crate::channels::send_from_tool(&channel, &resolved_target, &message).await {
+            Ok(msg) => ToolOutput { ok: true, content: msg },
+            Err(e) => ToolOutput::err(e),
+        };
+        self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: if out.ok { format!("Sent to {label}") } else { out.content.clone() } });
         out
     }
 

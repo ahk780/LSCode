@@ -254,7 +254,6 @@ const PARTS = [
   ["memory", "Memory", "memory"],
   ["servers", "Servers", "servers"],
   ["dbs", "Databases", "dbs"],
-  ["channels", "Telegram and notifications", "channels"],
   ["schedules", "Scheduled tasks", "schedules"],
   ["hooks", "Hooks", "hooks"],
   ["remote", "Remote control", "remote"],
@@ -553,18 +552,6 @@ let drawPart = function (key, box) {
       { key: "read_only", label: "Read-only: never let the AI change data here", type: "check", value: true },
       { key: "note", label: "Note for the AI (optional)", placeholder: "production orders database" },
     ], "Save", (v) => { act("db_add", v); })));
-  } else if (key === "channels") {
-    box.appendChild(el("div", "sub", "Telegram"));
-    if (d.telegram) {
-      const t = d.telegram;
-      line(box, `@${t.bot}`, t.paired ? `Paired with ${t.chat || "your chat"}. Tasks sent there run in ${t.folder}.` : t.code ? `Not paired yet. Send this code to the bot in Telegram: ${t.code}` : "Not paired yet.", ...(t.paired ? [] : [button("New code", () => act("telegram_code"))]), button("Disconnect", () => act("telegram_off")));
-    } else {
-      para(box, "Give LS Code tasks from your phone through your own Telegram bot. It runs on this computer with your bot's token; nothing goes through LessStrict.");
-      box.appendChild(button("Connect Telegram…", () => form("Connect Telegram", [{ key: "token", label: "Bot token", type: "password", hint: "In Telegram, open @BotFather, send /newbot and follow it. Paste the token it gives you. It stays on this computer." }], "Connect", (v) => { act("telegram_connect", { token: v.token }); })));
-    }
-    box.appendChild(el("div", "sub", "Notifications when a task finishes"));
-    for (const n of d.notify) line(box, n.name, n.kind, button("Remove", () => act("notify_remove", { name: n.name })));
-    box.appendChild(button("Add a notification…", () => form("Add a notification", [{ key: "name", label: "Name", placeholder: "team" }, { key: "url", label: "Webhook address", type: "password", placeholder: "https://hooks.slack.com/services/…", hint: "A Slack or Discord webhook, or any address that takes JSON." }], "Add", (v) => { act("notify_add", { name: v.name.trim(), url: v.url }); })));
   } else if (key === "schedules") {
     para(box, "Work that starts by itself, in the background, in the project folder that is open now. A task's runs are kept here with it, not among your conversations.");
     for (const j of d) {

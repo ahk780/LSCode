@@ -68,6 +68,8 @@ pub enum Access {
     Schedule,
     /// Works in the user's browser: opens pages, clicks, types, with the sites they are signed in to.
     Browser,
+    /// Sends an outbound message through one of the user's connected messaging channels or webhooks.
+    Channel,
 }
 
 #[derive(Debug, Clone)]

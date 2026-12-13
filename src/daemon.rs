@@ -54,6 +54,8 @@ pub enum Hello {
     /// Switch a crew on or off. The service keeps every crew's switch (see `crew`); `by` is who
     /// asks, in `crew::Who`'s words. That it is the user's own hand is believed of LS Code only.
     Crew { crew: String, on: bool, by: String },
+    /// Control live messaging channels (WhatsApp QR/pairing, outbound send, reload, status).
+    Channel { action: String, payload: serde_json::Value },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -131,6 +133,8 @@ pub enum ToClient {
     Remote { enabled: bool, status: String },
     /// The answer to [`Hello::Crew`]: done, or why not, in words for whoever asked.
     Crew { ok: bool, text: String },
+    /// The answer to [`Hello::Channel`].
+    Channel { ok: bool, data: serde_json::Value, error: Option<String> },
     Error(String),
     Done,
     /// The service has handed over to a new copy of the program, at a moment when nothing was
@@ -577,6 +581,14 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
             let _ = send(&mut write, &ToClient::Crew { ok: said.is_ok(), text: said.err().unwrap_or_default() }).await;
             return;
         }
+        Hello::Channel { action, payload } => {
+            let reply = match crate::channels::handle_rpc(&action, payload).await {
+                Ok(data) => ToClient::Channel { ok: true, data, error: None },
+                Err(e) => ToClient::Channel { ok: false, data: serde_json::Value::Null, error: Some(e) },
+            };
+            let _ = send(&mut write, &reply).await;
+            return;
+        }
         Hello::Stop => {
             let all: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
             for s in &all {
@@ -834,7 +846,7 @@ pub async fn serve() -> Result<()> {
     tokio::spawn(hand_over_when_replaced(sessions.clone(), clients.clone(), lock, moved_tx));
     let remote: crate::remote::SharedRemote = Arc::new(Mutex::new(crate::remote::RemoteState { enabled: Settings::load().remote_enabled, status: "off".to_string() }));
     tokio::spawn(crate::remote::run(sessions.clone(), remote.clone()));
-    tokio::spawn(crate::channels::run_telegram(sessions.clone()));
+    tokio::spawn(crate::channels::run_all(sessions.clone()));
     tokio::spawn(crate::schedule::run(sessions.clone()));
     tokio::spawn(crate::crew::run(sessions.clone()));
     {
@@ -1102,6 +1114,33 @@ async fn ensure(keep: bool) -> Result<(Lock, Option<Kept>)> {
 /// Brings the background service up if it is not running. Crews and scheduled tasks are run by it.
 pub async fn up() -> Result<()> {
     ensure(false).await.map(|_| ())
+}
+
+/// Sends a channel control or outbound delivery command to the running background service.
+/// Starts the service automatically when `start_if_needed` is true.
+pub async fn channel_rpc(action: &str, payload: serde_json::Value, start_if_needed: bool) -> Result<serde_json::Value, String> {
+    let lock = if start_if_needed {
+        ensure(false).await.map_err(|e| format!("Could not start LS Code background service: {e}"))?.0
+    } else {
+        match running().await {
+            Some((l, _)) => l,
+            None => return Err("LS Code background service is not running.".to_string()),
+        }
+    };
+    let (mut lines, _write) = dial(&lock, Hello::Channel { action: action.to_string(), payload })
+        .await
+        .map_err(|e| format!("Could not talk to background service: {e}"))?;
+    let line = tokio::time::timeout(Duration::from_secs(35), lines.next_line())
+        .await
+        .map_err(|_| "Timed out waiting for background service.".to_string())?
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Background service closed the connection.".to_string())?;
+    match serde_json::from_str::<ToClient>(&line).map_err(|e| e.to_string())? {
+        ToClient::Channel { ok: true, data, .. } => Ok(data),
+        ToClient::Channel { ok: false, error, .. } => Err(error.unwrap_or_else(|| "Channel action failed.".to_string())),
+        ToClient::Error(e) => Err(e),
+        _ => Err("Unexpected response from background service (it may be an older version; restart LS Code).".to_string()),
+    }
 }
 
 pub struct Link {

@@ -88,6 +88,7 @@ fn activity_word(app: &App) -> &'static str {
             Access::Database => "Querying the database",
             Access::Schedule => "Scheduling",
             Access::Browser => "Working in the browser",
+            Access::Channel => "Messaging",
             Access::Read if t.summary.starts_with("Search") || t.summary.starts_with("Find") => "Searching the project",
             Access::Read => "Reading",
         },
@@ -991,6 +992,7 @@ fn draw_permission(f: &mut Frame, app: &mut App, area: Rect) {
         (None, Access::Database) => " Run this on your database? ".to_string(),
         (None, Access::Schedule) => " Let the AI set this up? ".to_string(),
         (None, Access::Browser) => " Allow this in your browser? ".to_string(),
+        (None, Access::Channel) => " Send this outbound message? ".to_string(),
         (None, Access::Write { inside_project: false }) => " Change a file outside this project? ".to_string(),
         (None, _) => " Make this change? ".to_string(),
     };

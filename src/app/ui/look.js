@@ -74,8 +74,8 @@ window.afterLoad = () => { syncEmpty(); foldAllUsers(); };
 // ---------- Settings: sections, and a list to move between them ----------
 S.settingsPage = "Work";
 // The sections in the order a person looks for them, under the short names the list shows.
-const PAGE_ORDER = ["Work", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "channels", "schedules", "hooks", "remote", "proxy", "About"];
-const PAGE_NAMES = { Work: "General", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", channels: "Telegram and alerts", schedules: "Scheduled tasks", remote: "Remote control" };
+const PAGE_ORDER = ["Work", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "schedules", "hooks", "remote", "proxy", "About"];
+const PAGE_NAMES = { Work: "General", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", schedules: "Scheduled tasks", remote: "Remote control" };
 const PAGE_ICONS = {
   Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13"/>',
   Sounds: '<path d="M3 6.5v3h2.5L9 12.5v-9L5.5 6.5zM11.5 6a3 3 0 0 1 0 4"/>',
@@ -91,7 +91,6 @@ const PAGE_ICONS = {
   memory: '<path d="M4 2.5h8v11l-4-2.5-4 2.5z"/>',
   servers: '<rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/>',
   dbs: '<ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4"/>',
-  channels: '<path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/>',
   schedules: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>',
   hooks: '<path d="M6 2.5v6a3 3 0 0 0 6 0M6 2.5h0M4 4.5l2-2 2 2"/>',
   remote: '<rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7.5 12h1"/>',
@@ -292,7 +291,20 @@ function paletteCommands() {
   if (S.boot && !S.boot.signedIn) {
     list.push({ kind: "Account", name: "Sign in to LessStrict", about: "Optional — cloud models, free offers, Remote Control, /deploy", run: () => { if (window.openSignIn) window.openSignIn(true); } });
   }
-  for (const [key, title] of [["Work", "General"], ["models", "Models and limits"], ["team", "Team & workspaces"], ["subscriptions", "Subscriptions"], ["providers", "Your own models"], ["local", "Local models"], ["Browser", "Browser"], ["Sounds", "Sounds"], ["skills", "Skills"], ["custom", "Commands & agents"], ["mcp", "MCP servers"], ["memory", "Memory"], ["servers", "Servers"], ["dbs", "Databases"], ["channels", "Telegram and alerts"], ["schedules", "Scheduled tasks"], ["hooks", "Hooks"], ["remote", "Remote control"], ["proxy", "Proxy"]]) {
+  for (const [tab, name, about] of [
+    ["whatsapp", "Channels · WhatsApp QR Scan", "Link WhatsApp by QR or phone code & configure allowed contacts"],
+    ["telegram", "Channels · Telegram Bot", "Connect Telegram bot, pairing & outbound contacts"],
+    ["discord", "Channels · Discord Bot", "Connect Discord Gateway bot & allowed channels"],
+    ["slack", "Channels · Slack Bot", "Connect Slack Socket Mode app"],
+    ["matrix", "Channels · Matrix", "Connect Matrix / Element homeserver"],
+    ["mattermost", "Channels · Mattermost", "Connect Mattermost team server"],
+    ["signal", "Channels · Signal", "Connect Signal via signal-cli-rest-api"],
+    ["webhooks", "Channels · Webhooks & Alerts", "Teams, Google Chat, Slack, Discord, ntfy & JSON webhooks"],
+    ["activity", "Channels · Pairing & Activity Log", "Approve pending senders & inspect message audit log"],
+  ]) {
+    list.push({ kind: "Channels", name, about, run: () => { if (window.channelsPage) window.channelsPage.show(true, tab); } });
+  }
+  for (const [key, title] of [["Work", "General"], ["models", "Models and limits"], ["team", "Team & workspaces"], ["subscriptions", "Subscriptions"], ["providers", "Your own models"], ["local", "Local models"], ["Browser", "Browser"], ["Sounds", "Sounds"], ["skills", "Skills"], ["custom", "Commands & agents"], ["mcp", "MCP servers"], ["memory", "Memory"], ["servers", "Servers"], ["dbs", "Databases"], ["schedules", "Scheduled tasks"], ["hooks", "Hooks"], ["remote", "Remote control"], ["proxy", "Proxy"]]) {
     list.push({ kind: "Settings", name: title, about: "", run: () => { $("open-settings").click(); showSettingsPage(key); } });
   }
   for (const [name, about, fn] of MORE) if (!list.some((x) => x.name === name)) list.push({ kind: "Do", name: name.replace(/…$/, ""), about, run: fn });
@@ -377,7 +389,7 @@ if ($("side-toggle")) $("side-toggle").addEventListener("click", () => setSideOp
 if ($("side-veil")) $("side-veil").addEventListener("click", () => setSideOpen(false));
 $("side").addEventListener("click", (e) => {
   if (!$("shell").classList.contains("side-open")) return;
-  if (e.target.closest("#new-session, .session .open, #open-settings, .crew-btn")) setSideOpen(false);
+  if (e.target.closest("#new-session, .session .open, #open-settings, .crew-btn, .channels-btn")) setSideOpen(false);
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && $("shell").classList.contains("side-open")) {

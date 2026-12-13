@@ -48,6 +48,8 @@ const THEME: &str = include_str!("ui/theme.js");
 const THEME_STYLE: &str = include_str!("ui/theme.css");
 const CREW: &str = include_str!("ui/crew.js");
 const CREW_STYLE: &str = include_str!("ui/crew.css");
+const CHANNELS: &str = include_str!("ui/channels.js");
+const CHANNELS_STYLE: &str = include_str!("ui/channels.css");
 const FINISH_STYLE: &str = include_str!("ui/finish.css");
 const SIDE_STYLE: &str = include_str!("ui/side.css");
 const STUDIO: &str = include_str!("ui/studio.js");
@@ -216,7 +218,7 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
     if let Some(dir) = std::env::var_os("LSCODE_APP_UI_DIR") {
         let name = match path.trim_start_matches('/') {
             "" => "index.html",
-            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "finish.css" | "side.css" | "studio.js" | "studio.css") => n,
+            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "channels.js" | "channels.css" | "finish.css" | "side.css" | "studio.js" | "studio.css") => n,
             _ => "",
         };
         if let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) {
@@ -239,6 +241,8 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "theme.css" => (THEME_STYLE, "text/css; charset=utf-8"),
         "crew.js" => (CREW, "text/javascript; charset=utf-8"),
         "crew.css" => (CREW_STYLE, "text/css; charset=utf-8"),
+        "channels.js" => (CHANNELS, "text/javascript; charset=utf-8"),
+        "channels.css" => (CHANNELS_STYLE, "text/css; charset=utf-8"),
         "finish.css" => (FINISH_STYLE, "text/css; charset=utf-8"),
         "side.css" => (SIDE_STYLE, "text/css; charset=utf-8"),
         "studio.js" => (STUDIO, "text/javascript; charset=utf-8"),
@@ -2151,6 +2155,32 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         }
                                         r
                                     }
+                                    "channel_pick_folder" => {
+                                        let ch = msg["channel"].as_str().unwrap_or("").trim().to_string();
+                                        let page_c = page.clone();
+                                        let cwd_c = cwd.clone();
+                                        let start = cwd.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(Some(dir)) = tokio::task::spawn_blocking(move || {
+                                                rfd::FileDialog::new()
+                                                    .set_title("Choose default project folder for this channel")
+                                                    .set_directory(start)
+                                                    .pick_folder()
+                                            })
+                                            .await
+                                            {
+                                                let path = dir.display().to_string();
+                                                match crate::channels::save_policy(&ch, &json!({ "folder": path })) {
+                                                    Ok(()) => {
+                                                        page_c.send(json!({ "t": "toast", "text": format!("Updated {ch} folder to {path}"), "ms": 4500 }));
+                                                        page_c.send(json!({ "t": "data", "what": "channels", "ok": true, "data": crate::channels::view(&cwd_c) }));
+                                                    }
+                                                    Err(e) => page_c.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
+                                                }
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
                                     "local_pick_folder" => {
                                         let (page, handle) = (page.clone(), live.handle.clone());
                                         let start = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -2928,10 +2958,12 @@ mod tests {
         // No script written into the page itself, no handlers in attributes, nothing fetched from the web.
         assert!(!INDEX.contains("<script>") && !INDEX.contains(" onclick=") && !INDEX.contains("http://") && !INDEX.contains("https://"));
         assert!(!STYLE.contains("url(") && !STYLE.contains("@import"));
-        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, STUDIO] {
+        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, CHANNELS, STUDIO] {
             assert!(!script.contains("fetch(") && !script.contains("XMLHttpRequest") && !script.contains("eval(") && !script.contains("innerHTML = m."));
         }
         assert_eq!(asset("/more.js").status(), 200);
+        assert_eq!(asset("/channels.js").status(), 200);
+        assert_eq!(asset("/channels.css").status(), 200);
         assert_eq!(asset("/studio.js").status(), 200);
         assert_eq!(asset("/studio.css").status(), 200);
     }

@@ -1851,15 +1851,106 @@ impl App {
             },
             ["notify", name, url] => match channels::notify_add(name, url) {
                 Ok(kind) => {
-                    let kind = match kind {
-                        channels::NotifyKind::Slack => "a Slack webhook",
-                        channels::NotifyKind::Discord => "a Discord webhook",
-                        channels::NotifyKind::Json => "an address that receives JSON",
-                    };
-                    self.push(Kind::Notice(format!("Saved \"{name}\" as {kind}. When a task that ran for half a minute or more ends, or one fails, a short message is posted there. Try it with /channel test.")));
+                    let label = channels::webhooks::kind_label(kind);
+                    self.push(Kind::Notice(format!("Saved \"{name}\" ({label}). When a task that ran for half a minute or more ends, or fails, a short message is posted there. Try it with /channel test.")));
                 }
                 Err(e) => self.push(Kind::Error(e)),
             },
+            ["whatsapp", "off"] => match channels::whatsapp::wipe_and_disable() {
+                Ok(()) => self.push(Kind::Notice("WhatsApp unlinked and local auth removed.".to_string())),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["whatsapp"] => self.push(Kind::Notice("To link WhatsApp with QR scan or phone pairing code, open LS Code Desktop → Channels → WhatsApp, or run in a terminal:\n  lscode channels whatsapp pair\n  lscode channels whatsapp pair --phone +15551234567".to_string())),
+            ["discord", "off"] => match channels::discord::disconnect() {
+                Ok(true) => self.push(Kind::Notice("Discord disconnected and bot token removed.".to_string())),
+                Ok(false) => self.push(Kind::Notice("Discord was not connected.".to_string())),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["discord", token] => {
+                let (notes, token, cwd) = (self.notes.clone(), token.to_string(), self.cwd.clone());
+                self.push(Kind::Notice("Checking Discord bot token...".to_string()));
+                tokio::spawn(async move {
+                    let _ = notes.send(match channels::discord::connect(&token, &cwd).await {
+                        Ok((name, _)) => {
+                            let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            Kind::Notice(format!("Connected Discord bot {name}. Configure allowed users & channels in LS Code → Channels → Discord."))
+                        }
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
+            ["slack", "off"] => match channels::slack::disconnect() {
+                Ok(true) => self.push(Kind::Notice("Slack disconnected and tokens removed.".to_string())),
+                Ok(false) => self.push(Kind::Notice("Slack was not connected.".to_string())),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["slack", bot_token, app_token] => {
+                let (notes, bt, at, cwd) = (self.notes.clone(), bot_token.to_string(), app_token.to_string(), self.cwd.clone());
+                self.push(Kind::Notice("Checking Slack Bot & App-Level tokens...".to_string()));
+                tokio::spawn(async move {
+                    let _ = notes.send(match channels::slack::connect(&bt, &at, &cwd).await {
+                        Ok((bot, team)) => {
+                            let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            Kind::Notice(format!("Connected Slack bot {bot} in {team} via Socket Mode."))
+                        }
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
+            ["matrix", "off"] => match channels::matrix::disconnect() {
+                Ok(true) => self.push(Kind::Notice("Matrix disconnected and token removed.".to_string())),
+                Ok(false) => self.push(Kind::Notice("Matrix was not connected.".to_string())),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["matrix", hs, token] => {
+                let (notes, hs, token, cwd) = (self.notes.clone(), hs.to_string(), token.to_string(), self.cwd.clone());
+                self.push(Kind::Notice("Checking Matrix homeserver & access token...".to_string()));
+                tokio::spawn(async move {
+                    let _ = notes.send(match channels::matrix::connect(&hs, &token, &cwd).await {
+                        Ok(uid) => {
+                            let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            Kind::Notice(format!("Connected Matrix as {uid}."))
+                        }
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
+            ["mattermost", "off"] => match channels::mattermost::disconnect() {
+                Ok(true) => self.push(Kind::Notice("Mattermost disconnected and token removed.".to_string())),
+                Ok(false) => self.push(Kind::Notice("Mattermost was not connected.".to_string())),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["mattermost", url, token] => {
+                let (notes, url, token, cwd) = (self.notes.clone(), url.to_string(), token.to_string(), self.cwd.clone());
+                self.push(Kind::Notice("Checking Mattermost server & token...".to_string()));
+                tokio::spawn(async move {
+                    let _ = notes.send(match channels::mattermost::connect(&url, &token, &cwd).await {
+                        Ok(user) => {
+                            let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            Kind::Notice(format!("Connected Mattermost as @{user}."))
+                        }
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
+            ["signal", "off"] => match channels::signal::disconnect() {
+                Ok(true) => self.push(Kind::Notice("Signal disconnected.".to_string())),
+                Ok(false) => self.push(Kind::Notice("Signal was not connected.".to_string())),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["signal", url, phone] => {
+                let (notes, url, phone, cwd) = (self.notes.clone(), url.to_string(), phone.to_string(), self.cwd.clone());
+                self.push(Kind::Notice("Checking signal-cli-rest-api...".to_string()));
+                tokio::spawn(async move {
+                    let _ = notes.send(match channels::signal::connect(&url, &phone, &cwd).await {
+                        Ok(p) => {
+                            let _ = crate::daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            Kind::Notice(format!("Connected Signal ({p})."))
+                        }
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
             ["test"] => {
                 let (notes, folder) = (self.notes.clone(), self.cwd.display().to_string());
                 tokio::spawn(async move {

@@ -22,11 +22,14 @@ const SHAPE_PATTERNS: &[&str] = &[
     r"\bglpat-[A-Za-z0-9_\-]{20,}",
     r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
     r"\bxox[baprs]-[A-Za-z0-9\-]{10,}",
+    r"\bxapp-\d+-[A-Za-z0-9_\-]{20,}",
     r"\bAIza[0-9A-Za-z_\-]{35}",
     r"\blsk_[A-Za-z0-9_]{20,}",
     r"\bcfut_[A-Za-z0-9]{30,}",
     // Telegram bot tokens.
     r"\b[0-9]{8,10}:AA[A-Za-z0-9_\-]{33}",
+    // Discord bot tokens (base64 user ID . timestamp . HMAC).
+    r"\b[MN][A-Za-z0-9_\-]{23,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,40}\b",
     // JSON web tokens.
     r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
 ];

@@ -64,13 +64,7 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
         "mcp_import_scan" => json!(crate::mcp::scan_external_configs(cwd)),
         "servers" => json!(crate::servers::Vault::load().servers.iter().map(|(name, s)| json!({ "name": name, "where": format!("{}@{}{}", s.user, s.host, if s.port == 22 { String::new() } else { format!(":{}", s.port) }), "key": s.key_file.is_some(), "trusted": s.policy == crate::servers::Policy::Trusted, "note": s.note })).collect::<Vec<_>>()),
         "dbs" => json!(crate::dbs::Vault::load().dbs.iter().map(|(name, d)| json!({ "name": name, "kind": d.kind.label(), "read_only": d.read_only, "note": d.note })).collect::<Vec<_>>()),
-        "channels" => {
-            let c = crate::channels::Config::load();
-            json!({
-                "telegram": c.telegram.as_ref().map(|t| json!({ "bot": t.bot, "chat": t.chat_name, "paired": t.chat_id.is_some(), "folder": t.folder, "code": t.pair_code.clone().filter(|_| t.chat_id.is_none() && t.pair_expires > crate::history::now()) })),
-                "notify": c.notify.iter().map(|n| json!({ "name": n.name, "kind": format!("{:?}", n.kind) })).collect::<Vec<_>>(),
-            })
-        }
+        "channels" => crate::channels::view(cwd),
         "crews" => crate::crew::data(),
         "browser" => {
             // Servers that bring a browser of their own. While one is on, the AI may work in that
@@ -108,7 +102,7 @@ pub fn part_of(action: &str) -> &'static str {
     match action.split('_').next().unwrap_or("") {
         "server" => "servers",
         "db" => "dbs",
-        "telegram" | "notify" => "channels",
+        "telegram" | "notify" | "wa" | "channel" | "channels" | "discord" | "slack" | "matrix" | "mattermost" | "signal" => "channels",
         "schedule" => "schedules",
         "crew" => "crews",
         "hooks" => "hooks",
@@ -161,9 +155,118 @@ pub async fn provider_add(msg: &Value) -> Result<String, String> {
 /// Carries out one change. `mode` is the session's permission mode, which a new scheduled task
 /// takes over; `models` are the account's models, which a crew robot's model is checked against.
 pub async fn act(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api::ModelInfo]) -> Result<String, String> {
-    if text(msg, "what") == "telegram_connect" {
-        let (bot, code) = crate::channels::telegram_connect(msg.get("token").and_then(Value::as_str).unwrap_or("").trim(), cwd).await?;
-        return Ok(format!("Connected to @{bot}. Open the bot in Telegram and send it this code to pair your chat: {code}"));
+    match text(msg, "what") {
+        "wa_start_link" => {
+            let fresh = msg["fresh"].as_bool().unwrap_or(false);
+            crate::daemon::channel_rpc(
+                "wa_start_link",
+                json!({ "folder": cwd.display().to_string(), "fresh": fresh }),
+                true,
+            )
+            .await?;
+            return Ok(if fresh { "Starting a fresh WhatsApp QR session…".to_string() } else { "Starting WhatsApp connection…".to_string() });
+        }
+        "wa_request_pair_code" => {
+            let phone = text(msg, "phone");
+            crate::daemon::channel_rpc(
+                "wa_request_pair_code",
+                json!({ "phone": phone, "folder": cwd.display().to_string() }),
+                true,
+            )
+            .await?;
+            return Ok("Requested 8-digit WhatsApp pairing code. Watch the code box below.".to_string());
+        }
+        "wa_list_groups" => {
+            let _ = crate::daemon::channel_rpc("wa_list_groups", json!({}), false).await;
+            return Ok("Refreshing your WhatsApp groups…".to_string());
+        }
+        "wa_disconnect" => {
+            let _ = crate::daemon::channel_rpc("wa_disconnect", json!({}), false).await;
+            crate::channels::whatsapp::wipe_and_disable()?;
+            return Ok("WhatsApp is unlinked and local auth keys were removed.".to_string());
+        }
+        "telegram_connect" => {
+            let (bot, code) = crate::channels::telegram_connect(msg.get("token").and_then(Value::as_str).unwrap_or("").trim(), cwd).await?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected to @{bot}. Open the bot in Telegram and send it this code to pair your chat: {code}"));
+        }
+        "discord_connect" => {
+            let (bot_name, _) = crate::channels::discord::connect(msg.get("token").and_then(Value::as_str).unwrap_or("").trim(), cwd).await?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected Discord bot {bot_name}. Gateway listener is starting now."));
+        }
+        "slack_connect" => {
+            let bot = msg.get("bot_token").and_then(Value::as_str).unwrap_or("").trim();
+            let app = msg.get("app_token").and_then(Value::as_str).unwrap_or("").trim();
+            let (bot_name, team) = crate::channels::slack::connect(bot, app, cwd).await?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected Slack bot {bot_name} in {team} via Socket Mode."));
+        }
+        "matrix_connect" => {
+            let hs = text(msg, "homeserver");
+            let tok = msg.get("token").and_then(Value::as_str).unwrap_or("").trim();
+            let uid = crate::channels::matrix::connect(hs, tok, cwd).await?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected Matrix as {uid}."));
+        }
+        "mattermost_connect" => {
+            let url = text(msg, "server_url");
+            let tok = msg.get("token").and_then(Value::as_str).unwrap_or("").trim();
+            let user = crate::channels::mattermost::connect(url, tok, cwd).await?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected Mattermost as @{user}."));
+        }
+        "signal_connect" => {
+            let url = text(msg, "api_url");
+            let phone = text(msg, "phone");
+            let p = crate::channels::signal::connect(url, phone, cwd).await?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected Signal ({p})."));
+        }
+        "channel_test_send" => {
+            let channel = text(msg, "channel").to_lowercase();
+            let target = text(msg, "target").to_string();
+            let body = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Test message from LS Code Channels — connection verified!")
+                .to_string();
+            let payload = json!({ "channel": channel, "target": target, "message": body, "bypass_policy": true });
+            match crate::daemon::channel_rpc("send_outbound", payload, true).await {
+                Ok(_) => return Ok(format!("Sent test message via {channel} to {target}.")),
+                Err(e) => return Err(e),
+            }
+        }
+        "notify_test" => {
+            let folder = cwd.display().to_string();
+            let name = text(msg, "name");
+            if !name.is_empty() {
+                let r = crate::channels::webhooks::send_named(name, "test", &folder, "If you can read this, your LS Code webhook works.").await?;
+                return Ok(r);
+            }
+            let lines = crate::channels::notify_all("test", &folder, "If you can read this, your LS Code webhooks work.").await;
+            return Ok(if lines.is_empty() { "No webhooks configured yet.".to_string() } else { lines.join(" · ") });
+        }
+        "channel_pair_approve" => {
+            let id = text(msg, "id");
+            let also_outbound = msg["also_outbound"].as_bool().unwrap_or(false);
+            let pair = crate::channels::approve_pair(id, also_outbound)?;
+            let _ = crate::daemon::channel_rpc(
+                "send_outbound",
+                json!({
+                    "channel": pair.channel,
+                    "target": pair.sender_id,
+                    "message": "Approved! You can now send tasks to LS Code. Send /help to see commands.",
+                    "bypass_policy": true,
+                }),
+                false,
+            )
+            .await;
+            return Ok(format!("Approved {} ({}) on {}.", pair.sender_name, pair.sender_id, pair.channel));
+        }
+        _ => {}
     }
     #[cfg(test)]
     if crate::settings::TEST_HOME.with(|h| h.borrow().is_some()) {
@@ -219,9 +322,83 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             true => Ok("Telegram is disconnected. The bot's token is removed from this computer.".to_string()),
             false => Err("Telegram was not connected.".to_string()),
         },
+        "wa_cloud_save" => {
+            crate::channels::whatsapp::save_cloud_api(text(msg, "phone_id"), msg.get("token").and_then(Value::as_str).unwrap_or(""), cwd)?;
+            Ok("WhatsApp Business Cloud API saved. Add allowed outbound numbers below.".to_string())
+        }
+        "discord_off" => match crate::channels::discord::disconnect()? {
+            true => Ok("Discord disconnected and bot token removed.".to_string()),
+            false => Err("Discord was not connected.".to_string()),
+        },
+        "slack_off" => match crate::channels::slack::disconnect()? {
+            true => Ok("Slack disconnected and tokens removed.".to_string()),
+            false => Err("Slack was not connected.".to_string()),
+        },
+        "matrix_off" => match crate::channels::matrix::disconnect()? {
+            true => Ok("Matrix disconnected and access token removed.".to_string()),
+            false => Err("Matrix was not connected.".to_string()),
+        },
+        "mattermost_off" => match crate::channels::mattermost::disconnect()? {
+            true => Ok("Mattermost disconnected and token removed.".to_string()),
+            false => Err("Mattermost was not connected.".to_string()),
+        },
+        "signal_off" => match crate::channels::signal::disconnect()? {
+            true => Ok("Signal disconnected.".to_string()),
+            false => Err("Signal was not connected.".to_string()),
+        },
+        "channel_save_policy" => {
+            let ch = text(msg, "channel");
+            crate::channels::save_policy(ch, msg)?;
+            Ok(format!("Saved {ch} settings."))
+        }
+        "channel_contact_add" => {
+            let ch = text(msg, "channel");
+            let list = text(msg, "list");
+            let id = text(msg, "id");
+            let label = text(msg, "label");
+            let note = text(msg, "note");
+            let mode = text(msg, "mode");
+            crate::channels::add_contact(ch, list, id, label, note, mode)?;
+            Ok(format!("Added {id} to {ch} {list} list."))
+        }
+        "channel_contact_remove" => {
+            let ch = text(msg, "channel");
+            let list = text(msg, "list");
+            let id = text(msg, "id");
+            crate::channels::remove_contact(ch, list, id)?;
+            Ok(format!("Removed {id} from {ch}."))
+        }
+        "channel_pair_deny" => {
+            crate::channels::deny_pair(text(msg, "id"))?;
+            Ok("Pairing request dismissed.".to_string())
+        }
+        "channels_clear_log" => {
+            crate::channels::clear_log();
+            Ok("Activity log cleared.".to_string())
+        }
         "notify_add" => {
-            let kind = crate::channels::notify_add(name, msg.get("url").and_then(Value::as_str).unwrap_or("").trim())?;
-            Ok(format!("\"{name}\" is saved ({kind:?}). It gets a message whenever a task finishes."))
+            let events: Vec<String> = msg
+                .get("events")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let kind_opt = msg.get("kind").and_then(Value::as_str).filter(|s| !s.trim().is_empty() && *s != "auto");
+            let allow_ai = msg["allow_ai_send"].as_bool().unwrap_or(false);
+            let note = text(msg, "note");
+            let kind = crate::channels::webhooks::notify_add_ex(
+                name,
+                msg.get("url").and_then(Value::as_str).unwrap_or("").trim(),
+                kind_opt,
+                events,
+                allow_ai,
+                note,
+            )?;
+            Ok(format!("\"{name}\" saved ({}).", crate::channels::webhooks::kind_label(kind)))
+        }
+        "notify_toggle_ai" => {
+            let allow = msg["allow"].as_bool().unwrap_or(false);
+            crate::channels::webhooks::notify_set_ai(name, allow)?;
+            Ok(if allow { format!("AI can now send to webhook \"{name}\" (with confirmation).") } else { format!("Disabled AI sending for webhook \"{name}\".") })
         }
         "notify_remove" => match crate::channels::notify_remove(name)? {
             true => Ok(format!("\"{name}\" is removed.")),

@@ -33,6 +33,7 @@ mod memory;
 mod peer;
 mod prompt;
 mod providers;
+mod qr;
 mod remote;
 mod runbooks;
 mod schedule;
@@ -188,6 +189,32 @@ enum Sub {
     Subscriptions {
         #[command(subcommand)]
         action: Option<SubAction>,
+    },
+    /// Manage messaging channels (WhatsApp QR scan, Telegram, Discord, Slack, Matrix, Mattermost, Signal, Webhooks).
+    Channels {
+        #[command(subcommand)]
+        action: Option<ChannelAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChannelAction {
+    /// Show status of all configured channels and outbound contacts.
+    Status,
+    /// Link WhatsApp by scanning a QR code right in your terminal (or via 8-digit phone pairing code).
+    Whatsapp {
+        /// Action: pair (default) or unlink
+        #[arg(default_value = "pair")]
+        op: String,
+        /// Optional phone number with country code (e.g. +15551234567) to link via 8-digit pairing code instead of QR.
+        #[arg(long)]
+        phone: Option<String>,
+    },
+    /// Send a test message through a connected channel (`lscode channels test whatsapp +15551234567 "Hello!"`).
+    Test {
+        channel: String,
+        target: String,
+        message: String,
     },
 }
 
@@ -810,6 +837,73 @@ async fn run() -> Result<()> {
                 SubAction::ZaiDisconnect => {
                     let msg = subscriptions::disconnect_zai().map_err(|e| anyhow!("{e}"))?;
                     println!("{msg}");
+                }
+            }
+            return Ok(());
+        }
+        Some(Sub::Channels { action }) => {
+            match action.unwrap_or(ChannelAction::Status) {
+                ChannelAction::Status => {
+                    println!("{}", channels::describe());
+                }
+                ChannelAction::Whatsapp { op, phone } => {
+                    if op.eq_ignore_ascii_case("unlink") || op.eq_ignore_ascii_case("off") || op.eq_ignore_ascii_case("disconnect") {
+                        let _ = daemon::channel_rpc("wa_disconnect", serde_json::json!({}), false).await;
+                        channels::whatsapp::wipe_and_disable().map_err(|e| anyhow!("{e}"))?;
+                        println!("WhatsApp unlinked and local auth removed.");
+                    } else {
+                        let cwd = std::env::current_dir().unwrap_or_else(|_| settings::home_dir());
+                        println!("Starting WhatsApp link in LS Code background service...");
+                        daemon::channel_rpc("wa_start_link", serde_json::json!({ "folder": cwd.display().to_string(), "fresh": false }), true)
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?;
+                        if let Some(num) = phone {
+                            daemon::channel_rpc("wa_request_pair_code", serde_json::json!({ "phone": num, "folder": cwd.display().to_string() }), true)
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?;
+                        }
+                        let mut last_qr = String::new();
+                        let mut last_code = String::new();
+                        let mut last_state = String::new();
+                        for _ in 0..120 {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            let rt = channels::load_runtime_map().remove("whatsapp").unwrap_or_default();
+                            if rt.state != last_state && !rt.detail.is_empty() {
+                                println!("[{}] {}", rt.state, rt.detail);
+                                last_state = rt.state.clone();
+                            }
+                            if let Some(code) = &rt.pair_code {
+                                if *code != last_code {
+                                    println!("\nWhatsApp Pairing Code:  {code}\nOn your phone: WhatsApp → Linked Devices → Link with phone number instead.\n");
+                                    last_code = code.clone();
+                                }
+                            } else if let Some(raw) = &rt.qr_raw {
+                                if *raw != last_qr {
+                                    if let Ok(mat) = qr::encode(raw) {
+                                        println!("\nScan in WhatsApp → Linked Devices → Link a Device:\n{}", mat.to_unicode());
+                                    }
+                                    last_qr = raw.clone();
+                                }
+                            }
+                            if rt.state == "connected" {
+                                println!("WhatsApp connected! Manage allowed contacts & outbound firewall in LS Code → Channels.");
+                                break;
+                            }
+                            if rt.state == "error" {
+                                bail!("{}", rt.detail);
+                            }
+                        }
+                    }
+                }
+                ChannelAction::Test { channel, target, message } => {
+                    let res = daemon::channel_rpc(
+                        "send_outbound",
+                        serde_json::json!({ "channel": channel, "target": target, "message": message, "bypass_policy": true }),
+                        true,
+                    )
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                    println!("Sent: {res}");
                 }
             }
             return Ok(());
@@ -1497,6 +1591,7 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
                     Access::Server => "allow commands on servers with --mode full, or mark the server trusted with /server trust",
                     Access::Publish => "allow publishing with --mode full",
                     Access::Database => "allow database changes with --mode full",
+                    Access::Channel => "allow outbound contacts as 'auto' in LS Code → Channels",
                     _ => "allow file changes with --mode auto-edit or --mode full",
                 };
                 // The guard holds in ask and auto-edit. Full access asks nothing, and --no-guard lets a guarded step through in the other modes.

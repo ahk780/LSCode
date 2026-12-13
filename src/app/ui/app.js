@@ -297,9 +297,11 @@ function recovered() {
   const kept = Kept.read();
   const input = $("input");
   if (kept.draft && !input.value) { input.value = kept.draft; grow(); }
-  // The Crew page is drawn by a script that loads after this one.
+  // The Crew and Channels pages are drawn by scripts that load after this one.
   const crew = () => { if (window.crewPage) window.crewPage.show(true); else setTimeout(crew, 200); };
   if (kept.crew) crew();
+  const chans = () => { if (window.channelsPage) window.channelsPage.show(true); else setTimeout(chans, 200); };
+  if (kept.channels) chans();
   toast("The window's display stopped and was started again. Nothing was lost.", 7000);
 }
 
@@ -348,9 +350,10 @@ const ICONS = {
   Database: '<ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
   Schedule: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>',
   Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13M4 4.3h.01M6 4.3h.01"/>',
+  Channel: '<path d="M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3 14v-2.5h-.5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"/>',
 };
 const accessName = (a) => (typeof a === "string" ? a : Object.keys(a || {})[0] || "Read");
-const WORKING = { Write: "Coding", Shell: "Running a command", Server: "Working on your server", Web: "Searching the web", Mcp: "Using a tool", Publish: "Publishing", Database: "Querying the database", Schedule: "Scheduling", Browser: "Working in the browser", Read: "Reading" };
+const WORKING = { Write: "Coding", Shell: "Running a command", Server: "Working on your server", Web: "Searching the web", Mcp: "Using a tool", Publish: "Publishing", Database: "Querying the database", Schedule: "Scheduling", Browser: "Working in the browser", Channel: "Sending a message", Read: "Reading" };
 
 // ---------- The conversation ----------
 function add(node) {
@@ -805,7 +808,7 @@ function drawSheet() {
   if (S.permission) {
     const p = S.permission;
     const kind = accessName(p.access);
-    const titles = { Shell: "Run this command?", Mcp: "Use this tool from an MCP server?", Server: "Run this command on your server?", Publish: "Publish this folder to the web?", Database: "Run this on your database?", Schedule: "Let the AI set this up?", Browser: "Allow this in your browser?" };
+    const titles = { Shell: "Run this command?", Mcp: "Use this tool from an MCP server?", Server: "Run this command on your server?", Publish: "Publish this folder to the web?", Database: "Run this on your database?", Schedule: "Let the AI set this up?", Browser: "Allow this in your browser?", Channel: "Send this outbound message?" };
     const h = el("h3");
     h.append(el("i", "dot"), document.createTextNode(p.title || titles[kind] || (kind === "Write" && p.access.Write && !p.access.Write.inside_project ? "Change a file outside this project?" : "Make this change?")));
     // What the guard says stands on a line of its own, which nothing else is ever written into.

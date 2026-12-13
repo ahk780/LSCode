@@ -1389,7 +1389,7 @@
   const SET_GROUPS = [
     ["Workspace", ["Work", "team", "Browser", "Sounds"]],
     ["AI & Models", ["models", "subscriptions", "providers", "local", "skills", "custom", "memory"]],
-    ["Integrations", ["mcp", "servers", "dbs", "channels", "schedules", "hooks"]],
+    ["Integrations", ["mcp", "servers", "dbs", "schedules", "hooks"]],
     ["System", ["remote", "proxy", "About"]],
   ];
   const SET_KEYWORDS = {
@@ -1407,7 +1407,6 @@
     mcp: "servers tools oauth stdio http catalog import",
     servers: "ssh remote host linux deploy",
     dbs: "database sql postgres mysql sqlite query",
-    channels: "telegram discord slack webhook notifications",
     schedules: "cron timer recurring automation background",
     hooks: "after edit finish script lint format",
     remote: "phone web qr relay mobile",
