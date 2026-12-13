@@ -19,7 +19,8 @@ use super::media::{
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DmPolicy, InboundDecision, MatrixConfig, check_inbound,
-    delete_secret, ids_match, load_secret, record_log, save_secret, set_runtime, strip_mention_ci,
+    delete_secret, ids_match, is_dm_owner, load_secret, record_log, save_secret, set_runtime,
+    strip_mention_ci,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -469,7 +470,7 @@ async fn download_matrix_media(http: &reqwest::Client, hs: &str, token: &str, mr
 
 async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake: &Arc<tokio::sync::Notify>) {
     let Ok(http) = client(45) else { return };
-    let mut bridge = PeerBridge::new();
+    let mut bridge = PeerBridge::for_channel("matrix");
     let mut progress_msgs: HashMap<String, String> = HashMap::new();
 
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, String, bool, Option<MatrixMediaRef>)>();
@@ -755,7 +756,8 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
                             compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
                         };
                         record_log("matrix", "in", &sender, &sender, &final_prompt, true);
-                        let outs = bridge.handle_message(sessions, &room_id, &final_prompt, &cur.policy, None, false).await;
+                        let is_owner = is_dm_owner("matrix", &cur.policy, is_group, false, &sender);
+                        let outs = bridge.handle_message(sessions, &room_id, &final_prompt, &cur.policy, None, is_owner).await;
                         dispatch_matrix_outs(&http, &cur.homeserver, token, &cur.user_id, &mut progress_msgs, outs).await;
                     }
                     InboundDecision::PairRequired { code, send_notice, .. } => {

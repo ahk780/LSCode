@@ -14,13 +14,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::media::{
-    self, InboundAttachment, MAX_MEDIA_BYTES, classify_path, compose_prompt_with_attachments,
-    ext_for_mime, guess_mime, markdown_to_whatsapp, media_dir, prune_old_media, safe_filename,
+    self, InboundAttachment, MAX_MEDIA_BYTES, MultipartBody, classify_path,
+    compose_prompt_with_attachments, ext_for_mime, guess_mime, markdown_to_whatsapp, media_dir,
+    prune_old_media, safe_filename,
 };
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
     ChannelRuntime, Config, InboundDecision, WhatsAppConfig, WhatsAppMode, check_inbound,
-    delete_secret, load_secret, normalize_phone, record_log, save_secret, set_runtime,
+    delete_secret, is_dm_owner, load_secret, normalize_phone, record_log, save_secret, set_runtime,
     update_runtime,
 };
 use crate::daemon::Sessions;
@@ -1066,6 +1067,102 @@ pub async fn cloud_send(phone_id: &str, to_phone: &str, text: &str) -> Result<()
     Ok(())
 }
 
+/// Uploads a local file (image, audio, video, or document up to 15 MB) via Meta's WhatsApp
+/// Business Cloud API (`POST /{phone_id}/media` -> `POST /{phone_id}/messages`).
+pub async fn cloud_send_file(phone_id: &str, target: &str, path: &Path, caption: &str) -> Result<(), String> {
+    let token = tokio::task::spawn_blocking(|| load_secret("whatsapp:cloud_token"))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "WhatsApp Cloud API access token not found in keychain.".to_string())?;
+    let to = normalize_phone(target);
+    if to.len() < 7 {
+        return Err("Invalid recipient phone number (include country code).".to_string());
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("Could not read attachment {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("Attachment file is empty.".to_string());
+    }
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err(format!(
+            "File is too large ({}, max {}).",
+            media::format_size(bytes.len() as u64),
+            media::format_size(MAX_MEDIA_BYTES as u64)
+        ));
+    }
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let mime = guess_mime(path);
+    let kind = classify_path(path);
+    let http = crate::settings::http_client_cached(Settings::load().proxy_mode, 20, None, Some(45))
+        .map_err(|e| e.to_string())?;
+
+    // Step 1: Upload media to Meta Graph API.
+    let mut mp = MultipartBody::new();
+    mp.add_text("messaging_product", "whatsapp");
+    mp.add_text("type", mime);
+    mp.add_file("file", &filename, mime, &bytes);
+    let (ct, body) = mp.finish();
+    let up = http
+        .post(format!("https://graph.facebook.com/v21.0/{phone_id}/media"))
+        .bearer_auth(&token)
+        .header("Content-Type", ct)
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| "Could not reach graph.facebook.com".to_string())?;
+    if !up.status().is_success() {
+        let status = up.status().as_u16();
+        let v: Value = up.json().await.unwrap_or(Value::Null);
+        let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("media upload refused");
+        return Err(format!("WhatsApp Cloud API media upload ({status}): {msg}"));
+    }
+    let up_v: Value = up.json().await.map_err(|_| "Unreadable WhatsApp Cloud media upload response.".to_string())?;
+    let media_id = up_v
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "WhatsApp Cloud API did not return a media id.".to_string())?;
+
+    // Step 2: Send media message referencing the uploaded media id.
+    let cap = caption.trim();
+    let inline_cap = cap.chars().count() <= 1000 && kind != "audio";
+    let mut media_obj = json!({ "id": media_id });
+    if kind == "document" {
+        media_obj["filename"] = json!(filename);
+    }
+    if inline_cap && !cap.is_empty() {
+        media_obj["caption"] = json!(markdown_to_whatsapp(cap));
+    }
+    let payload = json!({
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": kind,
+        kind: media_obj,
+    });
+    let res = http
+        .post(format!("https://graph.facebook.com/v21.0/{phone_id}/messages"))
+        .bearer_auth(&token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|_| "Could not reach graph.facebook.com".to_string())?;
+    if !res.status().is_success() {
+        let status = res.status().as_u16();
+        let v: Value = res.json().await.unwrap_or(Value::Null);
+        let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("request refused");
+        return Err(format!("WhatsApp Cloud API ({status}): {msg}"));
+    }
+    if !cap.is_empty() && !inline_cap {
+        cloud_send(phone_id, target, &markdown_to_whatsapp(cap)).await?;
+    }
+    Ok(())
+}
+
 /// Wipes saved WhatsApp Web auth and disables WhatsApp.
 pub fn wipe_and_disable() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(wa_auth_dir());
@@ -1271,7 +1368,7 @@ async fn run_bridge_process(
         })
     };
 
-    let mut bridge_state = PeerBridge::new();
+    let mut bridge_state = PeerBridge::for_channel("whatsapp");
     let mut tick = tokio::time::interval(Duration::from_secs(4));
     let mut tick_count = 0u32;
     let mut unexpected_exit = false;
@@ -1532,8 +1629,9 @@ async fn run_bridge_process(
                                     None => base_prompt,
                                 };
                                 record_log("whatsapp", "in", &sender_phone, &sender_name, &final_prompt, true);
+                                let is_owner = is_dm_owner("whatsapp", &wa.policy, is_group, is_self, &sender_phone);
                                 let outs = bridge_state
-                                    .handle_message(sessions, &chat_jid, &final_prompt, &wa.policy, None, is_self)
+                                    .handle_message(sessions, &chat_jid, &final_prompt, &wa.policy, None, is_owner)
                                     .await;
                                 let _ = out_tx.send((outs, wa.typing_indicator));
                             }

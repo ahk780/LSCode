@@ -96,6 +96,9 @@ pub struct AllowedContact {
     pub label: String,
     #[serde(default)]
     pub note: String,
+    /// Grants owner cockpit privileges (`/cd`, `/sessions`, `/use`, `/resume`, `/rewind`) in private DMs.
+    #[serde(default)]
+    pub owner: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1276,6 +1279,53 @@ pub fn save_policy(channel: &str, patch: &Value) -> Result<(), String> {
     cfg.save()
 }
 
+/// Determines whether a private-DM sender has owner cockpit privileges (`/cd`, `/sessions`, `/use`, `/resume`, `/rewind`).
+///
+/// - WhatsApp self-chat, Telegram primary paired chat, and Signal Note-to-Self are always owners.
+/// - On bot platforms without self-chat (Discord, Slack, Matrix, Mattermost) or multi-device DMs,
+///   a private-DM sender is treated as owner if explicitly marked `owner: true` on `allowed_senders`,
+///   OR if `dm_policy != Open` and they are the sole configured allowed sender (single-owner personal bot).
+pub(crate) fn is_dm_owner(
+    channel: &str,
+    policy: &ChannelPolicy,
+    is_group: bool,
+    is_primary_or_self: bool,
+    sender_id: &str,
+) -> bool {
+    if is_primary_or_self {
+        return true;
+    }
+    if is_group || policy.dm_policy == DmPolicy::Open {
+        return false;
+    }
+    if policy
+        .allowed_senders
+        .iter()
+        .any(|c| c.owner && ids_match(channel, &c.id, sender_id))
+    {
+        return true;
+    }
+    policy.allowed_senders.len() == 1 && ids_match(channel, &policy.allowed_senders[0].id, sender_id)
+}
+
+pub fn set_sender_owner(channel: &str, sender_id: &str, owner: bool) -> Result<bool, String> {
+    let mut cfg = Config::load();
+    let policy = cfg
+        .policy_mut(channel)
+        .ok_or_else(|| format!("Channel {channel} is not configured."))?;
+    let mut found = false;
+    for c in &mut policy.allowed_senders {
+        if ids_match(channel, &c.id, sender_id) {
+            c.owner = owner;
+            found = true;
+        }
+    }
+    if found {
+        cfg.save()?;
+    }
+    Ok(found)
+}
+
 pub fn add_contact(channel: &str, list: &str, raw_id: &str, label: &str, note: &str, mode: &str) -> Result<(), String> {
     let mut id = raw_id.trim().to_string();
     if id.is_empty() {
@@ -1297,12 +1347,18 @@ pub fn add_contact(channel: &str, list: &str, raw_id: &str, label: &str, note: &
     let note = note.trim().chars().take(120).collect::<String>();
     match list {
         "inbound" | "senders" => {
+            let was_owner = policy
+                .allowed_senders
+                .iter()
+                .find(|c| ids_match(channel, &c.id, &id))
+                .map(|c| c.owner)
+                .unwrap_or(false);
             policy.allowed_senders.retain(|c| !ids_match(channel, &c.id, &id));
-            policy.allowed_senders.push(AllowedContact { id, label, note });
+            policy.allowed_senders.push(AllowedContact { id, label, note, owner: was_owner });
         }
         "groups" => {
             policy.allowed_groups.retain(|c| !ids_match(channel, &c.id, &id));
-            policy.allowed_groups.push(AllowedContact { id, label, note });
+            policy.allowed_groups.push(AllowedContact { id, label, note, owner: false });
         }
         "outbound" => {
             let clean_mode = if mode.eq_ignore_ascii_case("auto") { "auto" } else { "ask" }.to_string();
@@ -1683,9 +1739,16 @@ pub async fn deliver_file_raw(channel: &str, target: &str, path: &Path, caption:
                     record_log("whatsapp", "out", target, target, &note, res.is_ok());
                     res
                 }
-                WhatsAppMode::CloudApi => Err(
-                    "File uploads are supported on all 7 two-way channels (WhatsApp QR, Telegram, Discord, Slack, Matrix, Mattermost, Signal — not WhatsApp Business Cloud API).".to_string(),
-                ),
+                WhatsAppMode::CloudApi => {
+                    let res = whatsapp::cloud_send_file(&wa.cloud_phone_id, target, path, caption).await;
+                    let note = format!(
+                        "[file: {}]{}",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                        if caption.trim().is_empty() { String::new() } else { format!(" {}", caption.trim()) }
+                    );
+                    record_log("whatsapp", "out", target, target, &note, res.is_ok());
+                    res
+                }
             }
         }
         "telegram" => telegram::send_file_to(target, path, caption).await,
@@ -2076,10 +2139,13 @@ pub fn describe() -> String {
     if !pending.is_empty() {
         s.push_str(&format!("  Pending pairs   {} waiting for approval (run: lscode channels pairs)\n", pending.len()));
     }
+    let (_, stt_label) = media::stt_backend_status();
+    let node_str = whatsapp::node_version().unwrap_or_else(|| "not found".to_string());
+    s.push_str(&format!("  Voice STT       {stt_label}  ·  Node.js: {node_str}\n"));
     s.push_str(
         "\nManage channels via CLI (`lscode channels --help`), TUI (`/channel`), or LS Code Desktop → Channels:\n\
-         lscode channels whatsapp pair [--phone +15551234567]  ·  lscode channels connect <platform>\n\
-         lscode channels pairs [approve <id> [--outbound] | deny <id>]\n\
+         lscode channels doctor  ·  lscode channels whatsapp pair [--phone +15551234567]\n\
+         lscode channels connect <platform>  ·  lscode channels pairs [approve <id> [--outbound] | deny <id>]\n\
          lscode channels allow <channel> <inbound|outbound|groups> <id> [--mode ask|auto]\n\
          lscode channels policy <channel> [--dm ...] [--outbound ...] [--limit N]\n\
          lscode channels webhooks [list | add <name> <url> [--ai] | remove <name> | test]\n\
@@ -2087,6 +2153,129 @@ pub fn describe() -> String {
          /channel pairs · approve <id> · deny <id> · allow <ch> <list> <id> · contacts · log · test",
     );
     s
+}
+
+/// Runs a full local health & configuration check across all channels, secrets, Node.js, Voice STT, and media cache.
+pub fn doctor() -> String {
+    let cfg = Config::load();
+    let rt = load_runtime_map();
+    let mut lines = vec!["LS Code Channels Doctor".to_string(), "=".repeat(42)];
+
+    let daemon_ok = crate::daemon::is_running_sync();
+    lines.push(format!(
+        "[{}] Background daemon: {}",
+        if daemon_ok { "OK" } else { "WARN" },
+        if daemon_ok { "running" } else { "stopped (start LS Code or run `lscode serve` to listen for inbound messages)" }
+    ));
+
+    match whatsapp::node_version() {
+        Some(v) => {
+            let major: u32 = v.trim_start_matches('v').split('.').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            if major >= 20 {
+                lines.push(format!("[OK] Node.js: {v} (ready for WhatsApp QR Scan)"));
+            } else {
+                lines.push(format!("[WARN] Node.js: {v} (WhatsApp QR Scan needs Node.js 20+)"));
+            }
+        }
+        None => lines.push("[INFO] Node.js: not found (only needed for WhatsApp QR Scan; Cloud API & other channels work without it)".to_string()),
+    }
+
+    let (stt_id, stt_label) = media::stt_backend_status();
+    if stt_id != "none" {
+        lines.push(format!("[OK] Voice note STT: {stt_label}"));
+    } else {
+        lines.push("[INFO] Voice note STT: off (add a Groq or OpenAI key in Settings → Providers, or install `whisper` CLI)".to_string());
+    }
+
+    let (media_files, media_bytes) = {
+        let mut count = 0usize;
+        let mut total = 0u64;
+        if let Ok(rd) = std::fs::read_dir(media::media_dir()) {
+            for e in rd.flatten() {
+                if let Ok(m) = e.metadata() {
+                    if m.is_file() {
+                        count += 1;
+                        total += m.len();
+                    }
+                }
+            }
+        }
+        (count, total)
+    };
+    let peer_cnt = session_bridge::saved_peer_count();
+    lines.push(format!(
+        "[OK] Local state: {peer_cnt} saved peer context{}, {media_files} cached media file{} ({})",
+        if peer_cnt == 1 { "" } else { "s" },
+        if media_files == 1 { "" } else { "s" },
+        media::format_size(media_bytes)
+    ));
+
+    let check_ch = |lines: &mut Vec<String>, name: &str, enabled: bool, secret_keys: &[&str], policy: &ChannelPolicy, primary: Option<&str>| {
+        if !enabled {
+            return;
+        }
+        let state = rt.get(name).map(|r| r.state.as_str()).unwrap_or("off");
+        let detail = rt.get(name).map(|r| r.detail.as_str()).unwrap_or("");
+        let mut issues = Vec::new();
+        for k in secret_keys {
+            if load_secret(k).is_none() {
+                issues.push(format!("missing keychain secret `{k}`"));
+            }
+        }
+        if !policy.folder.trim().is_empty() && !Path::new(policy.folder.trim()).is_dir() {
+            issues.push(format!("workspace folder missing: {}", policy.folder));
+        }
+        if policy.send_alerts && resolve_alert_target(name, policy, primary).is_none() {
+            issues.push("alerts enabled, but no recipient target is configured".to_string());
+        }
+        if state == "error" && !detail.is_empty() {
+            issues.push(detail.to_string());
+        }
+        let badge = if !issues.is_empty() {
+            "WARN"
+        } else if state == "connected" || (name == "whatsapp" && cfg.whatsapp.as_ref().is_some_and(|w| w.mode == WhatsAppMode::CloudApi)) {
+            "OK"
+        } else {
+            "INFO"
+        };
+        let extra = if issues.is_empty() {
+            format!("state={state}, dm={:?}, outbound={} contacts", policy.dm_policy, policy.outbound_contacts.len())
+        } else {
+            issues.join("; ")
+        };
+        lines.push(format!("[{badge}] {name}: {extra}"));
+    };
+
+    if let Some(w) = &cfg.whatsapp {
+        let keys: &[&str] = if w.mode == WhatsAppMode::CloudApi { &["whatsapp:cloud_token"] } else { &[] };
+        let pri = if w.self_chat && w.mode == WhatsAppMode::Qr { w.linked_phone.as_deref() } else { None };
+        check_ch(&mut lines, "whatsapp", w.enabled, keys, &w.policy, pri);
+    }
+    if let Some(t) = &cfg.telegram {
+        let pri = t.chat_id.map(|id| id.to_string());
+        check_ch(&mut lines, "telegram", t.enabled, &["telegram"], &t.policy, pri.as_deref());
+    }
+    if let Some(d) = &cfg.discord {
+        check_ch(&mut lines, "discord", d.enabled, &["discord"], &d.policy, None);
+    }
+    if let Some(s) = &cfg.slack {
+        check_ch(&mut lines, "slack", s.enabled, &["slack:bot", "slack:app"], &s.policy, None);
+    }
+    if let Some(m) = &cfg.matrix {
+        check_ch(&mut lines, "matrix", m.enabled, &["matrix"], &m.policy, None);
+    }
+    if let Some(m) = &cfg.mattermost {
+        check_ch(&mut lines, "mattermost", m.enabled, &["mattermost"], &m.policy, None);
+    }
+    if let Some(s) = &cfg.signal {
+        check_ch(&mut lines, "signal", s.enabled, &[], &s.policy, Some(&s.phone_number));
+    }
+
+    let pending = pending_pairs().len();
+    if pending > 0 {
+        lines.push(format!("[INFO] Pending pairings: {pending} waiting (run `lscode channels pairs`)"));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -2130,7 +2319,7 @@ mod tests {
     fn inbound_policies_enforce_self_only_groups_case_insensitive_prefix_and_prompt_bypass() {
         let mut pol = ChannelPolicy::default();
         pol.dm_policy = DmPolicy::SelfOnly;
-        pol.allowed_senders.push(AllowedContact { id: "15551234567".into(), label: "Boss".into(), note: String::new() });
+        pol.allowed_senders.push(AllowedContact { id: "15551234567".into(), label: "Boss".into(), note: String::new(), owner: false });
 
         // SelfOnly strictly rejects non-self DMs even if in allowed_senders
         assert!(matches!(
@@ -2265,14 +2454,36 @@ mod tests {
     fn alert_target_resolves_across_all_channel_types() {
         let mut p = ChannelPolicy::default();
         assert_eq!(resolve_alert_target("discord", &p, None), None);
-        p.allowed_senders.push(AllowedContact { id: "987654321".into(), label: "Owner".into(), note: String::new() });
+        p.allowed_senders.push(AllowedContact { id: "987654321".into(), label: "Owner".into(), note: String::new(), owner: false });
         assert_eq!(resolve_alert_target("discord", &p, None).as_deref(), Some("user:987654321"));
         assert_eq!(resolve_alert_target("mattermost", &p, None).as_deref(), Some("user:987654321"));
         assert_eq!(resolve_alert_target("slack", &p, None).as_deref(), Some("987654321"));
-        p.allowed_groups.push(AllowedContact { id: "C12345".into(), label: "Alerts".into(), note: String::new() });
+        p.allowed_groups.push(AllowedContact { id: "C12345".into(), label: "Alerts".into(), note: String::new(), owner: false });
         assert_eq!(resolve_alert_target("slack", &p, None).as_deref(), Some("C12345"));
         p.outbound_contacts.push(OutboundContact { target: "C99999".into(), label: "Ops".into(), note: String::new(), mode: "auto".into() });
         assert_eq!(resolve_alert_target("slack", &p, None).as_deref(), Some("C99999"));
         assert_eq!(resolve_alert_target("signal", &p, Some("+15551234567")).as_deref(), Some("+15551234567"));
+    }
+
+    #[test]
+    fn dm_owner_grants_solo_private_bots_and_explicit_owners_while_blocking_groups_and_open_dms() {
+        let mut p = ChannelPolicy::default();
+        p.dm_policy = DmPolicy::Pairing;
+        p.allowed_senders.push(AllowedContact { id: "u1".into(), label: "Me".into(), note: String::new(), owner: false });
+        // Sole allowed sender in private DM gets owner cockpit automatically.
+        assert!(is_dm_owner("discord", &p, false, false, "u1"));
+        // Never in a group!
+        assert!(!is_dm_owner("discord", &p, true, false, "u1"));
+        // Adding a second sender revokes implicit solo-owner until explicitly marked.
+        p.allowed_senders.push(AllowedContact { id: "u2".into(), label: "Teammate".into(), note: String::new(), owner: false });
+        assert!(!is_dm_owner("discord", &p, false, false, "u1"));
+        assert!(!is_dm_owner("discord", &p, false, false, "u2"));
+        p.allowed_senders[0].owner = true;
+        assert!(is_dm_owner("discord", &p, false, false, "u1"));
+        assert!(!is_dm_owner("discord", &p, false, false, "u2"));
+        // Open DM policy never grants owner unless primary/self.
+        p.dm_policy = DmPolicy::Open;
+        assert!(!is_dm_owner("discord", &p, false, false, "u1"));
+        assert!(is_dm_owner("whatsapp", &p, false, true, "u1"));
     }
 }

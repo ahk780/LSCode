@@ -18,7 +18,7 @@ use super::media::{
 use super::session_bridge::{OutMsg, PeerBridge, chunks};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DiscordConfig, DmPolicy, InboundDecision, check_inbound,
-    delete_secret, load_secret, record_log, save_secret, set_runtime,
+    delete_secret, is_dm_owner, load_secret, record_log, save_secret, set_runtime,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -324,7 +324,7 @@ async fn serve_gateway(
     hb_interval.reset();
     let mut identified = false;
     let mut waiting_ack = false;
-    let mut bridge = PeerBridge::new();
+    let mut bridge = PeerBridge::for_channel("discord");
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut beats = 0u32;
     // Cache thread_id -> parent_channel_id so threads inherit parent channel allowlist rules.
@@ -634,8 +634,9 @@ async fn serve_gateway(
                                             None => base_prompt,
                                         };
                                         record_log("discord", "in", &author_id, &author_name, &final_prompt, true);
+                                        let is_owner = is_dm_owner("discord", &cur.policy, is_group, false, &author_id);
                                         let outs = bridge
-                                            .handle_message(sessions, &target_channel, &final_prompt, &cur.policy, None, false)
+                                            .handle_message(sessions, &target_channel, &final_prompt, &cur.policy, None, is_owner)
                                             .await;
                                         dispatch_discord_outs(&http, token, &mut progress_msgs, outs).await;
                                     }

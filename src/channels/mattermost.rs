@@ -18,7 +18,7 @@ use super::media::{
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, InboundDecision, MattermostConfig, check_inbound,
-    delete_secret, load_secret, record_log, save_secret, set_runtime, strip_mention_ci,
+    delete_secret, is_dm_owner, load_secret, record_log, save_secret, set_runtime, strip_mention_ci,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -357,7 +357,7 @@ async fn serve_ws(sessions: &Sessions, mcfg: &MattermostConfig, token: &str, wak
     let mut seq = 2u64;
     let mut authed = false;
     let mut last_rx = Instant::now();
-    let mut bridge = PeerBridge::new();
+    let mut bridge = PeerBridge::for_channel("mattermost");
     let mut progress_msgs: HashMap<String, String> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     let mut beats = 0u32;
@@ -520,7 +520,8 @@ async fn serve_ws(sessions: &Sessions, mcfg: &MattermostConfig, token: &str, wak
                                     compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
                                 };
                                 record_log("mattermost", "in", &uid, &sender_name, &final_prompt, true);
-                                let outs = bridge.handle_message(sessions, &peer, &final_prompt, &cur.policy, None, false).await;
+                                let is_owner = is_dm_owner("mattermost", &cur.policy, is_group, false, &uid);
+                                let outs = bridge.handle_message(sessions, &peer, &final_prompt, &cur.policy, None, is_owner).await;
                                 dispatch_mm_outs(&http, &cur.server_url, token, &mut progress_msgs, outs).await;
                             }
                             InboundDecision::PairRequired { code, send_notice, .. } => {

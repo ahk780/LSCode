@@ -406,6 +406,20 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             crate::channels::remove_contact(ch, list, id)?;
             Ok(format!("Removed {id} from {ch}."))
         }
+        "channel_sender_owner" => {
+            let ch = text(msg, "channel");
+            let id = text(msg, "id");
+            let owner = msg["owner"].as_bool().unwrap_or(false);
+            if crate::channels::set_sender_owner(ch, id, owner)? {
+                Ok(if owner {
+                    format!("Granted owner cockpit permissions to {id} on {ch}.")
+                } else {
+                    format!("Removed owner cockpit permissions from {id} on {ch}.")
+                })
+            } else {
+                Err(format!("Sender {id} was not found in {ch} allowed senders."))
+            }
+        }
         "notify_add" => {
             let events = msg
                 .get("events")

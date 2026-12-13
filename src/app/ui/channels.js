@@ -685,6 +685,7 @@
       { label: "Photos & Files (15 MB)", on: true },
       { label: stt.ready ? `Voice STT · ${stt.label}` : "Voice STT · Add Groq/OpenAI key", on: !!stt.ready },
       { label: "Follow-up Queue", on: true },
+      { label: "Persistent Sessions", on: true },
     ];
     if (channel !== "signal") {
       items.push({ label: "Live Progress Cards", on: true });
@@ -706,6 +707,7 @@
       el("code", "", "/model"),
       el("code", "", "/effort"),
       el("code", "", "/cd"),
+      el("code", "", "/resume"),
       el("code", "", "/short"),
       el("code", "", "/repeat"),
       el("code", "", "/rewind"),
@@ -722,14 +724,15 @@
   function openSendTestDialog(channel, platformName, policy, opts) {
     const o = opts || {};
     const contacts = policy?.outbound_contacts || [];
-    const supportsFiles =
-      channel === "telegram" ||
-      channel === "discord" ||
-      channel === "slack" ||
-      channel === "matrix" ||
-      channel === "mattermost" ||
-      channel === "signal" ||
-      (channel === "whatsapp" && Ch.data?.whatsapp?.mode !== "cloud_api");
+    const supportsFiles = [
+      "whatsapp",
+      "telegram",
+      "discord",
+      "slack",
+      "matrix",
+      "mattermost",
+      "signal",
+    ].includes(channel);
     let targetIn, msgIn, fileIn;
     dialog(`Send test message · ${platformName}`, (body) => {
       const wrap = el("div", "ch-modal-form");
@@ -2036,12 +2039,23 @@
         const info = el("div", "ch-item-info");
         const top = el("div", "ch-item-top");
         top.append(el("span", "ch-item-name", s.label || s.id), el("span", "ch-item-id", s.id));
+        if (s.owner) {
+          const badge = el("span", "ch-mode-tag auto", "Owner");
+          badge.title = "Can run /cd, /sessions, /use, /resume, and /rewind in private DMs";
+          top.append(badge);
+        }
         info.append(top);
         if (s.note) info.append(el("div", "ch-item-note", s.note));
+        const acts = el("div", "ch-item-acts");
+        const ownBtn = el("button", "btn small", s.owner ? "Unset owner" : "Make owner");
+        ownBtn.type = "button";
+        ownBtn.title = "Allow or revoke owner commands (/cd, /sessions, /resume, /rewind) in private DMs";
+        ownBtn.addEventListener("click", () => doAct("channel_sender_owner", { channel, id: s.id, owner: !s.owner }));
         const rm = el("button", "btn small quiet", "Remove");
         rm.type = "button";
         rm.addEventListener("click", () => doAct("channel_contact_remove", { channel, list: "inbound", id: s.id }));
-        row.append(info, rm);
+        acts.append(ownBtn, rm);
+        row.append(info, acts);
         sList.append(row);
       }
     }

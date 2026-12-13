@@ -2356,6 +2356,7 @@ impl App {
                 Err(e) => self.push(Kind::Error(e)),
             },
             ["status"] => self.push(Kind::Notice(channels::describe())),
+            ["doctor"] => self.push(Kind::Notice(channels::doctor())),
             ["telegram"] => self.push(Kind::Notice(
                 "To connect Telegram:\n  1. In Telegram, open @BotFather, send /newbot and follow it. It gives you a token like 123456789:AAE...\n  2. Here, run: /channel telegram <that token>\n  3. Send the pairing code it shows to your new bot.\nThe bot is yours, and the token stays in this computer's keychain.".to_string(),
             )),

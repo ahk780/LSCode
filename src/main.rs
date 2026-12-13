@@ -290,6 +290,8 @@ enum MarketplaceAction {
 enum ChannelAction {
     /// Show status of all configured channels, pending pairing requests, and webhooks.
     Status,
+    /// Run health diagnostics on all channels, keychain secrets, Node.js, Voice STT, and media cache.
+    Doctor,
     /// Link WhatsApp by scanning a QR code right in your terminal (or via 8-digit phone pairing code).
     Whatsapp {
         /// Action: pair (default) or unlink
@@ -1213,6 +1215,9 @@ fn run_channels(action: Option<ChannelAction>) -> BoxFut {
             match action.unwrap_or(ChannelAction::Status) {
                 ChannelAction::Status => {
                     println!("{}", channels::describe());
+                }
+                ChannelAction::Doctor => {
+                    println!("{}", channels::doctor());
                 }
                 ChannelAction::Whatsapp { op, phone } => {
                     if op.eq_ignore_ascii_case("unlink") || op.eq_ignore_ascii_case("off") || op.eq_ignore_ascii_case("disconnect") {

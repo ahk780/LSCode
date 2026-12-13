@@ -17,7 +17,7 @@ use super::media::{
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, InboundDecision, SignalConfig, check_inbound,
-    normalize_phone, record_log, set_runtime,
+    is_dm_owner, normalize_phone, record_log, set_runtime,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -208,7 +208,7 @@ pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
 
 async fn serve_poll(sessions: &Sessions, scfg: &SignalConfig, wake: &Arc<tokio::sync::Notify>) {
     let Ok(http) = client() else { return };
-    let mut bridge = PeerBridge::new();
+    let mut bridge = PeerBridge::for_channel("signal");
     let mut tick = tokio::time::interval(Duration::from_secs(3));
     let mut beats = 0u32;
     let mut had_err = false;
@@ -379,7 +379,8 @@ async fn serve_poll(sessions: &Sessions, scfg: &SignalConfig, wake: &Arc<tokio::
                                 None => base_prompt,
                             };
                             record_log("signal", "in", &sender, &sender_name, &final_prompt, true);
-                            let outs = bridge.handle_message(sessions, &peer, &final_prompt, &cur.policy, None, is_self).await;
+                            let is_owner = is_dm_owner("signal", &cur.policy, is_group, is_self, &sender);
+                            let outs = bridge.handle_message(sessions, &peer, &final_prompt, &cur.policy, None, is_owner).await;
                             dispatch_signal_outs(&http, &cur.api_url, &cur.phone_number, outs, &mut sent_echoes).await;
                         }
                         InboundDecision::PairRequired { code, send_notice, .. } => {

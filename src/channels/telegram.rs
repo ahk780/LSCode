@@ -16,8 +16,8 @@ use super::media::{
 use super::session_bridge::{HELP, OutMsg, PeerBridge, chunks};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DmPolicy, InboundDecision, PAIR_SECS, Telegram,
-    check_inbound, delete_secret, load_secret, now, record_log, save_secret, set_runtime,
-    strip_mention_ci, update_runtime,
+    check_inbound, delete_secret, is_dm_owner, load_secret, now, record_log, save_secret,
+    set_runtime, strip_mention_ci, update_runtime,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -342,6 +342,7 @@ fn tg_bot_commands_payload() -> Value {
             { "command": "pwd", "description": "Show current working folder" },
             { "command": "sessions", "description": "List recent sessions" },
             { "command": "use", "description": "Switch to a session by number or id" },
+            { "command": "resume", "description": "Resume a saved conversation" },
             { "command": "rewind", "description": "Undo file edits from last turn" },
             { "command": "compact", "description": "Summarize context to free tokens" },
             { "command": "cost", "description": "Show active session tokens and cost" },
@@ -412,7 +413,7 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
         })
     };
 
-    let mut bridge = PeerBridge::new();
+    let mut bridge = PeerBridge::for_channel("telegram");
     let mut progress_msgs: HashMap<String, i64> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(4));
     let mut last_cfg_stamp = std::fs::metadata(Config::path()).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
@@ -664,6 +665,7 @@ async fn on_update(
                 id: sender_s.clone(),
                 label: sender_name.clone(),
                 note: "Primary paired chat".to_string(),
+                owner: true,
             });
         }
         let folder = if !t.policy.folder.is_empty() { t.policy.folder.clone() } else { t.folder.clone() };
@@ -742,8 +744,9 @@ async fn on_update(
                 None => base_prompt,
             };
             record_log("telegram", "in", &sender_s, &sender_name, &final_prompt, true);
+            let is_owner = is_dm_owner("telegram", &t.policy, is_group, is_primary, &sender_s);
             let outs = bridge
-                .handle_message(sessions, &peer, &final_prompt, &t.policy, Some(&t.folder), is_primary)
+                .handle_message(sessions, &peer, &final_prompt, &t.policy, Some(&t.folder), is_owner)
                 .await;
             dispatch_tg_outs(tg, progress_msgs, outs).await;
         }

@@ -8,9 +8,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::ChannelPolicy;
@@ -21,6 +22,66 @@ use crate::tools::Access;
 
 /// Evict idle, non-busy peer watchers after 45 minutes so daemon session idle cleanup can reclaim them.
 const PEER_IDLE_EVICT: Duration = Duration::from_secs(45 * 60);
+const MAX_SAVED_PEERS: usize = 200;
+
+static PEER_STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SavedPeer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    short_replies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_session: Option<String>,
+    #[serde(default)]
+    updated_at: u64,
+}
+
+fn peers_file_path() -> PathBuf {
+    home_dir().join("channels-peers.json")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_saved_peers() -> HashMap<String, SavedPeer> {
+    std::fs::read_to_string(peers_file_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_saved_peers(map: &HashMap<String, SavedPeer>) {
+    let dir = home_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = peers_file_path();
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        if std::fs::write(&tmp, json).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::copy(&tmp, &path);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+/// Number of persistent channel peer states saved in `~/.lscode/channels-peers.json`.
+pub fn saved_peer_count() -> usize {
+    let _g = PEER_STORE_LOCK.lock().unwrap();
+    load_saved_peers().len()
+}
 
 pub const HELP: &str = "Send any text, photo, voice note, or file and it becomes a task on your computer.\n\n\
 /new              start a fresh conversation\n\
@@ -34,6 +95,7 @@ pub const HELP: &str = "Send any text, photo, voice note, or file and it becomes
 /pwd              show active project folder\n\
 /sessions         list running desktop sessions (owner chat)\n\
 /use <number>     attach to a running session (owner chat)\n\
+/resume [number]  list or resume a saved conversation (owner chat)\n\
 /rewind [number]  undo edits back to an earlier checkpoint (owner chat)\n\
 /compact [focus]  summarize conversation to free context window\n\
 /cost             show tokens and cost for this session\n\
@@ -148,12 +210,14 @@ struct PeerState {
     pending_perm: Option<(String, u64, bool)>,
     /// Pending AI question `(session_id, qid, options)`.
     pending_question: Option<(String, u64, Vec<String>)>,
-    /// Optional per-chat overrides preserved across `/new`.
+    /// Optional per-chat overrides preserved across `/new` and daemon restarts.
     mode_override: Option<PermissionMode>,
     folder_override: Option<PathBuf>,
     model_override: Option<String>,
     effort_override: Option<Option<String>>,
     short_override: Option<bool>,
+    /// Last on-disk history session ID for seamless auto-resume across restarts.
+    history_session: Option<String>,
     /// Live tool steps executed in the active turn `(summary, None=running | Some(ok))`.
     steps: Vec<(String, Option<bool>)>,
     turn_started: Instant,
@@ -179,6 +243,7 @@ impl PeerState {
             model_override: None,
             effort_override: None,
             short_override: None,
+            history_session: None,
             steps: Vec::new(),
             turn_started: Instant::now(),
             last_progress: None,
@@ -218,15 +283,78 @@ impl Drop for PeerState {
 }
 
 pub struct PeerBridge {
+    channel: String,
     peers: HashMap<String, PeerState>,
     ev_tx: mpsc::UnboundedSender<(String, String, Event)>,
     pub ev_rx: mpsc::UnboundedReceiver<(String, String, Event)>,
 }
 
 impl PeerBridge {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::for_channel("test")
+    }
+
+    pub fn for_channel(channel: &str) -> Self {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        Self { peers: HashMap::new(), ev_tx, ev_rx }
+        Self {
+            channel: channel.to_string(),
+            peers: HashMap::new(),
+            ev_tx,
+            ev_rx,
+        }
+    }
+
+    fn peer_store_key(&self, peer: &str) -> String {
+        format!("{}:{peer}", self.channel)
+    }
+
+    /// Lazily hydrates persisted preferences & last history session ID from `~/.lscode/channels-peers.json`.
+    fn ensure_peer_loaded(&mut self, peer: &str) {
+        if self.peers.contains_key(peer) {
+            return;
+        }
+        let key = self.peer_store_key(peer);
+        let saved = {
+            let _g = PEER_STORE_LOCK.lock().unwrap();
+            load_saved_peers().remove(&key)
+        };
+        if let Some(sp) = saved {
+            let mut st = PeerState::new();
+            st.folder_override = sp.folder.map(PathBuf::from).filter(|p| p.is_dir());
+            st.model_override = sp.model;
+            st.effort_override = sp.effort;
+            st.short_override = sp.short_replies;
+            st.mode_override = sp.mode;
+            st.history_session = sp.history_session;
+            self.peers.insert(peer.to_string(), st);
+        }
+    }
+
+    fn persist_peer(&self, peer: &str) {
+        let Some(st) = self.peers.get(peer) else { return };
+        let key = self.peer_store_key(peer);
+        let sp = SavedPeer {
+            folder: st.folder_override.as_ref().map(|p| p.display().to_string()),
+            model: st.model_override.clone(),
+            effort: st.effort_override.clone(),
+            short_replies: st.short_override,
+            mode: st.mode_override,
+            history_session: st.history_session.clone(),
+            updated_at: now_secs(),
+        };
+        let _g = PEER_STORE_LOCK.lock().unwrap();
+        let mut map = load_saved_peers();
+        map.insert(key, sp);
+        if map.len() > MAX_SAVED_PEERS {
+            let mut keys: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), v.updated_at)).collect();
+            keys.sort_by_key(|(_, ts)| *ts);
+            let drop_n = map.len() - MAX_SAVED_PEERS;
+            for (k, _) in keys.into_iter().take(drop_n) {
+                map.remove(&k);
+            }
+        }
+        write_saved_peers(&map);
     }
 
     /// True if `peer` is currently waiting to reply to a permission prompt or AI question.
@@ -389,6 +517,7 @@ impl PeerBridge {
             return out;
         }
         let peer_s = peer.to_string();
+        self.ensure_peer_loaded(peer);
         if let Some(st) = self.peers.get_mut(peer) {
             st.last_active = Instant::now();
         }
@@ -494,6 +623,99 @@ impl PeerBridge {
                     ));
                 }
                 out.push(OutMsg::Text { peer: peer_s, text: s });
+                return out;
+            }
+            "resume" => {
+                if !is_owner {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Only the owner's primary/self chat can resume saved conversations.".to_string(),
+                    });
+                    return out;
+                }
+                let saved = crate::history::conversations();
+                if saved.is_empty() {
+                    out.push(OutMsg::Text { peer: peer_s, text: "No saved conversations found yet.".to_string() });
+                    return out;
+                }
+                if rest.is_empty() {
+                    let mut lines = vec!["Saved conversations (newest first):".to_string()];
+                    for (idx, item) in saved.iter().take(12).enumerate() {
+                        let title = if item.title.is_empty() { "(untitled)" } else { item.title.as_str() };
+                        lines.push(format!(
+                            "{}. {} ({} turn{})\n   {}",
+                            idx + 1,
+                            crate::tools::clip(title, 60),
+                            item.tasks,
+                            if item.tasks == 1 { "" } else { "s" },
+                            item.cwd
+                        ));
+                    }
+                    lines.push("\nResume with: /resume <number | id>".to_string());
+                    out.push(OutMsg::Text { peer: peer_s, text: lines.join("\n") });
+                    return out;
+                }
+                let chosen = rest
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1).and_then(|i| saved.get(i)))
+                    .or_else(|| saved.iter().find(|s| s.id == rest || s.id.starts_with(&rest)));
+                let Some(item) = chosen else {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Send /resume to see conversation numbers, then /resume <number>.".to_string(),
+                    });
+                    return out;
+                };
+                if self.peers.get(peer).is_some_and(|p| p.busy) {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Stop the current task first (/stop), then resume.".to_string(),
+                    });
+                    return out;
+                }
+                let folder = PathBuf::from(&item.cwd);
+                let target_folder = if folder.is_dir() {
+                    folder
+                } else {
+                    self.peers
+                        .get(peer)
+                        .and_then(|p| p.folder_override.clone())
+                        .or_else(|| (!policy.folder.trim().is_empty()).then(|| PathBuf::from(policy.folder.trim())))
+                        .unwrap_or_else(home_dir)
+                };
+                let st = self.peers.entry(peer.to_string()).or_insert_with(PeerState::new);
+                st.folder_override = Some(target_folder.clone());
+                st.history_session = Some(item.id.clone());
+                st.pending_perm = None;
+                st.pending_question = None;
+                st.queued.clear();
+                let mut settings = Settings::for_new_session();
+                settings.permission_mode = st.mode_override.unwrap_or_else(|| policy.parsed_permission_mode());
+                if let Some(m) = &st.model_override {
+                    settings.model_main = Some(m.clone());
+                }
+                if let Some(e) = &st.effort_override {
+                    settings.effort = e.clone();
+                }
+                if let Some(sh) = st.short_override {
+                    settings.short_replies = sh;
+                }
+                self.persist_peer(peer);
+                match crate::daemon::new_session(sessions, target_folder, settings).await {
+                    Ok(s) => {
+                        s.handle.send(Command::Resume(item.id.clone()));
+                        self.switch_to(peer, s);
+                        let title = if item.title.is_empty() { "(untitled)" } else { item.title.as_str() };
+                        out.push(OutMsg::Text {
+                            peer: peer_s,
+                            text: format!("Resumed conversation: {title}\n{}", item.cwd),
+                        });
+                    }
+                    Err(e) => {
+                        out.push(OutMsg::Text { peer: peer_s, text: format!("Could not resume session: {e}") });
+                    }
+                }
                 return out;
             }
             "stop" => {
@@ -643,7 +865,9 @@ impl PeerBridge {
                 st.pending_question = None;
                 st.steps.clear();
                 st.queued.clear();
+                st.history_session = None;
                 st.folder_override = Some(PathBuf::from(&shown_clean));
+                self.persist_peer(peer);
                 out.push(OutMsg::Text {
                     peer: peer_s,
                     text: format!("Switched active folder to:\n{shown_clean}\n\nNext message starts a fresh session there."),
@@ -713,6 +937,7 @@ impl PeerBridge {
                 if let Some(s) = &st.session {
                     s.handle.send(Command::SetModel(chosen_id.clone()));
                 }
+                self.persist_peer(peer);
                 out.push(OutMsg::Text { peer: peer_s, text: format!("Model switched to: {chosen_id}") });
                 return out;
             }
@@ -769,6 +994,7 @@ impl PeerBridge {
                 if let Some(s) = &st.session {
                     s.handle.send(Command::SetEffort(next.clone()));
                 }
+                self.persist_peer(peer);
                 out.push(OutMsg::Text {
                     peer: peer_s,
                     text: format!("Thinking effort set to: {}", next.as_deref().unwrap_or("default")),
@@ -810,6 +1036,7 @@ impl PeerBridge {
                     sess_settings.short_replies = next;
                     s.handle.send(Command::Settings { rev: next_rev, settings: Box::new(sess_settings) });
                 }
+                self.persist_peer(peer);
                 out.push(OutMsg::Text {
                     peer: peer_s,
                     text: if next {
@@ -946,6 +1173,7 @@ impl PeerBridge {
                 if let Some(s) = &st.session {
                     s.handle.send(Command::SetMode(m));
                 }
+                self.persist_peer(peer);
                 out.push(OutMsg::Text { peer: peer_s, text: format!("Permission mode set to: {}", m.label()) });
                 return out;
             }
@@ -959,7 +1187,9 @@ impl PeerBridge {
                     st.pending_perm = None;
                     st.pending_question = None;
                     st.queued.clear();
+                    st.history_session = None;
                 }
+                self.persist_peer(peer);
                 if rest.is_empty() {
                     out.push(OutMsg::Text { peer: peer_s, text: "Fresh conversation. Send your next message.".to_string() });
                     return out;
@@ -1086,8 +1316,18 @@ impl PeerBridge {
                     settings.short_replies = sh;
                 }
             }
+            let resume_sid = self
+                .peers
+                .get(peer)
+                .and_then(|st| st.history_session.clone())
+                .filter(|sid| crate::history::info(sid).is_some());
             match crate::daemon::new_session(sessions, folder, settings).await {
-                Ok(s) => self.switch_to(peer, s),
+                Ok(s) => {
+                    if let Some(ref sid) = resume_sid {
+                        s.handle.send(Command::Resume(sid.clone()));
+                    }
+                    self.switch_to(peer, s);
+                }
                 Err(e) => {
                     out.push(OutMsg::Text { peer: peer_s, text: format!("Could not start a session: {e}") });
                     return out;
@@ -1129,7 +1369,14 @@ impl PeerBridge {
         }
         st.last_active = Instant::now();
         let peer_s = peer.to_string();
+        let mut persist_sid = false;
         match ev {
+            Event::State(s) => {
+                if !s.session.is_empty() && st.history_session.as_deref() != Some(s.session.as_str()) {
+                    st.history_session = Some(s.session);
+                    persist_sid = true;
+                }
+            }
             Event::TurnStarted => {
                 st.busy = true;
                 st.answer.clear();
@@ -1282,6 +1529,9 @@ impl PeerBridge {
             }
             _ => {}
         }
+        if persist_sid {
+            self.persist_peer(peer);
+        }
         out
     }
 }
@@ -1323,6 +1573,11 @@ mod tests {
 
     #[test]
     fn chat_commands_enforce_owner_boundaries_and_track_overrides() {
+        let home = std::env::temp_dir().join(format!("lscode-chat-cmd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
         let mut bridge = PeerBridge::new();
@@ -1355,6 +1610,9 @@ mod tests {
         let outs = rt.block_on(bridge.handle_message(&sessions, "owner", "/model ls-coder", &policy, None, true));
         assert!(matches!(outs.first(), Some(OutMsg::Text { text, .. }) if text.contains("ls-coder")));
         assert_eq!(bridge.peers["owner"].model_override.as_deref(), Some("ls-coder"));
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1385,5 +1643,47 @@ mod tests {
         let stopped = rt.block_on(bridge.handle_message(&sessions, "p1", "/stop", &policy, None, true));
         assert!(matches!(stopped.first(), Some(OutMsg::Text { text, .. }) if text.contains("Cleared 2 queued")));
         assert!(bridge.peers["p1"].queued.is_empty());
+    }
+
+    #[test]
+    fn peer_preferences_and_history_id_persist_across_bridge_restarts() {
+        let home = std::env::temp_dir().join(format!("lscode-peer-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let policy = ChannelPolicy::default();
+
+        let mut b1 = PeerBridge::for_channel("whatsapp");
+        let _ = rt.block_on(b1.handle_message(&sessions, "15551234", &format!("/cd {}", home.display()), &policy, None, true));
+        let _ = rt.block_on(b1.handle_message(&sessions, "15551234", "/model claude-sonnet", &policy, None, true));
+        let _ = rt.block_on(b1.handle_message(&sessions, "15551234", "/effort high", &policy, None, true));
+        let _ = rt.block_on(b1.handle_message(&sessions, "15551234", "/short on", &policy, None, true));
+        b1.peers.get_mut("15551234").unwrap().history_session = Some("s_prev_99".into());
+        b1.persist_peer("15551234");
+        drop(b1);
+
+        // Brand-new PeerBridge (simulating daemon restart) restores all overrides + history_session!
+        let mut b2 = PeerBridge::for_channel("whatsapp");
+        b2.ensure_peer_loaded("15551234");
+        let st = b2.peers.get("15551234").expect("saved peer should hydrate");
+        assert_eq!(st.model_override.as_deref(), Some("claude-sonnet"));
+        assert_eq!(st.effort_override, Some(Some("high".to_string())));
+        assert_eq!(st.short_override, Some(true));
+        assert_eq!(st.history_session.as_deref(), Some("s_prev_99"));
+        assert!(st.folder_override.is_some());
+
+        // `/new` clears history_session while preserving model/short/folder overrides!
+        let _ = rt.block_on(b2.handle_message(&sessions, "15551234", "/new", &policy, None, true));
+        let mut b3 = PeerBridge::for_channel("whatsapp");
+        b3.ensure_peer_loaded("15551234");
+        let st3 = b3.peers.get("15551234").unwrap();
+        assert_eq!(st3.history_session, None);
+        assert_eq!(st3.model_override.as_deref(), Some("claude-sonnet"));
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

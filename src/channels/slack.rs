@@ -17,7 +17,7 @@ use super::media::{
 use super::session_bridge::{OutMsg, PeerBridge, chunks};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DmPolicy, InboundDecision, SlackConfig, check_inbound,
-    delete_secret, load_secret, record_log, save_secret, set_runtime,
+    delete_secret, is_dm_owner, load_secret, record_log, save_secret, set_runtime,
 };
 use crate::daemon::Sessions;
 use crate::settings::Settings;
@@ -305,7 +305,7 @@ async fn serve_socket(
         return;
     };
     let (mut write, mut read) = ws.split();
-    let mut bridge = PeerBridge::new();
+    let mut bridge = PeerBridge::for_channel("slack");
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     let mut beats = 0u32;
     let mut last_rx = Instant::now();
@@ -533,7 +533,8 @@ async fn serve_socket(
                                     compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
                                 };
                                 record_log("slack", "in", &user_id, &user_id, &final_prompt, true);
-                                let outs = bridge.handle_message(sessions, &peer, &final_prompt, &cur.policy, None, false).await;
+                                let is_owner = is_dm_owner("slack", &cur.policy, is_group, false, &user_id);
+                                let outs = bridge.handle_message(sessions, &peer, &final_prompt, &cur.policy, None, is_owner).await;
                                 dispatch_slack_outs(&http, bot_token, &mut progress_msgs, outs).await;
                             }
                             InboundDecision::PairRequired { code, send_notice, .. } => {
