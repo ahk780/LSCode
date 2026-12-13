@@ -503,7 +503,7 @@
       const sttPill = el("span", `ch-pill${stt.ready ? " ok" : ""}`);
       sttPill.id = "ch-stt-pill";
       sttPill.title = stt.ready
-        ? `Voice notes on WhatsApp, Telegram, Discord & Slack auto-transcribe using ${stt.label}`
+        ? `Voice notes on all two-way channels auto-transcribe using ${stt.label}`
         : "Voice note transcription is off. Connect Groq or OpenAI in Settings → Providers (or install whisper CLI) to auto-transcribe voice notes.";
       sttPill.append(el("i"), document.createTextNode(stt.ready ? `Voice: ${stt.label}` : "Voice STT: Off"));
       pills.append(sttPill);
@@ -684,9 +684,12 @@
     const items = [
       { label: "Photos & Files (15 MB)", on: true },
       { label: stt.ready ? `Voice STT · ${stt.label}` : "Voice STT · Add Groq/OpenAI key", on: !!stt.ready },
-      { label: "Live Progress Cards", on: true },
+      { label: "Follow-up Queue", on: true },
     ];
-    if (channel === "whatsapp" || channel === "telegram" || channel === "discord") {
+    if (channel !== "signal") {
+      items.push({ label: "Live Progress Cards", on: true });
+    }
+    if (channel === "whatsapp" || channel === "telegram" || channel === "discord" || channel === "signal") {
       items.push({ label: "Quoted Replies", on: true });
     }
     if (channel === "telegram") {
@@ -706,6 +709,7 @@
       el("code", "", "/short"),
       el("code", "", "/repeat"),
       el("code", "", "/rewind"),
+      el("code", "", "/compact"),
       el("code", "", "/cost"),
       el("code", "", "/stop"),
       el("code", "", "/help")
@@ -722,6 +726,9 @@
       channel === "telegram" ||
       channel === "discord" ||
       channel === "slack" ||
+      channel === "matrix" ||
+      channel === "mattermost" ||
+      channel === "signal" ||
       (channel === "whatsapp" && Ch.data?.whatsapp?.mode !== "cloud_api");
     let targetIn, msgIn, fileIn;
     dialog(`Send test message · ${platformName}`, (body) => {
@@ -1537,6 +1544,7 @@
       addPolicyToggle(toggles, "Auto-join authorized room invites", m.auto_join_allowed, "matrix", "auto_join_allowed");
       addPolicyToggle(toggles, "Receive Crew & Schedule alerts", m.policy?.send_alerts, "matrix", "send_alerts");
       hero.append(toggles);
+      appendCapabilitiesStrip(hero, "matrix");
     }
     into.append(hero);
 
@@ -1617,6 +1625,7 @@
       addPolicyToggle(toggles, "Reply inside threads", m.thread_replies, "mattermost", "thread_replies");
       addPolicyToggle(toggles, "Receive Crew & Schedule alerts", m.policy?.send_alerts, "mattermost", "send_alerts");
       hero.append(toggles);
+      appendCapabilitiesStrip(hero, "mattermost");
     }
     into.append(hero);
 
@@ -1704,6 +1713,7 @@
       const toggles = el("div", "ch-toggles");
       addPolicyToggle(toggles, "Receive Crew & Schedule alerts", s.policy?.send_alerts, "signal", "send_alerts");
       hero.append(toggles);
+      appendCapabilitiesStrip(hero, "signal");
     }
     into.append(hero);
 

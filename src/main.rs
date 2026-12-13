@@ -412,7 +412,7 @@ enum ChannelAction {
         channel: String,
         target: String,
         message: String,
-        /// Optional local file path to attach (image, PDF, code file, audio, etc.; supported on WhatsApp, Telegram, Discord, and Slack).
+        /// Optional local file path to attach (image, PDF, code file, audio, etc.; supported on all 7 two-way channels).
         #[arg(long)]
         file: Option<String>,
     },

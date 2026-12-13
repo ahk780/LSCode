@@ -343,6 +343,7 @@ fn tg_bot_commands_payload() -> Value {
             { "command": "sessions", "description": "List recent sessions" },
             { "command": "use", "description": "Switch to a session by number or id" },
             { "command": "rewind", "description": "Undo file edits from last turn" },
+            { "command": "compact", "description": "Summarize context to free tokens" },
             { "command": "cost", "description": "Show active session tokens and cost" },
             { "command": "status", "description": "Show active session status" },
             { "command": "stop", "description": "Stop the current task" },

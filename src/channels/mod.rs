@@ -1684,15 +1684,18 @@ pub async fn deliver_file_raw(channel: &str, target: &str, path: &Path, caption:
                     res
                 }
                 WhatsAppMode::CloudApi => Err(
-                    "File uploads are supported on WhatsApp (QR mode), Telegram, Discord, and Slack (not WhatsApp Business Cloud API).".to_string(),
+                    "File uploads are supported on all 7 two-way channels (WhatsApp QR, Telegram, Discord, Slack, Matrix, Mattermost, Signal — not WhatsApp Business Cloud API).".to_string(),
                 ),
             }
         }
         "telegram" => telegram::send_file_to(target, path, caption).await,
         "discord" => discord::send_file_to(target, path, caption).await,
         "slack" => slack::send_file_to(target, path, caption).await,
+        "matrix" => matrix::send_file_to(target, path, caption).await,
+        "mattermost" => mattermost::send_file_to(target, path, caption).await,
+        "signal" => signal::send_file_to(target, path, caption).await,
         other => Err(format!(
-            "File attachments are supported on WhatsApp, Telegram, Discord, and Slack (not {other}). Send text without `file`, or use one of those channels."
+            "File attachments are supported on WhatsApp (QR), Telegram, Discord, Slack, Matrix, Mattermost, and Signal (not {other})."
         )),
     }
 }
@@ -1766,23 +1769,80 @@ pub async fn tell(text: &str) {
     tell_kind(kind, text).await;
 }
 
+/// Picks the best recipient target for Crew & Schedule alerts (`send_alerts`) on a channel.
+pub(crate) fn resolve_alert_target(channel: &str, policy: &ChannelPolicy, primary: Option<&str>) -> Option<String> {
+    if let Some(p) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    if let Some(out) = policy.outbound_contacts.first().map(|c| c.target.trim()).filter(|s| !s.is_empty()) {
+        return Some(out.to_string());
+    }
+    if let Some(grp) = policy.allowed_groups.first().map(|g| g.id.trim()).filter(|s| !s.is_empty()) {
+        return Some(grp.to_string());
+    }
+    policy.allowed_senders.first().map(|s| s.id.trim()).filter(|s| !s.is_empty()).map(|id| {
+        if matches!(channel, "discord" | "mattermost") && !id.starts_with("user:") && !id.starts_with("dm:") {
+            format!("user:{id}")
+        } else {
+            id.to_string()
+        }
+    })
+}
+
 pub async fn tell_kind(event_kind: &str, text: &str) {
     let cfg = Config::load();
     if let Some(t) = &cfg.telegram {
         if t.enabled && t.policy.send_alerts && !in_quiet_hours(&t.policy.quiet_start, &t.policy.quiet_end) {
-            let target = t
-                .chat_id
-                .map(|c| c.to_string())
-                .or_else(|| t.policy.allowed_senders.first().map(|s| s.id.clone()));
-            if let Some(chat) = target {
+            let primary = t.chat_id.map(|c| c.to_string());
+            if let Some(chat) = resolve_alert_target("telegram", &t.policy, primary.as_deref()) {
                 let _ = telegram::send_to(&chat, text).await;
             }
         }
     }
     if let Some(w) = &cfg.whatsapp {
-        if w.enabled && w.policy.send_alerts && w.self_chat && w.mode == WhatsAppMode::Qr && !in_quiet_hours(&w.policy.quiet_start, &w.policy.quiet_end) {
-            if let Some(phone) = &w.linked_phone {
-                let _ = deliver_raw("whatsapp", phone, text).await;
+        if w.enabled && w.policy.send_alerts && !in_quiet_hours(&w.policy.quiet_start, &w.policy.quiet_end) {
+            let primary = if w.self_chat && w.mode == WhatsAppMode::Qr {
+                w.linked_phone.as_deref()
+            } else {
+                None
+            };
+            if let Some(target) = resolve_alert_target("whatsapp", &w.policy, primary) {
+                let _ = deliver_raw("whatsapp", &target, text).await;
+            }
+        }
+    }
+    if let Some(d) = &cfg.discord {
+        if d.enabled && d.policy.send_alerts && !in_quiet_hours(&d.policy.quiet_start, &d.policy.quiet_end) {
+            if let Some(target) = resolve_alert_target("discord", &d.policy, None) {
+                let _ = discord::send_to(&target, text).await;
+            }
+        }
+    }
+    if let Some(s) = &cfg.slack {
+        if s.enabled && s.policy.send_alerts && !in_quiet_hours(&s.policy.quiet_start, &s.policy.quiet_end) {
+            if let Some(target) = resolve_alert_target("slack", &s.policy, None) {
+                let _ = slack::send_to(&target, text).await;
+            }
+        }
+    }
+    if let Some(m) = &cfg.matrix {
+        if m.enabled && m.policy.send_alerts && !in_quiet_hours(&m.policy.quiet_start, &m.policy.quiet_end) {
+            if let Some(target) = resolve_alert_target("matrix", &m.policy, None) {
+                let _ = matrix::send_to(&target, text).await;
+            }
+        }
+    }
+    if let Some(m) = &cfg.mattermost {
+        if m.enabled && m.policy.send_alerts && !in_quiet_hours(&m.policy.quiet_start, &m.policy.quiet_end) {
+            if let Some(target) = resolve_alert_target("mattermost", &m.policy, None) {
+                let _ = mattermost::send_to(&target, text).await;
+            }
+        }
+    }
+    if let Some(s) = &cfg.signal {
+        if s.enabled && s.policy.send_alerts && !in_quiet_hours(&s.policy.quiet_start, &s.policy.quiet_end) {
+            if let Some(target) = resolve_alert_target("signal", &s.policy, Some(&s.phone_number)) {
+                let _ = signal::send_to(&target, text).await;
             }
         }
     }
@@ -2199,5 +2259,20 @@ mod tests {
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn alert_target_resolves_across_all_channel_types() {
+        let mut p = ChannelPolicy::default();
+        assert_eq!(resolve_alert_target("discord", &p, None), None);
+        p.allowed_senders.push(AllowedContact { id: "987654321".into(), label: "Owner".into(), note: String::new() });
+        assert_eq!(resolve_alert_target("discord", &p, None).as_deref(), Some("user:987654321"));
+        assert_eq!(resolve_alert_target("mattermost", &p, None).as_deref(), Some("user:987654321"));
+        assert_eq!(resolve_alert_target("slack", &p, None).as_deref(), Some("987654321"));
+        p.allowed_groups.push(AllowedContact { id: "C12345".into(), label: "Alerts".into(), note: String::new() });
+        assert_eq!(resolve_alert_target("slack", &p, None).as_deref(), Some("C12345"));
+        p.outbound_contacts.push(OutboundContact { target: "C99999".into(), label: "Ops".into(), note: String::new(), mode: "auto".into() });
+        assert_eq!(resolve_alert_target("slack", &p, None).as_deref(), Some("C99999"));
+        assert_eq!(resolve_alert_target("signal", &p, Some("+15551234567")).as_deref(), Some("+15551234567"));
     }
 }

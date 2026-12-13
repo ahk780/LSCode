@@ -12,6 +12,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::media::{
+    self, InboundAttachment, MAX_MEDIA_BYTES, classify_path, compose_prompt_with_attachments,
+    guess_mime,
+};
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DmPolicy, InboundDecision, MatrixConfig, check_inbound,
@@ -100,8 +104,9 @@ fn url_encode_room(room: &str) -> String {
     out
 }
 
-async fn send_room(http: &reqwest::Client, hs: &str, token: &str, room_id: &str, text: &str) -> Result<(), String> {
+async fn send_room_event(http: &reqwest::Client, hs: &str, token: &str, room_id: &str, text: &str) -> Result<Option<String>, String> {
     let enc = url_encode_room(room_id.trim());
+    let mut last_id = None;
     for part in chunks(text, MATRIX_CHUNK) {
         let txn = uuid::Uuid::new_v4().simple().to_string();
         let res = http
@@ -114,8 +119,85 @@ async fn send_room(http: &reqwest::Client, hs: &str, token: &str, room_id: &str,
         if !res.status().is_success() {
             return Err(format!("Matrix send failed (HTTP {}).", res.status().as_u16()));
         }
+        if let Ok(v) = res.json::<Value>().await {
+            if let Some(eid) = v.get("event_id").and_then(Value::as_str) {
+                last_id = Some(eid.to_string());
+            }
+        }
+    }
+    Ok(last_id)
+}
+
+async fn send_room(http: &reqwest::Client, hs: &str, token: &str, room_id: &str, text: &str) -> Result<(), String> {
+    send_room_event(http, hs, token, room_id, text).await.map(|_| ())
+}
+
+async fn edit_room_event(http: &reqwest::Client, hs: &str, token: &str, room_id: &str, orig_event_id: &str, text: &str) -> Result<(), String> {
+    let enc = url_encode_room(room_id.trim());
+    let txn = uuid::Uuid::new_v4().simple().to_string();
+    let clipped = crate::tools::clip(text, MATRIX_CHUNK);
+    let res = http
+        .put(format!("{hs}/_matrix/client/v3/rooms/{enc}/send/m.room.message/{txn}"))
+        .bearer_auth(token)
+        .json(&json!({
+            "msgtype": "m.text",
+            "body": format!("* {clipped}"),
+            "m.new_content": { "msgtype": "m.text", "body": clipped },
+            "m.relates_to": { "rel_type": "m.replace", "event_id": orig_event_id }
+        }))
+        .send()
+        .await
+        .map_err(|_| "Could not reach Matrix homeserver".to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("Matrix edit failed (HTTP {}).", res.status().as_u16()));
     }
     Ok(())
+}
+
+async fn redact_room_event(http: &reqwest::Client, hs: &str, token: &str, room_id: &str, event_id: &str) {
+    let enc = url_encode_room(room_id.trim());
+    let ev_enc = url_encode_room(event_id.trim());
+    let txn = uuid::Uuid::new_v4().simple().to_string();
+    let _ = http
+        .put(format!("{hs}/_matrix/client/v3/rooms/{enc}/redact/{ev_enc}/{txn}"))
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+        .await;
+}
+
+async fn send_typing(http: &reqwest::Client, hs: &str, token: &str, room_id: &str, user_id: &str, on: bool) {
+    let enc = url_encode_room(room_id.trim());
+    let uid = url_encode_room(user_id.trim());
+    let body = if on { json!({ "typing": true, "timeout": 15000 }) } else { json!({ "typing": false }) };
+    let _ = http
+        .put(format!("{hs}/_matrix/client/v3/rooms/{enc}/typing/{uid}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await;
+}
+
+async fn resolve_matrix_room(http: &reqwest::Client, hs: &str, token: &str, target: &str) -> Result<String, String> {
+    if target.trim().starts_with('@') {
+        let create = http
+            .post(format!("{hs}/_matrix/client/v3/createRoom"))
+            .bearer_auth(token)
+            .json(&json!({ "is_direct": true, "invite": [target.trim()] }))
+            .send()
+            .await
+            .map_err(|_| "Could not reach Matrix homeserver".to_string())?;
+        if !create.status().is_success() {
+            return Err(format!("Could not create Matrix DM room for {} (HTTP {}).", target.trim(), create.status().as_u16()));
+        }
+        let v: Value = create.json().await.map_err(|_| "Invalid Matrix createRoom response.".to_string())?;
+        v.get("room_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Matrix createRoom response missing room_id.".to_string())
+            .map(str::to_string)
+    } else {
+        Ok(target.trim().to_string())
+    }
 }
 
 /// Sends a message to a Matrix Room ID (`!room:server`) or opens/creates a DM if given `@user:server`.
@@ -129,29 +211,100 @@ pub async fn send_to(target: &str, text: &str) -> Result<(), String> {
         .ok_or_else(|| "Matrix access token missing from keychain.".to_string())?;
     let http = client(20)?;
     let res = async {
-        let room_id = if target.trim().starts_with('@') {
-            let create = http
-                .post(format!("{}/_matrix/client/v3/createRoom", mcfg.homeserver))
-                .bearer_auth(&token)
-                .json(&json!({ "is_direct": true, "invite": [target.trim()] }))
-                .send()
-                .await
-                .map_err(|_| "Could not reach Matrix homeserver".to_string())?;
-            if !create.status().is_success() {
-                return Err(format!("Could not create Matrix DM room for {} (HTTP {}).", target.trim(), create.status().as_u16()));
-            }
-            let v: Value = create.json().await.map_err(|_| "Invalid Matrix createRoom response.".to_string())?;
-            v.get("room_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Matrix createRoom response missing room_id.".to_string())?
-                .to_string()
-        } else {
-            target.trim().to_string()
-        };
+        let room_id = resolve_matrix_room(&http, &mcfg.homeserver, &token, target).await?;
         send_room(&http, &mcfg.homeserver, &token, &room_id, text).await
     }
     .await;
     record_log("matrix", "out", target, target, text, res.is_ok());
+    res
+}
+
+/// Uploads a local image, audio, video, or file (up to 15 MB) to Matrix via `/_matrix/media/v3/upload`.
+pub async fn send_file_to(target: &str, path: &Path, caption: &str) -> Result<(), String> {
+    let cfg = Config::load();
+    let mcfg = cfg.matrix.ok_or_else(|| "Matrix is not connected.".to_string())?;
+    let token = tokio::task::spawn_blocking(|| load_secret("matrix"))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "Matrix access token missing from keychain.".to_string())?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("Could not read attachment {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("Attachment file is empty.".to_string());
+    }
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err(format!(
+            "File is too large ({}, max {}).",
+            media::format_size(bytes.len() as u64),
+            media::format_size(MAX_MEDIA_BYTES as u64)
+        ));
+    }
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let mime = guess_mime(path);
+    let kind = classify_path(path);
+    let size = bytes.len() as u64;
+    let http = client(30)?;
+
+    let res = async {
+        let room_id = resolve_matrix_room(&http, &mcfg.homeserver, &token, target).await?;
+        let up = http
+            .post(format!("{}/_matrix/media/v3/upload?filename={}", mcfg.homeserver, url_encode_room(&filename)))
+            .bearer_auth(&token)
+            .header("Content-Type", mime)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| "Could not upload media to Matrix homeserver.".to_string())?;
+        if !up.status().is_success() {
+            return Err(format!("Matrix media upload failed (HTTP {}).", up.status().as_u16()));
+        }
+        let up_v: Value = up.json().await.map_err(|_| "Invalid Matrix upload response.".to_string())?;
+        let mxc = up_v
+            .get("content_uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Matrix media upload response missing content_uri.".to_string())?;
+        let msgtype = match kind {
+            "image" => "m.image",
+            "audio" => "m.audio",
+            "video" => "m.video",
+            _ => "m.file",
+        };
+        let enc = url_encode_room(&room_id);
+        let txn = uuid::Uuid::new_v4().simple().to_string();
+        let ev_res = http
+            .put(format!("{}/_matrix/client/v3/rooms/{enc}/send/m.room.message/{txn}", mcfg.homeserver))
+            .bearer_auth(&token)
+            .json(&json!({
+                "msgtype": msgtype,
+                "body": filename,
+                "filename": filename,
+                "url": mxc,
+                "info": { "mimetype": mime, "size": size }
+            }))
+            .send()
+            .await
+            .map_err(|_| "Could not send Matrix media event.".to_string())?;
+        if !ev_res.status().is_success() {
+            return Err(format!("Matrix media message failed (HTTP {}).", ev_res.status().as_u16()));
+        }
+        let cap = caption.trim();
+        if !cap.is_empty() {
+            send_room(&http, &mcfg.homeserver, &token, &room_id, cap).await?;
+        }
+        Ok(())
+    }
+    .await;
+    let note = format!(
+        "[file: {filename}]{}",
+        if caption.trim().is_empty() { String::new() } else { format!(" {}", caption.trim()) }
+    );
+    record_log("matrix", "out", target, target, &note, res.is_ok());
     res
 }
 
@@ -210,11 +363,116 @@ fn update_direct_rooms(v: &Value, direct_rooms: &mut HashSet<String>) {
     }
 }
 
+struct MatrixMediaRef {
+    mxc_url: String,
+    filename: String,
+    mime: String,
+    size: u64,
+    kind: &'static str,
+}
+
+fn parse_mxc(mxc: &str) -> Option<(&str, &str)> {
+    let rest = mxc.trim().strip_prefix("mxc://")?;
+    let (server, media_id) = rest.split_once('/')?;
+    if server.is_empty()
+        || media_id.is_empty()
+        || server.contains("..")
+        || media_id.contains("..")
+        || media_id.contains('/')
+        || server.contains('?')
+        || media_id.contains('?')
+    {
+        return None;
+    }
+    Some((server, media_id))
+}
+
+fn extract_matrix_media(ev: &Value) -> Option<MatrixMediaRef> {
+    let msgtype = ev.pointer("/content/msgtype").and_then(Value::as_str)?;
+    let kind = match msgtype {
+        "m.image" => "image",
+        "m.audio" => "audio",
+        "m.video" => "video",
+        "m.file" => "document",
+        _ => return None,
+    };
+    let mxc_url = ev.pointer("/content/url").and_then(Value::as_str)?.trim().to_string();
+    parse_mxc(&mxc_url)?;
+    let filename = ev
+        .pointer("/content/filename")
+        .or_else(|| ev.pointer("/content/body"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment.bin")
+        .to_string();
+    let mime = ev
+        .pointer("/content/info/mimetype")
+        .and_then(Value::as_str)
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_else(|| guess_mime(Path::new(&filename)).to_string());
+    let size = ev.pointer("/content/info/size").and_then(Value::as_u64).unwrap_or(0);
+    Some(MatrixMediaRef { mxc_url, filename, mime, size, kind })
+}
+
+async fn download_matrix_media(http: &reqwest::Client, hs: &str, token: &str, mref: &MatrixMediaRef) -> Result<InboundAttachment, String> {
+    if mref.size as usize > MAX_MEDIA_BYTES {
+        return Err(format!(
+            "too large ({}, max {})",
+            media::format_size(mref.size),
+            media::format_size(MAX_MEDIA_BYTES as u64)
+        ));
+    }
+    let Some((server, media_id)) = parse_mxc(&mref.mxc_url) else {
+        return Err("invalid Matrix mxc:// URL".to_string());
+    };
+    let srv_enc = url_encode_room(server);
+    let id_enc = url_encode_room(media_id);
+    // Prefer Matrix v1.11 authenticated media endpoint, falling back to legacy /_matrix/media/v3 on 404.
+    let auth_url = format!("{hs}/_matrix/client/v1/media/download/{srv_enc}/{id_enc}");
+    let mut res = http
+        .get(&auth_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "could not download Matrix attachment".to_string())?;
+    if res.status().as_u16() == 404 {
+        let legacy_url = format!("{hs}/_matrix/media/v3/download/{srv_enc}/{id_enc}");
+        res = http
+            .get(&legacy_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| "could not download Matrix attachment".to_string())?;
+    }
+    if !res.status().is_success() {
+        return Err(format!("HTTP {}", res.status().as_u16()));
+    }
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|_| "failed reading Matrix attachment".to_string())?;
+    let saved = media::save_inbound("matrix", &mref.filename, &mref.mime, &bytes)?;
+    let saved_name = saved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&mref.filename)
+        .to_string();
+    Ok(InboundAttachment {
+        kind: mref.kind.to_string(),
+        path: saved,
+        filename: saved_name,
+        mime: mref.mime.clone(),
+        size: bytes.len() as u64,
+    })
+}
+
 async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake: &Arc<tokio::sync::Notify>) {
     let Ok(http) = client(45) else { return };
     let mut bridge = PeerBridge::new();
+    let mut progress_msgs: HashMap<String, String> = HashMap::new();
 
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, String, bool)>();
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, String, bool, Option<MatrixMediaRef>)>();
     let poller = {
         let http = http.clone();
         let hs = mcfg.homeserver.clone();
@@ -384,11 +642,17 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
                             if sender.is_empty() || sender == own_uid {
                                 continue;
                             }
-                            let body = ev.pointer("/content/body").and_then(Value::as_str).unwrap_or("").trim();
-                            if body.is_empty() {
+                            let media_ref = extract_matrix_media(ev);
+                            let raw_body = ev.pointer("/content/body").and_then(Value::as_str).unwrap_or("").trim();
+                            // For media events without a separate caption, `body` equals the filename; avoid duplicating it as caption.
+                            let caption = match &media_ref {
+                                Some(mr) if raw_body == mr.filename => "",
+                                _ => raw_body,
+                            };
+                            if caption.is_empty() && media_ref.is_none() {
                                 continue;
                             }
-                            if msg_tx.send((room_id.clone(), sender.to_string(), body.to_string(), is_group)).is_err() {
+                            if msg_tx.send((room_id.clone(), sender.to_string(), caption.to_string(), is_group, media_ref)).is_err() {
                                 return;
                             }
                         }
@@ -420,14 +684,27 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
                 if !Config::load().matrix.is_some_and(|m| m.enabled) {
                     break;
                 }
+                for peer in bridge.busy_peers_needing_typing() {
+                    send_typing(&http, &mcfg.homeserver, token, &peer, &mcfg.user_id, true).await;
+                }
                 if beats % 10 == 0 {
                     bridge.prune_idle(sessions);
                 }
             }
             incoming = msg_rx.recv() => {
-                let Some((room_id, sender, text, is_group)) = incoming else { break };
+                let Some((room_id, sender, raw_text, is_group, media_ref)) = incoming else { break };
                 let cfg = Config::load();
                 let Some(cur) = cfg.matrix else { continue };
+                let text = if raw_text.is_empty() {
+                    match media_ref.as_ref().map(|m| m.kind) {
+                        Some("image") => "[Photo]".to_string(),
+                        Some("audio") => "[Voice note]".to_string(),
+                        Some("video") => "[Video]".to_string(),
+                        _ => "[File]".to_string(),
+                    }
+                } else {
+                    raw_text.clone()
+                };
                 let localpart = cur.user_id.trim_start_matches('@').split(':').next().unwrap_or("");
                 let mentioned = text.to_lowercase().contains(&cur.user_id.to_lowercase())
                     || (!localpart.is_empty() && text.to_lowercase().contains(&format!("@{localpart}")));
@@ -452,9 +729,34 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
                 );
                 match decision {
                     InboundDecision::Allow { stripped_text } => {
-                        record_log("matrix", "in", &sender, &sender, &stripped_text, true);
-                        let outs = bridge.handle_message(sessions, &room_id, &stripped_text, &cur.policy, None, false).await;
-                        dispatch_matrix_outs(&http, &cur.homeserver, token, outs).await;
+                        let mut attachments = Vec::new();
+                        let mut transcript = None;
+                        if let Some(mref) = media_ref {
+                            send_typing(&http, &cur.homeserver, token, &room_id, &cur.user_id, true).await;
+                            match download_matrix_media(&http, &cur.homeserver, token, &mref).await {
+                                Ok(att) => {
+                                    if att.kind == "audio" {
+                                        transcript = media::transcribe_audio(&att.path).await;
+                                    }
+                                    attachments.push(att);
+                                }
+                                Err(e) => {
+                                    let _ = send_room(&http, &cur.homeserver, token, &room_id, &format!("Could not download attachment `{}`: {e}", mref.filename)).await;
+                                    if raw_text.is_empty() {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        let final_prompt = if attachments.is_empty() {
+                            stripped_text
+                        } else {
+                            let caption = if raw_text.is_empty() { "" } else { stripped_text.as_str() };
+                            compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
+                        };
+                        record_log("matrix", "in", &sender, &sender, &final_prompt, true);
+                        let outs = bridge.handle_message(sessions, &room_id, &final_prompt, &cur.policy, None, false).await;
+                        dispatch_matrix_outs(&http, &cur.homeserver, token, &cur.user_id, &mut progress_msgs, outs).await;
                     }
                     InboundDecision::PairRequired { code, send_notice, .. } => {
                         record_log("matrix", "blocked", &sender, &sender, &format!("Pairing required ({code})"), false);
@@ -468,19 +770,85 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
             ev = bridge.ev_rx.recv() => {
                 let Some((peer, sid, event)) = ev else { break };
                 let outs = bridge.handle_event(&peer, &sid, event);
-                dispatch_matrix_outs(&http, &mcfg.homeserver, token, outs).await;
+                dispatch_matrix_outs(&http, &mcfg.homeserver, token, &mcfg.user_id, &mut progress_msgs, outs).await;
             }
         }
     }
     poller.abort();
 }
 
-async fn dispatch_matrix_outs(http: &reqwest::Client, hs: &str, token: &str, outs: Vec<OutMsg>) {
+async fn clear_matrix_progress(http: &reqwest::Client, hs: &str, token: &str, progress_msgs: &mut HashMap<String, String>, peer: &str) {
+    if let Some(eid) = progress_msgs.remove(peer) {
+        redact_room_event(http, hs, token, peer, &eid).await;
+    }
+}
+
+async fn dispatch_matrix_outs(
+    http: &reqwest::Client,
+    hs: &str,
+    token: &str,
+    user_id: &str,
+    progress_msgs: &mut HashMap<String, String>,
+    outs: Vec<OutMsg>,
+) {
     for msg in outs {
-        let peer = msg.peer().to_string();
-        if let Some(body) = format_text_prompt(&msg) {
-            let ok = send_room(http, hs, token, &peer, &body).await.is_ok();
-            record_log("matrix", "out", &peer, &peer, &body, ok);
+        match &msg {
+            OutMsg::Typing { peer, on } => {
+                if !*on {
+                    clear_matrix_progress(http, hs, token, progress_msgs, peer).await;
+                }
+                send_typing(http, hs, token, peer, user_id, *on).await;
+            }
+            OutMsg::Progress { peer, text } => {
+                if let Some(eid) = progress_msgs.get(peer).cloned() {
+                    if edit_room_event(http, hs, token, peer, &eid, text).await.is_err() {
+                        progress_msgs.remove(peer);
+                    }
+                } else if let Ok(Some(eid)) = send_room_event(http, hs, token, peer, text).await {
+                    progress_msgs.insert(peer.clone(), eid);
+                }
+            }
+            _ => {
+                let peer = msg.peer().to_string();
+                clear_matrix_progress(http, hs, token, progress_msgs, &peer).await;
+                if let Some(body) = format_text_prompt(&msg) {
+                    let ok = send_room(http, hs, token, &peer, &body).await.is_ok();
+                    record_log("matrix", "out", &peer, &peer, &body, ok);
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mxc_urls_safely_and_extracts_matrix_media_events() {
+        assert_eq!(parse_mxc("mxc://matrix.org/abc123XYZ"), Some(("matrix.org", "abc123XYZ")));
+        assert_eq!(parse_mxc("mxc://matrix.org/../secret"), None);
+        assert_eq!(parse_mxc("https://matrix.org/abc"), None);
+
+        let ev = json!({
+            "content": {
+                "msgtype": "m.image",
+                "body": "screen.png",
+                "url": "mxc://matrix.org/img99",
+                "info": { "mimetype": "image/png", "size": 2048 }
+            }
+        });
+        let m = extract_matrix_media(&ev).unwrap();
+        assert_eq!((m.kind, m.filename.as_str(), m.mime.as_str()), ("image", "screen.png", "image/png"));
+
+        let audio = json!({
+            "content": {
+                "msgtype": "m.audio",
+                "body": "voice.ogg",
+                "url": "mxc://matrix.org/aud1",
+                "info": { "mimetype": "audio/ogg" }
+            }
+        });
+        assert_eq!(extract_matrix_media(&audio).unwrap().kind, "audio");
     }
 }

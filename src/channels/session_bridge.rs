@@ -35,9 +35,10 @@ pub const HELP: &str = "Send any text, photo, voice note, or file and it becomes
 /sessions         list running desktop sessions (owner chat)\n\
 /use <number>     attach to a running session (owner chat)\n\
 /rewind [number]  undo edits back to an earlier checkpoint (owner chat)\n\
+/compact [focus]  summarize conversation to free context window\n\
 /cost             show tokens and cost for this session\n\
 /status           see model, folder, mode, and active step\n\
-/stop             stop the current task";
+/stop             stop the current task (and clear queued follow-ups)";
 
 /// Splits long text into pieces at line boundaries where possible.
 pub fn chunks(text: &str, max: usize) -> Vec<String> {
@@ -157,6 +158,8 @@ struct PeerState {
     steps: Vec<(String, Option<bool>)>,
     turn_started: Instant,
     last_progress: Option<Instant>,
+    /// Follow-up messages sent while a turn is running; dispatched automatically once the turn finishes cleanly.
+    queued: VecDeque<String>,
     mine: VecDeque<String>,
     last_typing: Instant,
     last_active: Instant,
@@ -179,6 +182,7 @@ impl PeerState {
             steps: Vec::new(),
             turn_started: Instant::now(),
             last_progress: None,
+            queued: VecDeque::new(),
             mine: VecDeque::new(),
             last_typing: Instant::now(),
             last_active: Instant::now(),
@@ -493,13 +497,48 @@ impl PeerBridge {
                 return out;
             }
             "stop" => {
-                if let Some(s) = self.peers.get(peer).and_then(|st| st.session.as_ref()) {
-                    if s.shared.lock().unwrap().busy {
-                        s.handle.cancel();
+                if let Some(st) = self.peers.get_mut(peer) {
+                    let dropped = st.queued.len();
+                    st.queued.clear();
+                    if let Some(s) = st.session.as_ref() {
+                        if s.shared.lock().unwrap().busy {
+                            s.handle.send(Command::RepeatStop);
+                            s.handle.cancel();
+                            if dropped > 0 {
+                                out.push(OutMsg::Text {
+                                    peer: peer_s,
+                                    text: format!("Stopping current task and cleared {dropped} queued follow-up{}.", if dropped == 1 { "" } else { "s" }),
+                                });
+                            }
+                            return out;
+                        }
+                    }
+                    if dropped > 0 {
+                        out.push(OutMsg::Text {
+                            peer: peer_s,
+                            text: format!("Cleared {dropped} queued follow-up{}.", if dropped == 1 { "" } else { "s" }),
+                        });
                         return out;
                     }
                 }
                 out.push(OutMsg::Text { peer: peer_s, text: "Nothing is running.".to_string() });
+                return out;
+            }
+            "compact" => {
+                let Some(s) = self.peers.get(peer).and_then(|p| p.session.clone()) else {
+                    out.push(OutMsg::Text { peer: peer_s, text: "No active session to compact yet.".to_string() });
+                    return out;
+                };
+                if s.shared.lock().unwrap().busy {
+                    out.push(OutMsg::Text { peer: peer_s, text: "Wait for the current task to finish (or /stop) before compacting.".to_string() });
+                    return out;
+                }
+                if rest.is_empty() {
+                    s.handle.send(Command::Compact);
+                } else {
+                    s.handle.send(Command::CompactWith(rest));
+                }
+                out.push(OutMsg::Text { peer: peer_s, text: "Compacting conversation context to save tokens…".to_string() });
                 return out;
             }
             "status" => {
@@ -603,6 +642,7 @@ impl PeerBridge {
                 st.pending_perm = None;
                 st.pending_question = None;
                 st.steps.clear();
+                st.queued.clear();
                 st.folder_override = Some(PathBuf::from(&shown_clean));
                 out.push(OutMsg::Text {
                     peer: peer_s,
@@ -918,6 +958,7 @@ impl PeerBridge {
                     st.busy = false;
                     st.pending_perm = None;
                     st.pending_question = None;
+                    st.queued.clear();
                 }
                 if rest.is_empty() {
                     out.push(OutMsg::Text { peer: peer_s, text: "Fresh conversation. Send your next message.".to_string() });
@@ -969,9 +1010,30 @@ impl PeerBridge {
             }
         }
 
-        if self.peers.get(peer).map(|st| st.busy).unwrap_or(false) {
-            out.push(OutMsg::Text { peer: peer_s, text: "Still working on the last message. Send /stop to cancel, or wait for the answer.".to_string() });
-            return out;
+        if let Some(st) = self.peers.get_mut(peer) {
+            if st.busy {
+                if cmd == "goal" {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "A task is already running. Send /stop first to start a new /goal.".to_string(),
+                    });
+                    return out;
+                }
+                if st.queued.len() >= 5 {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Queue is full (5 pending follow-ups). Send /stop to cancel, or wait for the current task.".to_string(),
+                    });
+                    return out;
+                }
+                st.queued.push_back(rest);
+                let pos = st.queued.len();
+                out.push(OutMsg::Text {
+                    peer: peer_s,
+                    text: format!("Queued follow-up (#{pos}) — will run automatically right after this task finishes. Send /stop to cancel."),
+                });
+                return out;
+            }
         }
 
         let gone = self
@@ -1175,10 +1237,9 @@ impl PeerBridge {
                 st.pending_question = None;
                 st.steps.clear();
                 st.last_progress = None;
-                out.push(OutMsg::Typing { peer: peer_s.clone(), on: false });
                 let answer = std::mem::take(&mut st.answer);
                 let answer = answer.trim();
-                let text = match end {
+                let mut text = match end {
                     TurnEnd::Done if answer.is_empty() => "Done.".to_string(),
                     TurnEnd::Done => answer.to_string(),
                     TurnEnd::Cancelled => "Stopped.".to_string(),
@@ -1186,7 +1247,38 @@ impl PeerBridge {
                     TurnEnd::Failed if answer.is_empty() => "The task did not finish.".to_string(),
                     TurnEnd::Failed => answer.to_string(),
                 };
-                out.push(OutMsg::Text { peer: peer_s, text });
+                // Auto-dispatch next queued follow-up on clean completion; clear queue on cancel/failure/budget.
+                let next_queued = if matches!(end, TurnEnd::Done) {
+                    st.queued.pop_front()
+                } else {
+                    let dropped = st.queued.len();
+                    st.queued.clear();
+                    if dropped > 0 && !matches!(end, TurnEnd::Cancelled) {
+                        text.push_str(&format!("\n\n({dropped} queued follow-up{} cancelled.)", if dropped == 1 { "" } else { "s" }));
+                    }
+                    None
+                };
+                if let (Some(next_prompt), Some(session)) = (next_queued, st.session.clone()) {
+                    out.push(OutMsg::Text { peer: peer_s.clone(), text });
+                    st.busy = true;
+                    st.answer.clear();
+                    st.turn_started = Instant::now();
+                    st.last_typing = Instant::now();
+                    st.mine.push_back(next_prompt.clone());
+                    if st.mine.len() > 24 {
+                        st.mine.pop_front();
+                    }
+                    session.shared.lock().unwrap().last_active = Instant::now();
+                    session.handle.send(Command::Submit(next_prompt.clone()));
+                    out.push(OutMsg::Typing { peer: peer_s.clone(), on: true });
+                    out.push(OutMsg::Progress {
+                        peer: peer_s,
+                        text: format!("Running queued follow-up: {}", crate::tools::clip(&next_prompt, 72)),
+                    });
+                } else {
+                    out.push(OutMsg::Typing { peer: peer_s.clone(), on: false });
+                    out.push(OutMsg::Text { peer: peer_s, text });
+                }
             }
             _ => {}
         }
@@ -1272,5 +1364,26 @@ mod tests {
         st.steps.push(("Run cargo test".into(), None));
         let card = st.format_progress();
         assert!(card.contains("2 steps") && card.contains("✓ Read src/main.rs") && card.contains("▸ Run cargo test"), "{card}");
+    }
+
+    #[test]
+    fn busy_peer_queues_followups_and_stop_clears_queue() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let mut bridge = PeerBridge::new();
+        let policy = ChannelPolicy::default();
+
+        let st = bridge.peers.entry("p1".to_string()).or_insert_with(PeerState::new);
+        st.busy = true;
+
+        let outs = rt.block_on(bridge.handle_message(&sessions, "p1", "Also push to github", &policy, None, true));
+        assert!(matches!(outs.first(), Some(OutMsg::Text { text, .. }) if text.contains("Queued follow-up (#1)")));
+        let outs2 = rt.block_on(bridge.handle_message(&sessions, "p1", "And run clippy", &policy, None, true));
+        assert!(matches!(outs2.first(), Some(OutMsg::Text { text, .. }) if text.contains("Queued follow-up (#2)")));
+        assert_eq!(bridge.peers["p1"].queued.len(), 2);
+
+        let stopped = rt.block_on(bridge.handle_message(&sessions, "p1", "/stop", &policy, None, true));
+        assert!(matches!(stopped.first(), Some(OutMsg::Text { text, .. }) if text.contains("Cleared 2 queued")));
+        assert!(bridge.peers["p1"].queued.is_empty());
     }
 }
