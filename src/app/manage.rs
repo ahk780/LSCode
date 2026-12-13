@@ -337,6 +337,14 @@ pub async fn act(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate:
             }
             return Ok("Activity log cleared.".to_string());
         }
+        "channels_clear_media" => {
+            let n = crate::channels::media::clear_all_media();
+            return Ok(if n == 0 {
+                "Media cache is already empty.".to_string()
+            } else {
+                format!("Cleared {n} cached channel media file{}.", if n == 1 { "" } else { "s" })
+            });
+        }
         _ => {}
     }
     #[cfg(test)]

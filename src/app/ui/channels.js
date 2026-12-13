@@ -335,6 +335,7 @@
       logFilter: Ch.logFilter,
       live: d.live_count,
       stt: d.stt,
+      health: d.health,
       pending: (d.pending_pairs || []).map((p) => [p.id, p.code]),
       wa: [
         w.configured,
@@ -707,9 +708,12 @@
       el("code", "", "/model"),
       el("code", "", "/effort"),
       el("code", "", "/cd"),
+      el("code", "", "/diff"),
       el("code", "", "/resume"),
+      el("code", "", "/rename"),
       el("code", "", "/short"),
       el("code", "", "/repeat"),
+      el("code", "", "/undo"),
       el("code", "", "/rewind"),
       el("code", "", "/compact"),
       el("code", "", "/cost"),
@@ -2409,11 +2413,47 @@
 
   // ---- 9. PAIRING QUEUE & ACTIVITY LOG ----
   function buildActivityView(into) {
-    const p = { name: "Pairing Queue & Activity Log", icon: "act", cls: "", tagline: "Approve unknown senders requesting access, and audit every inbound, outbound, and blocked message" };
+    const p = { name: "Pairing Queue, Health & Activity", icon: "act", cls: "", tagline: "System diagnostics, pending sender approvals, and full inbound/outbound firewall audit log" };
     const totalLogs = (Ch.data.log || []).length;
     const clearBtn = confirmBtn("Clear Log", "Confirm Clear?", "btn small quiet", () => doAct("channels_clear_log"));
     clearBtn.disabled = totalLogs === 0;
     into.append(makeHero(p, "off", `${totalLogs} recorded`, [clearBtn]));
+
+    // System Health & Diagnostics card
+    const h = Ch.data.health;
+    if (h) {
+      const hCard = el("section", "ch-card");
+      const hHead = el("div", "ch-card-head");
+      hHead.append(el("h2", "", "System Health & Diagnostics"));
+      const clearMediaBtn = confirmBtn("Clear Media Cache", "Confirm Clear?", "btn small quiet", () => doAct("channels_clear_media"));
+      clearMediaBtn.disabled = !h.media_files;
+      hHead.append(clearMediaBtn);
+      hCard.append(hHead);
+
+      const grid = el("div", "ch-health-grid");
+      const addTile = (title, val, okState) => {
+        const t = el("div", `ch-health-tile${okState === "ok" ? " ok" : okState === "warn" ? " warn" : ""}`);
+        t.append(el("span", "ch-health-lbl", title), el("strong", "ch-health-val", val));
+        grid.append(t);
+      };
+      addTile("Background Service", h.daemon_running ? "Running" : "Stopped", h.daemon_running ? "ok" : "warn");
+      addTile("Node.js (WhatsApp QR)", h.node_version || "Not found", h.node_ok ? "ok" : "");
+      const stt = Ch.data.stt || { ready: false, label: "Off" };
+      addTile("Voice Note STT", stt.ready ? stt.label : "Off", stt.ready ? "ok" : "");
+      addTile("Saved Peer Contexts", `${h.saved_peers || 0} chat${h.saved_peers === 1 ? "" : "s"}`, "ok");
+      addTile("Inbound Media Cache", `${h.media_files || 0} files · ${h.media_size || "0 B"}`, "");
+      hCard.append(grid);
+
+      const issues = h.issues || [];
+      if (issues.length) {
+        const warnBox = el("div", "ch-health-issues");
+        for (const msg of issues) {
+          warnBox.append(el("div", "ch-health-issue", `⚠ ${msg}`));
+        }
+        hCard.append(warnBox);
+      }
+      into.append(hCard);
+    }
 
     const pairs = Ch.data.pending_pairs || [];
     if (pairs.length) {

@@ -46,10 +46,38 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+static MARKETPLACE_HTTP: Mutex<Option<(crate::settings::ProxyMode, reqwest::Client)>> = Mutex::new(None);
+
 fn http() -> Result<reqwest::Client, String> {
     let mode = Settings::load().proxy_mode;
-    crate::settings::http_client_cached(mode, 12, Some(22), None)
-        .map_err(|e| format!("Could not build HTTP client: {e}"))
+    if let Ok(guard) = MARKETPLACE_HTTP.lock() {
+        if let Some((saved_mode, client)) = guard.as_ref() {
+            if *saved_mode == mode {
+                return Ok(client.clone());
+            }
+        }
+    }
+    // Validate EVERY redirect hop against SSRF/HTTPS policy so a malicious public URL cannot
+    // 302-redirect into localhost, cloud metadata (169.254.169.254), or private RFC1918 networks.
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("Too many redirects from marketplace host.")
+        } else if let Err(msg) = validate_remote_url(attempt.url().as_str()) {
+            attempt.error(msg)
+        } else {
+            attempt.follow()
+        }
+    });
+    let client = crate::settings::http_client_for(mode)
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(22))
+        .redirect(policy)
+        .build()
+        .map_err(|e| format!("Could not build HTTP client: {e}"))?;
+    if let Ok(mut guard) = MARKETPLACE_HTTP.lock() {
+        *guard = Some((mode, client.clone()));
+    }
+    Ok(client)
 }
 
 async fn fetch_text_bounded(url: &str, max_bytes: usize, accept: Option<&str>) -> Result<String, String> {
@@ -80,6 +108,35 @@ async fn fetch_text_bounded(url: &str, max_bytes: usize, accept: Option<&str>) -
 // URL / SSRF / PATH SAFETY HELPERS
 // ============================================================================
 
+fn is_forbidden_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT / Tailscale
+        || a == 0
+}
+
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+        }
+    }
+}
+
 /// Validates that a registry/marketplace/raw-file URL is strict HTTPS and not a private/loopback host.
 pub fn validate_remote_url(url: &str) -> Result<(), String> {
     let u = url.trim();
@@ -87,7 +144,7 @@ pub fn validate_remote_url(url: &str) -> Result<(), String> {
         return Err("Only HTTPS URLs are allowed for marketplace sources.".to_string());
     }
     let rest = &u["https://".len()..];
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err("Invalid HTTPS URL.".to_string());
     }
@@ -96,26 +153,23 @@ pub fn validate_remote_url(url: &str) -> Result<(), String> {
     } else {
         authority.split(':').next().unwrap_or("")
     }
+    .trim_end_matches('.')
     .to_ascii_lowercase();
     if host.is_empty()
         || host == "localhost"
+        || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
-        || host == "0.0.0.0"
-        || host == "::1"
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("169.254.")
-        || host.starts_with("192.168.")
-        || host.starts_with("fc")
-        || host.starts_with("fd")
-        || host.starts_with("fe80:")
     {
         return Err(format!("Refused private or local host: {host}"));
     }
-    if let Some(second) = host.strip_prefix("172.").and_then(|s| s.split('.').next()).and_then(|n| n.parse::<u8>().ok()) {
-        if (16..=31).contains(&second) {
-            return Err(format!("Refused private RFC1918 host: {host}"));
+    // Block obfuscated single-integer / hex / octal IPv4 literals (e.g. 2130706433, 0x7f000001).
+    if host.chars().all(|c| c.is_ascii_digit()) || host.starts_with("0x") {
+        return Err(format!("Refused numeric/obfuscated IP host: {host}"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(format!("Refused private or non-routable IP host: {host}"));
         }
     }
     Ok(())
@@ -3116,5 +3170,18 @@ mod tests {
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn validate_remote_url_blocks_ipv6_mapped_cgnat_and_obfuscated_hosts() {
+        assert!(validate_remote_url("https://raw.githubusercontent.com/org/repo/main/marketplace.json").is_ok());
+        assert!(validate_remote_url("https://[::ffff:127.0.0.1]/secret").is_err());
+        assert!(validate_remote_url("https://[::ffff:169.254.169.254]/latest/meta-data").is_err());
+        assert!(validate_remote_url("https://[::]/admin").is_err());
+        assert!(validate_remote_url("https://100.64.0.1/internal").is_err());
+        assert!(validate_remote_url("https://2130706433/loopback").is_err());
+        assert!(validate_remote_url("https://0x7f000001/loopback").is_err());
+        assert!(validate_remote_url("https://sub.localhost/test").is_err());
+        assert!(validate_remote_url("http://example.com/plugin.json").is_err());
     }
 }

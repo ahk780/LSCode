@@ -1980,6 +1980,52 @@ pub fn view(cwd: &Path) -> Value {
         .filter(|r| r.state == "connected")
         .count();
 
+    let (media_files, media_bytes) = media::media_cache_stats();
+    let saved_peers = session_bridge::saved_peer_count();
+    let daemon_running = crate::daemon::is_running_sync();
+    let node_ok = node_ver
+        .as_deref()
+        .and_then(|v| v.trim_start_matches('v').split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|m| m >= 20);
+    let mut health_issues: Vec<String> = Vec::new();
+    let mut check_view_ch = |name: &str, enabled: bool, p: &ChannelPolicy, r: &ChannelRuntime, primary: Option<&str>| {
+        if !enabled {
+            return;
+        }
+        if !p.folder.trim().is_empty() && !Path::new(p.folder.trim()).is_dir() {
+            health_issues.push(format!("{name}: workspace folder not found ({})", p.folder));
+        }
+        if p.send_alerts && resolve_alert_target(name, p, primary).is_none() {
+            health_issues.push(format!("{name}: Crew & Schedule alerts enabled, but no recipient target is set"));
+        }
+        if r.state == "error" && !r.detail.is_empty() {
+            health_issues.push(format!("{name}: {}", r.detail));
+        }
+    };
+    if let Some(w) = &cfg.whatsapp {
+        let pri = if w.self_chat && w.mode == WhatsAppMode::Qr { w.linked_phone.as_deref() } else { None };
+        check_view_ch("WhatsApp", w.enabled, &w.policy, &wa_rt, pri);
+    }
+    if let Some(t) = &cfg.telegram {
+        let pri = t.chat_id.map(|id| id.to_string());
+        check_view_ch("Telegram", t.enabled, &t.policy, &tg_rt, pri.as_deref());
+    }
+    if let Some(d) = &cfg.discord {
+        check_view_ch("Discord", d.enabled, &d.policy, &dc_rt, None);
+    }
+    if let Some(s) = &cfg.slack {
+        check_view_ch("Slack", s.enabled, &s.policy, &sl_rt, None);
+    }
+    if let Some(m) = &cfg.matrix {
+        check_view_ch("Matrix", m.enabled, &m.policy, &mx_rt, None);
+    }
+    if let Some(m) = &cfg.mattermost {
+        check_view_ch("Mattermost", m.enabled, &m.policy, &mm_rt, None);
+    }
+    if let Some(s) = &cfg.signal {
+        check_view_ch("Signal", s.enabled, &s.policy, &sg_rt, Some(&s.phone_number));
+    }
+
     json!({
         "cwd": cwd.display().to_string(),
         "node_version": node_ver,
@@ -1987,6 +2033,16 @@ pub fn view(cwd: &Path) -> Value {
             "ready": stt_backend != "none",
             "backend": stt_backend,
             "label": stt_label,
+        },
+        "health": {
+            "daemon_running": daemon_running,
+            "node_ok": node_ok,
+            "node_version": node_ver,
+            "saved_peers": saved_peers,
+            "media_files": media_files,
+            "media_bytes": media_bytes,
+            "media_size": media::format_size(media_bytes),
+            "issues": health_issues,
         },
         "live_count": live_count,
         "pending_count": side.pending_pairs.len(),
@@ -2187,21 +2243,7 @@ pub fn doctor() -> String {
         lines.push("[INFO] Voice note STT: off (add a Groq or OpenAI key in Settings → Providers, or install `whisper` CLI)".to_string());
     }
 
-    let (media_files, media_bytes) = {
-        let mut count = 0usize;
-        let mut total = 0u64;
-        if let Ok(rd) = std::fs::read_dir(media::media_dir()) {
-            for e in rd.flatten() {
-                if let Ok(m) = e.metadata() {
-                    if m.is_file() {
-                        count += 1;
-                        total += m.len();
-                    }
-                }
-            }
-        }
-        (count, total)
-    };
+    let (media_files, media_bytes) = media::media_cache_stats();
     let peer_cnt = session_bridge::saved_peer_count();
     lines.push(format!(
         "[OK] Local state: {peer_cnt} saved peer context{}, {media_files} cached media file{} ({})",

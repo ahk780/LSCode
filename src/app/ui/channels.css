@@ -739,6 +739,54 @@ button.ch-mode-btn:active { transform: scale(0.97); }
   color: var(--ink);
 }
 
+/* System Health & Diagnostics tiles */
+.ch-health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.ch-health-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+}
+.ch-health-tile.ok {
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+}
+.ch-health-tile.warn {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.ch-health-lbl {
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.ch-health-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ch-health-tile.ok .ch-health-val {
+  color: var(--ok);
+}
+.ch-health-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--bad-soft);
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+}
+.ch-health-issue {
+  font-size: 12px;
+  color: var(--bad);
+  line-height: 1.4;
+}
+
 /* Clean dialog forms (Send Test, Edit Contact) */
 .ch-modal-form { display: flex; flex-direction: column; gap: 11px; }
 .ch-modal-form textarea.ch-in { min-height: 76px; padding: 8px 10px; resize: vertical; }

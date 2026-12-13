@@ -55,6 +55,37 @@ pub fn prune_old_media() {
     }
 }
 
+/// Returns `(file_count, total_bytes)` currently cached in `~/.lscode/channels-media/`.
+pub fn media_cache_stats() -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(media_dir()) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    count += 1;
+                    total += m.len();
+                }
+            }
+        }
+    }
+    (count, total)
+}
+
+/// Deletes all cached inbound media files in `~/.lscode/channels-media/` and returns how many were removed.
+pub fn clear_all_media() -> usize {
+    let mut removed = 0usize;
+    if let Ok(rd) = std::fs::read_dir(media_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Sanitizes an arbitrary remote filename into a safe single-segment ASCII/Unicode leaf name.
 pub fn safe_filename(raw: &str, fallback_ext: &str) -> String {
     let leaf = Path::new(raw)

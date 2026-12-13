@@ -93,30 +93,80 @@ pub const HELP: &str = "Send any text, photo, voice note, or file and it becomes
 /repeat <text|off> auto-repeat a prompt after each turn\n\
 /cd <folder>      switch project folder (owner chat)\n\
 /pwd              show active project folder\n\
+/diff             show git status & diff summary (owner chat)\n\
 /sessions         list running desktop sessions (owner chat)\n\
 /use <number>     attach to a running session (owner chat)\n\
 /resume [number]  list or resume a saved conversation (owner chat)\n\
+/rename <title>   rename this conversation\n\
+/undo             undo file edits from the last turn (owner chat)\n\
 /rewind [number]  undo edits back to an earlier checkpoint (owner chat)\n\
 /compact [focus]  summarize conversation to free context window\n\
 /cost             show tokens and cost for this session\n\
 /status           see model, folder, mode, and active step\n\
 /stop             stop the current task (and clear queued follow-ups)";
 
-/// Splits long text into pieces at line boundaries where possible.
+/// Splits long text into pieces at line boundaries while keeping Markdown code fences (` ``` `)
+/// balanced across chunks (closing ` ``` ` before a split and reopening ` ```lang ` on the next chunk).
 pub fn chunks(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    for line in text.split_inclusive('\n') {
-        if cur.chars().count() + line.chars().count() > max && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+    let mut active_fence: Option<String> = None;
+
+    let flush = |out: &mut Vec<String>, cur: &mut String, active_fence: &Option<String>| {
+        if cur.trim().is_empty() {
+            cur.clear();
+            return;
         }
-        if line.chars().count() > max {
+        if active_fence.is_some() {
+            if !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            cur.push_str("```");
+        }
+        out.push(std::mem::take(cur));
+        if let Some(open) = active_fence {
+            cur.push_str(open);
+            cur.push('\n');
+        }
+    };
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_fence_line = trimmed.starts_with("```");
+        // Reserve 4 chars for closing "\n```" if currently inside a code fence.
+        let reserve = if active_fence.is_some() && !is_fence_line { 4 } else { 0 };
+        let limit = max.saturating_sub(reserve).max(16);
+
+        if cur.chars().count() + line.chars().count() > limit && !cur.trim().is_empty() {
+            // Avoid flushing a chunk that ONLY contains a reopened fence header with no body yet.
+            let only_reopened = active_fence
+                .as_ref()
+                .is_some_and(|open| cur.trim() == open.as_str());
+            if !only_reopened {
+                flush(&mut out, &mut cur, &active_fence);
+            }
+        }
+
+        if line.chars().count() > limit {
             let chars: Vec<char> = line.chars().collect();
-            for piece in chars.chunks(max) {
-                out.push(piece.iter().collect());
+            for piece in chars.chunks(limit) {
+                let s: String = piece.iter().collect();
+                if !cur.is_empty() && cur.chars().count() + s.chars().count() > limit {
+                    flush(&mut out, &mut cur, &active_fence);
+                }
+                cur.push_str(&s);
             }
         } else {
             cur.push_str(line);
+        }
+
+        if is_fence_line {
+            if active_fence.is_some() {
+                active_fence = None;
+            } else {
+                let header = trimmed.trim_end_matches(['\r', '\n']).to_string();
+                active_fence = Some(header);
+            }
         }
     }
     if !cur.trim().is_empty() {
@@ -821,6 +871,39 @@ impl PeerBridge {
                 out.push(OutMsg::Text { peer: peer_s, text: format!("Active project folder:\n{folder}") });
                 return out;
             }
+            "diff" | "changes" => {
+                if !is_owner {
+                    out.push(OutMsg::Text {
+                        peer: peer_s,
+                        text: "Only the owner's primary/self chat can inspect git diff.".to_string(),
+                    });
+                    return out;
+                }
+                let folder = self
+                    .peers
+                    .get(peer)
+                    .and_then(|p| p.session.as_ref().map(|s| PathBuf::from(info(s).cwd)).or_else(|| p.folder_override.clone()))
+                    .or_else(|| (!policy.folder.trim().is_empty()).then(|| PathBuf::from(policy.folder.trim())))
+                    .or_else(|| fallback_folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from))
+                    .unwrap_or_else(home_dir);
+                let report = git_diff_summary(folder).await;
+                out.push(OutMsg::Text { peer: peer_s, text: report });
+                return out;
+            }
+            "rename" => {
+                let Some(s) = self.peers.get(peer).and_then(|p| p.session.clone()) else {
+                    out.push(OutMsg::Text { peer: peer_s, text: "Start a session first before renaming it.".to_string() });
+                    return out;
+                };
+                if rest.is_empty() {
+                    out.push(OutMsg::Text { peer: peer_s, text: "Usage: /rename <new title>".to_string() });
+                    return out;
+                }
+                let title: String = rest.chars().take(80).collect();
+                s.handle.send(Command::Rename(title.clone()));
+                out.push(OutMsg::Text { peer: peer_s, text: format!("Renamed session to: {title}") });
+                return out;
+            }
             "cd" => {
                 if !is_owner {
                     out.push(OutMsg::Text {
@@ -1105,6 +1188,31 @@ impl PeerBridge {
                         totals.output_tokens,
                         cached
                     ),
+                });
+                return out;
+            }
+            "undo" => {
+                if !is_owner {
+                    out.push(OutMsg::Text { peer: peer_s, text: "Only the owner's primary/self chat can undo file changes.".to_string() });
+                    return out;
+                }
+                let Some(s) = self.peers.get(peer).and_then(|p| p.session.clone()) else {
+                    out.push(OutMsg::Text { peer: peer_s, text: "No active session to undo.".to_string() });
+                    return out;
+                };
+                if s.shared.lock().unwrap().busy {
+                    out.push(OutMsg::Text { peer: peer_s, text: "Stop the current task first (/stop), then run /undo.".to_string() });
+                    return out;
+                }
+                let cps = s.shared.lock().unwrap().current.checkpoints();
+                let Some(latest) = cps.last() else {
+                    out.push(OutMsg::Text { peer: peer_s, text: "Nothing to undo yet.".to_string() });
+                    return out;
+                };
+                s.handle.send(Command::Rewind(latest.id));
+                out.push(OutMsg::Text {
+                    peer: peer_s,
+                    text: format!("Undoing last turn ({} file{}): {}", latest.files, if latest.files == 1 { "" } else { "s" }, latest.label),
                 });
                 return out;
             }
@@ -1566,6 +1674,62 @@ pub fn format_text_prompt(msg: &OutMsg) -> Option<String> {
     }
 }
 
+/// Runs a fast, silent `git status --short` + `git diff --stat` in `folder` for mobile `/diff` (zero LLM tokens).
+async fn git_diff_summary(folder: PathBuf) -> String {
+    use crate::proc::Quiet;
+    use std::process::Stdio;
+    if !folder.is_dir() {
+        return format!("Folder does not exist: {}", folder.display());
+    }
+    let dir_for_status = folder.clone();
+    let status_out = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .args(["status", "--short", "--branch"])
+            .current_dir(&dir_for_status)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .quiet()
+            .output(),
+    )
+    .await;
+    let Ok(Ok(st)) = status_out else {
+        return format!("Could not run git in {}.", folder.display());
+    };
+    if !st.status.success() {
+        return format!("Not a git repository: {}", folder.display());
+    }
+    let st_txt = String::from_utf8_lossy(&st.stdout).trim().to_string();
+    let diff_out = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .args(["diff", "--stat"])
+            .current_dir(&folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .quiet()
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .unwrap_or_default();
+
+    let mut lines = vec![format!("Git status ({}):", folder.display())];
+    if st_txt.lines().count() <= 1 {
+        lines.push(format!("{st_txt}\nWorking tree clean."));
+    } else {
+        lines.push(format!("```\n{}\n```", crate::tools::clip(&st_txt, 1400)));
+        if !diff_out.is_empty() {
+            lines.push(format!("Diff stat:\n```\n{}\n```", crate::tools::clip(&diff_out, 1400)));
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1685,5 +1849,24 @@ mod tests {
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn chunks_keeps_markdown_code_fences_balanced_across_splits() {
+        let mut big = String::from("Intro line\n```rust\n");
+        for i in 0..12 {
+            big.push_str(&format!("let value_{i} = compute_something({i});\n"));
+        }
+        big.push_str("```\nAfter code.");
+
+        let parts = chunks(&big, 120);
+        assert!(parts.len() >= 3, "expected multiple chunks, got {}", parts.len());
+        for (idx, p) in parts.iter().enumerate() {
+            let fences = p.lines().filter(|l| l.trim_start().starts_with("```")).count();
+            assert_eq!(fences % 2, 0, "chunk {idx} has unbalanced code fences:\n{p}");
+        }
+        assert!(parts[0].contains("```rust") && parts[0].trim_end().ends_with("```"));
+        assert!(parts[1].starts_with("```rust\n"));
+        assert!(parts.last().unwrap().contains("After code."));
     }
 }
