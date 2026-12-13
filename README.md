@@ -9,7 +9,7 @@
 ### Open-source AI coding agent for your desktop window and terminal — built in Rust.
 
 **No account required.** Connect your existing AI subscriptions (Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, OpenCode), run local GPU models (Ollama, LM Studio, llama.cpp), bring your own API keys, or optionally sign in to LessStrict Cloud.  
-Multi-agent Crews · Live Git & Diff Inspector · Automatic GPU/RAM Unloading · Browser Automation · MCP & Skills · Goal Mode with Judge
+Multi-agent Crews · 7 Two-Way Messaging Channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal) · Unified Marketplace (MCPs, Skills & Plugins) · Repeat Prompt & Short Replies · Automatic GPU/RAM Unloading · Goal Mode with Judge
 
 <p>
   <a href="https://github.com/ahk780/LSCode/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-orange.svg?style=flat-square" alt="License: Apache-2.0"></a>
@@ -23,6 +23,8 @@ Multi-agent Crews · Live Git & Diff Inspector · Automatic GPU/RAM Unloading ·
 <p>
   <a href="#quick-start">Quick Start</a> •
   <a href="#why-ls-code">Why LS Code</a> •
+  <a href="#messaging-channels--mobile-cockpit">Channels</a> •
+  <a href="#unified-marketplace-mcps-skills--plugins">Marketplace</a> •
   <a href="#connected-ai-subscriptions">Subscriptions</a> •
   <a href="#local-ai-models--gpu-memory-management">Local Models</a> •
   <a href="#bring-your-own-keys-byok">BYOK</a> •
@@ -92,16 +94,17 @@ Most coding agents force a choice between a bare CLI or a heavy Electron app, or
 
 | Capability | What LS Code Gives You |
 |---|---|
-| **Desktop Studio + Native TUI** | Switch seamlessly between the native Desktop window (`lscode app`) and Ratatui terminal UI (`lscode`) — shared sessions, shared background daemon, zero Electron bloat, **no account required**. |
+| **Desktop Studio + Native TUI** | Switch seamlessly between the native Desktop window (`lscode app`) and Ratatui terminal UI (`lscode`) — shared sessions, shared background daemon, zero Electron bloat, unified Model + Effort picker, Repeat Prompt & Short Replies, **no account required**. |
+| **7 Two-Way Channels + Mobile Cockpit** | Code and steer LS Code from **WhatsApp (QR / Pairing Code / Cloud API), Telegram, Discord, Slack, Matrix, Mattermost, Signal**, plus **6 webhook platforms** — with photos, auto-transcribed voice notes, 15 MB file exchange, live-edited progress cards, instant `👀` receipt reactions, quoted replies, follow-up queuing, persistent sessions, strict inbound/outbound firewall, and `/diff`, `/undo`, `/crew`, `/schedule`. |
+| **Unified Marketplace (MCPs, Skills & Plugins)** | Discover, security-scan, install, toggle, and test **Official MCP Registry** servers, **Agent Skills (`skills.sh`)**, and **Open Plugin Directories** (`marketplace.json`) with pre-install Unicode/injection/SSRF protection and zero auto-executed hooks/scripts. |
 | **Connected AI Subscriptions** | Auto-detect and use your existing **Claude Code, Google Antigravity, Kimi Code (with video + 1M context), OpenAI Codex, Gemini CLI, Z.AI GLM Coding Plan, GitHub Copilot, and OpenCode** subscriptions with dynamic model discovery, reasoning efforts, live quota, and video/audio capabilities. |
 | **Local GPU Models + Auto-Unload** | Native **Ollama** (`/api/chat` with `num_ctx` & `<think>`), **LM Studio**, and built-in **`llama.cpp` GGUF runner** — with hardware fit badges, resumable Hugging Face downloads, live `tok/s` benchmarks, configurable **idle auto-unload**, unload-on-switch, and one-click **Unload GPU**. |
 | **Private BYOK Providers** | Connect **OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter**, or any OpenAI-compatible server. API keys stay strictly in your OS keychain; requests go directly to your provider; transcripts stay on your machine. |
-| **Autonomous Multi-Agent Crews** | Orchestrate teams of specialized agents passing items across a Kanban stage board — per-robot models, human approval gates, non-stop execution, and live animated mission control. |
-| **Goal Mode with Independent Judge** | Run `--goal` or `/goal` to keep iterating until a separate read-only **judge model** inspects the files, runs your checks, and verifies every acceptance criterion. |
-| **Workspace Diffs & Instant Rewind** | Live Git status, unified & split diff viewer, `@` fuzzy file mentions, automatic pre-turn checkpoints, and instant `/rewind` & `/redo`. |
+| **Autonomous Multi-Agent Crews** | Orchestrate teams of specialized agents passing items across a Kanban stage board — per-robot models, human approval gates, non-stop execution, live animated mission control, and mobile Crew alerts & approvals. |
+| **Goal Mode, Repeat Prompt & Short Replies** | Run `--goal` or `/goal` with an independent read-only **judge model**, arm `/repeat` to keep iterating automatically after each turn, or toggle `/short` for concise mobile-friendly replies. |
+| **Workspace Diffs & Instant Rewind** | Live Git status, unified & split diff viewer, `@` fuzzy file mentions, automatic pre-turn checkpoints, and instant `/undo`, `/rewind` & `/redo`. |
 | **Real Browser Automation** | Drives your own Chrome (with your existing logins) or an isolated LS Code browser window in background tabs, with a live visual pointer when you watch — never hijacking your mouse or keyboard. |
-| **MCP, Skills & Editor ACP** | Built-in skills (`plan`, `debug`, `tdd`, `code-review`, `frontend-design`, `security-review`), `LSCODE.md`/`AGENTS.md`/`CLAUDE.md` instructions, full MCP stdio/HTTP/OAuth catalog, and Agent Client Protocol (`lscode acp`) for Zed, JetBrains, and Neovim. |
-| **Safety You Control** | Four explicit permission modes (`ask`, `auto-edit`, `plan`, `full`), a destructive-command **Guard**, sensitive browser-step holds, and an optional **Secret Firewall** that redacts credentials before the model ever sees them. |
+| **Safety You Control** | Four explicit permission modes (`ask`, `auto-edit`, `plan`, `full`), a destructive-command **Guard**, outbound channel contact firewall (with mandatory confirmation on file attachments), and an optional **Secret Firewall** that redacts credentials before the model ever sees them. |
 
 ---
 
@@ -129,6 +132,51 @@ Most coding agents force a choice between a bare CLI or a heavy Electron app, or
     </td>
   </tr>
 </table>
+
+---
+
+## Messaging Channels & Mobile Cockpit
+
+Turn **WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, or Signal** into a full remote coding cockpit running directly from your computer — no public server, tunnel, or third-party relay required. All credentials stay in your OS keychain.
+
+| Platform | Connection | Rich Capabilities |
+|---|---|---|
+| **WhatsApp** | Live QR Scan, 8-Digit Phone Pairing Code (auto-discovers Node 20+ via PATH/NVM/fnm/Volta/Scoop), or Meta Cloud API | Self-chat ("Message Yourself"), photos, voice STT, 15 MB files, live-edited progress cards, `👀` reactions, quoted replies, Markdown formatting, read receipts & typing |
+| **Telegram** | BotFather long-polling | Native `/` slash-command menu (`setMyCommands`), inline approval buttons, HTML code blocks, photos/voice/files, live progress cards, `👀` reactions, quoted replies |
+| **Discord** | Gateway v10 WebSocket | ActionRow approval buttons, auto-threaded guild replies, attachments + voice STT, live-edited progress cards, `👀` reactions, quoted replies, outbound file uploads |
+| **Slack** | Socket Mode WebSocket | Block Kit approval buttons, threaded replies, `file_share` screenshots & attachments + voice STT, live-edited progress cards, `👀` reactions, external file uploads |
+| **Matrix** | Client-Server API v3 `/sync` | Authenticated media v1.11 + v3 upload/download, voice STT, typing indicators, `m.replace` live progress cards, authorized room auto-join |
+| **Mattermost** | WebSocket + REST v4 | Threaded replies, inbound & outbound file attachments + voice STT, typing indicators, live-edited progress cards |
+| **Signal** | Local `signal-cli-rest-api` | Note-to-Self + groups, inbound & outbound attachments (`base64_attachments`) + voice STT, quoted replies |
+| **Webhooks** | Outbound HTTP POST | Native Adaptive Cards / rich payloads for **Microsoft Teams, Google Chat, Slack, Discord, ntfy**, and generic JSON |
+
+- **Inbound & Outbound Contact Firewall:** Control exactly who can message your agent (`self_only`, `pairing` with 6-digit approval queue, `allowlist`, or `open`), restrict groups to `@mention` or trigger prefixes, grant explicit private-DM **Owner** roles, and enforce an outbound contact allowlist with daily limits, quiet hours, and **mandatory confirmation whenever the AI attaches a file**.
+- **Full Mobile Cockpit & Persistence:** Every peer's `/cd` folder, `/model`, `/effort`, `/short`, `/mode`, and last conversation persist across daemon restarts (`~/.lscode/channels-peers.json`) and auto-resume seamlessly. Messages sent mid-task queue automatically; long code blocks split with balanced ` ``` ` fences; Crew & Schedule alerts route to any alert-enabled channel.
+- **Chat Commands:** `/model`, `/effort`, `/mode`, `/cd`, `/pwd`, `/diff`, `/sessions`, `/use`, `/resume`, `/rename`, `/short`, `/repeat`, `/goal`, `/undo`, `/rewind`, `/compact`, `/crew`, `/schedule`, `/cost`, `/status`, `/stop`, `/help`.
+
+```bash
+lscode channels                              # Show live status, Voice STT backend, and Node.js version
+lscode channels doctor                       # Full health check (daemon, Node 20+, STT, secrets, media cache)
+lscode channels whatsapp pair                # Scan WhatsApp QR right in your terminal (or --phone +15551234567)
+lscode channels connect telegram             # Connect Telegram, discord, slack, matrix, mattermost, signal, whatsapp-cloud
+lscode channels test whatsapp +15551234567 "Build ready!" --file shot.png
+```
+
+---
+
+## Unified Marketplace (MCPs, Skills & Plugins)
+
+Browse, inspect, security-scan, and manage extensions from one unified **Marketplace** across Desktop Studio, TUI (`/marketplace`), and CLI (`lscode marketplace`):
+
+- **Three Live Registries:** Search the **Official MCP Registry** (stdio & remote HTTPS/OAuth servers with per-tool toggles), **Agent Skills (`skills.sh` / `SKILL.md`)**, and **Open Plugin Directories (`marketplace.json`)** plus your own custom HTTPS marketplace sources.
+- **Security-First Inspection Before Every Install:** Every skill, command, agent, and MCP spec is scanned before writing to disk for hidden invisible/BiDi Unicode characters, prompt-override phrases, piped shell commands, and credential references.
+- **Hardened Execution & SSRF Protection:** Plugin `hooks/` and `scripts/` directories are never auto-executed (disclosed and skipped), local `command` plugins are refused, and remote fetches enforce strict HTTPS + full IPv4/IPv6/CGNAT & per-hop redirect SSRF validation.
+
+```bash
+lscode marketplace search "postgres" --type mcp
+lscode marketplace install mcp <registry-id> --name postgres -e DATABASE_URL=...
+lscode marketplace sources list | add <https-url-or-owner/repo>
+```
 
 ---
 
@@ -229,11 +277,11 @@ For ongoing work that doesn't fit a single prompt — keeping tests green, triag
 
 ## MCP Servers, Skills, Editor ACP & CI Reviews
 
-- **Model Context Protocol (MCP):** Built-in catalog (`Context7`, `Playwright`, `Chrome DevTools`, `GitHub`, `sequential-thinking`, `Firecrawl`, `Semgrep`) plus any local `stdio` or remote HTTP/OAuth MCP server. Toggle individual tools on/off per server to keep token overhead minimal.
+- **Model Context Protocol (MCP):** Built-in catalog (`Context7`, `Playwright`, `Chrome DevTools`, `GitHub`, `sequential-thinking`, `Firecrawl`, `Semgrep`) plus thousands more via the **Unified Marketplace** (`stdio` or remote HTTP/OAuth). Toggle individual tools on/off per server to keep token overhead minimal.
 - **Skills & Project Rules:** Automatically reads `LSCODE.md`, `AGENTS.md`, or `CLAUDE.md` in your repo, plus custom slash commands and skills in `.lscode/skills/` or `~/.lscode/skills/`. Ships with 20+ built-in skills (`plan`, `debug`, `tdd`, `code-review`, `frontend-design`, `security-review`, `refactor`, `performance`, `verify`, etc.).
 - **Editor Integration (ACP):** Connect LS Code directly to **Zed**, **JetBrains**, **Neovim**, or any Agent Client Protocol editor via `lscode acp`.
 - **Automated PR Reviews in GitHub Actions:** Copy [packaging/github/lscode-review.yml](packaging/github/lscode-review.yml) into your repository to review every pull request automatically (with built-in fork-safety guards).
-- **Infrastructure Tools:** Built-in SSH server vault (`/server`), PostgreSQL & MySQL database vault (`/db`), cron-style scheduled tasks (`/schedule`), after-edit hooks (`/hooks`), Telegram bot control, and Slack/Discord notifications.
+- **Infrastructure Tools:** Built-in SSH server vault (`/server`), PostgreSQL & MySQL database vault (`/db`), cron-style scheduled tasks (`/schedule`), after-edit hooks (`/hooks`), and full two-way Messaging Channels + Webhooks.
 
 ---
 
@@ -244,13 +292,15 @@ For ongoing work that doesn't fit a single prompt — keeping tests green, triag
 ```bash
 lscode                              # Interactive terminal TUI in current directory
 lscode app                          # Native Desktop Studio window
-lscode -p "task"                    # Headless single-task run (--output json supported)
+lscode -p "task"                    # Headless single-task run (--effort, --short, --output json)
 lscode -p "task" --goal             # Goal mode with independent judge verification
 lscode --continue | --resume        # Continue latest or pick an earlier session
 lscode sessions | attach [id]       # List or re-attach to background daemon sessions
+lscode channels [doctor | whatsapp pair | connect <platform> | pairs | allow | test --file]
+lscode marketplace [search | install | enable | disable | remove | test | sources]
 lscode crew                         # Inspect and manage autonomous Crews
 lscode subscriptions status         # Auto-detect and manage connected AI subscriptions
-lscode local hardware | scan        # Inspect GPU hardware and local models
+lscode local hardware | scan | unload # Inspect GPU hardware, local models, or free VRAM
 lscode providers add | list         # Manage local keychain BYOK providers
 lscode team [use <name|personal>]   # View budgets or switch LessStrict Team workspaces
 lscode acp                          # Start Agent Client Protocol server for editors
@@ -266,9 +316,10 @@ lscode update                       # Verified Ed25519-signed self-update
 | `/goal <criteria>` | Run Goal Mode with an independent read-only judge |
 | `/repeat [prompt \| off]` | Automatically re-send a standing prompt whenever the AI finishes a turn |
 | `/short [on \| off]` | Toggle persistent concise summaries when work finishes |
+| `/channel`, `/marketplace` | Manage all 7 messaging channels, pairing approvals, diagnostics, and Marketplace MCPs/skills/plugins |
 | `/review [branch \| PR]` | Second-look code review of uncommitted edits, a branch, or a pull request |
 | `/unload` | Immediately unload local models from GPU & system RAM |
-| `/compact`, `/rewind`, `/redo` | Summarize long context or undo/redo file checkpoints |
+| `/compact`, `/undo`, `/rewind`, `/redo` | Summarize long context or undo/redo file checkpoints |
 | `/mcp`, `/skills`, `/settings` | Manage MCP servers, skills, hooks, schedules, and local models |
 | `Ctrl+K` / `Ctrl+Shift+D` / `@` | Command Palette / Workspace Git & Diff Inspector / Fuzzy file mention |
 
@@ -276,10 +327,10 @@ lscode update                       # Verified Ed25519-signed self-update
 
 ## Architecture
 
-LS Code separates the **Agent Engine** from every UI surface via a typed `Command` / `Event` stream, allowing the Desktop Studio, Terminal TUI, background daemon, editor ACP bridge, and Telegram channels to attach to live sessions without blocking.
+LS Code separates the **Agent Engine** from every UI surface via a typed `Command` / `Event` stream, allowing the Desktop Studio, Terminal TUI, background daemon, editor ACP bridge, and all 7 Messaging Channels to attach to live sessions without blocking.
 
 ```text
-  Desktop Studio (Wry / WebView2)   Terminal TUI (Ratatui)   CLI / ACP / Telegram
+  Desktop Studio (Wry / WebView2)   Terminal TUI (Ratatui)   CLI / ACP / 7 Channels
                  \                            |                        /
                   └───────────────▶  Background Daemon  ◀─────────────┘
                                               │
@@ -290,8 +341,8 @@ LS Code separates the **Agent Engine** from every UI surface via a typed `Comman
                 • Subscriptions (8 CLIs) • Files & Search   • Multi-Agent Crews
                 • Local (Ollama/LM       • Shell + Guard    • Goal Mode + Judge
                   Studio/llama.cpp)      • Git & Worktrees  • Subagents & Races
-                • BYOK (Keychain)        • Browser & MCP    • Schedules & Hooks
-                • LessStrict Cloud (opt)
+                • BYOK (Keychain)        • Browser & MCP    • Channels & Webhooks
+                • LessStrict Cloud (opt) • Marketplace      • Schedules & Hooks
 ```
 
 For the full module-by-module breakdown, daemon protocol, compaction algorithm, and test harness guide, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
