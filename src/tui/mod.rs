@@ -94,8 +94,9 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "judge", about: "Choose the model that checks a goal's work (/judge effort sets how hard it thinks)", group: "Settings & setup", in_root: false },
     SlashCommand { name: "subagent", about: "Choose the model subagents run on (/subagent effort sets how hard they think)", group: "Settings & setup", in_root: false },
     SlashCommand { name: "remote", about: "Control sessions here from your LessStrict dashboard", group: "Settings & setup", in_root: false },
-    SlashCommand { name: "channel", about: "Use LS Code from Telegram; get notified on Slack or Discord", group: "Settings & setup", in_root: false },
-    SlashCommand { name: "marketplace", about: "Browse & manage MCP servers, Agent Skills, and Open Plugins", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "channel", about: "WhatsApp QR, Telegram, Discord, Slack, Matrix, Mattermost, Signal, Webhooks & Firewall", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "marketplace", about: "Browse, security-inspect & manage MCP servers, Agent Skills, and Open Plugins", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "team", about: "View or switch your active LessStrict Team workspace (/team use <name|personal>)", group: "Settings & setup", in_root: false },
     SlashCommand { name: "rename", about: "Give this session a name, so it is easy to find under /resume", group: "Session", in_root: false },
     SlashCommand { name: "summary", about: "Show the summary so far and what LS Code has recorded", group: "Session", in_root: false },
     SlashCommand { name: "timers", about: "Timers the AI set to wake itself later in this session", group: "Workspace", in_root: false },
@@ -181,6 +182,8 @@ pub enum PromptKind {
     Telegram,
     /// "name address" of a notification.
     Notify,
+    /// GitHub owner/repo or HTTPS marketplace.json URL for a custom plugin source.
+    MktSource,
     /// One of the limits in /settings, by its key.
     Limit(String),
 }
@@ -194,6 +197,14 @@ pub const FORM_PROVIDER_MODEL: &str = "Add a model";
 
 /// The second line of a model in a list to choose from: whose it is, what it costs, what it holds.
 fn model_hint(m: &ModelInfo) -> String {
+    if !m.team_name.is_empty() {
+        let via = if m.team_provider.is_empty() {
+            "shared plan".to_string()
+        } else {
+            format!("via {}", m.team_provider)
+        };
+        return format!("Team {} ({via})  ·  {}  ·  {}k context", m.team_name, m.id, m.context_length / 1000);
+    }
     if !m.subscription.is_empty() {
         let mut caps = Vec::new();
         if m.capabilities.video { caps.push("video"); }
@@ -1255,13 +1266,14 @@ impl App {
             }
             // With nothing after it, a setup command opens its screen: pick a row, press enter,
             // answer what it asks. The typed forms (/proxy always, /mcp off name ...) still work.
-            "proxy" | "server" | "db" | "mcp" | "skills" | "channel" | "provider" | "providers" | "local" if arg.trim().is_empty() => {
+            "proxy" | "server" | "db" | "mcp" | "skills" | "channel" | "marketplace" | "store" | "provider" | "providers" | "local" if arg.trim().is_empty() => {
                 let page = match name {
                     "provider" | "providers" => "providers",
                     "local" => "local",
                     "server" => "servers",
                     "db" => "dbs",
                     "channel" => "channels",
+                    "marketplace" | "store" => "marketplace",
                     other => other,
                 };
                 self.open_settings(page, "");
@@ -1382,6 +1394,7 @@ impl App {
             "help" => self.push(Kind::Notice(help_text())),
             "channel" => self.run_channel(arg),
             "marketplace" | "store" => self.run_marketplace(arg),
+            "team" => self.run_team(arg),
             "jobs" => self.handle.send(Command::Jobs(arg.trim().to_string())),
             "timers" => self.handle.send(Command::Timers(arg.trim().to_string())),
             "settings" | "config" => self.open_settings("main", ""),
@@ -1812,7 +1825,29 @@ impl App {
         }
     }
 
-    /// `/marketplace`, `/marketplace enable|disable|remove <plugin|mcp|skill> <id>`.
+    /// Syncs ONLY skill/MCP enable state written by marketplace helpers into the active session
+    /// without clobbering session-only settings (such as permission mode, temperature, or guard).
+    fn sync_marketplace_settings(&mut self, mcp_toggles: &[(&str, bool)], mcp_removed: &[&str], reload_mcp: bool, reload_skills: bool) {
+        let disk = crate::settings::Settings::load();
+        self.settings.disabled_skills = disk.disabled_skills;
+        self.settings.enabled_skills = disk.enabled_skills;
+        for (name, enabled) in mcp_toggles {
+            self.settings.set_mcp(name, !*enabled);
+        }
+        for name in mcp_removed {
+            self.settings.mcp_off.retain(|n| n != name);
+            self.settings.mcp_on.retain(|n| n != name);
+        }
+        self.save_settings();
+        if reload_mcp {
+            self.handle.send(Command::ReloadMcp);
+        }
+        if reload_skills {
+            self.handle.send(Command::ReloadSkills);
+        }
+    }
+
+    /// `/marketplace`: list, search, inspect, install, test, enable/disable/remove, sources.
     fn run_marketplace(&mut self, arg: &str) {
         let words: Vec<&str> = arg.split_whitespace().collect();
         match words.as_slice() {
@@ -1820,7 +1855,6 @@ impl App {
                 let v = crate::marketplace::view_summary(&self.cwd);
                 let mut lines = vec![
                     "LSCode Marketplace — MCP Servers, Agent Skills & Open Plugins".to_string(),
-                    "Use `lscode marketplace search <mcp|skills|plugins> [query]`, `inspect`, and `install` in your terminal, or open Marketplace in LS Code Desktop.".to_string(),
                     String::new(),
                 ];
                 let plugins = v["installed"]["plugins"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -1840,12 +1874,266 @@ impl App {
                         ));
                     }
                 }
+                if let Some(arr) = v["installed"]["mcps"].as_array() {
+                    for m in arr {
+                        lines.push(format!(
+                            "  mcp     {} [{}]  ({})",
+                            m["name"].as_str().unwrap_or(""),
+                            if m["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                            m["transport"].as_str().unwrap_or("stdio")
+                        ));
+                    }
+                }
+                if let Some(arr) = v["installed"]["skills"].as_array() {
+                    for s in arr.iter().filter(|s| !s["builtin"].as_bool().unwrap_or(false)) {
+                        lines.push(format!(
+                            "  skill   {} [{}]  ({})",
+                            s["name"].as_str().unwrap_or(""),
+                            if s["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                            s["origin"].as_str().unwrap_or("personal")
+                        ));
+                    }
+                }
                 lines.push(String::new());
-                lines.push("Quick commands here: /marketplace enable <plugin|mcp|skill> <id>  ·  /marketplace disable <kind> <id>  ·  /marketplace remove <kind> <id>".to_string());
+                lines.push("Commands here:\n  /marketplace                                     open interactive Marketplace screen\n  /marketplace search <mcp|skills|plugins> [query] search live registries\n  /marketplace inspect <mcp|skill|plugin> <target> security-inspect before installing\n  /marketplace install <mcp|skill|plugin> <target> [--project] [--yes]\n  /marketplace test <mcp-name>                     live-test an installed MCP server\n  /marketplace enable|disable|remove <plugin|mcp|skill> <id>\n  /marketplace sources [list | add <owner/repo|url> | remove <name> | enable|disable <name>]".to_string());
                 self.push(Kind::Notice(lines.join("\n")));
             }
+            ["search", kind, rest @ ..] => {
+                let kind_s = kind.to_ascii_lowercase();
+                let query = rest.join(" ");
+                let (notes, cwd) = (self.notes.clone(), self.cwd.clone());
+                self.push(Kind::Notice(format!("Searching {kind_s} catalog{}...", if query.is_empty() { String::new() } else { format!(" for \"{query}\"") })));
+                tokio::spawn(async move {
+                    let msg = match kind_s.as_str() {
+                        "mcp" | "mcps" => {
+                            let page = crate::marketplace::search_mcp(&query, None, "all", 18).await;
+                            let mut out = Vec::new();
+                            if let Some(err) = page.source_error {
+                                out.push(format!("Note: {err}"));
+                            }
+                            out.push(format!("MCP Registry results ({}):", page.items.len()));
+                            for it in page.items {
+                                let tag = if it.installed { " [installed]" } else { "" };
+                                let ver = if it.verified { "✓" } else { " " };
+                                out.push(format!("  {ver} {:<22} ({:<6}) {}{}", it.slug, it.transport, crate::tools::clip(&it.description, 68), tag));
+                            }
+                            out.push("\nInspect: /marketplace inspect mcp <slug>  ·  Install: /marketplace install mcp <slug>".to_string());
+                            Kind::Notice(out.join("\n"))
+                        }
+                        "skill" | "skills" => {
+                            let (items, err) = crate::marketplace::search_skills(&query, &cwd, 18).await;
+                            let mut out = Vec::new();
+                            if let Some(e) = err {
+                                out.push(format!("Note: {e}"));
+                            }
+                            out.push(format!("Agent Skills results ({}):", items.len()));
+                            for it in items {
+                                let tag = if it.installed { " [installed]" } else { "" };
+                                out.push(format!("  {:<46} {:>7} installs{}", it.id, it.installs, tag));
+                            }
+                            out.push("\nInspect: /marketplace inspect skill <owner/repo/skill-id>  ·  Install: /marketplace install skill <id>".to_string());
+                            Kind::Notice(out.join("\n"))
+                        }
+                        "plugin" | "plugins" => {
+                            let (items, _, err) = crate::marketplace::search_plugins(&query, "all", "all").await;
+                            let mut out = Vec::new();
+                            if let Some(e) = err {
+                                out.push(format!("Note: {e}"));
+                            }
+                            out.push(format!("Open Plugin results ({} shown of {}):", items.len().min(24), items.len()));
+                            for it in items.into_iter().take(24) {
+                                let tag = if it.installed { " [installed]" } else if !it.installable { " [manual]" } else { "" };
+                                out.push(format!("  {:<26} ({:<12}) {}{}", it.name, it.category, crate::tools::clip(&it.description, 62), tag));
+                            }
+                            out.push("\nInspect: /marketplace inspect plugin <name>  ·  Install: /marketplace install plugin <name>".to_string());
+                            Kind::Notice(out.join("\n"))
+                        }
+                        other => Kind::Error(format!("Unknown catalog \"{other}\". Use `mcp`, `skills`, or `plugins`.")),
+                    };
+                    let _ = notes.send(msg);
+                });
+            }
+            ["inspect", kind, target] => {
+                let (kind_s, target_s, notes) = (kind.to_ascii_lowercase(), (*target).to_string(), self.notes.clone());
+                self.push(Kind::Notice(format!("Running security inspection for {kind_s} \"{target_s}\"...")));
+                tokio::spawn(async move {
+                    let msg = match kind_s.as_str() {
+                        "skill" | "skills" => {
+                            let parts: Vec<&str> = target_s.trim().split('/').collect();
+                            if parts.len() < 3 {
+                                Kind::Error("Pass skill as `owner/repo/skill-id`.".to_string())
+                            } else {
+                                let repo = format!("{}/{}", parts[0], parts[1]);
+                                let sid = parts[2..].join("/");
+                                match crate::marketplace::inspect_skill(&repo, &sid).await {
+                                    Ok(p) => {
+                                        let mut out = vec![
+                                            format!("Skill: {} ({}) — {} lines, ~{} prompt tokens", p.name, p.slug, p.lines, p.approx_prompt_tokens),
+                                            format!("Source: {}", p.source_url),
+                                            format!("Security: [{}] {}", p.security.risk.to_uppercase(), p.security.score_label),
+                                        ];
+                                        for c in &p.security.checks {
+                                            out.push(format!("  - [{}] {}: {}", c.severity, c.title, c.detail));
+                                        }
+                                        Kind::Notice(out.join("\n"))
+                                    }
+                                    Err(e) => Kind::Error(e),
+                                }
+                            }
+                        }
+                        "plugin" | "plugins" => {
+                            let (items, _, _) = crate::marketplace::search_plugins(&target_s, "all", "all").await;
+                            match items.into_iter().find(|p| p.name.eq_ignore_ascii_case(&target_s) || p.id.eq_ignore_ascii_case(&target_s)) {
+                                None => Kind::Error(format!("Plugin \"{target_s}\" not found.")),
+                                Some(item) => match crate::marketplace::inspect_plugin(item).await {
+                                    Ok(p) => {
+                                        let mut out = vec![
+                                            format!("Plugin: {} ({}) by {}", p.item.title, p.item.id, p.item.author),
+                                            format!("Components: {} MCP, {} skills, {} commands, {} agents", p.mcp_servers.len(), p.skills.len(), p.commands.len(), p.agents.len()),
+                                            format!("Security: [{}] {}", p.security.risk.to_uppercase(), p.security.score_label),
+                                        ];
+                                        if !p.skipped_scripts.is_empty() {
+                                            out.push(format!("Skipped for safety: {}", p.skipped_scripts.join(", ")));
+                                        }
+                                        for c in &p.security.checks {
+                                            out.push(format!("  - [{}] {}: {}", c.severity, c.title, c.detail));
+                                        }
+                                        Kind::Notice(out.join("\n"))
+                                    }
+                                    Err(e) => Kind::Error(e),
+                                },
+                            }
+                        }
+                        "mcp" | "mcps" => {
+                            let page = crate::marketplace::search_mcp(&target_s, None, "all", 20).await;
+                            match page.items.into_iter().find(|m| m.slug.eq_ignore_ascii_case(&target_s) || m.id.eq_ignore_ascii_case(&target_s)) {
+                                None => Kind::Error(format!("MCP server \"{target_s}\" not found.")),
+                                Some(item) => {
+                                    let ins = crate::marketplace::inspect_mcp_item(item);
+                                    let mut out = vec![format!("MCP: {} ({}) [{}]", ins.item.title, ins.item.id, ins.item.transport)];
+                                    if let Some(u) = &ins.item.url {
+                                        out.push(format!("URL: {u}"));
+                                    } else if let Some(cmd) = &ins.item.command {
+                                        out.push(format!("Command: {cmd} {}", ins.item.args.join(" ")));
+                                    }
+                                    for e in &ins.item.env_vars {
+                                        out.push(format!("  env: {}{} — {}", e.name, if e.required { " [required]" } else { "" }, e.description));
+                                    }
+                                    for h in &ins.item.headers {
+                                        out.push(format!("  header: {}{} — {}", h.name, if h.required { " [required]" } else { "" }, h.description));
+                                    }
+                                    out.push(format!("Security: [{}] {}", ins.security.risk.to_uppercase(), ins.security.score_label));
+                                    for c in &ins.security.checks {
+                                        out.push(format!("  - [{}] {}: {}", c.severity, c.title, c.detail));
+                                    }
+                                    Kind::Notice(out.join("\n"))
+                                }
+                            }
+                        }
+                        other => Kind::Error(format!("Unknown type \"{other}\". Use `mcp`, `skill`, or `plugin`.")),
+                    };
+                    let _ = notes.send(msg);
+                });
+            }
+            ["install", kind, target, flags @ ..] => {
+                let project = flags.iter().any(|f| *f == "--project");
+                let yes = flags.iter().any(|f| *f == "--yes");
+                let scope = if project { "project" } else { "personal" };
+                let (kind_s, target_s, notes, handle, cwd) = (kind.to_ascii_lowercase(), (*target).to_string(), self.notes.clone(), self.handle.clone(), self.cwd.clone());
+                self.push(Kind::Notice(format!("Inspecting & installing {kind_s} \"{target_s}\"...")));
+                tokio::spawn(async move {
+                    let msg = match kind_s.as_str() {
+                        "skill" | "skills" => {
+                            let parts: Vec<&str> = target_s.trim().split('/').collect();
+                            if parts.len() < 3 {
+                                Kind::Error("Pass skill as `owner/repo/skill-id`.".to_string())
+                            } else {
+                                let repo = format!("{}/{}", parts[0], parts[1]);
+                                let sid = parts[2..].join("/");
+                                match crate::marketplace::inspect_skill(&repo, &sid).await {
+                                    Err(e) => Kind::Error(e),
+                                    Ok(preview) if preview.security.risk == "high" && !yes => {
+                                        Kind::Error(format!("High-risk security findings in {target_s}. Run `/marketplace inspect skill {target_s}` first, or re-run with `--yes`."))
+                                    }
+                                    Ok(_) => match crate::marketplace::install_skill_from_registry(&repo, &sid, scope, &cwd).await {
+                                        Ok((slug, path)) => {
+                                            handle.send(Command::ReloadSkills);
+                                            Kind::Notice(format!("Installed skill \"{slug}\" to {} and loaded it in this session.", path.display()))
+                                        }
+                                        Err(e) => Kind::Error(e),
+                                    },
+                                }
+                            }
+                        }
+                        "mcp" | "mcps" => {
+                            let page = crate::marketplace::search_mcp(&target_s, None, "all", 25).await;
+                            match page.items.into_iter().find(|m| m.slug.eq_ignore_ascii_case(&target_s) || m.id.eq_ignore_ascii_case(&target_s)) {
+                                None => Kind::Error(format!("MCP server \"{target_s}\" not found.")),
+                                Some(item) => {
+                                    let ins = crate::marketplace::inspect_mcp_item(item);
+                                    if ins.security.risk == "high" && !yes {
+                                        Kind::Error(format!("High-risk security findings in {target_s}. Run `/marketplace inspect mcp {target_s}` first, or re-run with `--yes`."))
+                                    } else {
+                                        match crate::marketplace::install_mcp_item(&ins.item, None, &std::collections::BTreeMap::new(), &std::collections::BTreeMap::new()) {
+                                            Ok(name) => {
+                                                handle.send(Command::ReloadMcp);
+                                                Kind::Notice(format!("Installed MCP server \"{name}\" and reconnecting now. Run `/marketplace test {name}` to verify."))
+                                            }
+                                            Err(e) => Kind::Error(format!("{e} (For servers needing keys/env vars, run `lscode marketplace install mcp {target_s} -e KEY=VALUE` or use LS Code Desktop → Marketplace.)")),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "plugin" | "plugins" => {
+                            let (items, _, _) = crate::marketplace::search_plugins(&target_s, "all", "all").await;
+                            match items.into_iter().find(|p| p.name.eq_ignore_ascii_case(&target_s) || p.id.eq_ignore_ascii_case(&target_s)) {
+                                None => Kind::Error(format!("Plugin \"{target_s}\" not found.")),
+                                Some(item) => match crate::marketplace::inspect_plugin(item).await {
+                                    Err(e) => Kind::Error(e),
+                                    Ok(preview) if preview.security.risk == "high" && !yes => {
+                                        Kind::Error(format!("High-risk security findings in {target_s}. Run `/marketplace inspect plugin {target_s}` first, or re-run with `--yes`."))
+                                    }
+                                    Ok(preview) => match crate::marketplace::install_plugin_from_preview(
+                                        &preview,
+                                        scope,
+                                        &cwd,
+                                        &std::collections::BTreeMap::new(),
+                                        &std::collections::BTreeMap::new(),
+                                    ) {
+                                        Ok(rec) => {
+                                            if !rec.mcp_servers.is_empty() {
+                                                handle.send(Command::ReloadMcp);
+                                            }
+                                            handle.send(Command::ReloadSkills);
+                                            Kind::Notice(format!(
+                                                "Installed plugin \"{}\" ({} MCP, {} skills, {} commands, {} agents) and loaded in this session.",
+                                                rec.name,
+                                                rec.mcp_servers.len(),
+                                                rec.skills.len(),
+                                                rec.commands.len(),
+                                                rec.agents.len()
+                                            ))
+                                        }
+                                        Err(e) => Kind::Error(format!("{e} (Pass required keys with `lscode marketplace install plugin {target_s} -e KEY=VALUE`.)")),
+                                    },
+                                },
+                            }
+                        }
+                        other => Kind::Error(format!("Unknown type \"{other}\". Use `mcp`, `skill`, or `plugin`.")),
+                    };
+                    let _ = notes.send(msg);
+                });
+            }
+            ["test", name] => self.run_mcp(&format!("test {name}")),
             ["enable" | "on", kind, id] => {
-                let res = match kind.to_ascii_lowercase().as_str() {
+                let kind_l = kind.to_ascii_lowercase();
+                let plugin_mcps: Vec<String> = if kind_l == "plugin" {
+                    crate::marketplace::load_state().plugins.get(*id).map(|p| p.mcp_servers.clone()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let res = match kind_l.as_str() {
                     "plugin" => crate::marketplace::toggle_plugin(id, true),
                     "mcp" => crate::marketplace::toggle_mcp(id, true),
                     "skill" => crate::marketplace::toggle_skill_enabled(&self.cwd, id, true),
@@ -1853,16 +2141,25 @@ impl App {
                 };
                 match res {
                     Ok(msg) => {
-                        self.settings = crate::settings::Settings::load();
-                        self.handle.send(Command::ReloadMcp);
-                        self.handle.send(Command::ReloadSkills);
+                        let toggles: Vec<(&str, bool)> = if kind_l == "mcp" {
+                            vec![(*id, true)]
+                        } else {
+                            plugin_mcps.iter().map(|m| (m.as_str(), true)).collect()
+                        };
+                        self.sync_marketplace_settings(&toggles, &[], matches!(kind_l.as_str(), "mcp" | "plugin"), matches!(kind_l.as_str(), "skill" | "plugin"));
                         self.push(Kind::Notice(msg));
                     }
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
             ["disable" | "off", kind, id] => {
-                let res = match kind.to_ascii_lowercase().as_str() {
+                let kind_l = kind.to_ascii_lowercase();
+                let plugin_mcps: Vec<String> = if kind_l == "plugin" {
+                    crate::marketplace::load_state().plugins.get(*id).map(|p| p.mcp_servers.clone()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let res = match kind_l.as_str() {
                     "plugin" => crate::marketplace::toggle_plugin(id, false),
                     "mcp" => crate::marketplace::toggle_mcp(id, false),
                     "skill" => crate::marketplace::toggle_skill_enabled(&self.cwd, id, false),
@@ -1870,16 +2167,25 @@ impl App {
                 };
                 match res {
                     Ok(msg) => {
-                        self.settings = crate::settings::Settings::load();
-                        self.handle.send(Command::ReloadMcp);
-                        self.handle.send(Command::ReloadSkills);
+                        let toggles: Vec<(&str, bool)> = if kind_l == "mcp" {
+                            vec![(*id, false)]
+                        } else {
+                            plugin_mcps.iter().map(|m| (m.as_str(), false)).collect()
+                        };
+                        self.sync_marketplace_settings(&toggles, &[], matches!(kind_l.as_str(), "mcp" | "plugin"), matches!(kind_l.as_str(), "skill" | "plugin"));
                         self.push(Kind::Notice(msg));
                     }
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
             ["remove" | "rm" | "uninstall", kind, id] => {
-                let res = match kind.to_ascii_lowercase().as_str() {
+                let kind_l = kind.to_ascii_lowercase();
+                let plugin_mcps: Vec<String> = if kind_l == "plugin" {
+                    crate::marketplace::load_state().plugins.get(*id).map(|p| p.mcp_servers.clone()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let res = match kind_l.as_str() {
                     "plugin" => crate::marketplace::remove_plugin(id),
                     "mcp" => crate::marketplace::remove_mcp(id),
                     "skill" => crate::marketplace::remove_skill_item(&self.cwd, id),
@@ -1887,16 +2193,145 @@ impl App {
                 };
                 match res {
                     Ok(msg) => {
-                        self.settings = crate::settings::Settings::load();
-                        self.handle.send(Command::ReloadMcp);
-                        self.handle.send(Command::ReloadSkills);
+                        let removed: Vec<&str> = if kind_l == "mcp" {
+                            vec![*id]
+                        } else {
+                            plugin_mcps.iter().map(String::as_str).collect()
+                        };
+                        self.sync_marketplace_settings(&[], &removed, matches!(kind_l.as_str(), "mcp" | "plugin"), matches!(kind_l.as_str(), "skill" | "plugin"));
                         self.push(Kind::Notice(msg));
                     }
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
-            _ => self.push(Kind::Error("Usage: /marketplace [list | enable <kind> <id> | disable <kind> <id> | remove <kind> <id>]".to_string())),
+            ["sources"] | ["sources", "list"] => {
+                let st = crate::marketplace::load_state();
+                let mut lines = vec!["Plugin marketplace sources:".to_string()];
+                for s in st.sources {
+                    lines.push(format!("  - {} [{}]  {}", s.name, if s.enabled { "on" } else { "off" }, s.url));
+                }
+                lines.push("\nManage: /marketplace sources add <owner/repo|url>  ·  remove <name>  ·  enable|disable <name>".to_string());
+                self.push(Kind::Notice(lines.join("\n")));
+            }
+            ["sources", "add", target] => {
+                let (t, notes) = ((*target).to_string(), self.notes.clone());
+                self.push(Kind::Notice(format!("Validating plugin source \"{t}\"...")));
+                tokio::spawn(async move {
+                    let _ = notes.send(match crate::marketplace::add_custom_source(&t, None).await {
+                        Ok(src) => Kind::Notice(format!("Added plugin marketplace source \"{}\" ({}).", src.label, src.url)),
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
+            ["sources", "remove" | "rm", name] => match crate::marketplace::remove_custom_source(name) {
+                Ok(msg) => self.push(Kind::Notice(msg)),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["sources", "enable" | "on", name] => match crate::marketplace::toggle_source(name, true) {
+                Ok(msg) => self.push(Kind::Notice(msg)),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["sources", "disable" | "off", name] => match crate::marketplace::toggle_source(name, false) {
+                Ok(msg) => self.push(Kind::Notice(msg)),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            _ => self.push(Kind::Error("Usage: /marketplace [list | search <mcp|skills|plugins> [q] | inspect <kind> <target> | install <kind> <target> [--project] [--yes] | test <mcp> | enable|disable|remove <kind> <id> | sources]".to_string())),
         }
+    }
+
+    /// `/team` or `/team use <name|id|personal>`: view or switch your active LessStrict Team workspace.
+    fn run_team(&mut self, arg: &str) {
+        let Some(token) = crate::auth::load_token() else {
+            return self.push(Kind::Notice("You are not signed in to LessStrict. Run `lscode login` to use Team workspaces.".to_string()));
+        };
+        let words: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+        let (notes, handle, proxy) = (self.notes.clone(), self.handle.clone(), self.settings.proxy_mode);
+        let action = words.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".to_string());
+        let target = if words.len() > 1 { words[1..].join(" ") } else { String::new() };
+        self.push(Kind::Notice(if action == "use" || action == "switch" {
+            format!("Switching LessStrict workspace to \"{target}\"...")
+        } else {
+            "Checking your LessStrict Team workspaces...".to_string()
+        }));
+        tokio::spawn(async move {
+            let api = match crate::api::Api::new(Some(token)) {
+                Ok(a) => a.for_proxy(proxy),
+                Err(e) => {
+                    let _ = notes.send(Kind::Error(e.to_string()));
+                    return;
+                }
+            };
+            let remote = match api.config().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = notes.send(Kind::Error(e.to_string()));
+                    return;
+                }
+            };
+            match action.as_str() {
+                "status" | "list" | "ls" => {
+                    let mut out = Vec::new();
+                    if let Some(t) = &remote.team {
+                        out.push(format!("Active workspace: Team \"{}\" ({}) · role: {}", t.name, t.id, t.role));
+                        if !t.shared_providers.is_empty() {
+                            let names = t.shared_providers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+                            out.push(format!("  Shared API keys: {names}"));
+                        }
+                    } else {
+                        out.push(format!("Active workspace: Personal ({})", remote.account.email));
+                    }
+                    if remote.teams.is_empty() {
+                        out.push(format!("No teams yet. Create or join one at {}/dashboard/teams", crate::api::base_url()));
+                    } else {
+                        out.push("Your teams:".to_string());
+                        let active_id = remote.team.as_ref().map(|t| t.id.as_str());
+                        for t in &remote.teams {
+                            let mark = if active_id == Some(t.id.as_str()) { "*" } else { " " };
+                            out.push(format!("  {mark} {} ({}) · role={} · {} members", t.name, t.id, t.role, t.member_count));
+                        }
+                        out.push("Switch workspace: /team use <team-name-or-id | personal>".to_string());
+                    }
+                    let _ = notes.send(Kind::Notice(out.join("\n")));
+                }
+                "use" | "switch" => {
+                    let wanted = target.trim();
+                    if wanted.is_empty() {
+                        let _ = notes.send(Kind::Error("Use `/team use <team-name-or-id>` or `/team use personal`.".to_string()));
+                        return;
+                    }
+                    if matches!(wanted.to_ascii_lowercase().as_str(), "personal" | "none" | "off" | "me") {
+                        match api.set_active_team(None).await {
+                            Ok(_) => {
+                                handle.send(Command::Refresh);
+                                let _ = notes.send(Kind::Notice("Switched to your Personal workspace. Refreshing models...".to_string()));
+                            }
+                            Err(e) => {
+                                let _ = notes.send(Kind::Error(e.to_string()));
+                            }
+                        }
+                    } else {
+                        let low = wanted.to_ascii_lowercase();
+                        match remote.teams.iter().find(|t| t.id == wanted || t.name.eq_ignore_ascii_case(wanted) || t.name.to_ascii_lowercase().contains(&low)) {
+                            None => {
+                                let _ = notes.send(Kind::Error(format!("No team matching \"{wanted}\". Run `/team` to list your teams.")));
+                            }
+                            Some(picked) => match api.set_active_team(Some(&picked.id)).await {
+                                Ok(_) => {
+                                    handle.send(Command::Refresh);
+                                    let _ = notes.send(Kind::Notice(format!("Switched active workspace to Team \"{}\" ({}). Refreshing models...", picked.name, picked.role)));
+                                }
+                                Err(e) => {
+                                    let _ = notes.send(Kind::Error(e.to_string()));
+                                }
+                            },
+                        }
+                    }
+                }
+                other => {
+                    let _ = notes.send(Kind::Error(format!("Unknown /team action \"{other}\". Use `/team` or `/team use <name|personal>`.")));
+                }
+            }
+        });
     }
 
     /// `/channel`, `/channel telegram <token>|pair|off`, `/channel notify <name> <url>`, `/channel notify remove <name>`, `/channel test`.
@@ -1920,6 +2355,7 @@ impl App {
                 Ok((bot, code)) => self.push(Kind::Notice(pairing(&bot, &code))),
                 Err(e) => self.push(Kind::Error(e)),
             },
+            ["status"] => self.push(Kind::Notice(channels::describe())),
             ["telegram"] => self.push(Kind::Notice(
                 "To connect Telegram:\n  1. In Telegram, open @BotFather, send /newbot and follow it. It gives you a token like 123456789:AAE...\n  2. Here, run: /channel telegram <that token>\n  3. Send the pairing code it shows to your new bot.\nThe bot is yours, and the token stays in this computer's keychain.".to_string(),
             )),
@@ -2071,6 +2507,121 @@ impl App {
                     });
                 });
             }
+            ["pairs"] | ["pairs", "list"] => {
+                let list = channels::pending_pairs();
+                if list.is_empty() {
+                    self.push(Kind::Notice("No pending pairing requests.".to_string()));
+                } else {
+                    let mut out = vec![format!("Pending pairing requests ({}):", list.len())];
+                    for p in list {
+                        out.push(format!("  [{}] code={}  {} ({})  \"{}\"", p.channel, p.code, p.sender_name, p.sender_id, p.preview));
+                    }
+                    out.push("\nApprove: /channel approve <code> [outbound]  ·  Deny: /channel deny <code>".to_string());
+                    self.push(Kind::Notice(out.join("\n")));
+                }
+            }
+            ["approve", id, rest @ ..] => {
+                let also_outbound = rest.iter().any(|w| matches!(w.to_ascii_lowercase().as_str(), "outbound" | "both" | "--outbound"));
+                let (id_s, notes) = ((*id).to_string(), self.notes.clone());
+                tokio::spawn(async move {
+                    let msg = match crate::daemon::channel_rpc("pair_approve", serde_json::json!({ "id": id_s, "also_outbound": also_outbound }), false).await {
+                        Ok(v) => Kind::Notice(format!(
+                            "Approved {} ({}) on {}{}.",
+                            v["sender_name"].as_str().unwrap_or(""),
+                            v["sender_id"].as_str().unwrap_or(""),
+                            v["channel"].as_str().unwrap_or(""),
+                            if also_outbound { " (inbound + outbound)" } else { " (inbound)" }
+                        )),
+                        Err(_) => match channels::approve_pair(&id_s, also_outbound) {
+                            Ok(p) => Kind::Notice(format!("Approved {} ({}) on {}{}.", p.sender_name, p.sender_id, p.channel, if also_outbound { " (inbound + outbound)" } else { " (inbound)" })),
+                            Err(e) => Kind::Error(e),
+                        },
+                    };
+                    let _ = notes.send(msg);
+                });
+            }
+            ["deny", id] => {
+                let (id_s, notes) = ((*id).to_string(), self.notes.clone());
+                tokio::spawn(async move {
+                    let ok = if crate::daemon::channel_rpc("pair_deny", serde_json::json!({ "id": id_s }), false).await.is_ok() {
+                        Ok(true)
+                    } else {
+                        channels::deny_pair(&id_s)
+                    };
+                    let _ = notes.send(match ok {
+                        Ok(true) => Kind::Notice("Pairing request denied and removed.".to_string()),
+                        Ok(false) => Kind::Error("Pairing request not found.".to_string()),
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
+            ["allow", ch, list, id, rest @ ..] => {
+                let ch_l = ch.to_ascii_lowercase();
+                let list_norm = match list.to_ascii_lowercase().as_str() {
+                    "group" | "groups" => "groups",
+                    "inbound" | "senders" | "in" => "inbound",
+                    "outbound" | "out" => "outbound",
+                    other => return self.push(Kind::Error(format!("Unknown list \"{other}\". Use inbound, outbound, or groups."))),
+                };
+                let mode = rest.first().copied().unwrap_or("ask");
+                match channels::add_contact(&ch_l, list_norm, id, "", "", mode) {
+                    Ok(()) => self.push(Kind::Notice(format!("Saved {id} in {ch_l} {list_norm} list."))),
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            ["disallow", ch, list, id] => {
+                let ch_l = ch.to_ascii_lowercase();
+                let list_norm = match list.to_ascii_lowercase().as_str() {
+                    "group" | "groups" => "groups",
+                    "inbound" | "senders" | "in" => "inbound",
+                    "outbound" | "out" => "outbound",
+                    other => return self.push(Kind::Error(format!("Unknown list \"{other}\". Use inbound, outbound, or groups."))),
+                };
+                match channels::remove_contact(&ch_l, list_norm, id) {
+                    Ok(true) => self.push(Kind::Notice(format!("Removed {id} from {ch_l} {list_norm} list."))),
+                    Ok(false) => self.push(Kind::Error(format!("{id} was not in {ch_l} {list_norm} list."))),
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            ["contacts"] => self.push(Kind::Notice(channels::describe_outbound_contacts_for_ai())),
+            ["log", "clear"] => {
+                let notes = self.notes.clone();
+                tokio::spawn(async move {
+                    if crate::daemon::channel_rpc("clear_log", serde_json::json!({}), false).await.is_err() {
+                        channels::clear_log();
+                    }
+                    let _ = notes.send(Kind::Notice("Channels activity log cleared.".to_string()));
+                });
+            }
+            ["log"] => {
+                let entries = channels::recent_log(25);
+                if entries.is_empty() {
+                    self.push(Kind::Notice("No channel activity recorded yet.".to_string()));
+                } else {
+                    let mut out = vec!["Recent channel activity:".to_string()];
+                    for e in entries {
+                        let st = if e.ok { "ok" } else { "ERR" };
+                        out.push(format!("  [{:<10}] {:<7} ({st}) {} — {}", e.channel, e.direction, if e.peer_name.is_empty() { &e.peer_id } else { &e.peer_name }, e.text));
+                    }
+                    self.push(Kind::Notice(out.join("\n")));
+                }
+            }
+            ["send", ch, target, msg @ ..] if !msg.is_empty() => {
+                let (ch_s, target_s, body, notes) = (ch.to_ascii_lowercase(), (*target).to_string(), msg.join(" "), self.notes.clone());
+                self.push(Kind::Notice(format!("Sending test message via {ch_s} to {target_s}...")));
+                tokio::spawn(async move {
+                    let res = crate::daemon::channel_rpc(
+                        "send_outbound",
+                        serde_json::json!({ "channel": ch_s, "target": target_s, "message": body, "bypass_policy": true }),
+                        true,
+                    )
+                    .await;
+                    let _ = notes.send(match res {
+                        Ok(_) => Kind::Notice(format!("Sent message via {ch_s} to {target_s}.")),
+                        Err(e) => Kind::Error(e),
+                    });
+                });
+            }
             ["test"] => {
                 let (notes, folder) = (self.notes.clone(), self.cwd.display().to_string());
                 tokio::spawn(async move {
@@ -2078,7 +2629,7 @@ impl App {
                     let _ = notes.send(if lines.is_empty() { Kind::Notice("There are no notification addresses yet. Add one with /channel notify <name> <url>.".to_string()) } else { Kind::Notice(lines.join("\n")) });
                 });
             }
-            _ => self.push(Kind::Error("I did not understand that. Type /channel to see what it can do.".to_string())),
+            _ => self.push(Kind::Error("I did not understand that. Type /channel status or /channel to see what it can do.".to_string())),
         }
     }
 
@@ -2256,11 +2807,72 @@ impl App {
                 Ok(t) => self.push(Kind::Notice(format!("{t} Run /local scan to discover models inside it."))),
                 Err(e) => self.push(Kind::Error(e)),
             },
+            "remove-folder" if !rest.is_empty() => match crate::local::remove_folder(rest) {
+                Ok(t) => self.push(Kind::Notice(t)),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            "unload" => {
+                if self.busy {
+                    return self.flash("Wait for the current task to finish before unloading local models");
+                }
+                if rest.is_empty() {
+                    self.handle.send(Command::UnloadLocal);
+                } else {
+                    let (mid, notes) = (rest.to_string(), self.notes.clone());
+                    self.push(Kind::Notice(format!("Unloading {mid}...")));
+                    tokio::spawn(async move {
+                        let _ = notes.send(match crate::local::unload_model(&mid).await {
+                            Ok(t) => Kind::Notice(t),
+                            Err(e) => Kind::Error(e),
+                        });
+                    });
+                }
+            }
+            "idle" => {
+                if rest.is_empty() {
+                    self.push(Kind::Notice(format!("Local GPU auto-unload: {}", crate::local::idle_unload_label(crate::local::idle_unload_mins()))));
+                } else {
+                    let mins = match rest.to_ascii_lowercase().as_str() {
+                        "never" | "off" | "none" | "-1" => Ok(-1),
+                        "turn" | "each" | "after-turn" | "0" => Ok(0),
+                        n => n.parse::<i32>().map_err(|_| "Use /local idle never, /local idle turn, or /local idle <1..1440>.".to_string()),
+                    };
+                    match mins.and_then(crate::local::set_idle_unload_mins) {
+                        Ok(t) => self.push(Kind::Notice(t)),
+                        Err(e) => self.push(Kind::Error(e)),
+                    }
+                }
+            }
+            "switch-unload" => {
+                if rest.is_empty() {
+                    self.push(Kind::Notice(format!("Unload on model switch: {}", if crate::local::unload_on_switch_enabled() { "ON" } else { "off" })));
+                } else {
+                    let on = match rest.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "yes" | "1" => Ok(true),
+                        "off" | "false" | "no" | "0" => Ok(false),
+                        _ => Err("Use /local switch-unload on or /local switch-unload off.".to_string()),
+                    };
+                    match on.and_then(crate::local::set_unload_on_switch) {
+                        Ok(t) => self.push(Kind::Notice(t)),
+                        Err(e) => self.push(Kind::Error(e)),
+                    }
+                }
+            }
+            "context" if rest.contains(' ') => {
+                let (id, tok_s) = rest.split_once(' ').unwrap();
+                match tok_s.trim().parse::<u64>().map_err(|_| "Pass context window as a number of tokens (e.g. 32768).".to_string()).and_then(|n| crate::local::set_context(id.trim(), n)) {
+                    Ok(t) => {
+                        self.push(Kind::Notice(t));
+                        self.handle.send(Command::ReloadProviders);
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
             "hardware" => {
                 let hw = crate::local::detect_hardware();
                 self.push(Kind::Notice(format!("Device: {}", hw.summary)));
             }
-            _ => self.push(Kind::Notice("Usage: /local (opens settings), /local scan, /local search <query>, /local enable <id>, /local disable <id>, /local folder <path>, /local hardware".to_string())),
+            _ => self.push(Kind::Notice("Usage: /local (opens settings), /local scan, /local search <q>, /local enable|disable <id>, /local unload [id], /local idle [never|turn|<mins>], /local switch-unload [on|off], /local context <id> <tokens>, /local folder|remove-folder <path>, /local hardware".to_string())),
         }
     }
 
@@ -2320,6 +2932,42 @@ impl App {
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
+            "remove-model" if rest.contains(' ') => {
+                let (id, model) = rest.split_once(' ').unwrap();
+                match crate::subscriptions::remove_custom_model(id, model) {
+                    Ok(t) => {
+                        self.push(Kind::Notice(t));
+                        self.handle.send(Command::ReloadProviders);
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            "path" if rest.contains(' ') => {
+                let (id, path) = rest.split_once(' ').unwrap();
+                match crate::subscriptions::set_custom_path(id.trim(), path.trim()) {
+                    Ok(t) => self.push(Kind::Notice(t)),
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            "auto" => {
+                if rest.is_empty() {
+                    let on = crate::subscriptions::load_config().auto_connect;
+                    self.push(Kind::Notice(format!("Subscription auto-connect: {}", if on { "ON" } else { "off" })));
+                } else {
+                    let on = match rest.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "yes" | "1" => Ok(true),
+                        "off" | "false" | "no" | "0" => Ok(false),
+                        _ => Err("Use /subscriptions auto on or /subscriptions auto off.".to_string()),
+                    };
+                    match on.and_then(crate::subscriptions::set_auto_connect) {
+                        Ok(t) => {
+                            self.push(Kind::Notice(t));
+                            self.handle.send(Command::ReloadProviders);
+                        }
+                        Err(e) => self.push(Kind::Error(e)),
+                    }
+                }
+            }
             "test" if !rest.is_empty() => {
                 let id = rest.to_string();
                 self.push(Kind::Notice(format!("Testing {id} subscription…")));
@@ -2335,7 +2983,7 @@ impl App {
                     }
                 });
             }
-            _ => self.push(Kind::Notice("Usage: /subscriptions [scan|login <id>|enable <id>|disable <id>|test <id>|add-model <id> <model>] (ids: claude, agy, kimi, codex, gemini, zai, copilot, opencode)".to_string())),
+            _ => self.push(Kind::Notice("Usage: /subscriptions [scan|login <id>|enable <id>|disable <id>|auto [on|off]|test <id>|path <id> <path>|add-model <id> <model>|remove-model <id> <model>] (ids: claude, agy, kimi, codex, gemini, zai, copilot, opencode)".to_string())),
         }
     }
 
@@ -2729,6 +3377,31 @@ impl App {
                 }
                 self.handle.send(if verb == "login" { Command::McpLogin(name.clone()) } else { Command::McpLogout(name.clone()) });
             }
+            Some("test") => {
+                let Some(name) = words.get(1).cloned() else { return self.push(Kind::Error("Which server? /mcp test <name>".to_string())) };
+                match mcp::McpConfig::read() {
+                    Err(e) => self.push(Kind::Error(e)),
+                    Ok(cfg) => match cfg.servers.get(&name).cloned() {
+                        None => self.push(Kind::Error(format!("There is no MCP server called {name}."))),
+                        Some(srv) => {
+                            let (notes, proxy, cwd) = (self.notes.clone(), self.settings.proxy_mode, self.cwd.clone());
+                            self.push(Kind::Notice(format!("Testing MCP server \"{name}\"...")));
+                            tokio::spawn(async move {
+                                let msg = match mcp::test_server(&name, &srv, proxy, &cwd).await {
+                                    Ok((tools, ms)) => {
+                                        let preview: Vec<&str> = tools.iter().take(12).map(|t| t.name.as_str()).collect();
+                                        let more = if tools.len() > 12 { format!(" (+{} more)", tools.len() - 12) } else { String::new() };
+                                        let list = if preview.is_empty() { String::new() } else { format!("\n  Tools: {}{}", preview.join(", "), more) };
+                                        Kind::Notice(format!("MCP \"{name}\" OK — connected in {ms}ms ({} tool{}).{list}", tools.len(), if tools.len() == 1 { "" } else { "s" }))
+                                    }
+                                    Err(e) => Kind::Error(format!("MCP \"{name}\" failed: {e}")),
+                                };
+                                let _ = notes.send(msg);
+                            });
+                        }
+                    },
+                }
+            }
             Some("reload") => changed(self, "Reconnecting to the MCP servers.".to_string()),
             Some(other) => self.push(Kind::Error(format!("/mcp does not know \"{other}\". Type /mcp to see what it can do."))),
         }
@@ -3077,19 +3750,109 @@ impl App {
             "mcpx" => {
                 back = "mcp";
                 let off = mcp::McpConfig::load().servers.get(item_name).map(|s| self.settings.mcp_is_off(item_name, s.disabled)).unwrap_or(false);
+                items.push(row("Test connection", "connects live and prints latency + tool count".to_string(), &format!("close:mcp test {item_name}"), false));
                 items.push(row("Switched on", if off { "off  ·  choose to switch it on".to_string() } else { "on  ·  choose to switch it off".to_string() }, &format!("stay:mcp {} {item_name}", if off { "on" } else { "off" }), !off));
                 items.push(row("Remove it", "takes it out of your list; you can add it again later".to_string(), &format!("up:mcp remove {item_name}"), false));
                 "Settings · MCP server"
             }
+            "marketplace" => {
+                let st = crate::marketplace::load_state();
+                let mcp_cfg = mcp::McpConfig::load();
+                let custom_skills: Vec<_> = crate::skills::discover_all(&self.cwd)
+                    .into_iter()
+                    .filter(|s| s.builtin.is_none())
+                    .collect();
+                items.push(sec("Browse & install", "Search registries", "type /marketplace search <mcp|skills|plugins> [query] in chat".to_string(), "close:marketplace list", false));
+                items.push(row("Add plugin source", "GitHub owner/repo or https://.../marketplace.json URL".to_string(), "ask:mktsource", false));
+                if !st.plugins.is_empty() {
+                    let mut first = true;
+                    for p in st.plugins.values() {
+                        let hint = format!(
+                            "{}  ·  {} MCP, {} skill, {} cmd, {} agent",
+                            if p.enabled { "on" } else { "off" },
+                            p.mcp_servers.len(),
+                            p.skills.len(),
+                            p.commands.len(),
+                            p.agents.len()
+                        );
+                        let val = format!("page:mkt_plugin:{}", p.id);
+                        items.push(if first { first = false; sec("Installed plugins", &p.name, hint, &val, p.enabled) } else { row(&p.name, hint, &val, p.enabled) });
+                    }
+                }
+                if !mcp_cfg.servers.is_empty() {
+                    let mut first = true;
+                    for (name, srv) in &mcp_cfg.servers {
+                        let off = self.settings.mcp_is_off(name, srv.disabled);
+                        let hint = format!("{}  ·  Enter to test, toggle, or remove", if off { "off" } else { "on" });
+                        let val = format!("page:mcpx:{name}");
+                        items.push(if first { first = false; sec("Installed MCP servers", name, hint, &val, !off) } else { row(name, hint, &val, !off) });
+                    }
+                }
+                if !custom_skills.is_empty() {
+                    let mut first = true;
+                    for sk in &custom_skills {
+                        let on = crate::skills::is_on(sk, &self.settings);
+                        let hint = format!("{}  ·  {}  ·  Enter toggles for this session", if on { "on" } else { "off" }, sk.origin);
+                        let val = format!("skill:{}", sk.name);
+                        items.push(if first { first = false; sec("Custom skills", &sk.name, hint, &val, on) } else { row(&sk.name, hint, &val, on) });
+                    }
+                }
+                if !st.sources.is_empty() {
+                    let mut first = true;
+                    for src in &st.sources {
+                        let hint = format!("{}  ·  {}", if src.enabled { "on" } else { "off" }, crate::tools::clip(&src.url, 68));
+                        let val = format!("mkt_source:{}", src.name);
+                        items.push(if first { first = false; sec("Plugin sources", &src.label, hint, &val, src.enabled) } else { row(&src.label, hint, &val, src.enabled) });
+                    }
+                }
+                "Settings · Marketplace (MCP servers, Agent Skills & Open Plugins)"
+            }
+            "mkt_plugin" => {
+                back = "marketplace";
+                if let Some(p) = crate::marketplace::load_state().plugins.get(item_name) {
+                    items.push(row(
+                        "Switched on",
+                        if p.enabled { "on  ·  choose to disable plugin components".to_string() } else { "off  ·  choose to enable plugin components".to_string() },
+                        &format!("stay:marketplace {} plugin {}", if p.enabled { "disable" } else { "enable" }, p.id),
+                        p.enabled,
+                    ));
+                    items.push(row(
+                        "Uninstall plugin",
+                        format!("removes {} MCP, {} skills, {} commands, {} agents owned by this plugin", p.mcp_servers.len(), p.skills.len(), p.commands.len(), p.agents.len()),
+                        &format!("up:marketplace remove plugin {}", p.id),
+                        false,
+                    ));
+                }
+                "Settings · Marketplace plugin"
+            }
+            "channel_pair" => {
+                back = "channels";
+                if let Some(p) = crate::channels::pending_pairs().into_iter().find(|x| x.id == item_name || x.code == item_name) {
+                    items.push(row("Sender", format!("{} ({}) on {} · code {}", p.sender_name, p.sender_id, p.channel, p.code), "noop:", false));
+                    items.push(row("Approve (inbound only)", "allows this sender to message LS Code".to_string(), &format!("up:channel approve {}", p.id), false));
+                    items.push(row("Approve (inbound + outbound)", "also lets the AI message them (with confirmation)".to_string(), &format!("up:channel approve {} outbound", p.id), false));
+                    items.push(row("Deny request", "removes this pairing request".to_string(), &format!("up:channel deny {}", p.id), false));
+                }
+                "Settings · Pending pairing request"
+            }
             "channels" => {
                 let cfg = crate::channels::Config::load();
+                let pending = crate::channels::pending_pairs();
+                if !pending.is_empty() {
+                    for (i, p) in pending.iter().enumerate() {
+                        let label = format!("Approve {} on {}", p.sender_name, p.channel);
+                        let hint = format!("code {}  ·  \"{}\"", p.code, crate::tools::clip(&p.preview, 54));
+                        let val = format!("page:channel_pair:{}", p.id);
+                        items.push(if i == 0 { sec("Pending pairing approvals", &label, hint, &val, false) } else { row(&label, hint, &val, false) });
+                    }
+                }
                 match &cfg.whatsapp {
                     Some(w) if w.enabled => {
                         let who = w.linked_phone.as_deref().map(|p| format!("+{p}")).unwrap_or_else(|| "linking".to_string());
-                        items.push(row("WhatsApp", format!("{who}  ·  {} outbound contacts", w.policy.outbound_contacts.len()), "noop:", true));
+                        items.push(sec("Two-way platforms", "WhatsApp", format!("{who}  ·  {} outbound contacts", w.policy.outbound_contacts.len()), "noop:", true));
                         items.push(row("Unlink WhatsApp", "removes local WhatsApp auth from this computer".to_string(), "stay:channel whatsapp off", false));
                     }
-                    _ => items.push(row("WhatsApp", "run `lscode channels whatsapp pair` or open LS Code Desktop → Channels".to_string(), "close:channel whatsapp", false)),
+                    _ => items.push(sec("Two-way platforms", "WhatsApp", "run `lscode channels whatsapp pair` or open LS Code Desktop → Channels".to_string(), "close:channel whatsapp", false)),
                 }
                 match &cfg.telegram {
                     None => items.push(row("Connect Telegram", "talk to LS Code from your phone through your own bot; choose to paste the bot token".to_string(), "ask:telegram", false)),
@@ -3101,19 +3864,31 @@ impl App {
                 }
                 if let Some(d) = &cfg.discord {
                     items.push(row("Disconnect Discord", format!("connected as {}", d.bot_name), "stay:channel discord off", true));
+                } else {
+                    items.push(row("Discord", "connect with: /channel discord <bot-token> or `lscode channels connect discord`".to_string(), "close:channel status", false));
                 }
                 if let Some(s) = &cfg.slack {
                     items.push(row("Disconnect Slack", format!("{} ({})", s.bot_name, s.team_name), "stay:channel slack off", true));
+                } else {
+                    items.push(row("Slack", "connect with: /channel slack <xoxb-token> <xapp-token>".to_string(), "close:channel status", false));
                 }
                 if let Some(m) = &cfg.matrix {
                     items.push(row("Disconnect Matrix", m.user_id.clone(), "stay:channel matrix off", true));
+                } else {
+                    items.push(row("Matrix", "connect with: /channel matrix <homeserver-url> <token>".to_string(), "close:channel status", false));
                 }
                 if let Some(m) = &cfg.mattermost {
                     items.push(row("Disconnect Mattermost", format!("@{}", m.username), "stay:channel mattermost off", true));
+                } else {
+                    items.push(row("Mattermost", "connect with: /channel mattermost <server-url> <token>".to_string(), "close:channel status", false));
                 }
                 if let Some(s) = &cfg.signal {
                     items.push(row("Disconnect Signal", s.phone_number.clone(), "stay:channel signal off", true));
+                } else {
+                    items.push(row("Signal", "connect with: /channel signal <api-url> <+phone>".to_string(), "close:channel status", false));
                 }
+                items.push(sec("Firewall, webhooks & audit", "Outbound AI contacts", "view all contacts the AI is allowed to message (/channel contacts)".to_string(), "close:channel contacts", false));
+                items.push(row("Activity & firewall log", "view recent inbound, outbound & blocked messages (/channel log)".to_string(), "close:channel log", false));
                 for n in &cfg.notify {
                     items.push(row(&format!("Remove webhook {}", n.name), "stops sending a message there when a task finishes".to_string(), &format!("stay:channel notify remove {}", n.name), false));
                 }
@@ -3227,9 +4002,11 @@ impl App {
                 items.push(row("Auto routing", format!("{}  ·  a faster model takes the simple tasks", onoff(s.auto_route)), "toggle:route", s.auto_route));
 
                 // Group 2: Connections & tools
+                let mkt_plugins = crate::marketplace::load_state().plugins.len();
                 items.push(sec("Connections & tools", "Subscriptions", format!("{subs_on} connected  ·  Claude Code, Antigravity, Kimi, Codex, Gemini, Z.AI, Copilot, OpenCode"), "page:subscriptions", subs_on > 0));
                 items.push(row("Your own models", format!("{} connected  ·  OpenAI, Anthropic, Google and others, with your own API key", crate::providers::load().providers.len()), "page:providers", false));
                 items.push(row("Local models", format!("{local_on} enabled  ·  LM Studio, Ollama & GGUF models on your device"), "page:local", false));
+                items.push(row("Marketplace", format!("{mkt_plugins} plugins, {active} MCPs, {skills_on} skills on  ·  MCP Registry, skills.sh & Open Plugins"), "page:marketplace", mkt_plugins > 0));
                 items.push(row("Skills", format!("{skills_on} on, {} off", all_skills.saturating_sub(skills_on)), "page:skills", false));
                 items.push(row("MCP servers", format!("{active} on  ·  extra tools such as library docs, a browser, GitHub"), "page:mcp", false));
                 items.push(row("Proxy", format!("{proxy}  ·  open sessions keep their own choice"), "page:proxy", false));
@@ -3254,7 +4031,26 @@ impl App {
                 items.push(row("Commands & agents", "your own slash commands and specialized subagents".to_string(), "page:custom", false));
                 items.push(row("Servers", format!("{} saved  ·  the AI can work on them by nickname", Vault::load().servers.len()), "page:servers", false));
                 items.push(row("Databases", format!("{} saved  ·  the AI can query them by nickname", crate::dbs::Vault::load().dbs.len()), "page:dbs", false));
-                items.push(row("Channels", "Telegram, and notifications to Slack or Discord".to_string(), "page:channels", false));
+                let ch_cfg = crate::channels::Config::load();
+                let ch_pending = crate::channels::pending_pairs().len();
+                let ch_connected = [
+                    ch_cfg.whatsapp.as_ref().is_some_and(|w| w.enabled),
+                    ch_cfg.telegram.as_ref().is_some_and(|t| t.enabled),
+                    ch_cfg.discord.as_ref().is_some_and(|d| d.enabled),
+                    ch_cfg.slack.as_ref().is_some_and(|s| s.enabled),
+                    ch_cfg.matrix.as_ref().is_some_and(|m| m.enabled),
+                    ch_cfg.mattermost.as_ref().is_some_and(|m| m.enabled),
+                    ch_cfg.signal.as_ref().is_some_and(|s| s.enabled),
+                ]
+                .into_iter()
+                .filter(|b| *b)
+                .count();
+                let ch_hint = format!(
+                    "{ch_connected} connected, {} webhooks{}  ·  WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost & Signal",
+                    ch_cfg.notify.len(),
+                    if ch_pending > 0 { format!("  ·  {ch_pending} pending approval") } else { String::new() }
+                );
+                items.push(row("Channels", ch_hint, "page:channels", ch_connected > 0 || ch_pending > 0));
                 items.push(row("Sounds", format!("{}  ·  when the AI asks, needs a yes, or finishes", onoff(!s.sounds_off)), "toggle:sounds", !s.sounds_off));
                 items.push(row("Short replies", format!("{}  ·  keep final replies as short and easy to scan as possible", onoff(s.short_replies)), "toggle:short", s.short_replies));
                 items.push(row("Make room by itself", format!("{}  ·  at {}% of the model's limit: clears old output, then summarizes if needed", onoff(!s.compact_off), s.limit("compact")), "toggle:compact", !s.compact_off));
@@ -3296,11 +4092,22 @@ impl App {
                 "db" => self.run_db(rest),
                 "mcp" => self.run_mcp(rest),
                 "channel" => self.run_channel(rest),
+                "marketplace" => self.run_marketplace(rest),
                 _ => {}
             }
             return match what {
                 "stay" => self.open_settings(&page, &value),
-                "up" => self.open_settings(match cmd { "server" => "servers", "db" => "dbs", "provider" => "providers", _ => "mcp" }, ""),
+                "up" => self.open_settings(
+                    match cmd {
+                        "server" => "servers",
+                        "db" => "dbs",
+                        "provider" => "providers",
+                        "channel" => "channels",
+                        "marketplace" => "marketplace",
+                        _ => "mcp",
+                    },
+                    "",
+                ),
                 _ => {}
             };
         }
@@ -3308,6 +4115,7 @@ impl App {
             let (title, hint, kind) = match arg {
                 "mcpadd" => ("Add an MCP server", "A name, a space, then the program to start or its address. For example: files npx -y @modelcontextprotocol/server-filesystem .   or   docs https://example.com/mcp", PromptKind::McpAdd),
                 "telegram" => ("Connect Telegram", "In Telegram, open @BotFather, send /newbot and follow it. Paste the token it gives you here. It stays on this computer.", PromptKind::Telegram),
+                "mktsource" => ("Add a plugin marketplace source", "Enter a GitHub repository (owner/repo) or a direct https://.../marketplace.json URL.", PromptKind::MktSource),
                 _ => ("Add a notification", "A name, a space, then the webhook address. For example: team https://hooks.slack.com/services/...", PromptKind::Notify),
             };
             self.overlay = Some(Overlay::Prompt { title: title.to_string(), hint: hint.to_string(), value: String::new(), kind });
@@ -3325,6 +4133,17 @@ impl App {
         }
         match (what, arg) {
             ("noop", _) => return self.open_settings(&page, &value),
+            ("mkt_source", name) => {
+                let on = !crate::marketplace::load_state()
+                    .sources
+                    .iter()
+                    .any(|s| s.name == name && s.enabled);
+                match crate::marketplace::toggle_source(name, on) {
+                    Ok(msg) => self.flash(&msg),
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+                return self.open_settings("marketplace", &value);
+            }
             ("sub_scan", _) => {
                 self.overlay = None;
                 self.run_subscriptions("scan");
@@ -4159,6 +4978,11 @@ impl App {
                             self.run_channel(&format!("notify {}", v.trim()));
                         }
                         self.open_settings("channels", "");
+                    }
+                    PromptKind::MktSource => {
+                        if !v.trim().is_empty() {
+                            self.run_marketplace(&format!("sources add {}", v.trim()));
+                        }
                     }
                 }
             }

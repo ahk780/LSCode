@@ -1723,3 +1723,70 @@ fn screen_short_replies_toggle_persists_and_shows_in_footer() {
     let s = screen(&mut app, 110, 24);
     assert!(!s.contains("short replies"), "{s}");
 }
+
+#[test]
+fn screen_marketplace_and_channels_tui_parity_and_session_sync() {
+    let _files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, mut rx) = app();
+
+    // 1. Bare /marketplace opens the interactive Settings · Marketplace screen.
+    type_text(&mut app, "/marketplace");
+    key(&mut app, KeyCode::Enter);
+    let s = screen(&mut app, 120, 34);
+    assert!(s.contains("Settings · Marketplace") && s.contains("Add plugin source"), "{s}");
+    key(&mut app, KeyCode::Esc);
+
+    // 2. /marketplace disable skill syncs disabled_skills to the live engine WITHOUT clobbering session-only settings!
+    app.settings.permission_mode = PermissionMode::Full;
+    app.settings.temperature = Some(0.9);
+    app.settings.guard_off = true;
+    type_text(&mut app, "/marketplace disable skill plan");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.settings.permission_mode, PermissionMode::Full, "must preserve session permission mode");
+    assert_eq!(app.settings.temperature, Some(0.9), "must preserve session temperature");
+    assert!(app.settings.guard_off, "must preserve session guard setting");
+    assert!(app.settings.disabled_skills.iter().any(|s| s == "plan"), "plan skill disabled in session");
+    let cmds: Vec<Command> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        cmds.iter().any(|c| matches!(c, Command::Settings { settings, .. } if settings.disabled_skills.iter().any(|s| s == "plan"))),
+        "must push updated disabled_skills to engine before ReloadSkills"
+    );
+    assert!(cmds.iter().any(|c| matches!(c, Command::ReloadSkills)), "must trigger ReloadSkills");
+
+    // Re-enable plan cleanly so disk settings are restored.
+    type_text(&mut app, "/marketplace enable skill plan");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.settings.disabled_skills.iter().any(|s| s == "plan"));
+
+    // 3. Settings · MCP server (mcpx) offers live Test connection.
+    let mut mcps = crate::mcp::McpConfig::default();
+    mcps.servers.insert("docs".into(), crate::mcp::parse_target(&["https://example.com/mcp".to_string()]).unwrap());
+    mcps.save().unwrap();
+    app.open_settings("mcpx:docs", "");
+    let s = screen(&mut app, 110, 24);
+    assert!(s.contains("Test connection") && s.contains("Switched on") && s.contains("Remove it"), "{s}");
+    key(&mut app, KeyCode::Esc);
+
+    // 4. Settings · Channels shows all platforms, firewall contacts & activity log entries.
+    type_text(&mut app, "/channel");
+    key(&mut app, KeyCode::Enter);
+    let s = screen(&mut app, 120, 34);
+    assert!(s.contains("Settings · Channels") && s.contains("WhatsApp") && s.contains("Outbound AI contacts") && s.contains("Activity & firewall log"), "{s}");
+    key(&mut app, KeyCode::Esc);
+
+    // 5. Team-shared models clearly display their Team workspace badge in /model picker.
+    let mut tm = model("team:acme/claude-sonnet", "Claude Sonnet (Team)", true);
+    tm.team_name = "Acme".into();
+    tm.team_provider = "Anthropic".into();
+    app.models.push(tm);
+    type_text(&mut app, "/model");
+    key(&mut app, KeyCode::Enter);
+    let s = screen(&mut app, 120, 28);
+    assert!(s.contains("Team Acme (via Anthropic)"), "{s}");
+    key(&mut app, KeyCode::Esc);
+
+    // 6. Filtering "/" finds /team and /marketplace cleanly without polluting the bare root "/" menu.
+    type_text(&mut app, "/team");
+    let s = screen(&mut app, 110, 24);
+    assert!(s.contains("/team") && s.contains("Settings & setup"), "{s}");
+}

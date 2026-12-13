@@ -650,6 +650,20 @@ pub fn clear_log() {
     save_side_state(&st);
 }
 
+/// Returns all currently pending DM pairing requests (newest first).
+pub fn pending_pairs() -> Vec<PendingPair> {
+    let _g = STATE_LOCK.lock().unwrap();
+    let mut list = load_side_state().pending_pairs;
+    list.reverse();
+    list
+}
+
+/// Returns up to `limit` most recent activity & firewall audit log entries (newest first).
+pub fn recent_log(limit: usize) -> Vec<LogEntry> {
+    let _g = STATE_LOCK.lock().unwrap();
+    load_side_state().log.into_iter().rev().take(limit.max(1)).collect()
+}
+
 fn today_key() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
@@ -1928,13 +1942,19 @@ pub fn describe() -> String {
             ));
         }
     }
+    let pending = pending_pairs();
+    if !pending.is_empty() {
+        s.push_str(&format!("  Pending pairs   {} waiting for approval (run: lscode channels pairs)\n", pending.len()));
+    }
     s.push_str(
-        "\nManage all channels visually in LS Code Desktop → Channels, or via CLI:\n\
-         lscode channels whatsapp pair [--phone +15551234567]\n\
-         /channel telegram <bot token>  ·  /channel discord <bot token>\n\
-         /channel slack <xoxb-token> <xapp-token>  ·  /channel matrix <homeserver> <token>\n\
-         /channel mattermost <url> <token>  ·  /channel signal <api-url> <phone>\n\
-         /channel notify <name> <url>  ·  /channel test",
+        "\nManage channels via CLI (`lscode channels --help`), TUI (`/channel`), or LS Code Desktop → Channels:\n\
+         lscode channels whatsapp pair [--phone +15551234567]  ·  lscode channels connect <platform>\n\
+         lscode channels pairs [approve <id> [--outbound] | deny <id>]\n\
+         lscode channels allow <channel> <inbound|outbound|groups> <id> [--mode ask|auto]\n\
+         lscode channels policy <channel> [--dm ...] [--outbound ...] [--limit N]\n\
+         lscode channels webhooks [list | add <name> <url> [--ai] | remove <name> | test]\n\
+         /channel telegram <token> · discord <token> · slack <bot> <app> · matrix <hs> <token>\n\
+         /channel pairs · approve <id> · deny <id> · allow <ch> <list> <id> · contacts · log · test",
     );
     s
 }

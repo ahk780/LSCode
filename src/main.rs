@@ -87,6 +87,14 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
 
+    /// Thinking effort level for this run (e.g. low, medium, high, max).
+    #[arg(long)]
+    effort: Option<String>,
+
+    /// Keep final replies brief and easy to scan for this run.
+    #[arg(long)]
+    short: bool,
+
     /// How much may happen without asking: ask, auto-edit, full or plan.
     #[arg(long, value_name = "MODE")]
     mode: Option<String>,
@@ -186,7 +194,7 @@ enum Sub {
         #[command(subcommand)]
         action: Option<LocalAction>,
     },
-    /// Connect your existing Claude Code, Google AI (Gemini CLI), or Antigravity subscription.
+    /// Connect your existing AI coding subscriptions (Claude Code, Antigravity, Kimi Code, Codex, Gemini CLI, Z.AI, Copilot, OpenCode).
     Subscriptions {
         #[command(subcommand)]
         action: Option<SubAction>,
@@ -214,6 +222,12 @@ enum MarketplaceAction {
         /// Search query (optional)
         #[arg(default_value = "")]
         query: String,
+        /// For `mcp`: filter by transport (`all`, `remote`, `local`, or `nokey`).
+        #[arg(long, default_value = "all")]
+        transport: String,
+        /// For `plugins`: filter by category (e.g. `development`, `productivity`, `security`, or `all`).
+        #[arg(long, default_value = "all")]
+        category: String,
     },
     /// Security-inspect an item before installing (`mcp <name>`, `skill <owner/repo/skill-id>`, or `plugin <name>`).
     Inspect {
@@ -228,12 +242,26 @@ enum MarketplaceAction {
         kind: String,
         /// Identifier (slug, registry name, `owner/repo/skill-id`, or plugin name)
         target: String,
+        /// Custom server name when installing an MCP server.
+        #[arg(long)]
+        name: Option<String>,
+        /// Environment variable `KEY=VALUE` for MCP servers/plugins (repeatable; use `TARGET_ARG=...` for path/arg templates).
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
+        /// HTTP header `NAME=VALUE` for remote MCP servers/plugins (repeatable).
+        #[arg(short = 'H', long = "header", value_name = "NAME=VAL")]
+        header: Vec<String>,
         /// Install skill/plugin into the current project (`.lscode/`) instead of personal home (`~/.lscode/`).
         #[arg(long)]
         project: bool,
         /// Confirm installation even when static security review reports high-risk findings.
         #[arg(long)]
         yes: bool,
+    },
+    /// Live-test an installed MCP server's connectivity, latency, and tools.
+    Test {
+        /// Installed MCP server name (as shown by `lscode marketplace list` or `lscode mcp list`).
+        name: String,
     },
     /// Enable an installed plugin, MCP server, or skill.
     Enable {
@@ -250,7 +278,7 @@ enum MarketplaceAction {
         kind: String,
         id: String,
     },
-    /// Manage plugin marketplace sources (`list`, `add <owner/repo|url>`, `remove <name>`).
+    /// Manage plugin marketplace sources (`list`, `add <owner/repo|url>`, `remove <name>`, `enable <name>`, `disable <name>`).
     Sources {
         #[arg(default_value = "list")]
         op: String,
@@ -260,7 +288,7 @@ enum MarketplaceAction {
 
 #[derive(Subcommand)]
 enum ChannelAction {
-    /// Show status of all configured channels and outbound contacts.
+    /// Show status of all configured channels, pending pairing requests, and webhooks.
     Status,
     /// Link WhatsApp by scanning a QR code right in your terminal (or via 8-digit phone pairing code).
     Whatsapp {
@@ -270,6 +298,114 @@ enum ChannelAction {
         /// Optional phone number with country code (e.g. +15551234567) to link via 8-digit pairing code instead of QR.
         #[arg(long)]
         phone: Option<String>,
+    },
+    /// Connect a messaging platform (`telegram`, `discord`, `slack`, `matrix`, `mattermost`, `signal`, `whatsapp-cloud`).
+    /// Secrets are prompted securely without echoing when omitted from arguments.
+    Connect {
+        /// Platform: telegram, discord, slack, matrix, mattermost, signal, or whatsapp-cloud
+        platform: String,
+        /// Optional connection arguments (e.g. homeserver URL, server URL, phone ID, or phone number).
+        args: Vec<String>,
+    },
+    /// Disconnect a messaging platform and remove its local token/auth (`whatsapp`, `telegram`, `discord`, `slack`, `matrix`, `mattermost`, `signal`).
+    Disconnect {
+        platform: String,
+    },
+    /// List, approve, or deny pending DM pairing requests (`list`, `approve <id|code> [--outbound]`, `deny <id|code>`).
+    Pairs {
+        /// Operation: list (default), approve, or deny
+        #[arg(default_value = "list")]
+        op: String,
+        /// Pairing request ID or 6-digit code (for approve/deny).
+        id: Option<String>,
+        /// With `approve`: also add this sender to Allowed Outbound Contacts (with Ask confirmation).
+        #[arg(long)]
+        outbound: bool,
+    },
+    /// Add a phone number, user ID, or group/channel ID to a channel's inbound, groups, or outbound AI firewall list.
+    Allow {
+        /// Channel: whatsapp, telegram, discord, slack, matrix, mattermost, or signal
+        channel: String,
+        /// Contact list: inbound, outbound, or groups
+        list: String,
+        /// Phone number (e.g. +15551234567), user ID, chat ID, room ID, or group JID
+        id: String,
+        /// Friendly nickname/label (optional)
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Note for the AI or yourself (optional)
+        #[arg(long, default_value = "")]
+        note: String,
+        /// For `outbound`: `ask` (default, confirms before sending) or `auto` (when outbound policy is allowlist_auto)
+        #[arg(long, default_value = "ask")]
+        mode: String,
+    },
+    /// Remove a contact or group from a channel's inbound, outbound, or groups list.
+    Disallow {
+        channel: String,
+        /// Contact list: inbound, outbound, or groups
+        list: String,
+        id: String,
+    },
+    /// View or update a channel's inbound & outbound AI firewall policy.
+    Policy {
+        /// Channel: whatsapp, telegram, discord, slack, matrix, mattermost, or signal
+        channel: String,
+        /// Inbound DM policy: self_only, pairing, allowlist, or open
+        #[arg(long)]
+        dm: Option<String>,
+        /// Group policy: disabled, allowlist_mention, or allowlist_all
+        #[arg(long)]
+        groups: Option<String>,
+        /// Outbound AI contact policy: disabled, ask_first, or allowlist_auto
+        #[arg(long)]
+        outbound: Option<String>,
+        /// Daily outbound AI message limit (0 = unlimited, max 500)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Quiet hours start (`HH:MM`, or `""` to clear)
+        #[arg(long)]
+        quiet_start: Option<String>,
+        /// Quiet hours end (`HH:MM`, or `""` to clear)
+        #[arg(long)]
+        quiet_end: Option<String>,
+        /// Default permission mode for tasks from this channel: ask, auto-edit, plan, or full
+        #[arg(long)]
+        mode: Option<String>,
+        /// Trigger prefix required on messages (or `""` to clear)
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Default project folder for tasks started from this channel
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// Manage outbound webhooks (`list`, `add <name> <url> [--ai]`, `remove <name>`, `ai <name> <on|off>`, `test [name]`).
+    Webhooks {
+        /// Operation: list (default), add, remove, ai, or test
+        #[arg(default_value = "list")]
+        op: String,
+        /// Webhook name (for add, remove, ai, or optional for test)
+        name: Option<String>,
+        /// Webhook URL (for add) or `on`/`off` (for ai)
+        value: Option<String>,
+        /// With `add`: allow the AI to send messages to this webhook (with confirmation)
+        #[arg(long)]
+        ai: bool,
+        /// With `add`: optional formatter (`slack`, `discord`, `teams`, `googlechat`, `ntfy`, `json`)
+        #[arg(long)]
+        kind: Option<String>,
+        /// With `add`: optional note describing this webhook
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Show or clear the recent Channels activity & outbound firewall audit log.
+    Log {
+        /// Number of recent entries to print (default 30)
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Clear the audit log
+        #[arg(long)]
+        clear: bool,
     },
     /// Send a test message through a connected channel (`lscode channels test whatsapp +15551234567 "Hello!"`).
     Test {
@@ -289,6 +425,11 @@ enum SubAction {
     Enable { id: String },
     /// Disable a connected subscription from your model picker.
     Disable { id: String },
+    /// View or toggle automatic connection of detected subscriptions (`on` or `off`).
+    AutoConnect {
+        /// Optional: `on` or `off` (omit to show current setting)
+        mode: Option<String>,
+    },
     /// Run a live connection test for any subscription ID.
     Test { id: String },
     /// Set a custom executable path for a CLI subscription (pass "" to clear).
@@ -309,7 +450,7 @@ enum SubAction {
 
 #[derive(Subcommand)]
 enum LocalAction {
-    /// Show detected hardware, local runtimes, and enabled models.
+    /// Show detected hardware, local runtimes, GPU unload policy, and enabled models.
     List,
     /// Scan this computer for LM Studio, Ollama, and GGUF models.
     Scan,
@@ -319,8 +460,27 @@ enum LocalAction {
     Enable { id: String },
     /// Hide a local model from your model picker.
     Disable { id: String },
+    /// Unload a specific local model (or ALL loaded local models) to free GPU VRAM and system RAM.
+    Unload {
+        /// Optional model ID to unload (omit to unload all loaded local models across Ollama, LM Studio, and built-in runner).
+        id: Option<String>,
+    },
+    /// View or set GPU auto-unload idle timeout (`never`, `turn`, or `<minutes>`).
+    Idle {
+        /// `never`, `turn` (after each turn), or `1`..`1440` minutes. Omit to view current setting.
+        value: Option<String>,
+    },
+    /// View or toggle automatic GPU unload when switching away from a local model (`on` or `off`).
+    UnloadOnSwitch {
+        /// `on` or `off`. Omit to view current setting.
+        value: Option<String>,
+    },
+    /// Set the context window size (in tokens) for a local model.
+    Context { id: String, tokens: u64 },
     /// Add a custom folder containing .gguf models.
     AddFolder { path: String },
+    /// Remove a custom .gguf folder.
+    RemoveFolder { path: String },
     /// Show detected CPU, RAM, and GPU/VRAM specs.
     Hardware,
 }
@@ -405,12 +565,55 @@ enum McpAction {
     },
     /// Remove a server.
     Remove { name: String },
+    /// Enable a disabled MCP server.
+    Enable { name: String },
+    /// Disable an MCP server without removing it.
+    Disable { name: String },
+    /// Live-test an MCP server's connection, latency, and tools.
+    Test { name: String },
     /// Sign in to a server on the web that asks for it (opens your browser).
     Login { name: String },
     /// Forget a server's sign-in.
     Logout { name: String },
     /// List the saved servers.
     List,
+}
+
+fn parse_kv_pairs(pairs: &[String], flag: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for raw in pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            bail!("Invalid {flag} argument \"{raw}\". Expected KEY=VALUE.");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("Invalid {flag} argument \"{raw}\": key cannot be empty.");
+        }
+        map.insert(key.to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+async fn run_mcp_test(name: &str) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| settings::home_dir());
+    let cfg = mcp::McpConfig::read().map_err(|e| anyhow!("{e}"))?;
+    let Some(srv) = cfg.servers.get(name).cloned() else {
+        bail!("There is no MCP server called \"{name}\".");
+    };
+    println!("Testing MCP server \"{name}\"...");
+    let (tools, ms) = mcp::test_server(name, &srv, Settings::load().proxy_mode, &cwd)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    println!("OK — \"{name}\" connected in {ms}ms ({} tool{}):", tools.len(), if tools.len() == 1 { "" } else { "s" });
+    for t in tools.iter().take(40) {
+        let mut_tag = if t.disabled { " [muted]" } else { "" };
+        let desc = if t.description.is_empty() { String::new() } else { format!(" — {}", tools::clip(&t.description, 72)) };
+        println!("  - {}{mut_tag}{desc}", t.name);
+    }
+    if tools.len() > 40 {
+        println!("  ...and {} more", tools.len() - 40);
+    }
+    Ok(())
 }
 
 fn parse_mode(s: &str) -> Result<PermissionMode> {
@@ -636,6 +839,8 @@ fn answer_ssh_prompt() -> bool {
     true
 }
 
+type BoxFut = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>>;
+
 #[tokio::main]
 async fn main() {
     if answer_ssh_prompt() {
@@ -663,13 +868,41 @@ async fn run() -> Result<()> {
         tokio::task::spawn_blocking(update::cleanup);
     }
     match cli.command {
-        Some(Sub::Login) => return auth::login().await,
-        Some(Sub::Logout) => {
+        Some(Sub::Login) => Box::pin(auth::login()).await,
+        Some(Sub::Logout) => Box::pin(async {
             // Background sessions hold the sign-in in memory; they end with it.
             let _ = daemon::stop().await;
-            return auth::logout().await;
+            auth::logout().await
+        }).await,
+        Some(Sub::Providers { action }) => run_providers(action).await,
+        Some(Sub::Local { action }) => run_local(action).await,
+        Some(Sub::Subscriptions { action }) => run_subscriptions(action).await,
+        Some(Sub::Channels { action }) => run_channels(action).await,
+        Some(Sub::Marketplace { action }) => run_marketplace(action).await,
+        Some(Sub::Mcp { action }) => run_mcp(action).await,
+        Some(Sub::Daemon { action }) => run_daemon(action).await,
+        Some(Sub::Crew { action, name }) => run_crew(action, name).await,
+        Some(Sub::Sessions) => run_sessions().await,
+        Some(Sub::DesignCheck { path, url }) => run_design_check(path, url).await,
+        Some(Sub::Attach { id }) => Box::pin(tui::run(Settings::for_new_session(), std::env::current_dir()?, Some(id), tui::Open::Fresh, None)).await,
+        Some(Sub::Update) => run_update().await,
+        Some(Sub::Acp { action }) => run_acp(action).await,
+        Some(Sub::App) => {
+            #[cfg(windows)]
+            return app::run(Settings::for_new_session(), std::env::current_dir()?);
+            #[cfg(not(windows))]
+            bail!("LS Code's window is on Windows for now. Here, run lscode in a terminal: it is the same LS Code.");
         }
-        Some(Sub::Providers { action }) => {
+        Some(Sub::Sound { name, save }) => run_sound(name, save).await,
+        Some(Sub::Whoami) => run_whoami().await,
+        Some(Sub::Team { action, target }) => run_team(action, target).await,
+        None => run_session_entry(cli).await,
+    }
+}
+
+#[inline(never)]
+fn run_providers(action: Option<ProviderAction>) -> BoxFut {
+    Box::pin(async move {
             let list = || {
                 let saved = providers::load().providers;
                 if saved.is_empty() {
@@ -745,9 +978,13 @@ async fn run() -> Result<()> {
                 Ok(text) => println!("{text}\nOpen sessions pick this up after /refresh."),
                 Err(e) => bail!("{e}"),
             }
-            return Ok(());
-        }
-        Some(Sub::Local { action }) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_local(action: Option<LocalAction>) -> BoxFut {
+    Box::pin(async move {
             if matches!(action, Some(LocalAction::Hardware)) {
                 let hw = local::detect_hardware();
                 println!("{}", hw.summary);
@@ -766,6 +1003,11 @@ async fn run() -> Result<()> {
                     let hw = local::detect_hardware();
                     let cfg = local::load_config();
                     println!("Device: {}", hw.summary);
+                    println!(
+                        "GPU unload: auto-unload {}  ·  unload on model switch: {}",
+                        local::idle_unload_label(cfg.idle_unload_mins),
+                        if cfg.unload_on_switch { "ON" } else { "off" }
+                    );
                     if cfg.catalog.is_empty() {
                         println!("No local models scanned yet. Run: lscode local scan");
                     } else {
@@ -812,14 +1054,57 @@ async fn run() -> Result<()> {
                     let msg = local::set_enabled(&id, false).map_err(|e| anyhow!("{e}"))?;
                     println!("{msg}\nOpen sessions pick this up after /refresh.");
                 }
+                LocalAction::Unload { id } => {
+                    let msg = match id {
+                        Some(mid) => local::unload_model(&mid).await.map_err(|e| anyhow!("{e}"))?,
+                        None => local::unload_all().await.map_err(|e| anyhow!("{e}"))?,
+                    };
+                    println!("{msg}");
+                }
+                LocalAction::Idle { value } => match value {
+                    None => println!("Local GPU auto-unload: {}", local::idle_unload_label(local::idle_unload_mins())),
+                    Some(v) => {
+                        let mins = match v.trim().to_ascii_lowercase().as_str() {
+                            "never" | "off" | "none" | "-1" => -1,
+                            "turn" | "each" | "after-turn" | "0" => 0,
+                            n => n.parse::<i32>().map_err(|_| anyhow!("Use `never`, `turn`, or a number of minutes (1–1440)."))?,
+                        };
+                        let msg = local::set_idle_unload_mins(mins).map_err(|e| anyhow!("{e}"))?;
+                        println!("{msg}");
+                    }
+                },
+                LocalAction::UnloadOnSwitch { value } => match value {
+                    None => println!("Unload local model on switch: {}", if local::unload_on_switch_enabled() { "ON" } else { "off" }),
+                    Some(v) => {
+                        let on = match v.trim().to_ascii_lowercase().as_str() {
+                            "on" | "true" | "yes" | "1" => true,
+                            "off" | "false" | "no" | "0" => false,
+                            other => bail!("Unknown value \"{other}\". Use `on` or `off`."),
+                        };
+                        let msg = local::set_unload_on_switch(on).map_err(|e| anyhow!("{e}"))?;
+                        println!("{msg}");
+                    }
+                },
+                LocalAction::Context { id, tokens } => {
+                    let msg = local::set_context(&id, tokens).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
+                }
                 LocalAction::AddFolder { path } => {
                     let msg = local::add_folder(&path).map_err(|e| anyhow!("{e}"))?;
                     println!("{msg}");
                 }
+                LocalAction::RemoveFolder { path } => {
+                    let msg = local::remove_folder(&path).map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
             }
-            return Ok(());
-        }
-        Some(Sub::Subscriptions { action }) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_subscriptions(action: Option<SubAction>) -> BoxFut {
+    Box::pin(async move {
             match action.unwrap_or(SubAction::Status) {
                 SubAction::Status => {
                     let list = subscriptions::detect_all().await;
@@ -865,6 +1150,21 @@ async fn run() -> Result<()> {
                     let msg = subscriptions::set_enabled(&id, false).map_err(|e| anyhow!("{e}"))?;
                     println!("{msg}\nOpen sessions pick this up after /refresh.");
                 }
+                SubAction::AutoConnect { mode } => match mode {
+                    None => {
+                        let on = subscriptions::load_config().auto_connect;
+                        println!("Subscription auto-connect: {}", if on { "ON" } else { "off" });
+                    }
+                    Some(m) => {
+                        let on = match m.trim().to_ascii_lowercase().as_str() {
+                            "on" | "true" | "yes" | "1" => true,
+                            "off" | "false" | "no" | "0" => false,
+                            other => bail!("Unknown value \"{other}\". Use `on` or `off`."),
+                        };
+                        let msg = subscriptions::set_auto_connect(on).map_err(|e| anyhow!("{e}"))?;
+                        println!("{msg}");
+                    }
+                },
                 SubAction::Test { id } => {
                     println!("Testing {id} subscription...");
                     let res = subscriptions::test_connection(&id).await;
@@ -900,9 +1200,13 @@ async fn run() -> Result<()> {
                     println!("{msg}");
                 }
             }
-            return Ok(());
-        }
-        Some(Sub::Channels { action }) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_channels(action: Option<ChannelAction>) -> BoxFut {
+    Box::pin(async move {
             match action.unwrap_or(ChannelAction::Status) {
                 ChannelAction::Status => {
                     println!("{}", channels::describe());
@@ -966,6 +1270,298 @@ async fn run() -> Result<()> {
                         }
                     }
                 }
+                ChannelAction::Connect { platform, args } => {
+                    let cwd = std::env::current_dir().unwrap_or_else(|_| settings::home_dir());
+                    let plat = platform.trim().to_ascii_lowercase();
+                    match plat.as_str() {
+                        "telegram" => {
+                            let token = match args.first() {
+                                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                                _ => read_secret("Telegram bot token from @BotFather (hidden): ")?,
+                            };
+                            let (bot, code) = channels::telegram_connect(&token, &cwd).await.map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected Telegram bot @{bot}.\nOpen https://t.me/{bot} and send:\n  /pair {code}");
+                        }
+                        "discord" => {
+                            let token = match args.first() {
+                                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                                _ => read_secret("Discord Bot Token (hidden): ")?,
+                            };
+                            let (name, _) = channels::discord::connect(&token, &cwd).await.map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected Discord bot {name}. Manage allowed users & firewall with `lscode channels allow` or `lscode channels policy discord`.");
+                        }
+                        "slack" => {
+                            let bot_token = match args.first() {
+                                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                                _ => read_secret("Slack Bot Token (xoxb-..., hidden): ")?,
+                            };
+                            let app_token = match args.get(1) {
+                                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                                _ => read_secret("Slack App-Level Token (xapp-..., hidden): ")?,
+                            };
+                            let (bot, team) = channels::slack::connect(&bot_token, &app_token, &cwd).await.map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected Slack bot {bot} in {team} via Socket Mode.");
+                        }
+                        "matrix" => {
+                            let hs = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect matrix <homeserver-url> [access-token]"))?;
+                            let token = match args.get(1) {
+                                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                                _ => read_secret("Matrix access token (hidden): ")?,
+                            };
+                            let uid = channels::matrix::connect(&hs, &token, &cwd).await.map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected Matrix as {uid}.");
+                        }
+                        "mattermost" => {
+                            let url = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect mattermost <server-url> [token]"))?;
+                            let token = match args.get(1) {
+                                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                                _ => read_secret("Mattermost personal/bot access token (hidden): ")?,
+                            };
+                            let user = channels::mattermost::connect(&url, &token, &cwd).await.map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected Mattermost as @{user}.");
+                        }
+                        "signal" => {
+                            let url = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect signal <signal-cli-rest-api-url> <+phone>"))?;
+                            let phone = args.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect signal <signal-cli-rest-api-url> <+phone>"))?;
+                            let p = channels::signal::connect(&url, &phone, &cwd).await.map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected Signal ({p}).");
+                        }
+                        "whatsapp-cloud" | "whatsapp_cloud" | "wacloud" => {
+                            let phone_id = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect whatsapp-cloud <phone-number-id> [permanent-token]"))?;
+                            let token = match args.get(1) {
+                                Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                                _ => read_secret("WhatsApp Business Cloud API permanent token (hidden): ")?,
+                            };
+                            channels::whatsapp::save_cloud_api(&phone_id, &token, &cwd).map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("Saved WhatsApp Business Cloud API (Phone ID {phone_id}).");
+                        }
+                        "whatsapp" => bail!("Use `lscode channels whatsapp pair [--phone +15551234567]` to link WhatsApp QR, or `lscode channels connect whatsapp-cloud <phone-id>` for Cloud API."),
+                        other => bail!("Unknown platform \"{other}\". Use: telegram, discord, slack, matrix, mattermost, signal, or whatsapp-cloud."),
+                    }
+                }
+                ChannelAction::Disconnect { platform } => {
+                    let plat = platform.trim().to_ascii_lowercase();
+                    match plat.as_str() {
+                        "whatsapp" => {
+                            if daemon::channel_rpc("wa_disconnect", serde_json::json!({}), false).await.is_err() {
+                                channels::whatsapp::wipe_and_disable().map_err(|e| anyhow!("{e}"))?;
+                            }
+                            println!("WhatsApp unlinked and local auth removed.");
+                        }
+                        "telegram" => {
+                            let removed = channels::telegram_off().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "Telegram disconnected and bot token removed." } else { "Telegram was not connected." });
+                        }
+                        "discord" => {
+                            let removed = channels::discord::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "Discord disconnected and bot token removed." } else { "Discord was not connected." });
+                        }
+                        "slack" => {
+                            let removed = channels::slack::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "Slack disconnected and tokens removed." } else { "Slack was not connected." });
+                        }
+                        "matrix" => {
+                            let removed = channels::matrix::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "Matrix disconnected and token removed." } else { "Matrix was not connected." });
+                        }
+                        "mattermost" => {
+                            let removed = channels::mattermost::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "Mattermost disconnected and token removed." } else { "Mattermost was not connected." });
+                        }
+                        "signal" => {
+                            let removed = channels::signal::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "Signal disconnected." } else { "Signal was not connected." });
+                        }
+                        other => bail!("Unknown platform \"{other}\". Use: whatsapp, telegram, discord, slack, matrix, mattermost, or signal."),
+                    }
+                }
+                ChannelAction::Pairs { op, id, outbound } => match op.to_ascii_lowercase().as_str() {
+                    "list" | "ls" => {
+                        let list = channels::pending_pairs();
+                        if list.is_empty() {
+                            println!("No pending pairing requests.");
+                        } else {
+                            println!("Pending pairing requests ({}):", list.len());
+                            for p in list {
+                                println!("  [{}] code={}  id={}  {} ({})  \"{}\"", p.channel, p.code, p.id, p.sender_name, p.sender_id, p.preview);
+                            }
+                            println!("\nApprove: lscode channels pairs approve <code> [--outbound]\nDeny:    lscode channels pairs deny <code>");
+                        }
+                    }
+                    "approve" | "ok" => {
+                        let target = id.ok_or_else(|| anyhow!("Pass a pairing code or ID: lscode channels pairs approve <code> [--outbound]"))?;
+                        match daemon::channel_rpc("pair_approve", serde_json::json!({ "id": target, "also_outbound": outbound }), false).await {
+                            Ok(v) => println!(
+                                "Approved {} ({}) on {}{}.",
+                                v["sender_name"].as_str().unwrap_or(""),
+                                v["sender_id"].as_str().unwrap_or(""),
+                                v["channel"].as_str().unwrap_or(""),
+                                if outbound { " (inbound + outbound)" } else { " (inbound)" }
+                            ),
+                            Err(_) => {
+                                let pair = channels::approve_pair(&target, outbound).map_err(|e| anyhow!("{e}"))?;
+                                println!("Approved {} ({}) on {}{}.", pair.sender_name, pair.sender_id, pair.channel, if outbound { " (inbound + outbound)" } else { " (inbound)" });
+                            }
+                        }
+                    }
+                    "deny" | "reject" | "rm" => {
+                        let target = id.ok_or_else(|| anyhow!("Pass a pairing code or ID: lscode channels pairs deny <code>"))?;
+                        let removed = if daemon::channel_rpc("pair_deny", serde_json::json!({ "id": target }), false).await.is_ok() {
+                            true
+                        } else {
+                            channels::deny_pair(&target).map_err(|e| anyhow!("{e}"))?
+                        };
+                        println!("{}", if removed { "Pairing request denied and removed." } else { "Pairing request not found." });
+                    }
+                    other => bail!("Unknown pairs action \"{other}\". Use: list, approve <code|id> [--outbound], or deny <code|id>."),
+                },
+                ChannelAction::Allow { channel, list, id, label, note, mode } => {
+                    let ch = channel.trim().to_ascii_lowercase();
+                    let list_norm = match list.trim().to_ascii_lowercase().as_str() {
+                        "group" | "groups" => "groups",
+                        "inbound" | "senders" | "in" => "inbound",
+                        "outbound" | "out" => "outbound",
+                        other => bail!("Unknown list \"{other}\". Use `inbound`, `outbound`, or `groups`."),
+                    };
+                    channels::add_contact(&ch, list_norm, &id, &label, &note, &mode).map_err(|e| anyhow!("{e}"))?;
+                    println!("Saved {id} in {ch} {list_norm} list.");
+                }
+                ChannelAction::Disallow { channel, list, id } => {
+                    let ch = channel.trim().to_ascii_lowercase();
+                    let list_norm = match list.trim().to_ascii_lowercase().as_str() {
+                        "group" | "groups" => "groups",
+                        "inbound" | "senders" | "in" => "inbound",
+                        "outbound" | "out" => "outbound",
+                        other => bail!("Unknown list \"{other}\". Use `inbound`, `outbound`, or `groups`."),
+                    };
+                    let removed = channels::remove_contact(&ch, list_norm, &id).map_err(|e| anyhow!("{e}"))?;
+                    println!("{}", if removed { format!("Removed {id} from {ch} {list_norm} list.") } else { format!("{id} was not in {ch} {list_norm} list.") });
+                }
+                ChannelAction::Policy { channel, dm, groups, outbound, limit, quiet_start, quiet_end, mode, prefix, folder } => {
+                    let ch = channel.trim().to_ascii_lowercase();
+                    let mut patch = serde_json::Map::new();
+                    if let Some(v) = dm { patch.insert("dm_policy".into(), serde_json::json!(v)); }
+                    if let Some(v) = groups { patch.insert("group_policy".into(), serde_json::json!(v)); }
+                    if let Some(v) = outbound { patch.insert("outbound_policy".into(), serde_json::json!(v)); }
+                    if let Some(v) = limit { patch.insert("daily_outbound_limit".into(), serde_json::json!(v)); }
+                    if let Some(v) = quiet_start { patch.insert("quiet_start".into(), serde_json::json!(v)); }
+                    if let Some(v) = quiet_end { patch.insert("quiet_end".into(), serde_json::json!(v)); }
+                    if let Some(v) = mode { patch.insert("permission_mode".into(), serde_json::json!(v)); }
+                    if let Some(v) = prefix { patch.insert("trigger_prefix".into(), serde_json::json!(v)); }
+                    if let Some(v) = folder { patch.insert("folder".into(), serde_json::json!(v)); }
+                    if !patch.is_empty() {
+                        channels::save_policy(&ch, &serde_json::Value::Object(patch)).map_err(|e| anyhow!("{e}"))?;
+                        let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                        println!("Updated policy for {ch}.");
+                    }
+                    let mut cfg = channels::Config::load();
+                    let Some(pol) = cfg.policy_mut(&ch) else {
+                        bail!("Channel \"{ch}\" is not connected yet.");
+                    };
+                    println!("Policy for {ch}:");
+                    println!("  DM policy:       {:?}", pol.dm_policy);
+                    println!("  Group policy:    {:?}", pol.group_policy);
+                    println!("  Outbound policy: {:?}  (daily limit: {})", pol.outbound_policy, if pol.daily_outbound_limit == 0 { "unlimited".to_string() } else { pol.daily_outbound_limit.to_string() });
+                    println!("  Permission mode: {}", pol.permission_mode);
+                    println!("  Trigger prefix:  {}", if pol.trigger_prefix.is_empty() { "(none)" } else { &pol.trigger_prefix });
+                    println!("  Quiet hours:     {}", if pol.quiet_start.is_empty() || pol.quiet_end.is_empty() { "(off)".to_string() } else { format!("{}–{}", pol.quiet_start, pol.quiet_end) });
+                    println!("  Project folder:  {}", if pol.folder.is_empty() { "(default)" } else { &pol.folder });
+                    println!("  Inbound allowed: {}  ·  Groups: {}  ·  Outbound contacts: {}", pol.allowed_senders.len(), pol.allowed_groups.len(), pol.outbound_contacts.len());
+                }
+                ChannelAction::Webhooks { op, name, value, ai, kind, note } => match op.to_ascii_lowercase().as_str() {
+                    "list" | "ls" => {
+                        let cfg = channels::Config::load();
+                        if cfg.notify.is_empty() {
+                            println!("No webhooks configured. Add one with: lscode channels webhooks add <name> <url> [--ai]");
+                        } else {
+                            for n in &cfg.notify {
+                                println!(
+                                    "  - {:<18} ({})  ai_send={}{}",
+                                    n.name,
+                                    channels::webhooks::kind_label(n.kind),
+                                    if n.allow_ai_send { "ON" } else { "off" },
+                                    if n.note.is_empty() { String::new() } else { format!("  ·  {}", n.note) }
+                                );
+                            }
+                        }
+                    }
+                    "add" => {
+                        let n = name.ok_or_else(|| anyhow!("Usage: lscode channels webhooks add <name> <url> [--ai]"))?;
+                        let u = value.ok_or_else(|| anyhow!("Usage: lscode channels webhooks add <name> <url> [--ai]"))?;
+                        let k = channels::webhooks::notify_add_ex(&n, &u, kind.as_deref(), None, ai, &note).map_err(|e| anyhow!("{e}"))?;
+                        println!("Saved webhook \"{n}\" ({}){}.", channels::webhooks::kind_label(k), if ai { " · AI send enabled (asks first)" } else { "" });
+                    }
+                    "remove" | "rm" => {
+                        let n = name.ok_or_else(|| anyhow!("Usage: lscode channels webhooks remove <name>"))?;
+                        let ok = channels::notify_remove(&n).map_err(|e| anyhow!("{e}"))?;
+                        println!("{}", if ok { format!("Removed webhook \"{n}\".") } else { format!("There is no webhook called \"{n}\".") });
+                    }
+                    "ai" => {
+                        let n = name.ok_or_else(|| anyhow!("Usage: lscode channels webhooks ai <name> <on|off>"))?;
+                        let v = value.ok_or_else(|| anyhow!("Usage: lscode channels webhooks ai <name> <on|off>"))?;
+                        let on = match v.trim().to_ascii_lowercase().as_str() {
+                            "on" | "true" | "yes" | "1" => true,
+                            "off" | "false" | "no" | "0" => false,
+                            other => bail!("Unknown value \"{other}\". Use `on` or `off`."),
+                        };
+                        let ok = channels::webhooks::notify_set_ai(&n, on).map_err(|e| anyhow!("{e}"))?;
+                        if !ok {
+                            bail!("There is no webhook called \"{n}\".");
+                        }
+                        println!("{}", if on { format!("AI can now send to webhook \"{n}\" (with confirmation).") } else { format!("Disabled AI sending for webhook \"{n}\".") });
+                    }
+                    "test" => {
+                        let folder = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+                        if let Some(n) = name {
+                            let msg = channels::webhooks::send_named(&n, "test", &folder, "Test notification from LS Code CLI.").await.map_err(|e| anyhow!("{e}"))?;
+                            println!("{msg}");
+                        } else {
+                            let lines = channels::notify_all("test", &folder, "Test notification from LS Code CLI.").await;
+                            if lines.is_empty() {
+                                println!("No webhooks configured yet.");
+                            } else {
+                                println!("{}", lines.join("\n"));
+                            }
+                        }
+                    }
+                    other => bail!("Unknown webhooks action \"{other}\". Use: list, add, remove, ai, or test."),
+                },
+                ChannelAction::Log { limit, clear } => {
+                    if clear {
+                        if daemon::channel_rpc("clear_log", serde_json::json!({}), false).await.is_err() {
+                            channels::clear_log();
+                        }
+                        println!("Channels activity log cleared.");
+                    } else {
+                        let entries = channels::recent_log(limit);
+                        if entries.is_empty() {
+                            println!("No channel activity recorded yet.");
+                        } else {
+                            for e in entries {
+                                let status = if e.ok { "ok" } else { "ERR" };
+                                println!("  [{:<10}] {:<7} ({status}) {} — {}", e.channel, e.direction, if e.peer_name.is_empty() { &e.peer_id } else { &e.peer_name }, e.text);
+                            }
+                        }
+                    }
+                }
                 ChannelAction::Test { channel, target, message } => {
                     let res = daemon::channel_rpc(
                         "send_outbound",
@@ -977,9 +1573,13 @@ async fn run() -> Result<()> {
                     println!("Sent: {res}");
                 }
             }
-            return Ok(());
-        }
-        Some(Sub::Marketplace { action }) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_marketplace(action: Option<MarketplaceAction>) -> BoxFut {
+    Box::pin(async move {
             let cwd = std::env::current_dir().unwrap_or_else(|_| settings::home_dir());
             match action.unwrap_or(MarketplaceAction::List) {
                 MarketplaceAction::List => {
@@ -1034,9 +1634,9 @@ async fn run() -> Result<()> {
                         }
                     }
                 }
-                MarketplaceAction::Search { kind, query } => match kind.to_ascii_lowercase().as_str() {
+                MarketplaceAction::Search { kind, query, transport, category } => match kind.to_ascii_lowercase().as_str() {
                     "mcp" | "mcps" => {
-                        let page = marketplace::search_mcp(&query, None, "all", 25).await;
+                        let page = marketplace::search_mcp(&query, None, &transport, 25).await;
                         if let Some(err) = page.source_error {
                             eprintln!("Note: {err}");
                         }
@@ -1057,7 +1657,7 @@ async fn run() -> Result<()> {
                         }
                     }
                     "plugin" | "plugins" => {
-                        let (items, _, err) = marketplace::search_plugins(&query, "all", "all").await;
+                        let (items, _, err) = marketplace::search_plugins(&query, "all", &category).await;
                         if let Some(e) = err {
                             eprintln!("Note: {e}");
                         }
@@ -1115,6 +1715,18 @@ async fn run() -> Result<()> {
                         } else if let Some(cmd) = &ins.item.command {
                             println!("Command: {cmd} {}", ins.item.args.join(" "));
                         }
+                        if !ins.item.env_vars.is_empty() {
+                            println!("Environment variables (pass with -e KEY=VAL):");
+                            for e in &ins.item.env_vars {
+                                println!("  - {}{}  {}", e.name, if e.required { " [required]" } else { "" }, e.description);
+                            }
+                        }
+                        if !ins.item.headers.is_empty() {
+                            println!("HTTP headers (pass with -H NAME=VAL):");
+                            for h in &ins.item.headers {
+                                println!("  - {}{}  {}", h.name, if h.required { " [required]" } else { "" }, h.description);
+                            }
+                        }
                         println!("Security: [{}] {}", ins.security.risk.to_uppercase(), ins.security.score_label);
                         for c in &ins.security.checks {
                             println!("  - [{}] {}: {}", c.severity, c.title, c.detail);
@@ -1122,8 +1734,10 @@ async fn run() -> Result<()> {
                     }
                     other => bail!("Unknown type \"{other}\". Use `mcp`, `skill`, or `plugin`."),
                 },
-                MarketplaceAction::Install { kind, target, project, yes } => {
+                MarketplaceAction::Install { kind, target, name, env, header, project, yes } => {
                     let scope = if project { "project" } else { "personal" };
+                    let env_map = parse_kv_pairs(&env, "--env")?;
+                    let header_map = parse_kv_pairs(&header, "--header")?;
                     match kind.to_ascii_lowercase().as_str() {
                         "skill" | "skills" => {
                             let parts: Vec<&str> = target.trim().split('/').collect();
@@ -1139,7 +1753,7 @@ async fn run() -> Result<()> {
                             let (slug, path) = marketplace::install_skill_from_registry(&repo, &sid, scope, &cwd)
                                 .await
                                 .map_err(|e| anyhow!("{e}"))?;
-                            println!("Installed skill `{slug}` to {}", path.display());
+                            println!("Installed skill `{slug}` to {}. Open sessions pick this up after /refresh.", path.display());
                         }
                         "mcp" | "mcps" => {
                             let page = marketplace::search_mcp(&target, None, "all", 25).await;
@@ -1152,9 +1766,9 @@ async fn run() -> Result<()> {
                             if ins.security.risk == "high" && !yes {
                                 bail!("High-risk security findings detected in {target}. Run `lscode marketplace inspect mcp {target}` first, or re-run with --yes to confirm.");
                             }
-                            let name = marketplace::install_mcp_item(&ins.item, None, &std::collections::BTreeMap::new(), &std::collections::BTreeMap::new())
-                                .map_err(|e| anyhow!("{e}"))?;
-                            println!("Installed MCP server `{name}` into ~/.lscode/mcp.json.");
+                            let installed_name = marketplace::install_mcp_item(&ins.item, name.as_deref(), &env_map, &header_map)
+                                .map_err(|e| anyhow!("{e} (hint: pass -e KEY=VALUE or -H NAME=VALUE; run `lscode marketplace inspect mcp {target}` to see required settings)"))?;
+                            println!("Installed MCP server `{installed_name}` into ~/.lscode/mcp.json.\nTest it with: lscode marketplace test {installed_name}");
                         }
                         "plugin" | "plugins" => {
                             let (items, _, _) = marketplace::search_plugins(&target, "all", "all").await;
@@ -1170,12 +1784,12 @@ async fn run() -> Result<()> {
                                 &preview,
                                 scope,
                                 &cwd,
-                                &std::collections::BTreeMap::new(),
-                                &std::collections::BTreeMap::new(),
+                                &env_map,
+                                &header_map,
                             )
-                            .map_err(|e| anyhow!("{e}"))?;
+                            .map_err(|e| anyhow!("{e} (hint: pass -e KEY=VALUE or -H NAME=VALUE)"))?;
                             println!(
-                                "Installed plugin `{}` ({} MCP, {} skills, {} commands, {} agents).",
+                                "Installed plugin `{}` ({} MCP, {} skills, {} commands, {} agents). Open sessions pick this up after /refresh.",
                                 rec.name,
                                 rec.mcp_servers.len(),
                                 rec.skills.len(),
@@ -1185,6 +1799,9 @@ async fn run() -> Result<()> {
                         }
                         other => bail!("Unknown type \"{other}\". Use `mcp`, `skill`, or `plugin`."),
                     }
+                }
+                MarketplaceAction::Test { name } => {
+                    run_mcp_test(&name).await?;
                 }
                 MarketplaceAction::Enable { kind, id } => {
                     let msg = match kind.to_ascii_lowercase().as_str() {
@@ -1227,6 +1844,16 @@ async fn run() -> Result<()> {
                         let msg = marketplace::remove_custom_source(&t).map_err(|e| anyhow!("{e}"))?;
                         println!("{msg}");
                     }
+                    "enable" | "on" => {
+                        let t = target.ok_or_else(|| anyhow!("Pass the source name to enable."))?;
+                        let msg = marketplace::toggle_source(&t, true).map_err(|e| anyhow!("{e}"))?;
+                        println!("{msg}");
+                    }
+                    "disable" | "off" => {
+                        let t = target.ok_or_else(|| anyhow!("Pass the source name to disable."))?;
+                        let msg = marketplace::toggle_source(&t, false).map_err(|e| anyhow!("{e}"))?;
+                        println!("{msg}");
+                    }
                     _ => {
                         let st = marketplace::load_state();
                         for s in st.sources {
@@ -1235,9 +1862,13 @@ async fn run() -> Result<()> {
                     }
                 },
             }
-            return Ok(());
-        }
-        Some(Sub::Mcp { action }) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_mcp(action: McpAction) -> BoxFut {
+    Box::pin(async move {
             match action {
                 McpAction::Add { name, target } => {
                     // lscode mcp add x "npx -y pkg": one quoted word that is a whole command line.
@@ -1275,6 +1906,17 @@ async fn run() -> Result<()> {
                         bail!("There is no MCP server called {name}.");
                     }
                 }
+                McpAction::Enable { name } => {
+                    mcp::set_default(&name, false)?;
+                    println!("Enabled MCP server \"{name}\". Open sessions pick this up after /mcp reload.");
+                }
+                McpAction::Disable { name } => {
+                    mcp::set_default(&name, true)?;
+                    println!("Disabled MCP server \"{name}\". Open sessions pick this up after /mcp reload.");
+                }
+                McpAction::Test { name } => {
+                    run_mcp_test(&name).await?;
+                }
                 McpAction::List => {
                     let cfg = mcp::McpConfig::load();
                     if cfg.servers.is_empty() {
@@ -1286,19 +1928,27 @@ async fn run() -> Result<()> {
                     }
                 }
             }
-            return Ok(());
-        }
-        Some(Sub::Daemon { action }) => {
-            return match action.as_deref() {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_daemon(action: Option<String>) -> BoxFut {
+    Box::pin(async move {
+            match action.as_deref() {
                 None => daemon::serve().await,
                 Some("stop") => {
                     println!("{}", if daemon::stop().await? { "The background service and its sessions are stopped." } else { "The background service is not running." });
                     Ok(())
                 }
                 Some(other) => bail!("Unknown action \"{other}\". Use: lscode daemon stop"),
-            };
-        }
-        Some(Sub::Crew { action, name }) => {
+            }
+    })
+}
+
+#[inline(never)]
+fn run_crew(action: Option<String>, name: Vec<String>) -> BoxFut {
+    Box::pin(async move {
             let Some(action) = action else {
                 println!("{}", crew::describe());
                 return Ok(());
@@ -1366,9 +2016,13 @@ async fn run() -> Result<()> {
                 Ok(said) => println!("{said}"),
                 Err(e) => bail!(e),
             }
-            return Ok(());
-        }
-        Some(Sub::Sessions) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_sessions() -> BoxFut {
+    Box::pin(async move {
             let list = daemon::list().await?;
             if list.is_empty() {
                 println!("No sessions are running in the background.");
@@ -1380,9 +2034,13 @@ async fn run() -> Result<()> {
                 println!("{:<10} {:<18} {:<34} {}", s.id, state, tools::clip(&history::short_folder(&s.cwd, 32), 32), tools::clip(&s.title, 60));
             }
             println!("\nOpen one with: lscode attach <id>");
-            return Ok(());
-        }
-        Some(Sub::DesignCheck { path, url }) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_design_check(path: Option<String>, url: Option<String>) -> BoxFut {
+    Box::pin(async move {
             let cwd = std::env::current_dir()?;
             let mut failed = false;
             if path.is_some() || url.is_none() {
@@ -1403,10 +2061,13 @@ async fn run() -> Result<()> {
             if failed {
                 std::process::exit(1);
             }
-            return Ok(());
-        }
-        Some(Sub::Attach { id }) => return tui::run(Settings::for_new_session(), std::env::current_dir()?, Some(id), tui::Open::Fresh, None).await,
-        Some(Sub::Update) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_update() -> BoxFut {
+    Box::pin(async move {
             if store::packaged() {
                 println!("{}", store::UPDATE_NOTE);
                 return Ok(());
@@ -1424,22 +2085,24 @@ async fn run() -> Result<()> {
                     println!("Updated LS Code{version} at {}. Start lscode again to use it.", path.display());
                 }
             }
-            return Ok(());
-        }
-        Some(Sub::Acp { action }) => {
-            return match action.as_deref() {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_acp(action: Option<String>) -> BoxFut {
+    Box::pin(async move {
+            match action.as_deref() {
                 None => acp::serve().await,
                 Some("login") => auth::login().await,
                 Some(other) => bail!("lscode acp does not know \"{other}\". Editors start it as: lscode acp"),
-            };
-        }
-        Some(Sub::App) => {
-            #[cfg(windows)]
-            return app::run(Settings::for_new_session(), std::env::current_dir()?);
-            #[cfg(not(windows))]
-            bail!("LS Code's window is on Windows for now. Here, run lscode in a terminal: it is the same LS Code.");
-        }
-        Some(Sub::Sound { name, save }) => {
+            }
+    })
+}
+
+#[inline(never)]
+fn run_sound(name: Option<String>, save: Option<String>) -> BoxFut {
+    Box::pin(async move {
             let wanted: Vec<sound::Cue> = match name.as_deref() {
                 None => sound::Cue::ALL.to_vec(),
                 Some(n) => vec![sound::Cue::ALL.into_iter().find(|c| c.name() == n.to_lowercase()).ok_or_else(|| anyhow!("There is no sound called \"{n}\". The sounds are: question, attention, done, failed."))?],
@@ -1456,15 +2119,23 @@ async fn run() -> Result<()> {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
             }
-            return Ok(());
-        }
-        Some(Sub::Whoami) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_whoami() -> BoxFut {
+    Box::pin(async move {
             let (_, remote) = connect_config().await?;
             let team_note = remote.team.as_ref().map(|t| format!(" · team: {} ({})", t.name, t.role)).unwrap_or_default();
             println!("{} ({} plan){} on {}", remote.account.email, remote.account.plan.map(|p| p.name).unwrap_or_else(|| "no".into()), team_note, base_url());
-            return Ok(());
-        }
-        Some(Sub::Team { action, target }) => {
+            Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_team(action: Option<String>, target: Option<String>) -> BoxFut {
+    Box::pin(async move {
             let (api, remote) = connect_config().await?;
             match action.as_deref().unwrap_or("status").to_ascii_lowercase().as_str() {
                 "status" | "list" | "ls" => {
@@ -1524,14 +2195,16 @@ async fn run() -> Result<()> {
                 }
                 other => bail!("Unknown team action \"{other}\". Use: lscode team [status | use <name|id|personal>]"),
             }
-            return Ok(());
-        }
-        None => {}
-    }
+            Ok(())
+    })
+}
 
+#[inline(never)]
+fn run_session_entry(cli: Cli) -> BoxFut {
+    Box::pin(async move {
     // A model named on the command line is the user's word for this run, also over what a resumed session had.
     let asked_model = cli.model.clone();
-    let (mode, model, budget, no_guard) = (cli.mode, cli.model, cli.budget, cli.no_guard);
+    let (mode, model, effort, short, budget, no_guard) = (cli.mode, cli.model, cli.effort, cli.short, cli.budget, cli.no_guard);
     // Worked out inside each branch, so that with -p a wrong --mode is reported the way the
     // script asked for (as a result object), not only as a line on standard error.
     let session_settings = move || -> Result<(Settings, std::path::PathBuf)> {
@@ -1541,6 +2214,13 @@ async fn run() -> Result<()> {
         }
         if let Some(m) = model {
             settings.model_main = Some(m);
+        }
+        if let Some(e) = effort {
+            let clean = e.trim().to_ascii_lowercase();
+            settings.effort = if clean.is_empty() || matches!(clean.as_str(), "default" | "none" | "off") { None } else { Some(clean) };
+        }
+        if short {
+            settings.short_replies = true;
         }
         if let Some(b) = budget {
             settings.task_budget_usd = Some(b);
@@ -1613,11 +2293,12 @@ async fn run() -> Result<()> {
         None => {
             let (settings, cwd) = session_settings()?;
             let open = if cli.carry_on { tui::Open::Latest } else if cli.resume { tui::Open::Pick } else { tui::Open::Fresh };
-            let res = tui::run(settings, cwd, None, open, asked_model).await;
+            let res = Box::pin(tui::run(settings, cwd, None, open, asked_model)).await;
             local::stop_managed_server();
             res
         }
     }
+    })
 }
 
 /// The most that `lscode -p -` reads from standard input.
@@ -1920,7 +2601,7 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
                     Access::Server => "allow commands on servers with --mode full, or mark the server trusted with /server trust",
                     Access::Publish => "allow publishing with --mode full",
                     Access::Database => "allow database changes with --mode full",
-                    Access::Channel => "allow outbound contacts as 'auto' in LS Code → Channels",
+                    Access::Channel => "allow outbound contacts as 'auto' with `lscode channels allow <ch> outbound <id> --mode auto` or in LS Code → Channels",
                     _ => "allow file changes with --mode auto-edit or --mode full",
                 };
                 // The guard holds in ask and auto-edit. Full access asks nothing, and --no-guard lets a guarded step through in the other modes.
@@ -2029,5 +2710,66 @@ mod print_tests {
             assert!(early.get(key).is_some(), "{key}");
         }
         assert!(anyhow::Error::new(NotSignedIn("x")).downcast_ref::<NotSignedIn>().is_some());
+    }
+
+    #[test]
+    fn cli_flags_and_subcommands_parse_with_full_ui_parity() {
+        // Top-level --effort and --short work in headless -p mode
+        let cli = Cli::try_parse_from(["lscode", "--model", "ls-coder", "--effort", "high", "--short", "-p", "hi"]).unwrap();
+        assert_eq!(cli.model.as_deref(), Some("ls-coder"));
+        assert_eq!(cli.effort.as_deref(), Some("high"));
+        assert!(cli.short);
+        assert_eq!(cli.print.as_deref(), Some("hi"));
+
+        // Marketplace: search filters, install env/header/name, test, sources toggle
+        let cli = Cli::try_parse_from(["lscode", "marketplace", "search", "mcp", "github", "--transport", "remote"]).unwrap();
+        assert!(matches!(cli.command, Some(Sub::Marketplace { action: Some(MarketplaceAction::Search { ref kind, ref query, ref transport, .. }) }) if kind == "mcp" && query == "github" && transport == "remote"));
+
+        let cli = Cli::try_parse_from([
+            "lscode", "marketplace", "install", "mcp", "github", "--name", "gh",
+            "-e", "GITHUB_TOKEN=abc", "-H", "X-Api=123", "--yes",
+        ]).unwrap();
+        match cli.command {
+            Some(Sub::Marketplace { action: Some(MarketplaceAction::Install { kind, target, name, env, header, yes, .. }) }) => {
+                assert_eq!((kind.as_str(), target.as_str(), name.as_deref(), yes), ("mcp", "github", Some("gh"), true));
+                assert_eq!(parse_kv_pairs(&env, "--env").unwrap().get("GITHUB_TOKEN").map(String::as_str), Some("abc"));
+                assert_eq!(parse_kv_pairs(&header, "--header").unwrap().get("X-Api").map(String::as_str), Some("123"));
+            }
+            _ => panic!("expected marketplace install"),
+        }
+        assert!(parse_kv_pairs(&["MISSING_EQUALS".to_string()], "--env").is_err());
+
+        let cli = Cli::try_parse_from(["lscode", "marketplace", "test", "context7"]).unwrap();
+        assert!(matches!(cli.command, Some(Sub::Marketplace { action: Some(MarketplaceAction::Test { ref name }) }) if name == "context7"));
+
+        let cli = Cli::try_parse_from(["lscode", "marketplace", "sources", "disable", "official-plugins"]).unwrap();
+        assert!(matches!(cli.command, Some(Sub::Marketplace { action: Some(MarketplaceAction::Sources { ref op, target: Some(ref t) }) }) if op == "disable" && t == "official-plugins"));
+
+        // MCP: enable, disable, test
+        assert!(matches!(Cli::try_parse_from(["lscode", "mcp", "test", "docs"]).unwrap().command, Some(Sub::Mcp { action: McpAction::Test { ref name } }) if name == "docs"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "mcp", "disable", "docs"]).unwrap().command, Some(Sub::Mcp { action: McpAction::Disable { ref name } }) if name == "docs"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "mcp", "enable", "docs"]).unwrap().command, Some(Sub::Mcp { action: McpAction::Enable { ref name } }) if name == "docs"));
+
+        // Channels: connect, disconnect, pairs, allow, disallow, policy, webhooks, log
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "connect", "discord"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Connect { ref platform, .. }) }) if platform == "discord"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "disconnect", "whatsapp"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Disconnect { ref platform }) }) if platform == "whatsapp"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "pairs", "approve", "123456", "--outbound"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Pairs { ref op, id: Some(ref id), outbound: true }) }) if op == "approve" && id == "123456"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "allow", "whatsapp", "outbound", "+15551234567", "--mode", "auto", "--label", "Ops"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Allow { ref channel, ref list, ref mode, ref label, .. }) }) if channel == "whatsapp" && list == "outbound" && mode == "auto" && label == "Ops"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "policy", "whatsapp", "--dm", "pairing", "--outbound", "ask_first", "--limit", "15"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Policy { ref channel, dm: Some(ref dm), limit: Some(15), .. }) }) if channel == "whatsapp" && dm == "pairing"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "webhooks", "add", "alerts", "https://hooks.slack.com/x", "--ai"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Webhooks { ref op, ai: true, .. }) }) if op == "add"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "log", "--limit", "10"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Log { limit: 10, clear: false }) })));
+
+        // Local & Subscriptions parity
+        assert!(matches!(Cli::try_parse_from(["lscode", "local", "unload"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Unload { id: None }) })));
+        assert!(matches!(Cli::try_parse_from(["lscode", "local", "idle", "turn"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Idle { value: Some(ref v) }) }) if v == "turn"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "local", "unload-on-switch", "on"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::UnloadOnSwitch { value: Some(ref v) }) }) if v == "on"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "local", "context", "local:ollama/qwen", "65536"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Context { tokens: 65536, .. }) })));
+        assert!(matches!(Cli::try_parse_from(["lscode", "subscriptions", "auto-connect", "off"]).unwrap().command, Some(Sub::Subscriptions { action: Some(SubAction::AutoConnect { mode: Some(ref m) }) }) if m == "off"));
+    }
+
+    #[test]
+    fn run_future_stays_small_on_windows_stack() {
+        let sz = std::mem::size_of_val(&run());
+        assert!(sz < 16_384, "run() future is {sz} bytes — keep subcommands boxed so Windows debug builds never overflow the 1 MB stack!");
     }
 }

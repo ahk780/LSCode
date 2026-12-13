@@ -2907,6 +2907,15 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         let kind = msg["kind"].as_str().unwrap_or("");
                                         let id = msg["id"].as_str().unwrap_or("").trim();
                                         let enabled = msg["enabled"].as_bool().unwrap_or(true);
+                                        let plugin_mcps: Vec<String> = if kind == "plugin" {
+                                            crate::marketplace::load_state()
+                                                .plugins
+                                                .get(id)
+                                                .map(|p| p.mcp_servers.clone())
+                                                .unwrap_or_default()
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let res = match kind {
                                             "plugin" => crate::marketplace::toggle_plugin(id, enabled),
                                             "mcp" => crate::marketplace::toggle_mcp(id, enabled),
@@ -2914,7 +2923,17 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                             _ => Err("Unknown marketplace item type.".to_string()),
                                         };
                                         if res.is_ok() {
-                                            settings = Settings::load();
+                                            // Sync ONLY skill/MCP enable lists without clobbering session-only settings!
+                                            let disk = Settings::load();
+                                            settings.disabled_skills = disk.disabled_skills;
+                                            settings.enabled_skills = disk.enabled_skills;
+                                            if kind == "mcp" {
+                                                settings.set_mcp(id, !enabled);
+                                            } else if kind == "plugin" {
+                                                for m in &plugin_mcps {
+                                                    settings.set_mcp(m, !enabled);
+                                                }
+                                            }
                                             apply(&mut settings, &mut seen, &mut rev, &live);
                                             if matches!(kind, "mcp" | "plugin") {
                                                 live.handle.send(Command::ReloadMcp);
@@ -2928,6 +2947,15 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     "mkt_remove" => {
                                         let kind = msg["kind"].as_str().unwrap_or("");
                                         let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let plugin_mcps: Vec<String> = if kind == "plugin" {
+                                            crate::marketplace::load_state()
+                                                .plugins
+                                                .get(id)
+                                                .map(|p| p.mcp_servers.clone())
+                                                .unwrap_or_default()
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let res = match kind {
                                             "plugin" => crate::marketplace::remove_plugin(id),
                                             "mcp" => crate::marketplace::remove_mcp(id),
@@ -2935,7 +2963,19 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                             _ => Err("Unknown marketplace item type.".to_string()),
                                         };
                                         if res.is_ok() {
-                                            settings = Settings::load();
+                                            // Sync ONLY skill/MCP enable lists without clobbering session-only settings!
+                                            let disk = Settings::load();
+                                            settings.disabled_skills = disk.disabled_skills;
+                                            settings.enabled_skills = disk.enabled_skills;
+                                            if kind == "mcp" {
+                                                settings.mcp_off.retain(|n| n != id);
+                                                settings.mcp_on.retain(|n| n != id);
+                                            } else if kind == "plugin" {
+                                                for m in &plugin_mcps {
+                                                    settings.mcp_off.retain(|n| n != m);
+                                                    settings.mcp_on.retain(|n| n != m);
+                                                }
+                                            }
                                             apply(&mut settings, &mut seen, &mut rev, &live);
                                             if matches!(kind, "mcp" | "plugin") {
                                                 live.handle.send(Command::ReloadMcp);
