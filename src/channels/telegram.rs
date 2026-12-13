@@ -1,6 +1,7 @@
 //! Telegram Bot two-way channel (supports multi-sender allowlists, pairing codes, groups,
 //! inline keyboard buttons for permissions/questions, and outbound AI messages).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +9,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::media::{
+    self, InboundAttachment, MAX_MEDIA_BYTES, MultipartBody, classify_path,
+    compose_prompt_with_attachments, guess_mime, markdown_to_tg_html,
+};
 use super::session_bridge::{HELP, OutMsg, PeerBridge, chunks};
 use super::{
     ChannelPolicy, ChannelRuntime, Config, DmPolicy, InboundDecision, PAIR_SECS, Telegram,
@@ -22,6 +27,7 @@ const TG_CHUNK: usize = 3900;
 pub struct Tg {
     http: reqwest::Client,
     base: String,
+    file_base: String,
 }
 
 impl Tg {
@@ -29,7 +35,12 @@ impl Tg {
         let api = std::env::var("LSCODE_TELEGRAM_API").unwrap_or_else(|_| "https://api.telegram.org".to_string());
         let http = crate::settings::http_client_cached(Settings::load().proxy_mode, 20, None, Some(60))
             .map_err(|e| e.to_string())?;
-        Ok(Tg { http, base: format!("{}/bot{token}", api.trim_end_matches('/')) })
+        let root = api.trim_end_matches('/');
+        Ok(Tg {
+            http,
+            base: format!("{root}/bot{token}"),
+            file_base: format!("{root}/file/bot{token}"),
+        })
     }
 
     async fn call(&self, method: &str, body: Value) -> Result<Value, String> {
@@ -58,10 +69,126 @@ impl Tg {
 
     pub async fn say_str(&self, chat: &str, text: &str) -> Result<(), String> {
         for part in chunks(text, TG_CHUNK) {
-            self.call("sendMessage", json!({ "chat_id": chat, "text": part, "disable_web_page_preview": true }))
-                .await?;
+            let html = markdown_to_tg_html(&part);
+            let html_res = self
+                .call(
+                    "sendMessage",
+                    json!({ "chat_id": chat, "text": html, "parse_mode": "HTML", "disable_web_page_preview": true }),
+                )
+                .await;
+            if html_res.is_err() {
+                self.call("sendMessage", json!({ "chat_id": chat, "text": part, "disable_web_page_preview": true }))
+                    .await?;
+            }
         }
         Ok(())
+    }
+
+    pub async fn send_file(&self, chat: &str, path: &Path, caption: &str) -> Result<(), String> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("Could not read file {}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err("File is empty.".to_string());
+        }
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "File is too large ({}, max {}).",
+                media::format_size(bytes.len() as u64),
+                media::format_size(MAX_MEDIA_BYTES as u64)
+            ));
+        }
+        let kind = classify_path(path);
+        let (method, field) = match kind {
+            "image" => ("sendPhoto", "photo"),
+            "audio" => ("sendAudio", "audio"),
+            "video" => ("sendVideo", "video"),
+            _ => ("sendDocument", "document"),
+        };
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let mime = guess_mime(path);
+        let cap_trimmed = caption.trim();
+        let cap_short: String = cap_trimmed.chars().take(1000).collect();
+
+        let mut mp = MultipartBody::new();
+        mp.add_text("chat_id", chat);
+        if !cap_short.is_empty() {
+            mp.add_text("caption", &cap_short);
+        }
+        mp.add_file(field, &filename, mime, &bytes);
+        let (content_type, body) = mp.finish();
+
+        let res = self
+            .http
+            .post(format!("{}/{method}", self.base))
+            .header("Content-Type", content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| "could not reach Telegram".to_string())?;
+        let status = res.status().as_u16();
+        let v: Value = res
+            .json()
+            .await
+            .map_err(|_| format!("Telegram returned unreadable HTTP {status}"))?;
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            let desc = v
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Telegram refused the file upload");
+            return Err(format!("HTTP {status}: {desc}"));
+        }
+        if cap_trimmed.chars().count() > 1000 {
+            let _ = self.say_str(chat, cap_trimmed).await;
+        }
+        Ok(())
+    }
+
+    async fn download_file(&self, file_id: &str, orig_name: &str, mime: &str, kind: &str) -> Result<InboundAttachment, String> {
+        let info = self.call("getFile", json!({ "file_id": file_id })).await?;
+        let fsize = info.get("file_size").and_then(Value::as_u64).unwrap_or(0);
+        if fsize as usize > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "Telegram file is too large ({}, max {}).",
+                media::format_size(fsize),
+                media::format_size(MAX_MEDIA_BYTES as u64)
+            ));
+        }
+        let file_path = info
+            .get("file_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Telegram did not provide a download path for this file.".to_string())?;
+        let res = self
+            .http
+            .get(format!("{}/{file_path}", self.file_base))
+            .send()
+            .await
+            .map_err(|_| "could not download Telegram attachment".to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("Telegram file download returned HTTP {}", res.status().as_u16()));
+        }
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|_| "failed reading Telegram attachment bytes".to_string())?;
+        let saved = media::save_inbound("telegram", orig_name, mime, &bytes)?;
+        let saved_name = saved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(orig_name)
+            .to_string();
+        Ok(InboundAttachment {
+            kind: kind.to_string(),
+            path: saved,
+            filename: saved_name,
+            mime: mime.to_string(),
+            size: bytes.len() as u64,
+        })
     }
 
     async fn ask(&self, chat: &str, text: &str, buttons: Vec<(&str, String)>) {
@@ -143,6 +270,23 @@ pub async fn send_to(chat_id: &str, text: &str) -> Result<(), String> {
     let tg = Tg::new(&token)?;
     let res = tg.say_str(chat_id, text).await;
     record_log("telegram", "out", chat_id, chat_id, text, res.is_ok());
+    res
+}
+
+pub async fn send_file_to(chat_id: &str, path: &Path, caption: &str) -> Result<(), String> {
+    let token = tokio::task::spawn_blocking(|| load_secret("telegram"))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "Telegram is not connected.".to_string())?;
+    let tg = Tg::new(&token)?;
+    let res = tg.send_file(chat_id, path, caption).await;
+    let label = format!(
+        "[file: {}]{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        if caption.trim().is_empty() { String::new() } else { format!(" {}", caption.trim()) }
+    );
+    record_log("telegram", "out", chat_id, chat_id, &label, res.is_ok());
     res
 }
 
@@ -238,6 +382,7 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
     };
 
     let mut bridge = PeerBridge::new();
+    let mut progress_msgs: HashMap<String, i64> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(4));
     let mut last_cfg_stamp = std::fs::metadata(Config::path()).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
     let mut beats = 0u32;
@@ -282,19 +427,90 @@ async fn serve_bot(sessions: &Sessions, tg: Arc<Tg>, token: &str, bot_name: &str
             }
             update = up_rx.recv() => {
                 let Some(u) = update else { break };
-                on_update(sessions, &tg, &mut bridge, bot_name, u).await;
+                on_update(sessions, &tg, &mut bridge, &mut progress_msgs, bot_name, u).await;
             }
             ev = bridge.ev_rx.recv() => {
                 let Some((peer, sid, event)) = ev else { break };
                 let outs = bridge.handle_event(&peer, &sid, event);
-                dispatch_tg_outs(&tg, outs).await;
+                dispatch_tg_outs(&tg, &mut progress_msgs, outs).await;
             }
         }
     }
     poller.abort();
 }
 
-async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_name: &str, u: Value) {
+struct TgMediaRef {
+    file_id: String,
+    filename: String,
+    mime: String,
+    kind: &'static str,
+}
+
+fn extract_tg_media(msg: &Value) -> Option<TgMediaRef> {
+    if let Some(photos) = msg.get("photo").and_then(Value::as_array) {
+        if let Some(best) = photos.last() {
+            if let Some(fid) = best.get("file_id").and_then(Value::as_str) {
+                return Some(TgMediaRef {
+                    file_id: fid.to_string(),
+                    filename: "photo.jpg".to_string(),
+                    mime: "image/jpeg".to_string(),
+                    kind: "image",
+                });
+            }
+        }
+    }
+    if let Some(doc) = msg.get("document") {
+        if let Some(fid) = doc.get("file_id").and_then(Value::as_str) {
+            let mime = doc.get("mime_type").and_then(Value::as_str).unwrap_or("application/octet-stream").to_string();
+            let filename = doc.get("file_name").and_then(Value::as_str).unwrap_or("document.bin").to_string();
+            let kind = if mime.starts_with("image/") {
+                "image"
+            } else if mime.starts_with("audio/") {
+                "audio"
+            } else if mime.starts_with("video/") {
+                "video"
+            } else {
+                "document"
+            };
+            return Some(TgMediaRef { file_id: fid.to_string(), filename, mime, kind });
+        }
+    }
+    if let Some(voice) = msg.get("voice") {
+        if let Some(fid) = voice.get("file_id").and_then(Value::as_str) {
+            let mime = voice.get("mime_type").and_then(Value::as_str).unwrap_or("audio/ogg").to_string();
+            return Some(TgMediaRef {
+                file_id: fid.to_string(),
+                filename: "voice.ogg".to_string(),
+                mime,
+                kind: "audio",
+            });
+        }
+    }
+    if let Some(audio) = msg.get("audio") {
+        if let Some(fid) = audio.get("file_id").and_then(Value::as_str) {
+            let mime = audio.get("mime_type").and_then(Value::as_str).unwrap_or("audio/mpeg").to_string();
+            let filename = audio.get("file_name").and_then(Value::as_str).unwrap_or("audio.mp3").to_string();
+            return Some(TgMediaRef { file_id: fid.to_string(), filename, mime, kind: "audio" });
+        }
+    }
+    if let Some(video) = msg.get("video") {
+        if let Some(fid) = video.get("file_id").and_then(Value::as_str) {
+            let mime = video.get("mime_type").and_then(Value::as_str).unwrap_or("video/mp4").to_string();
+            let filename = video.get("file_name").and_then(Value::as_str).unwrap_or("video.mp4").to_string();
+            return Some(TgMediaRef { file_id: fid.to_string(), filename, mime, kind: "video" });
+        }
+    }
+    None
+}
+
+async fn on_update(
+    sessions: &Sessions,
+    tg: &Tg,
+    bridge: &mut PeerBridge,
+    progress_msgs: &mut HashMap<String, i64>,
+    bot_name: &str,
+    u: Value,
+) {
     if let Some(cb) = u.get("callback_query") {
         let from_chat = cb.pointer("/message/chat/id").and_then(Value::as_i64).unwrap_or(0);
         let chat_type = cb.pointer("/message/chat/type").and_then(Value::as_str).unwrap_or("private");
@@ -347,13 +563,30 @@ async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_na
         .to_string();
     let chat_type = msg.pointer("/chat/type").and_then(Value::as_str).unwrap_or("private");
     let is_group = chat_type != "private";
-    let text = msg.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let raw_text = msg
+        .get("text")
+        .or_else(|| msg.get("caption"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let media_ref = extract_tg_media(msg);
     let peer = chat_id.to_string();
     let sender_s = sender_id.to_string();
 
-    if text.is_empty() {
+    if raw_text.is_empty() && media_ref.is_none() {
         return;
     }
+    let text = if raw_text.is_empty() {
+        match media_ref.as_ref().map(|m| m.kind) {
+            Some("image") => "[Photo]".to_string(),
+            Some("audio") => "[Voice note]".to_string(),
+            Some("video") => "[Video]".to_string(),
+            _ => "[File]".to_string(),
+        }
+    } else {
+        raw_text.clone()
+    };
 
     let mut cfg = Config::load();
     let Some(t) = cfg.telegram.as_mut() else { return };
@@ -416,11 +649,37 @@ async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_na
 
     match decision {
         InboundDecision::Allow { stripped_text } => {
-            record_log("telegram", "in", &sender_s, &sender_name, &stripped_text, true);
+            // Only download inbound attachments AFTER sender passed inbound policy checks.
+            let mut attachments = Vec::new();
+            let mut transcript = None;
+            if let Some(mref) = media_ref {
+                let _ = tg.call("sendChatAction", json!({ "chat_id": &peer, "action": "typing" })).await;
+                match tg.download_file(&mref.file_id, &mref.filename, &mref.mime, mref.kind).await {
+                    Ok(att) => {
+                        if att.kind == "audio" {
+                            transcript = media::transcribe_audio(&att.path).await;
+                        }
+                        attachments.push(att);
+                    }
+                    Err(e) => {
+                        let _ = tg.say_str(&peer, &format!("Could not download attachment: {e}")).await;
+                        if raw_text.is_empty() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let final_prompt = if attachments.is_empty() {
+                stripped_text
+            } else {
+                let caption = if raw_text.is_empty() { "" } else { stripped_text.as_str() };
+                compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
+            };
+            record_log("telegram", "in", &sender_s, &sender_name, &final_prompt, true);
             let outs = bridge
-                .handle_message(sessions, &peer, &stripped_text, &t.policy, Some(&t.folder), is_primary)
+                .handle_message(sessions, &peer, &final_prompt, &t.policy, Some(&t.folder), is_primary)
                 .await;
-            dispatch_tg_outs(tg, outs).await;
+            dispatch_tg_outs(tg, progress_msgs, outs).await;
         }
         InboundDecision::PairRequired { code, send_notice, .. } => {
             record_log("telegram", "blocked", &sender_s, &sender_name, &format!("Pairing required ({code}): {text}"), false);
@@ -445,18 +704,50 @@ async fn on_update(sessions: &Sessions, tg: &Tg, bridge: &mut PeerBridge, bot_na
     }
 }
 
-async fn dispatch_tg_outs(tg: &Tg, outs: Vec<OutMsg>) {
+async fn clear_tg_progress(tg: &Tg, progress_msgs: &mut HashMap<String, i64>, peer: &str) {
+    if let Some(mid) = progress_msgs.remove(peer) {
+        let _ = tg
+            .call("deleteMessage", json!({ "chat_id": peer, "message_id": mid }))
+            .await;
+    }
+}
+
+async fn dispatch_tg_outs(tg: &Tg, progress_msgs: &mut HashMap<String, i64>, outs: Vec<OutMsg>) {
     for msg in outs {
         match msg {
             OutMsg::Typing { peer, on } if on => {
                 let _ = tg.call("sendChatAction", json!({ "chat_id": peer, "action": "typing" })).await;
             }
-            OutMsg::Typing { .. } => {}
+            OutMsg::Typing { peer, .. } => {
+                clear_tg_progress(tg, progress_msgs, &peer).await;
+            }
+            OutMsg::Progress { peer, text } => {
+                if let Some(&mid) = progress_msgs.get(&peer) {
+                    let _ = tg
+                        .call(
+                            "editMessageText",
+                            json!({ "chat_id": &peer, "message_id": mid, "text": text, "disable_web_page_preview": true }),
+                        )
+                        .await;
+                } else if let Ok(res) = tg
+                    .call(
+                        "sendMessage",
+                        json!({ "chat_id": &peer, "text": text, "disable_web_page_preview": true, "disable_notification": true }),
+                    )
+                    .await
+                {
+                    if let Some(mid) = res.get("message_id").and_then(Value::as_i64) {
+                        progress_msgs.insert(peer, mid);
+                    }
+                }
+            }
             OutMsg::Text { peer, text } => {
+                clear_tg_progress(tg, progress_msgs, &peer).await;
                 let ok = tg.say_str(&peer, &text).await.is_ok();
                 record_log("telegram", "out", &peer, &peer, &text, ok);
             }
             OutMsg::Permission { peer, session_id, perm_id, title, summary, detail, allow_always } => {
+                clear_tg_progress(tg, progress_msgs, &peer).await;
                 let det = if detail.is_empty() { String::new() } else { format!("\n\n{detail}") };
                 let mut buttons = vec![("Yes", format!("{session_id}:{perm_id}:once"))];
                 if allow_always {
@@ -466,6 +757,7 @@ async fn dispatch_tg_outs(tg: &Tg, outs: Vec<OutMsg>) {
                 tg.ask(&peer, &format!("{title}\n{summary}{det}"), buttons).await;
             }
             OutMsg::Question { peer, session_id, qid, question, options } => {
+                clear_tg_progress(tg, progress_msgs, &peer).await;
                 if options.is_empty() {
                     let _ = tg.say_str(&peer, &format!("{question}\n\n(Type your answer.)")).await;
                 } else {
@@ -481,6 +773,7 @@ async fn dispatch_tg_outs(tg: &Tg, outs: Vec<OutMsg>) {
                 }
             }
             OutMsg::GoalReview { peer, session_id, perm_id, criteria } => {
+                clear_tg_progress(tg, progress_msgs, &peer).await;
                 let list: String = criteria.iter().map(|c| format!("- {c}\n")).collect();
                 tg.ask(
                     &peer,
@@ -490,5 +783,29 @@ async fn dispatch_tg_outs(tg: &Tg, outs: Vec<OutMsg>) {
                 .await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_telegram_photo_document_voice_and_video_refs() {
+        let photo_msg = json!({ "photo": [{ "file_id": "small" }, { "file_id": "large_hd" }] });
+        let p = extract_tg_media(&photo_msg).unwrap();
+        assert_eq!((p.file_id.as_str(), p.kind, p.mime.as_str()), ("large_hd", "image", "image/jpeg"));
+
+        let voice_msg = json!({ "voice": { "file_id": "v1", "mime_type": "audio/ogg" } });
+        let v = extract_tg_media(&voice_msg).unwrap();
+        assert_eq!((v.file_id.as_str(), v.kind, v.filename.as_str()), ("v1", "audio", "voice.ogg"));
+
+        let doc_msg = json!({ "document": { "file_id": "d1", "file_name": "error.log", "mime_type": "text/plain" } });
+        let d = extract_tg_media(&doc_msg).unwrap();
+        assert_eq!((d.file_id.as_str(), d.kind, d.filename.as_str()), ("d1", "document", "error.log"));
+
+        let img_doc = json!({ "document": { "file_id": "d2", "file_name": "ui.png", "mime_type": "image/png" } });
+        let id = extract_tg_media(&img_doc).unwrap();
+        assert_eq!(id.kind, "image");
     }
 }

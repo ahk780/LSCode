@@ -321,6 +321,27 @@ impl Current {
     pub(crate) fn all(&self) -> Vec<Event> {
         [&self.skills, &self.mcp, &self.checkpoints, &self.usage, &self.state].into_iter().flatten().cloned().collect()
     }
+
+    pub(crate) fn state(&self) -> Option<&crate::agent::State> {
+        match self.state.as_ref() {
+            Some(Event::State(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn usage(&self) -> Option<&crate::agent::Totals> {
+        match self.usage.as_ref() {
+            Some(Event::Usage(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn checkpoints(&self) -> Vec<crate::agent::CheckpointInfo> {
+        match self.checkpoints.as_ref() {
+            Some(Event::Checkpoints(c)) => c.clone(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 pub struct Session {

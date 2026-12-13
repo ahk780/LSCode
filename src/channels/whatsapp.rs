@@ -13,6 +13,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use super::media::{
+    self, InboundAttachment, MAX_MEDIA_BYTES, classify_path, compose_prompt_with_attachments,
+    ext_for_mime, guess_mime, markdown_to_whatsapp, media_dir, prune_old_media, safe_filename,
+};
 use super::session_bridge::{OutMsg, PeerBridge, chunks, format_text_prompt};
 use super::{
     ChannelRuntime, Config, InboundDecision, WhatsAppConfig, WhatsAppMode, check_inbound,
@@ -24,21 +28,26 @@ use crate::proc::Quiet;
 use crate::settings::{Settings, home_dir};
 
 const WA_CHUNK: usize = 3500;
-const BRIDGE_VER: &str = "// lscode-wa-bridge v2";
+const BRIDGE_VER: &str = "// lscode-wa-bridge v3";
 
-const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v2
+const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v3
 import makeWASocketPkg, {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   Browsers,
   jidNormalizedUser,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import readline from 'node:readline';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const makeWASocket = typeof makeWASocketPkg === 'function' ? makeWASocketPkg : makeWASocketPkg?.default;
+const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
+const silentLogger = pino({ level: 'silent' });
 
 // Keep stdout strictly reserved for NDJSON protocol frames.
 const stdoutWrite = process.stdout.write.bind(process.stdout);
@@ -56,6 +65,19 @@ function emit(obj) {
 const authDir = process.argv[2] || './auth';
 const sentIds = new Set();
 const recentSentBodies = new Map(); // `${jid}|${text}` -> timestamp ms
+const recentMediaMsgs = new Map(); // msgId -> { msg, ts }
+const progressKeys = new Map(); // targetJid -> WAMessageKey
+
+function cacheMediaMsg(id, msg) {
+  if (!id || !msg) return;
+  recentMediaMsgs.set(id, { msg, ts: Date.now() });
+  if (recentMediaMsgs.size > 40) {
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    for (const [k, v] of recentMediaMsgs) {
+      if (v.ts < cutoff || recentMediaMsgs.size > 40) recentMediaMsgs.delete(k);
+    }
+  }
+}
 
 function rememberSent(id, jid, text) {
   if (id) {
@@ -135,31 +157,64 @@ function normalizeTargetJid(raw) {
   return digits ? `${digits}@s.whatsapp.net` : s;
 }
 
+function unwrapMessage(message) {
+  if (!message) return null;
+  if (message.ephemeralMessage?.message) return unwrapMessage(message.ephemeralMessage.message);
+  if (message.viewOnceMessage?.message) return unwrapMessage(message.viewOnceMessage.message);
+  if (message.viewOnceMessageV2?.message) return unwrapMessage(message.viewOnceMessageV2.message);
+  if (message.viewOnceMessageV2Extension?.message) return unwrapMessage(message.viewOnceMessageV2Extension.message);
+  if (message.documentWithCaptionMessage?.message) return unwrapMessage(message.documentWithCaptionMessage.message);
+  return message;
+}
+
 function extractText(message) {
-  if (!message) return '';
-  if (message.ephemeralMessage?.message) return extractText(message.ephemeralMessage.message);
-  if (message.viewOnceMessage?.message) return extractText(message.viewOnceMessage.message);
-  if (message.viewOnceMessageV2?.message) return extractText(message.viewOnceMessageV2.message);
-  if (message.documentWithCaptionMessage?.message) return extractText(message.documentWithCaptionMessage.message);
+  const m = unwrapMessage(message);
+  if (!m) return '';
   return (
-    message.conversation ||
-    message.extendedTextMessage?.text ||
-    message.imageMessage?.caption ||
-    message.videoMessage?.caption ||
-    message.documentMessage?.caption ||
-    message.buttonsResponseMessage?.selectedDisplayText ||
-    message.listResponseMessage?.title ||
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.documentMessage?.caption ||
+    m.buttonsResponseMessage?.selectedDisplayText ||
+    m.listResponseMessage?.title ||
     ''
   );
 }
 
+function detectMedia(message) {
+  const m = unwrapMessage(message);
+  if (!m) return null;
+  if (m.imageMessage) {
+    const mime = m.imageMessage.mimetype || 'image/jpeg';
+    return { kind: 'image', mime, filename: 'photo.jpg', size: Number(m.imageMessage.fileLength || 0) };
+  }
+  if (m.audioMessage) {
+    const mime = m.audioMessage.mimetype || 'audio/ogg';
+    const fn = m.audioMessage.ptt ? 'voice.ogg' : 'audio.ogg';
+    return { kind: 'audio', mime, filename: fn, size: Number(m.audioMessage.fileLength || 0) };
+  }
+  if (m.videoMessage) {
+    const mime = m.videoMessage.mimetype || 'video/mp4';
+    return { kind: 'video', mime, filename: 'video.mp4', size: Number(m.videoMessage.fileLength || 0) };
+  }
+  if (m.documentMessage) {
+    const mime = m.documentMessage.mimetype || 'application/octet-stream';
+    const filename = m.documentMessage.fileName || 'document.bin';
+    const kind = mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'audio' : mime.startsWith('video/') ? 'video' : 'document';
+    return { kind, mime, filename, size: Number(m.documentMessage.fileLength || 0) };
+  }
+  return null;
+}
+
 function extractMentions(message) {
-  if (!message) return [];
-  if (message.ephemeralMessage?.message) return extractMentions(message.ephemeralMessage.message);
+  const m = unwrapMessage(message);
+  if (!m) return [];
   const ctx =
-    message.extendedTextMessage?.contextInfo ||
-    message.imageMessage?.contextInfo ||
-    message.videoMessage?.contextInfo ||
+    m.extendedTextMessage?.contextInfo ||
+    m.imageMessage?.contextInfo ||
+    m.videoMessage?.contextInfo ||
+    m.documentMessage?.contextInfo ||
     null;
   return Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : [];
 }
@@ -303,7 +358,8 @@ async function connect() {
         if (msgId && sentIds.has(msgId)) continue;
 
         const text = extractText(msg.message).trim();
-        if (!text) continue;
+        const media = detectMedia(msg.message);
+        if (!text && !media) continue;
 
         const isGroup = remoteJid.endsWith('@g.us');
         const fromMe = Boolean(msg.key.fromMe);
@@ -316,7 +372,7 @@ async function connect() {
         // Ignore outbound messages we typed to OTHER people from our phone.
         if (fromMe && !isSelfChat) continue;
         // Double guard against race where self-chat echo arrives before sendMessage resolves.
-        if (isSelfChat && wasRecentlySentBody(remoteJid, text)) continue;
+        if (isSelfChat && text && wasRecentlySentBody(remoteJid, text)) continue;
 
         let senderJid;
         if (isGroup) {
@@ -334,6 +390,10 @@ async function connect() {
           (ownPhone && mentions.includes(ownPhone)) || (ownLid && mentions.includes(ownLid))
         );
 
+        if (media && msgId) {
+          cacheMediaMsg(msgId, msg);
+        }
+
         emit({
           type: 'message',
           id: msgId,
@@ -347,6 +407,7 @@ async function connect() {
           is_self_chat: isSelfChat,
           mentions_me: mentionsMe,
           text,
+          media: media || undefined,
         });
       }
     });
@@ -384,6 +445,101 @@ rl.on('line', async (line) => {
       emit({ type: 'send_result', req_id: reqId, ok: true });
     } catch (err) {
       emit({ type: 'send_result', req_id: reqId, ok: false, error: String(err?.message || err) });
+    }
+  } else if (cmd.op === 'send_file') {
+    const reqId = cmd.req_id || '';
+    if (!sock) {
+      emit({ type: 'send_result', req_id: reqId, ok: false, error: 'WhatsApp is not connected.' });
+      return;
+    }
+    try {
+      const target = normalizeTargetJid(cmd.jid);
+      const filePath = String(cmd.path || '');
+      const st = fs.statSync(filePath);
+      if (st.size > MAX_MEDIA_BYTES) {
+        emit({ type: 'send_result', req_id: reqId, ok: false, error: 'File exceeds 15 MB limit.' });
+        return;
+      }
+      const buf = fs.readFileSync(filePath);
+      const caption = String(cmd.caption || '');
+      const mime = String(cmd.mime || 'application/octet-stream');
+      const fileName = String(cmd.filename || path.basename(filePath));
+      const kind = String(cmd.kind || 'document');
+      const preId = `3EB0${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+      rememberSent(preId, target, caption);
+      let payload;
+      if (kind === 'image') {
+        payload = { image: buf, mimetype: mime, caption: caption || undefined };
+      } else if (kind === 'video') {
+        payload = { video: buf, mimetype: mime, caption: caption || undefined };
+      } else if (kind === 'audio') {
+        payload = { audio: buf, mimetype: mime };
+      } else {
+        payload = { document: buf, mimetype: mime, fileName, caption: caption || undefined };
+      }
+      const sent = await sock.sendMessage(target, payload, { messageId: preId });
+      if (sent?.key?.id) rememberSent(sent.key.id, target, caption);
+      emit({ type: 'send_result', req_id: reqId, ok: true });
+    } catch (err) {
+      emit({ type: 'send_result', req_id: reqId, ok: false, error: String(err?.message || err) });
+    }
+  } else if (cmd.op === 'download_media') {
+    const reqId = cmd.req_id || '';
+    const entry = recentMediaMsgs.get(cmd.msg_id);
+    if (!entry || !sock) {
+      emit({ type: 'media_result', req_id: reqId, ok: false, error: 'Media message is no longer cached.' });
+      return;
+    }
+    try {
+      const buf = await downloadMediaMessage(
+        entry.msg,
+        'buffer',
+        {},
+        { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
+      );
+      if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        emit({ type: 'media_result', req_id: reqId, ok: false, error: 'Downloaded media was empty.' });
+        return;
+      }
+      if (buf.length > MAX_MEDIA_BYTES) {
+        emit({ type: 'media_result', req_id: reqId, ok: false, error: 'Attachment exceeds 15 MB limit.' });
+        return;
+      }
+      fs.mkdirSync(path.dirname(cmd.dest_path), { recursive: true });
+      fs.writeFileSync(cmd.dest_path, buf);
+      recentMediaMsgs.delete(cmd.msg_id);
+      emit({ type: 'media_result', req_id: reqId, ok: true, size: buf.length });
+    } catch (err) {
+      emit({ type: 'media_result', req_id: reqId, ok: false, error: String(err?.message || err) });
+    }
+  } else if (cmd.op === 'progress_upsert') {
+    if (!sock || !cmd.jid) return;
+    const target = normalizeTargetJid(cmd.jid);
+    const body = String(cmd.text || '');
+    if (!body) return;
+    try {
+      const existing = progressKeys.get(target);
+      if (existing) {
+        await sock.sendMessage(target, { text: body, edit: existing });
+      } else {
+        const preId = `3EB0${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+        rememberSent(preId, target, body);
+        const sent = await sock.sendMessage(target, { text: body }, { messageId: preId });
+        if (sent?.key) {
+          if (sent.key.id) rememberSent(sent.key.id, target, body);
+          progressKeys.set(target, sent.key);
+        }
+      }
+    } catch {}
+  } else if (cmd.op === 'progress_clear') {
+    if (!sock || !cmd.jid) return;
+    const target = normalizeTargetJid(cmd.jid);
+    const existing = progressKeys.get(target);
+    if (existing) {
+      progressKeys.delete(target);
+      try {
+        await sock.sendMessage(target, { delete: existing });
+      } catch {}
     }
   } else if (cmd.op === 'typing') {
     if (sock && cmd.jid) {
@@ -559,6 +715,7 @@ async fn ensure_bridge_installed() -> Result<(PathBuf, PathBuf), String> {
 pub struct WaLive {
     cmd_tx: mpsc::UnboundedSender<Value>,
     pending_sends: Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>,
+    pending_media: Arc<Mutex<HashMap<String, oneshot::Sender<Result<u64, String>>>>>,
 }
 
 impl WaLive {
@@ -578,6 +735,14 @@ impl WaLive {
 
     pub fn typing(&self, jid: &str, on: bool) {
         let _ = self.cmd_tx.send(json!({ "op": "typing", "jid": jid, "on": on }));
+    }
+
+    pub fn progress_upsert(&self, jid: &str, text: &str) {
+        let _ = self.cmd_tx.send(json!({ "op": "progress_upsert", "jid": jid, "text": text }));
+    }
+
+    pub fn progress_clear(&self, jid: &str) {
+        let _ = self.cmd_tx.send(json!({ "op": "progress_clear", "jid": jid }));
     }
 
     pub fn mark_read(&self, jid: &str, id: &str, participant: Option<&str>) {
@@ -612,6 +777,105 @@ impl WaLive {
             }
         }
         Ok(())
+    }
+
+    pub async fn send_file(&self, jid_or_phone: &str, path: &Path, caption: &str) -> Result<(), String> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| format!("File not found: {}", path.display()))?;
+        if meta.len() == 0 {
+            return Err("File is empty.".to_string());
+        }
+        if meta.len() as usize > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "File is too large ({}, max {}).",
+                media::format_size(meta.len()),
+                media::format_size(MAX_MEDIA_BYTES as u64)
+            ));
+        }
+        let kind = classify_path(path);
+        let mime = guess_mime(path);
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let req_id = uuid::Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending_sends.lock().await.insert(req_id.clone(), tx);
+        if self
+            .cmd_tx
+            .send(json!({
+                "op": "send_file",
+                "req_id": req_id,
+                "jid": jid_or_phone,
+                "path": path.display().to_string(),
+                "caption": caption.trim(),
+                "mime": mime,
+                "filename": filename,
+                "kind": kind,
+            }))
+            .is_err()
+        {
+            self.pending_sends.lock().await.remove(&req_id);
+            return Err("WhatsApp is not connected.".to_string());
+        }
+        match tokio::time::timeout(Duration::from_secs(40), rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("WhatsApp disconnected while uploading file.".to_string()),
+            Err(_) => {
+                self.pending_sends.lock().await.remove(&req_id);
+                Err("Timed out waiting for WhatsApp file upload confirmation.".to_string())
+            }
+        }
+    }
+
+    async fn download_media(
+        &self,
+        msg_id: &str,
+        orig_name: &str,
+        mime: &str,
+        kind: &str,
+    ) -> Result<InboundAttachment, String> {
+        let dir = media_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        prune_old_media();
+        let clean = safe_filename(orig_name, ext_for_mime(mime));
+        let uid = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let dest = dir.join(format!("whatsapp_{uid}_{clean}"));
+
+        let req_id = uuid::Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending_media.lock().await.insert(req_id.clone(), tx);
+        if self
+            .cmd_tx
+            .send(json!({
+                "op": "download_media",
+                "req_id": req_id,
+                "msg_id": msg_id,
+                "dest_path": dest.display().to_string(),
+            }))
+            .is_err()
+        {
+            self.pending_media.lock().await.remove(&req_id);
+            return Err("WhatsApp bridge is not connected.".to_string());
+        }
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(Ok(size))) => Ok(InboundAttachment {
+                kind: kind.to_string(),
+                path: dest,
+                filename: clean,
+                mime: mime.to_string(),
+                size,
+            }),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("WhatsApp disconnected while downloading media.".to_string()),
+            Err(_) => {
+                self.pending_media.lock().await.remove(&req_id);
+                Err("Timed out downloading WhatsApp attachment.".to_string())
+            }
+        }
     }
 }
 
@@ -789,7 +1053,8 @@ async fn run_bridge_process(
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
     let pending_sends: Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let live = WaLive { cmd_tx: cmd_tx.clone(), pending_sends: pending_sends.clone() };
+    let pending_media: Arc<Mutex<HashMap<String, oneshot::Sender<Result<u64, String>>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let live = WaLive { cmd_tx: cmd_tx.clone(), pending_sends: pending_sends.clone(), pending_media: pending_media.clone() };
     *live_slot.lock().await = Some(live.clone());
 
     // Dedicated stdin writer
@@ -834,11 +1099,13 @@ async fn run_bridge_process(
     let (ev_in_tx, mut ev_in_rx) = mpsc::unbounded_channel::<Value>();
     let reader = {
         let pending = pending_sends.clone();
+        let pending_m = pending_media.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(raw)) = lines.next_line().await {
                 let Ok(ev) = serde_json::from_str::<Value>(&raw) else { continue };
-                if ev.get("type").and_then(Value::as_str) == Some("send_result") {
+                let ev_type = ev.get("type").and_then(Value::as_str);
+                if ev_type == Some("send_result") {
                     if let Some(req_id) = ev.get("req_id").and_then(Value::as_str) {
                         if let Some(tx) = pending.lock().await.remove(req_id) {
                             let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -846,6 +1113,20 @@ async fn run_bridge_process(
                                 Ok(())
                             } else {
                                 Err(ev.get("error").and_then(Value::as_str).unwrap_or("send failed").to_string())
+                            };
+                            let _ = tx.send(res);
+                        }
+                    }
+                    continue;
+                }
+                if ev_type == Some("media_result") {
+                    if let Some(req_id) = ev.get("req_id").and_then(Value::as_str) {
+                        if let Some(tx) = pending_m.lock().await.remove(req_id) {
+                            let ok = ev.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                            let res = if ok {
+                                Ok(ev.get("size").and_then(Value::as_u64).unwrap_or(0))
+                            } else {
+                                Err(ev.get("error").and_then(Value::as_str).unwrap_or("media download failed").to_string())
                             };
                             let _ = tx.send(res);
                         }
@@ -1044,7 +1325,24 @@ async fn run_bridge_process(
                         let is_group = ev.get("is_group").and_then(Value::as_bool).unwrap_or(false);
                         let is_self = ev.get("is_self_chat").and_then(Value::as_bool).unwrap_or(false);
                         let mentions_me = ev.get("mentions_me").and_then(Value::as_bool).unwrap_or(false);
-                        let text = ev.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                        let raw_text = ev.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let media_meta = ev.get("media").and_then(|m| {
+                            let kind = m.get("kind")?.as_str()?.to_string();
+                            let mime = m.get("mime").and_then(Value::as_str).unwrap_or("application/octet-stream").to_string();
+                            let filename = m.get("filename").and_then(Value::as_str).unwrap_or("attachment.bin").to_string();
+                            Some((kind, mime, filename))
+                        });
+                        let text = if raw_text.is_empty() {
+                            match media_meta.as_ref().map(|(k, _, _)| k.as_str()) {
+                                Some("image") => "[Photo]".to_string(),
+                                Some("audio") => "[Voice note]".to_string(),
+                                Some("video") => "[Video]".to_string(),
+                                Some(_) => "[File]".to_string(),
+                                None => String::new(),
+                            }
+                        } else {
+                            raw_text.clone()
+                        };
 
                         let cfg = Config::load();
                         let Some(wa) = cfg.whatsapp else { continue };
@@ -1068,9 +1366,42 @@ async fn run_bridge_process(
                                 if wa.read_receipts && !is_self && !msg_id.is_empty() {
                                     live.mark_read(&chat_jid, &msg_id, participant.as_deref());
                                 }
-                                record_log("whatsapp", "in", &sender_phone, &sender_name, &stripped_text, true);
+                                // Only download inbound media AFTER sender passed inbound policy checks!
+                                let mut attachments = Vec::new();
+                                let mut transcript = None;
+                                if let Some((kind, mime, filename)) = media_meta {
+                                    if !msg_id.is_empty() {
+                                        if wa.typing_indicator {
+                                            live.typing(&chat_jid, true);
+                                        }
+                                        match live.download_media(&msg_id, &filename, &mime, &kind).await {
+                                            Ok(att) => {
+                                                if att.kind == "audio" {
+                                                    transcript = media::transcribe_audio(&att.path).await;
+                                                }
+                                                attachments.push(att);
+                                            }
+                                            Err(e) => {
+                                                let _ = out_tx.send((
+                                                    vec![OutMsg::Text { peer: chat_jid.clone(), text: format!("Could not download attachment: {e}") }],
+                                                    false,
+                                                ));
+                                                if raw_text.is_empty() {
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let final_prompt = if attachments.is_empty() {
+                                    stripped_text
+                                } else {
+                                    let caption = if raw_text.is_empty() { "" } else { stripped_text.as_str() };
+                                    compose_prompt_with_attachments(caption, &attachments, transcript.as_deref())
+                                };
+                                record_log("whatsapp", "in", &sender_phone, &sender_name, &final_prompt, true);
                                 let outs = bridge_state
-                                    .handle_message(sessions, &chat_jid, &stripped_text, &wa.policy, None, is_self)
+                                    .handle_message(sessions, &chat_jid, &final_prompt, &wa.policy, None, is_self)
                                     .await;
                                 let _ = out_tx.send((outs, wa.typing_indicator));
                             }
@@ -1128,23 +1459,44 @@ async fn dispatch_wa_outs(live: &WaLive, typing_enabled: bool, outs: Vec<OutMsg>
     for msg in outs {
         match &msg {
             OutMsg::Typing { peer, on } => {
+                if !*on {
+                    live.progress_clear(peer);
+                }
                 if typing_enabled {
                     live.typing(peer, *on);
                 }
             }
+            OutMsg::Progress { peer, text } => {
+                live.progress_upsert(peer, text);
+            }
             _ => {
-                let peer = match &msg {
-                    OutMsg::Text { peer, .. }
-                    | OutMsg::Permission { peer, .. }
-                    | OutMsg::Question { peer, .. }
-                    | OutMsg::GoalReview { peer, .. }
-                    | OutMsg::Typing { peer, .. } => peer.clone(),
-                };
+                let peer = msg.peer().to_string();
+                live.progress_clear(&peer);
                 if let Some(body) = format_text_prompt(&msg) {
-                    let ok = live.send_text(&peer, &body).await.is_ok();
+                    let formatted = markdown_to_whatsapp(&body);
+                    let ok = live.send_text(&peer, &formatted).await.is_ok();
                     record_log("whatsapp", "out", &peer, &peer, &body, ok);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_wa_bridge_mjs_passes_node_syntax_check() {
+        let Some((node, _)) = detect_node_once() else { return };
+        let tmp = std::env::temp_dir().join(format!("lscode-wa-bridge-check-{}.mjs", std::process::id()));
+        std::fs::write(&tmp, BRIDGE_MJS).unwrap();
+        let out = std::process::Command::new(node).arg("--check").arg(&tmp).quiet().output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "bridge.mjs syntax error: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

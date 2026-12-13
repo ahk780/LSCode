@@ -570,7 +570,7 @@ async fn dispatch_discord_outs(http: &reqwest::Client, token: &str, outs: Vec<Ou
     for msg in outs {
         match msg {
             OutMsg::Typing { peer, on } if on => send_typing(http, token, &peer).await,
-            OutMsg::Typing { .. } => {}
+            OutMsg::Typing { .. } | OutMsg::Progress { .. } => {}
             OutMsg::Text { peer, text } => {
                 for part in chunks(&text, DISCORD_CHUNK) {
                     let ok = rest_post(http, token, &format!("/channels/{peer}/messages"), json!({ "content": part })).await.is_ok();

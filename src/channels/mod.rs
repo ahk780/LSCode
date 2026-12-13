@@ -16,6 +16,7 @@
 pub mod discord;
 pub mod matrix;
 pub mod mattermost;
+pub mod media;
 pub mod session_bridge;
 pub mod signal;
 pub mod slack;
@@ -1580,10 +1581,16 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
             let channel = if raw_ch == "notify" { "webhook".to_string() } else { raw_ch };
             let target = payload.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let message = payload.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let file_opt = payload
+                .get("file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
             let bypass_check = payload.get("bypass_policy").and_then(Value::as_bool).unwrap_or(false);
             let count_daily = payload.get("count_daily").and_then(Value::as_bool).unwrap_or(!bypass_check);
-            if message.is_empty() {
-                return Err("Message text cannot be empty.".to_string());
+            if message.is_empty() && file_opt.is_none() {
+                return Err("Message text or file attachment is required.".to_string());
             }
             let resolved_target = if bypass_check {
                 target
@@ -1596,41 +1603,96 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                     OutboundDecision::Denied(reason) => return Err(reason),
                 }
             };
-            deliver_raw(&channel, &resolved_target, &message).await?;
+            if let Some(ref fpath) = file_opt {
+                deliver_file_raw(&channel, &resolved_target, fpath, &message).await?;
+            } else {
+                deliver_raw(&channel, &resolved_target, &message).await?;
+            }
             if count_daily {
                 bump_daily_outbound(&channel);
             }
-            Ok(json!({ "sent": true, "channel": channel, "target": resolved_target }))
+            Ok(json!({ "sent": true, "channel": channel, "target": resolved_target, "file": file_opt.map(|p| p.display().to_string()) }))
         }
         other => Err(format!("Unknown channel action \"{other}\".")),
     }
 }
 
-/// Sends an already-authorized outbound message from an agent tool call.
+/// Sends an already-authorized outbound message (and optional local file attachment) from an agent tool call.
 /// Uses the in-process daemon hub when running inside the daemon, or routes through daemon RPC / direct REST otherwise.
-pub async fn send_from_tool(channel: &str, resolved_target: &str, message: &str) -> Result<String, String> {
+pub async fn send_from_tool(
+    channel: &str,
+    resolved_target: &str,
+    message: &str,
+    file: Option<&Path>,
+) -> Result<String, String> {
     let ch = if channel.eq_ignore_ascii_case("notify") { "webhook" } else { channel };
     let payload = json!({
         "channel": ch,
         "target": resolved_target,
         "message": message,
+        "file": file.map(|p| p.display().to_string()),
         "bypass_policy": true,
         "count_daily": true,
     });
+    let suffix = file
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| format!(" with attachment \"{n}\""))
+        .unwrap_or_default();
     if hub().is_some() {
         handle_rpc("send_outbound", payload).await?;
-        return Ok(format!("Sent via {ch} to {resolved_target}."));
+        return Ok(format!("Sent via {ch} to {resolved_target}{suffix}."));
     }
     if crate::daemon::is_running_sync() {
         crate::daemon::channel_rpc("send_outbound", payload, false).await?;
-        return Ok(format!("Sent via {ch} to {resolved_target}."));
+        return Ok(format!("Sent via {ch} to {resolved_target}{suffix}."));
     }
     if ch == "whatsapp" && Config::load().whatsapp.is_some_and(|w| w.mode == WhatsAppMode::Qr) {
         return Err("WhatsApp QR mode requires LS Code's background service to be running.".to_string());
     }
-    deliver_raw(ch, resolved_target, message).await?;
+    if let Some(fpath) = file {
+        deliver_file_raw(ch, resolved_target, fpath, message).await?;
+    } else {
+        deliver_raw(ch, resolved_target, message).await?;
+    }
     bump_daily_outbound(ch);
-    Ok(format!("Sent via {ch} to {resolved_target}."))
+    Ok(format!("Sent via {ch} to {resolved_target}{suffix}."))
+}
+
+/// Delivers a local file attachment (image, PDF, code file, audio, video) over a connected channel.
+pub async fn deliver_file_raw(channel: &str, target: &str, path: &Path, caption: &str) -> Result<(), String> {
+    match channel {
+        "whatsapp" => {
+            let cfg = Config::load();
+            let wa = cfg.whatsapp.ok_or_else(|| "WhatsApp is not configured.".to_string())?;
+            match wa.mode {
+                WhatsAppMode::Qr => {
+                    let h = hub().ok_or_else(|| "WhatsApp requires LS Code's background service.".to_string())?;
+                    let live = h
+                        .wa_live
+                        .lock()
+                        .await
+                        .clone()
+                        .ok_or_else(|| "WhatsApp is not currently connected. Open Channels → WhatsApp.".to_string())?;
+                    let res = live.send_file(target, path, caption).await;
+                    let note = format!(
+                        "[file: {}]{}",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                        if caption.trim().is_empty() { String::new() } else { format!(" {}", caption.trim()) }
+                    );
+                    record_log("whatsapp", "out", target, target, &note, res.is_ok());
+                    res
+                }
+                WhatsAppMode::CloudApi => Err(
+                    "File uploads are currently supported in WhatsApp QR mode and Telegram (not WhatsApp Business Cloud API).".to_string(),
+                ),
+            }
+        }
+        "telegram" => telegram::send_file_to(target, path, caption).await,
+        other => Err(format!(
+            "File attachments are currently supported on WhatsApp and Telegram (not {other}). Send text without `file`, or switch to WhatsApp/Telegram."
+        )),
+    }
 }
 
 /// Delivers a message directly over the live channel transport (used inside daemon AND fallback standalone).

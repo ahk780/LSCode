@@ -171,6 +171,17 @@ fn save(saved: &Saved) -> Result<(), String> {
 
 // ---- Keys: in the system keychain, one per provider, per LS Code home (a test home never shares them) ----
 
+/// Reads a saved provider API key from the OS keychain by preset ID (e.g. `"groq"`, `"openai"`).
+/// Used for optional features such as automatic voice-note transcription on channels.
+pub(crate) fn saved_key_for_preset(preset_id: &str) -> Option<String> {
+    let saved = load();
+    let p = saved
+        .providers
+        .iter()
+        .find(|p| p.preset.eq_ignore_ascii_case(preset_id) || p.id.eq_ignore_ascii_case(preset_id))?;
+    load_key(p).filter(|k| !k.trim().is_empty())
+}
+
 fn secret_entry(id: &str) -> Option<keyring::Entry> {
     // Tests have a home of their own, so they never read or write a real key.
     #[cfg(test)]

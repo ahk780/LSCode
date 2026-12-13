@@ -477,13 +477,7 @@ async fn serve_sync(sessions: &Sessions, mcfg: &MatrixConfig, token: &str, wake:
 
 async fn dispatch_matrix_outs(http: &reqwest::Client, hs: &str, token: &str, outs: Vec<OutMsg>) {
     for msg in outs {
-        let peer = match &msg {
-            OutMsg::Text { peer, .. }
-            | OutMsg::Permission { peer, .. }
-            | OutMsg::Question { peer, .. }
-            | OutMsg::GoalReview { peer, .. }
-            | OutMsg::Typing { peer, .. } => peer.clone(),
-        };
+        let peer = msg.peer().to_string();
         if let Some(body) = format_text_prompt(&msg) {
             let ok = send_room(http, hs, token, &peer, &body).await.is_ok();
             record_log("matrix", "out", &peer, &peer, &body, ok);

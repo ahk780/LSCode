@@ -410,7 +410,7 @@ async fn post_slack(http: &reqwest::Client, bot_token: &str, peer: &str, text: &
 async fn dispatch_slack_outs(http: &reqwest::Client, bot_token: &str, outs: Vec<OutMsg>) {
     for msg in outs {
         match msg {
-            OutMsg::Typing { .. } => {}
+            OutMsg::Typing { .. } | OutMsg::Progress { .. } => {}
             OutMsg::Text { peer, text } => {
                 for part in chunks(&text, SLACK_CHUNK) {
                     let ok = post_slack(http, bot_token, &peer, &part, None).await;

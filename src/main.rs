@@ -407,11 +407,14 @@ enum ChannelAction {
         #[arg(long)]
         clear: bool,
     },
-    /// Send a test message through a connected channel (`lscode channels test whatsapp +15551234567 "Hello!"`).
+    /// Send a test message (or file attachment) through a connected channel (`lscode channels test whatsapp +15551234567 "Hello!" [--file shot.png]`).
     Test {
         channel: String,
         target: String,
         message: String,
+        /// Optional local file path to attach (image, PDF, code file, audio, etc.; supported on WhatsApp and Telegram).
+        #[arg(long)]
+        file: Option<String>,
     },
 }
 
@@ -1562,10 +1565,14 @@ fn run_channels(action: Option<ChannelAction>) -> BoxFut {
                         }
                     }
                 }
-                ChannelAction::Test { channel, target, message } => {
+                ChannelAction::Test { channel, target, message, file } => {
+                    let file_abs = file.map(|f| {
+                        let cwd = std::env::current_dir().unwrap_or_else(|_| settings::home_dir());
+                        tools::resolve(&cwd, &f).display().to_string()
+                    });
                     let res = daemon::channel_rpc(
                         "send_outbound",
-                        serde_json::json!({ "channel": channel, "target": target, "message": message, "bypass_policy": true }),
+                        serde_json::json!({ "channel": channel, "target": target, "message": message, "file": file_abs, "bypass_policy": true }),
                         true,
                     )
                     .await
@@ -2758,6 +2765,7 @@ mod print_tests {
         assert!(matches!(Cli::try_parse_from(["lscode", "channels", "policy", "whatsapp", "--dm", "pairing", "--outbound", "ask_first", "--limit", "15"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Policy { ref channel, dm: Some(ref dm), limit: Some(15), .. }) }) if channel == "whatsapp" && dm == "pairing"));
         assert!(matches!(Cli::try_parse_from(["lscode", "channels", "webhooks", "add", "alerts", "https://hooks.slack.com/x", "--ai"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Webhooks { ref op, ai: true, .. }) }) if op == "add"));
         assert!(matches!(Cli::try_parse_from(["lscode", "channels", "log", "--limit", "10"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Log { limit: 10, clear: false }) })));
+        assert!(matches!(Cli::try_parse_from(["lscode", "channels", "test", "whatsapp", "+15551234567", "Hi", "--file", "shot.png"]).unwrap().command, Some(Sub::Channels { action: Some(ChannelAction::Test { ref channel, file: Some(ref f), .. }) }) if channel == "whatsapp" && f == "shot.png"));
 
         // Local & Subscriptions parity
         assert!(matches!(Cli::try_parse_from(["lscode", "local", "unload"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Unload { id: None }) })));

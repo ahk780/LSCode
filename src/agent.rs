@@ -3824,13 +3824,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             });
             defs.push(ToolDef {
                 name: "channel_send".into(),
-                description: "Send a message through one of the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, or an AI-enabled Webhook). Only recipients listed in the user's Allowed Outbound Contacts are accepted; unlisted recipients are blocked by the firewall.".into(),
+                description: "Send a message (and optional image, audio, PDF, or file attachment up to 15 MB on WhatsApp/Telegram) through one of the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, or an AI-enabled Webhook). Only recipients listed in the user's Allowed Outbound Contacts are accepted; unlisted recipients are blocked by the firewall.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "channel": { "type": "string", "enum": ["whatsapp", "telegram", "discord", "slack", "matrix", "mattermost", "signal", "webhook"], "description": "Which connected channel to send through." },
                         "target": { "type": "string", "description": "Contact label, phone number, user/channel ID, \"self\", or webhook name from channel_contacts." },
-                        "message": { "type": "string", "description": "The message text to send." }
+                        "message": { "type": "string", "description": "The message text (or caption when attaching a file)." },
+                        "file": { "type": "string", "description": "Optional local file path to attach (screenshot/image, PDF, code file, audio, etc.; up to 15 MB). Supported on WhatsApp and Telegram." }
                     },
                     "required": ["channel", "target", "message"]
                 }),
@@ -5897,6 +5898,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let channel = args.get("channel").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
         let target = args.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
         let message = args.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let file_arg = args.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let summary = format!("Send {channel} message to {target}");
         let refuse = |me: &Self, shown: &str, out: ToolOutput| {
             me.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: Access::Channel });
@@ -5906,10 +5908,35 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if self.mode == PermissionMode::Plan {
             return refuse(self, "Not allowed in plan mode.", ToolOutput::err("Not done: plan mode is on, so outbound messages cannot be sent."));
         }
-        if message.is_empty() {
-            return refuse(self, "Message is empty.", ToolOutput::err("Message text cannot be empty."));
+        let mut resolved_file: Option<(PathBuf, u64)> = None;
+        if let Some(raw_f) = file_arg {
+            let p = tools::resolve(&self.cwd, raw_f);
+            let Ok(meta) = std::fs::metadata(&p) else {
+                return refuse(self, "File not found.", ToolOutput::err(format!("Attachment file not found: {}", p.display())));
+            };
+            if !meta.is_file() {
+                return refuse(self, "Not a file.", ToolOutput::err(format!("Attachment path is not a regular file: {}", p.display())));
+            }
+            if meta.len() == 0 {
+                return refuse(self, "File is empty.", ToolOutput::err("Attachment file is empty."));
+            }
+            if meta.len() as usize > crate::channels::media::MAX_MEDIA_BYTES {
+                return refuse(
+                    self,
+                    "File too large.",
+                    ToolOutput::err(format!(
+                        "Attachment is too large ({}, max {}).",
+                        crate::channels::media::format_size(meta.len()),
+                        crate::channels::media::format_size(crate::channels::media::MAX_MEDIA_BYTES as u64)
+                    )),
+                );
+            }
+            resolved_file = Some((p, meta.len()));
         }
-        let (norm_channel, mut resolved_target, mut label, needs_ask) = match crate::channels::check_outbound(&channel, &target) {
+        if message.is_empty() && resolved_file.is_none() {
+            return refuse(self, "Message is empty.", ToolOutput::err("Message text or file attachment is required."));
+        }
+        let (norm_channel, mut resolved_target, mut label, policy_ask) = match crate::channels::check_outbound(&channel, &target) {
             crate::channels::OutboundDecision::AllowAuto { channel: ch, resolved_target, label } => (ch, resolved_target, label, false),
             crate::channels::OutboundDecision::AskUser { channel: ch, resolved_target, label } => (ch, resolved_target, label, true),
             crate::channels::OutboundDecision::Denied(why) => {
@@ -5917,13 +5944,23 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return refuse(self, &shown, ToolOutput::err(why));
             }
         };
+        // Sending any local file off the computer ALWAYS asks for explicit confirmation so prompt
+        // injection can never silently exfiltrate local files even to an `auto` contact!
+        let needs_ask = policy_ask || resolved_file.is_some();
         if needs_ask {
             let id = self.next_permission_id;
             self.next_permission_id += 1;
-            let detail = format!("Channel: {norm_channel}\nTo: {label}\n\n{message}");
+            let file_note = resolved_file
+                .as_ref()
+                .map(|(p, sz)| format!("\nAttachment: {} ({})", p.display(), crate::channels::media::format_size(*sz)))
+                .unwrap_or_default();
+            let detail = format!("Channel: {norm_channel}\nTo: {label}{file_note}\n\n{message}");
             self.emit(Event::PermissionNeeded {
                 id,
-                summary: format!("Send {norm_channel} message to {label}"),
+                summary: format!(
+                    "Send {norm_channel} {} to {label}",
+                    if resolved_file.is_some() { "file" } else { "message" }
+                ),
                 detail: Some(detail),
                 access: Access::Channel,
                 call: Some(call.id.clone()).filter(|c| !c.is_empty()),
@@ -5946,8 +5983,20 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             }
         }
-        self.emit(Event::ToolStarted { id: call.id.clone(), summary: format!("Send {norm_channel} message to {label}"), detail: Some(tools::clip(&message, 300)), access: Access::Channel });
-        let out = match crate::channels::send_from_tool(&norm_channel, &resolved_target, &message).await {
+        let tool_summary = if let Some((ref p, _)) = resolved_file {
+            format!("Send {norm_channel} file {} to {label}", p.file_name().and_then(|s| s.to_str()).unwrap_or("file"))
+        } else {
+            format!("Send {norm_channel} message to {label}")
+        };
+        self.emit(Event::ToolStarted { id: call.id.clone(), summary: tool_summary, detail: Some(tools::clip(&message, 300)), access: Access::Channel });
+        let out = match crate::channels::send_from_tool(
+            &norm_channel,
+            &resolved_target,
+            &message,
+            resolved_file.as_ref().map(|(p, _)| p.as_path()),
+        )
+        .await
+        {
             Ok(msg) => ToolOutput { ok: true, content: msg },
             Err(e) => ToolOutput::err(e),
         };

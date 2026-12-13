@@ -297,13 +297,7 @@ async fn dispatch_signal_outs(
 ) {
     let own_digits = normalize_phone(from);
     for msg in outs {
-        let peer = match &msg {
-            OutMsg::Text { peer, .. }
-            | OutMsg::Permission { peer, .. }
-            | OutMsg::Question { peer, .. }
-            | OutMsg::GoalReview { peer, .. }
-            | OutMsg::Typing { peer, .. } => peer.clone(),
-        };
+        let peer = msg.peer().to_string();
         if let Some(body) = format_text_prompt(&msg) {
             if normalize_phone(&peer) == own_digits {
                 for part in chunks(&body, SIGNAL_CHUNK) {

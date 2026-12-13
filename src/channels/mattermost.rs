@@ -359,13 +359,7 @@ async fn serve_ws(sessions: &Sessions, mcfg: &MattermostConfig, token: &str, wak
 
 async fn dispatch_mm_outs(http: &reqwest::Client, server_url: &str, token: &str, outs: Vec<OutMsg>) {
     for msg in outs {
-        let peer = match &msg {
-            OutMsg::Text { peer, .. }
-            | OutMsg::Permission { peer, .. }
-            | OutMsg::Question { peer, .. }
-            | OutMsg::GoalReview { peer, .. }
-            | OutMsg::Typing { peer, .. } => peer.clone(),
-        };
+        let peer = msg.peer().to_string();
         if let Some(body) = format_text_prompt(&msg) {
             let ok = post_mm(http, server_url, token, &peer, &body).await.is_ok();
             record_log("mattermost", "out", &peer, &peer, &body, ok);
