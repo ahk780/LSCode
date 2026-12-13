@@ -292,6 +292,15 @@ function paletteCommands() {
     list.push({ kind: "Account", name: "Sign in to LessStrict", about: "Optional — cloud models, free offers, Remote Control, /deploy", run: () => { if (window.openSignIn) window.openSignIn(true); } });
   }
   for (const [tab, name, about] of [
+    ["discover", "Marketplace · Discover", "Browse featured verified MCP servers, Agent Skills & Open Plugins"],
+    ["mcp", "Marketplace · Official MCP Registry", "Search & install thousands of remote and local MCP servers"],
+    ["skills", "Marketplace · Agent Skills (skills.sh)", "Search & preview tens of thousands of open SKILL.md skills"],
+    ["plugins", "Marketplace · Open Plugins", "Install curated bundles of MCPs + Skills + Commands + Agents"],
+    ["installed", "Marketplace · Installed Manager", "Enable, disable, test, or uninstall plugins, MCPs & skills"],
+  ]) {
+    list.push({ kind: "Marketplace", name, about, run: () => { if (window.marketplacePage) window.marketplacePage.show(true, tab); } });
+  }
+  for (const [tab, name, about] of [
     ["whatsapp", "Channels · WhatsApp QR Scan", "Link WhatsApp by QR or phone code & configure allowed contacts"],
     ["telegram", "Channels · Telegram Bot", "Connect Telegram bot, pairing & outbound contacts"],
     ["discord", "Channels · Discord Bot", "Connect Discord Gateway bot & allowed channels"],
@@ -310,7 +319,7 @@ function paletteCommands() {
   for (const [name, about, fn] of MORE) if (!list.some((x) => x.name === name)) list.push({ kind: "Do", name: name.replace(/…$/, ""), about, run: fn });
   // The user's own commands and skills: choosing one writes its name into the message box, ready for the words after it.
   for (const k of S.skills || []) list.push({ kind: k[2] === "command" ? "Command" : "Skill", name: `/${k[0]}`, about: k[1] || "", run: () => { const i = $("input"); i.value = `/${k[0]} `; grow(); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } });
-  const leavePages = () => { if (window.channelsPage?.state?.open) window.channelsPage.show(false); if (window.crewPage?.state?.open) window.crewPage.show(false); };
+  const leavePages = () => { if (window.channelsPage?.state?.open) window.channelsPage.show(false); if (window.crewPage?.state?.open) window.crewPage.show(false); if (window.marketplacePage?.state?.open) window.marketplacePage.show(false); };
   for (const p of projectList()) list.push({ kind: "Project", name: `New conversation in ${nameOf(p.cwd)}`, about: short(p.cwd), run: () => { leavePages(); post({ t: "new_in", cwd: p.cwd }); } });
   for (const r of S.running) list.push({ kind: "Running", name: r.title || "(no title)", about: nameOf(r.cwd), run: () => { leavePages(); post({ t: "attach", id: r.id }); } });
   const current = S.state ? S.state.session : "";

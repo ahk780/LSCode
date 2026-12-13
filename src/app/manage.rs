@@ -65,6 +65,7 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
         "servers" => json!(crate::servers::Vault::load().servers.iter().map(|(name, s)| json!({ "name": name, "where": format!("{}@{}{}", s.user, s.host, if s.port == 22 { String::new() } else { format!(":{}", s.port) }), "key": s.key_file.is_some(), "trusted": s.policy == crate::servers::Policy::Trusted, "note": s.note })).collect::<Vec<_>>()),
         "dbs" => json!(crate::dbs::Vault::load().dbs.iter().map(|(name, d)| json!({ "name": name, "kind": d.kind.label(), "read_only": d.read_only, "note": d.note })).collect::<Vec<_>>()),
         "channels" => crate::channels::view(cwd),
+        "marketplace" => crate::marketplace::view_summary(cwd),
         "crews" => crate::crew::data(),
         "browser" => {
             // Servers that bring a browser of their own. While one is on, the AI may work in that
@@ -116,6 +117,7 @@ pub fn part_of(action: &str) -> &'static str {
         "local" => "local",
         "sub" => "subscriptions",
         "team" => "team",
+        "mkt" => "marketplace",
         _ => "",
     }
 }

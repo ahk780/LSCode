@@ -301,6 +301,9 @@
     if (on && window.crewPage?.state?.open) {
       window.crewPage.show(false);
     }
+    if (on && window.marketplacePage?.state?.open) {
+      window.marketplacePage.show(false);
+    }
     if (initialTab) Ch.tab = initialTab;
     Ch.open = !!on;
     Kept.set("channels", Ch.open);

@@ -515,6 +515,7 @@ function tickElapsed() {
 
 function show(on) {
   if (on && window.channelsPage?.state?.open) window.channelsPage.show(false);
+  if (on && window.marketplacePage?.state?.open) window.marketplacePage.show(false);
   Crew.open = on;
   Kept.set("crew", on);
   $("main").classList.toggle("crew-open", on);

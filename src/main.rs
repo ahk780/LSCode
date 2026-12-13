@@ -27,6 +27,7 @@ mod hooks;
 mod images;
 mod local;
 mod lock;
+mod marketplace;
 mod mcp;
 mod mcp_auth;
 mod memory;
@@ -194,6 +195,66 @@ enum Sub {
     Channels {
         #[command(subcommand)]
         action: Option<ChannelAction>,
+    },
+    /// Browse, security-inspect, install, and manage MCP servers, Agent Skills, and Open Plugins.
+    Marketplace {
+        #[command(subcommand)]
+        action: Option<MarketplaceAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MarketplaceAction {
+    /// List installed plugins, MCP servers, and skills.
+    List,
+    /// Search live registries (`mcp`, `skills`, or `plugins`).
+    Search {
+        /// Catalog: mcp, skills, or plugins
+        kind: String,
+        /// Search query (optional)
+        #[arg(default_value = "")]
+        query: String,
+    },
+    /// Security-inspect an item before installing (`mcp <name>`, `skill <owner/repo/skill-id>`, or `plugin <name>`).
+    Inspect {
+        /// Item type: mcp, skill, or plugin
+        kind: String,
+        /// Identifier (e.g. `vercel-labs/agent-skills/vercel-react-best-practices` or `code-review`)
+        target: String,
+    },
+    /// Install an MCP server, skill, or plugin after running static security checks.
+    Install {
+        /// Item type: mcp, skill, or plugin
+        kind: String,
+        /// Identifier (slug, registry name, `owner/repo/skill-id`, or plugin name)
+        target: String,
+        /// Install skill/plugin into the current project (`.lscode/`) instead of personal home (`~/.lscode/`).
+        #[arg(long)]
+        project: bool,
+        /// Confirm installation even when static security review reports high-risk findings.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Enable an installed plugin, MCP server, or skill.
+    Enable {
+        kind: String,
+        id: String,
+    },
+    /// Disable an installed plugin, MCP server, or skill.
+    Disable {
+        kind: String,
+        id: String,
+    },
+    /// Uninstall a plugin, MCP server, or skill.
+    Remove {
+        kind: String,
+        id: String,
+    },
+    /// Manage plugin marketplace sources (`list`, `add <owner/repo|url>`, `remove <name>`).
+    Sources {
+        #[arg(default_value = "list")]
+        op: String,
+        target: Option<String>,
     },
 }
 
@@ -915,6 +976,264 @@ async fn run() -> Result<()> {
                     .map_err(|e| anyhow!("{e}"))?;
                     println!("Sent: {res}");
                 }
+            }
+            return Ok(());
+        }
+        Some(Sub::Marketplace { action }) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| settings::home_dir());
+            match action.unwrap_or(MarketplaceAction::List) {
+                MarketplaceAction::List => {
+                    let v = marketplace::view_summary(&cwd);
+                    println!("Installed Plugins:");
+                    if let Some(arr) = v["installed"]["plugins"].as_array() {
+                        if arr.is_empty() {
+                            println!("  (none)");
+                        } else {
+                            for p in arr {
+                                println!(
+                                    "  - {} [{}] ({}) · {} MCP, {} skill, {} cmd",
+                                    p["name"].as_str().unwrap_or(""),
+                                    if p["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                                    p["id"].as_str().unwrap_or(""),
+                                    p["mcp_servers"].as_array().map(|a| a.len()).unwrap_or(0),
+                                    p["skills"].as_array().map(|a| a.len()).unwrap_or(0),
+                                    p["commands"].as_array().map(|a| a.len()).unwrap_or(0),
+                                );
+                            }
+                        }
+                    }
+                    println!("\nInstalled MCP Servers:");
+                    if let Some(arr) = v["installed"]["mcps"].as_array() {
+                        if arr.is_empty() {
+                            println!("  (none)");
+                        } else {
+                            for m in arr {
+                                println!(
+                                    "  - {} [{}] ({})",
+                                    m["name"].as_str().unwrap_or(""),
+                                    if m["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                                    m["transport"].as_str().unwrap_or("stdio")
+                                );
+                            }
+                        }
+                    }
+                    println!("\nInstalled Custom Skills:");
+                    if let Some(arr) = v["installed"]["skills"].as_array() {
+                        let custom: Vec<_> = arr.iter().filter(|s| !s["builtin"].as_bool().unwrap_or(false)).collect();
+                        if custom.is_empty() {
+                            println!("  (none)");
+                        } else {
+                            for s in custom {
+                                println!(
+                                    "  - {} [{}] ({})",
+                                    s["name"].as_str().unwrap_or(""),
+                                    if s["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                                    s["origin"].as_str().unwrap_or("personal")
+                                );
+                            }
+                        }
+                    }
+                }
+                MarketplaceAction::Search { kind, query } => match kind.to_ascii_lowercase().as_str() {
+                    "mcp" | "mcps" => {
+                        let page = marketplace::search_mcp(&query, None, "all", 25).await;
+                        if let Some(err) = page.source_error {
+                            eprintln!("Note: {err}");
+                        }
+                        for it in page.items {
+                            let tag = if it.installed { " [installed]" } else { "" };
+                            let ver = if it.verified { "✓" } else { " " };
+                            println!("{ver} {:<24} ({:<6}) {}{}", it.slug, it.transport, it.description.chars().take(72).collect::<String>(), tag);
+                        }
+                    }
+                    "skill" | "skills" => {
+                        let (items, err) = marketplace::search_skills(&query, &cwd, 25).await;
+                        if let Some(e) = err {
+                            eprintln!("Note: {e}");
+                        }
+                        for it in items {
+                            let tag = if it.installed { " [installed]" } else { "" };
+                            println!("  {:<48} {:>7} installs{}", it.id, it.installs, tag);
+                        }
+                    }
+                    "plugin" | "plugins" => {
+                        let (items, _, err) = marketplace::search_plugins(&query, "all", "all").await;
+                        if let Some(e) = err {
+                            eprintln!("Note: {e}");
+                        }
+                        for it in items.into_iter().take(35) {
+                            let tag = if it.installed { " [installed]" } else if !it.installable { " [manual]" } else { "" };
+                            println!("  {:<28} ({:<12}) {}{}", it.name, it.category, it.description.chars().take(66).collect::<String>(), tag);
+                        }
+                    }
+                    other => bail!("Unknown catalog \"{other}\". Use `mcp`, `skills`, or `plugins`."),
+                },
+                MarketplaceAction::Inspect { kind, target } => match kind.to_ascii_lowercase().as_str() {
+                    "skill" | "skills" => {
+                        let parts: Vec<&str> = target.trim().split('/').collect();
+                        if parts.len() < 3 {
+                            bail!("Pass skill as `owner/repo/skill-id` (e.g. `vercel-labs/agent-skills/vercel-react-best-practices`).");
+                        }
+                        let repo = format!("{}/{}", parts[0], parts[1]);
+                        let sid = parts[2..].join("/");
+                        let p = marketplace::inspect_skill(&repo, &sid).await.map_err(|e| anyhow!("{e}"))?;
+                        println!("Skill: {} ({}) — {} lines, ~{} prompt tokens", p.name, p.slug, p.lines, p.approx_prompt_tokens);
+                        println!("Source: {}", p.source_url);
+                        println!("Security: [{}] {}", p.security.risk.to_uppercase(), p.security.score_label);
+                        for c in &p.security.checks {
+                            println!("  - [{}] {}: {}", c.severity, c.title, c.detail);
+                        }
+                    }
+                    "plugin" | "plugins" => {
+                        let (items, _, _) = marketplace::search_plugins(&target, "all", "all").await;
+                        let item = items
+                            .into_iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(&target) || p.id.eq_ignore_ascii_case(&target))
+                            .ok_or_else(|| anyhow!("Plugin \"{target}\" not found."))?;
+                        let p = marketplace::inspect_plugin(item).await.map_err(|e| anyhow!("{e}"))?;
+                        println!("Plugin: {} ({}) by {}", p.item.title, p.item.id, p.item.author);
+                        println!("Components: {} MCP, {} skills, {} commands, {} agents", p.mcp_servers.len(), p.skills.len(), p.commands.len(), p.agents.len());
+                        if !p.skipped_scripts.is_empty() {
+                            println!("Skipped for safety: {}", p.skipped_scripts.join(", "));
+                        }
+                        println!("Security: [{}] {}", p.security.risk.to_uppercase(), p.security.score_label);
+                        for c in &p.security.checks {
+                            println!("  - [{}] {}: {}", c.severity, c.title, c.detail);
+                        }
+                    }
+                    "mcp" | "mcps" => {
+                        let page = marketplace::search_mcp(&target, None, "all", 20).await;
+                        let item = page
+                            .items
+                            .into_iter()
+                            .find(|m| m.slug.eq_ignore_ascii_case(&target) || m.id.eq_ignore_ascii_case(&target))
+                            .ok_or_else(|| anyhow!("MCP server \"{target}\" not found."))?;
+                        let ins = marketplace::inspect_mcp_item(item);
+                        println!("MCP: {} ({}) [{}]", ins.item.title, ins.item.id, ins.item.transport);
+                        if let Some(u) = &ins.item.url {
+                            println!("URL: {u}");
+                        } else if let Some(cmd) = &ins.item.command {
+                            println!("Command: {cmd} {}", ins.item.args.join(" "));
+                        }
+                        println!("Security: [{}] {}", ins.security.risk.to_uppercase(), ins.security.score_label);
+                        for c in &ins.security.checks {
+                            println!("  - [{}] {}: {}", c.severity, c.title, c.detail);
+                        }
+                    }
+                    other => bail!("Unknown type \"{other}\". Use `mcp`, `skill`, or `plugin`."),
+                },
+                MarketplaceAction::Install { kind, target, project, yes } => {
+                    let scope = if project { "project" } else { "personal" };
+                    match kind.to_ascii_lowercase().as_str() {
+                        "skill" | "skills" => {
+                            let parts: Vec<&str> = target.trim().split('/').collect();
+                            if parts.len() < 3 {
+                                bail!("Pass skill as `owner/repo/skill-id`.");
+                            }
+                            let repo = format!("{}/{}", parts[0], parts[1]);
+                            let sid = parts[2..].join("/");
+                            let preview = marketplace::inspect_skill(&repo, &sid).await.map_err(|e| anyhow!("{e}"))?;
+                            if preview.security.risk == "high" && !yes {
+                                bail!("High-risk security findings detected in {target}. Run `lscode marketplace inspect skill {target}` first, or re-run with --yes to confirm.");
+                            }
+                            let (slug, path) = marketplace::install_skill_from_registry(&repo, &sid, scope, &cwd)
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?;
+                            println!("Installed skill `{slug}` to {}", path.display());
+                        }
+                        "mcp" | "mcps" => {
+                            let page = marketplace::search_mcp(&target, None, "all", 25).await;
+                            let item = page
+                                .items
+                                .into_iter()
+                                .find(|m| m.slug.eq_ignore_ascii_case(&target) || m.id.eq_ignore_ascii_case(&target))
+                                .ok_or_else(|| anyhow!("MCP server \"{target}\" not found."))?;
+                            let ins = marketplace::inspect_mcp_item(item);
+                            if ins.security.risk == "high" && !yes {
+                                bail!("High-risk security findings detected in {target}. Run `lscode marketplace inspect mcp {target}` first, or re-run with --yes to confirm.");
+                            }
+                            let name = marketplace::install_mcp_item(&ins.item, None, &std::collections::BTreeMap::new(), &std::collections::BTreeMap::new())
+                                .map_err(|e| anyhow!("{e}"))?;
+                            println!("Installed MCP server `{name}` into ~/.lscode/mcp.json.");
+                        }
+                        "plugin" | "plugins" => {
+                            let (items, _, _) = marketplace::search_plugins(&target, "all", "all").await;
+                            let item = items
+                                .into_iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(&target) || p.id.eq_ignore_ascii_case(&target))
+                                .ok_or_else(|| anyhow!("Plugin \"{target}\" not found."))?;
+                            let preview = marketplace::inspect_plugin(item).await.map_err(|e| anyhow!("{e}"))?;
+                            if preview.security.risk == "high" && !yes {
+                                bail!("High-risk security findings detected in {target}. Run `lscode marketplace inspect plugin {target}` first, or re-run with --yes to confirm.");
+                            }
+                            let rec = marketplace::install_plugin_from_preview(
+                                &preview,
+                                scope,
+                                &cwd,
+                                &std::collections::BTreeMap::new(),
+                                &std::collections::BTreeMap::new(),
+                            )
+                            .map_err(|e| anyhow!("{e}"))?;
+                            println!(
+                                "Installed plugin `{}` ({} MCP, {} skills, {} commands, {} agents).",
+                                rec.name,
+                                rec.mcp_servers.len(),
+                                rec.skills.len(),
+                                rec.commands.len(),
+                                rec.agents.len()
+                            );
+                        }
+                        other => bail!("Unknown type \"{other}\". Use `mcp`, `skill`, or `plugin`."),
+                    }
+                }
+                MarketplaceAction::Enable { kind, id } => {
+                    let msg = match kind.to_ascii_lowercase().as_str() {
+                        "plugin" => marketplace::toggle_plugin(&id, true),
+                        "mcp" => marketplace::toggle_mcp(&id, true),
+                        "skill" => marketplace::toggle_skill_enabled(&cwd, &id, true),
+                        other => Err(format!("Unknown type \"{other}\". Use plugin, mcp, or skill.")),
+                    }
+                    .map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
+                MarketplaceAction::Disable { kind, id } => {
+                    let msg = match kind.to_ascii_lowercase().as_str() {
+                        "plugin" => marketplace::toggle_plugin(&id, false),
+                        "mcp" => marketplace::toggle_mcp(&id, false),
+                        "skill" => marketplace::toggle_skill_enabled(&cwd, &id, false),
+                        other => Err(format!("Unknown type \"{other}\". Use plugin, mcp, or skill.")),
+                    }
+                    .map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
+                MarketplaceAction::Remove { kind, id } => {
+                    let msg = match kind.to_ascii_lowercase().as_str() {
+                        "plugin" => marketplace::remove_plugin(&id),
+                        "mcp" => marketplace::remove_mcp(&id),
+                        "skill" => marketplace::remove_skill_item(&cwd, &id),
+                        other => Err(format!("Unknown type \"{other}\". Use plugin, mcp, or skill.")),
+                    }
+                    .map_err(|e| anyhow!("{e}"))?;
+                    println!("{msg}");
+                }
+                MarketplaceAction::Sources { op, target } => match op.to_ascii_lowercase().as_str() {
+                    "add" => {
+                        let t = target.ok_or_else(|| anyhow!("Pass a GitHub repo (`owner/repo`) or HTTPS marketplace.json URL."))?;
+                        let src = marketplace::add_custom_source(&t, None).await.map_err(|e| anyhow!("{e}"))?;
+                        println!("Added marketplace source `{}` ({}).", src.label, src.url);
+                    }
+                    "remove" | "rm" => {
+                        let t = target.ok_or_else(|| anyhow!("Pass the source name to remove."))?;
+                        let msg = marketplace::remove_custom_source(&t).map_err(|e| anyhow!("{e}"))?;
+                        println!("{msg}");
+                    }
+                    _ => {
+                        let st = marketplace::load_state();
+                        for s in st.sources {
+                            println!("  - {} [{}] {}", s.name, if s.enabled { "on" } else { "off" }, s.url);
+                        }
+                    }
+                },
             }
             return Ok(());
         }

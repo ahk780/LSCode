@@ -316,6 +316,7 @@
   function openInspector(tab) {
     if (window.channelsPage?.state?.open) window.channelsPage.show(false);
     if (window.crewPage?.state?.open) window.crewPage.show(false);
+    if (window.marketplacePage?.state?.open) window.marketplacePage.show(false);
     if (tab) ST.insTab = tab;
     const wasOpen = ST.insOpen;
     ST.insOpen = true;
@@ -1129,6 +1130,7 @@
   function openFind() {
     if (window.channelsPage?.state?.open) window.channelsPage.show(false);
     if (window.crewPage?.state?.open) window.crewPage.show(false);
+    if (window.marketplacePage?.state?.open) window.marketplacePage.show(false);
     const bar = $("find-bar");
     if (!bar) return;
     bar.hidden = false;
@@ -1448,6 +1450,25 @@
     }
     if (curHeader) curHeader.hidden = curCount === 0;
     let jumped = false;
+    if (setFilterVal && window.marketplacePage) {
+      const mktHit = [
+        ["mcp", "Official MCP Registry", ["mcp registry", "marketplace", "store", "catalog", "extension", "extensions"]],
+        ["skills", "Agent Skills (skills.sh)", ["skills.sh", "skill store", "agent skills"]],
+        ["plugins", "Plugin Bundles", ["plugin", "plugins", "bundle", "marketplace.json"]],
+      ].find(([, title, keys]) => title.toLowerCase().includes(setFilterVal) || keys.some((k) => k.includes(setFilterVal) || setFilterVal.includes(k)));
+      if (mktHit) {
+        jumped = true;
+        const [tab, label] = mktHit;
+        const jb = el("button", "set-ch-jump");
+        jb.type = "button";
+        jb.append(el("span", "set-ch-k", "LSCode Marketplace"), el("span", "set-ch-v", `Open ${label} →`));
+        jb.addEventListener("click", () => {
+          $("settings").hidden = true;
+          window.marketplacePage.show(true, tab);
+        });
+        nav.appendChild(jb);
+      }
+    }
     if (setFilterVal && window.channelsPage) {
       const hit = CHANNEL_SEARCH_MAP.find(([, title, keys]) =>
         title.toLowerCase().includes(setFilterVal) || keys.some((k) => k.includes(setFilterVal) || setFilterVal.includes(k))

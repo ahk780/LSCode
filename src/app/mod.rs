@@ -50,6 +50,8 @@ const CREW: &str = include_str!("ui/crew.js");
 const CREW_STYLE: &str = include_str!("ui/crew.css");
 const CHANNELS: &str = include_str!("ui/channels.js");
 const CHANNELS_STYLE: &str = include_str!("ui/channels.css");
+const MARKETPLACE: &str = include_str!("ui/marketplace.js");
+const MARKETPLACE_STYLE: &str = include_str!("ui/marketplace.css");
 const FINISH_STYLE: &str = include_str!("ui/finish.css");
 const SIDE_STYLE: &str = include_str!("ui/side.css");
 const STUDIO: &str = include_str!("ui/studio.js");
@@ -218,7 +220,7 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
     if let Some(dir) = std::env::var_os("LSCODE_APP_UI_DIR") {
         let name = match path.trim_start_matches('/') {
             "" => "index.html",
-            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "channels.js" | "channels.css" | "finish.css" | "side.css" | "studio.js" | "studio.css") => n,
+            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "channels.js" | "channels.css" | "marketplace.js" | "marketplace.css" | "finish.css" | "side.css" | "studio.js" | "studio.css") => n,
             _ => "",
         };
         if let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) {
@@ -243,6 +245,8 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "crew.css" => (CREW_STYLE, "text/css; charset=utf-8"),
         "channels.js" => (CHANNELS, "text/javascript; charset=utf-8"),
         "channels.css" => (CHANNELS_STYLE, "text/css; charset=utf-8"),
+        "marketplace.js" => (MARKETPLACE, "text/javascript; charset=utf-8"),
+        "marketplace.css" => (MARKETPLACE_STYLE, "text/css; charset=utf-8"),
         "finish.css" => (FINISH_STYLE, "text/css; charset=utf-8"),
         "side.css" => (SIDE_STYLE, "text/css; charset=utf-8"),
         "studio.js" => (STUDIO, "text/javascript; charset=utf-8"),
@@ -1780,6 +1784,96 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let page_c = page.clone();
                                 let handle_c = live.handle.clone();
                                 let crews_cache = (what == "crews").then(|| last_crews.clone());
+                                if what == "mkt_search" {
+                                    let tab = msg_c["tab"].as_str().unwrap_or("mcp").to_string();
+                                    let query = msg_c["query"].as_str().unwrap_or("").to_string();
+                                    let cursor = msg_c["cursor"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                                    let filter = msg_c["filter"].as_str().unwrap_or("all").to_string();
+                                    let category = msg_c["category"].as_str().unwrap_or("all").to_string();
+                                    let source = msg_c["source"].as_str().unwrap_or("all").to_string();
+                                    let req_id = msg_c["req_id"].as_u64().unwrap_or(0);
+                                    tokio::spawn(async move {
+                                        match tab.as_str() {
+                                            "mcp" => {
+                                                let page = crate::marketplace::search_mcp(&query, cursor.as_deref(), &filter, 30).await;
+                                                page_c.send(json!({
+                                                    "t": "mkt_search_result",
+                                                    "tab": "mcp",
+                                                    "req_id": req_id,
+                                                    "query": query,
+                                                    "append": cursor.is_some(),
+                                                    "items": page.items,
+                                                    "next_cursor": page.next_cursor,
+                                                    "error": page.source_error,
+                                                }));
+                                            }
+                                            "skills" => {
+                                                let (items, err) = crate::marketplace::search_skills(&query, &cwd_c, 36).await;
+                                                page_c.send(json!({
+                                                    "t": "mkt_search_result",
+                                                    "tab": "skills",
+                                                    "req_id": req_id,
+                                                    "query": query,
+                                                    "items": items,
+                                                    "error": err,
+                                                }));
+                                            }
+                                            "plugins" => {
+                                                let (items, categories, err) = crate::marketplace::search_plugins(&query, &category, &source).await;
+                                                page_c.send(json!({
+                                                    "t": "mkt_search_result",
+                                                    "tab": "plugins",
+                                                    "req_id": req_id,
+                                                    "query": query,
+                                                    "items": items,
+                                                    "categories": categories,
+                                                    "error": err,
+                                                }));
+                                            }
+                                            _ => {}
+                                        }
+                                    });
+                                    continue;
+                                }
+                                if what == "mkt_inspect" {
+                                    let kind = msg_c["kind"].as_str().unwrap_or("").to_string();
+                                    let req_id = msg_c["req_id"].as_u64().unwrap_or(0);
+                                    tokio::spawn(async move {
+                                        match kind.as_str() {
+                                            "mcp" => {
+                                                match serde_json::from_value::<crate::marketplace::McpRegistryItem>(msg_c["item"].clone()) {
+                                                    Ok(item) => {
+                                                        let res = tokio::task::spawn_blocking(move || crate::marketplace::inspect_mcp_item(item)).await;
+                                                        match res {
+                                                            Ok(ins) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "mcp", "req_id": req_id, "ok": true, "preview": ins })),
+                                                            Err(e) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "mcp", "req_id": req_id, "ok": false, "error": format!("Inspection failed: {e}") })),
+                                                        }
+                                                    }
+                                                    Err(e) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "mcp", "req_id": req_id, "ok": false, "error": format!("Invalid MCP item: {e}") })),
+                                                }
+                                            }
+                                            "skill" => {
+                                                let source = msg_c["source"].as_str().unwrap_or("").to_string();
+                                                let skill_id = msg_c["skill_id"].as_str().unwrap_or("").to_string();
+                                                match crate::marketplace::inspect_skill(&source, &skill_id).await {
+                                                    Ok(prev) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "skill", "req_id": req_id, "ok": true, "preview": prev })),
+                                                    Err(e) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "skill", "req_id": req_id, "ok": false, "error": e })),
+                                                }
+                                            }
+                                            "plugin" => {
+                                                match serde_json::from_value::<crate::marketplace::PluginItem>(msg_c["item"].clone()) {
+                                                    Ok(item) => match crate::marketplace::inspect_plugin(item).await {
+                                                        Ok(prev) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "plugin", "req_id": req_id, "ok": true, "preview": prev })),
+                                                        Err(e) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "plugin", "req_id": req_id, "ok": false, "error": e })),
+                                                    },
+                                                    Err(e) => page_c.send(json!({ "t": "mkt_inspect_result", "kind": "plugin", "req_id": req_id, "ok": false, "error": format!("Invalid plugin item: {e}") })),
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    });
+                                    continue;
+                                }
                                 if what == "local_search" {
                                     let query = msg_c["query"].as_str().unwrap_or("").trim().to_string();
                                     tokio::spawn(async move {
@@ -2754,6 +2848,128 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                             }
                                         }
                                     }
+                                    "mkt_install_mcp" => {
+                                        let item_res = serde_json::from_value::<crate::marketplace::McpRegistryItem>(msg["item"].clone());
+                                        let custom_name = msg["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                                        let env_vals = str_map("env");
+                                        let header_vals = str_map("headers");
+                                        match item_res {
+                                            Err(e) => Err(format!("Invalid MCP item: {e}")),
+                                            Ok(item) => match crate::marketplace::install_mcp_item(&item, custom_name.as_deref(), &env_vals, &header_vals) {
+                                                Ok(sname) => {
+                                                    live.handle.send(Command::ReloadMcp);
+                                                    Ok(format!("Installed MCP server \"{sname}\". Connecting now."))
+                                                }
+                                                Err(e) => Err(e),
+                                            },
+                                        }
+                                    }
+                                    "mkt_install_skill" => {
+                                        let source = msg["source"].as_str().unwrap_or("").trim().to_string();
+                                        let skill_id = msg["skill_id"].as_str().unwrap_or("").trim().to_string();
+                                        let scope = msg["scope"].as_str().unwrap_or("personal").trim().to_string();
+                                        let (page_c, handle_c, cwd_c) = (page.clone(), live.handle.clone(), cwd.clone());
+                                        tokio::spawn(async move {
+                                            match crate::marketplace::install_skill_from_registry(&source, &skill_id, &scope, &cwd_c).await {
+                                                Ok((slug, _)) => {
+                                                    handle_c.send(Command::ReloadSkills);
+                                                    page_c.send(json!({ "t": "toast", "text": format!("Installed skill \"{slug}\". Ready to use now."), "ms": 6000 }));
+                                                    page_c.send(json!({ "t": "data", "what": "marketplace", "ok": true, "data": crate::marketplace::view_summary(&cwd_c) }));
+                                                }
+                                                Err(e) => {
+                                                    page_c.send(json!({ "t": "toast", "text": e, "ms": 9000, "bad": true }));
+                                                    page_c.send(json!({ "t": "data", "what": "marketplace", "ok": false, "data": crate::marketplace::view_summary(&cwd_c) }));
+                                                }
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "mkt_install_plugin" => {
+                                        let preview_res = serde_json::from_value::<crate::marketplace::PluginPreview>(msg["preview"].clone());
+                                        let scope = msg["scope"].as_str().unwrap_or("personal");
+                                        let env_vals = str_map("env");
+                                        let header_vals = str_map("headers");
+                                        match preview_res {
+                                            Err(e) => Err(format!("Invalid plugin preview: {e}")),
+                                            Ok(prev) => match crate::marketplace::install_plugin_from_preview(&prev, scope, &cwd, &env_vals, &header_vals) {
+                                                Ok(rec) => {
+                                                    if !rec.mcp_servers.is_empty() {
+                                                        live.handle.send(Command::ReloadMcp);
+                                                    }
+                                                    live.handle.send(Command::ReloadSkills);
+                                                    Ok(format!("Installed plugin \"{}\" ({} MCP, {} skills, {} commands, {} agents).", rec.name, rec.mcp_servers.len(), rec.skills.len(), rec.commands.len(), rec.agents.len()))
+                                                }
+                                                Err(e) => Err(e),
+                                            },
+                                        }
+                                    }
+                                    "mkt_toggle" => {
+                                        let kind = msg["kind"].as_str().unwrap_or("");
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let enabled = msg["enabled"].as_bool().unwrap_or(true);
+                                        let res = match kind {
+                                            "plugin" => crate::marketplace::toggle_plugin(id, enabled),
+                                            "mcp" => crate::marketplace::toggle_mcp(id, enabled),
+                                            "skill" => crate::marketplace::toggle_skill_enabled(&cwd, id, enabled),
+                                            _ => Err("Unknown marketplace item type.".to_string()),
+                                        };
+                                        if res.is_ok() {
+                                            settings = Settings::load();
+                                            apply(&mut settings, &mut seen, &mut rev, &live);
+                                            if matches!(kind, "mcp" | "plugin") {
+                                                live.handle.send(Command::ReloadMcp);
+                                            }
+                                            if matches!(kind, "skill" | "plugin") {
+                                                live.handle.send(Command::ReloadSkills);
+                                            }
+                                        }
+                                        res
+                                    }
+                                    "mkt_remove" => {
+                                        let kind = msg["kind"].as_str().unwrap_or("");
+                                        let id = msg["id"].as_str().unwrap_or("").trim();
+                                        let res = match kind {
+                                            "plugin" => crate::marketplace::remove_plugin(id),
+                                            "mcp" => crate::marketplace::remove_mcp(id),
+                                            "skill" => crate::marketplace::remove_skill_item(&cwd, id),
+                                            _ => Err("Unknown marketplace item type.".to_string()),
+                                        };
+                                        if res.is_ok() {
+                                            settings = Settings::load();
+                                            apply(&mut settings, &mut seen, &mut rev, &live);
+                                            if matches!(kind, "mcp" | "plugin") {
+                                                live.handle.send(Command::ReloadMcp);
+                                            }
+                                            if matches!(kind, "skill" | "plugin") {
+                                                live.handle.send(Command::ReloadSkills);
+                                            }
+                                        }
+                                        res
+                                    }
+                                    "mkt_source_add" => {
+                                        let url = msg["url"].as_str().unwrap_or("").trim().to_string();
+                                        let label = msg["label"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                                        let (page_c, cwd_c) = (page.clone(), cwd.clone());
+                                        tokio::spawn(async move {
+                                            match crate::marketplace::add_custom_source(&url, label.as_deref()).await {
+                                                Ok(src) => {
+                                                    page_c.send(json!({ "t": "toast", "text": format!("Added plugin source \"{}\".", src.label), "ms": 6000 }));
+                                                    page_c.send(json!({ "t": "data", "what": "marketplace", "ok": true, "data": crate::marketplace::view_summary(&cwd_c) }));
+                                                }
+                                                Err(e) => {
+                                                    page_c.send(json!({ "t": "toast", "text": e, "ms": 9000, "bad": true }));
+                                                    page_c.send(json!({ "t": "data", "what": "marketplace", "ok": false, "data": crate::marketplace::view_summary(&cwd_c) }));
+                                                }
+                                            }
+                                        });
+                                        Ok(String::new())
+                                    }
+                                    "mkt_source_remove" => crate::marketplace::remove_custom_source(msg["name"].as_str().unwrap_or("")),
+                                    "mkt_source_toggle" => crate::marketplace::toggle_source(msg["name"].as_str().unwrap_or(""), msg["enabled"].as_bool().unwrap_or(true)),
+                                    "mkt_refresh" => {
+                                        crate::marketplace::clear_caches();
+                                        Ok("Marketplace caches cleared — reloading live catalogs.".to_string())
+                                    }
                                     _ => manage::act(&msg, &cwd, settings.permission_mode, &startup.models).await,
                                 };
                                 if what.starts_with("mcp_") && !matches!(what.as_str(), "mcp_login" | "mcp_logout" | "mcp_test") && said.is_ok() {
@@ -2815,6 +3031,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         | "provider_refresh"
                                         | "provider_login"
                                         | "channel_pick_folder"
+                                        | "mkt_install_skill"
+                                        | "mkt_source_add"
                                 );
                                 if !part.is_empty() && part != "team" && !(self_refreshed && said.is_ok()) {
                                     let part_s = part.to_string();
@@ -2959,12 +3177,14 @@ mod tests {
         // No script written into the page itself, no handlers in attributes, nothing fetched from the web.
         assert!(!INDEX.contains("<script>") && !INDEX.contains(" onclick=") && !INDEX.contains("http://") && !INDEX.contains("https://"));
         assert!(!STYLE.contains("url(") && !STYLE.contains("@import"));
-        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, CHANNELS, STUDIO] {
+        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, CHANNELS, MARKETPLACE, STUDIO] {
             assert!(!script.contains("fetch(") && !script.contains("XMLHttpRequest") && !script.contains("eval(") && !script.contains("innerHTML = m."));
         }
         assert_eq!(asset("/more.js").status(), 200);
         assert_eq!(asset("/channels.js").status(), 200);
         assert_eq!(asset("/channels.css").status(), 200);
+        assert_eq!(asset("/marketplace.js").status(), 200);
+        assert_eq!(asset("/marketplace.css").status(), 200);
         assert_eq!(asset("/studio.js").status(), 200);
         assert_eq!(asset("/studio.css").status(), 200);
     }

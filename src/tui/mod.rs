@@ -95,6 +95,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "subagent", about: "Choose the model subagents run on (/subagent effort sets how hard they think)", group: "Settings & setup", in_root: false },
     SlashCommand { name: "remote", about: "Control sessions here from your LessStrict dashboard", group: "Settings & setup", in_root: false },
     SlashCommand { name: "channel", about: "Use LS Code from Telegram; get notified on Slack or Discord", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "marketplace", about: "Browse & manage MCP servers, Agent Skills, and Open Plugins", group: "Settings & setup", in_root: false },
     SlashCommand { name: "rename", about: "Give this session a name, so it is easy to find under /resume", group: "Session", in_root: false },
     SlashCommand { name: "summary", about: "Show the summary so far and what LS Code has recorded", group: "Session", in_root: false },
     SlashCommand { name: "timers", about: "Timers the AI set to wake itself later in this session", group: "Workspace", in_root: false },
@@ -1380,6 +1381,7 @@ impl App {
             }
             "help" => self.push(Kind::Notice(help_text())),
             "channel" => self.run_channel(arg),
+            "marketplace" | "store" => self.run_marketplace(arg),
             "jobs" => self.handle.send(Command::Jobs(arg.trim().to_string())),
             "timers" => self.handle.send(Command::Timers(arg.trim().to_string())),
             "settings" | "config" => self.open_settings("main", ""),
@@ -1807,6 +1809,93 @@ impl App {
                 Err(e) => self.push(Kind::Error(e)),
             },
             _ => self.push(Kind::Error("I did not understand that. Type /schedule to see what it can do.".to_string())),
+        }
+    }
+
+    /// `/marketplace`, `/marketplace enable|disable|remove <plugin|mcp|skill> <id>`.
+    fn run_marketplace(&mut self, arg: &str) {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        match words.as_slice() {
+            [] | ["list"] => {
+                let v = crate::marketplace::view_summary(&self.cwd);
+                let mut lines = vec![
+                    "LSCode Marketplace — MCP Servers, Agent Skills & Open Plugins".to_string(),
+                    "Use `lscode marketplace search <mcp|skills|plugins> [query]`, `inspect`, and `install` in your terminal, or open Marketplace in LS Code Desktop.".to_string(),
+                    String::new(),
+                ];
+                let plugins = v["installed"]["plugins"].as_array().map(|a| a.len()).unwrap_or(0);
+                let mcps = v["installed"]["mcps"].as_array().map(|a| a.len()).unwrap_or(0);
+                let skills_n = v["installed"]["skills"]
+                    .as_array()
+                    .map(|a| a.iter().filter(|s| !s["builtin"].as_bool().unwrap_or(false)).count())
+                    .unwrap_or(0);
+                lines.push(format!("Installed: {plugins} plugin(s), {mcps} MCP server(s), {skills_n} custom skill(s)."));
+                if let Some(arr) = v["installed"]["plugins"].as_array() {
+                    for p in arr {
+                        lines.push(format!(
+                            "  plugin  {} [{}]  ({})",
+                            p["name"].as_str().unwrap_or(""),
+                            if p["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                            p["id"].as_str().unwrap_or("")
+                        ));
+                    }
+                }
+                lines.push(String::new());
+                lines.push("Quick commands here: /marketplace enable <plugin|mcp|skill> <id>  ·  /marketplace disable <kind> <id>  ·  /marketplace remove <kind> <id>".to_string());
+                self.push(Kind::Notice(lines.join("\n")));
+            }
+            ["enable" | "on", kind, id] => {
+                let res = match kind.to_ascii_lowercase().as_str() {
+                    "plugin" => crate::marketplace::toggle_plugin(id, true),
+                    "mcp" => crate::marketplace::toggle_mcp(id, true),
+                    "skill" => crate::marketplace::toggle_skill_enabled(&self.cwd, id, true),
+                    other => Err(format!("Unknown type \"{other}\". Use plugin, mcp, or skill.")),
+                };
+                match res {
+                    Ok(msg) => {
+                        self.settings = crate::settings::Settings::load();
+                        self.handle.send(Command::ReloadMcp);
+                        self.handle.send(Command::ReloadSkills);
+                        self.push(Kind::Notice(msg));
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            ["disable" | "off", kind, id] => {
+                let res = match kind.to_ascii_lowercase().as_str() {
+                    "plugin" => crate::marketplace::toggle_plugin(id, false),
+                    "mcp" => crate::marketplace::toggle_mcp(id, false),
+                    "skill" => crate::marketplace::toggle_skill_enabled(&self.cwd, id, false),
+                    other => Err(format!("Unknown type \"{other}\". Use plugin, mcp, or skill.")),
+                };
+                match res {
+                    Ok(msg) => {
+                        self.settings = crate::settings::Settings::load();
+                        self.handle.send(Command::ReloadMcp);
+                        self.handle.send(Command::ReloadSkills);
+                        self.push(Kind::Notice(msg));
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            ["remove" | "rm" | "uninstall", kind, id] => {
+                let res = match kind.to_ascii_lowercase().as_str() {
+                    "plugin" => crate::marketplace::remove_plugin(id),
+                    "mcp" => crate::marketplace::remove_mcp(id),
+                    "skill" => crate::marketplace::remove_skill_item(&self.cwd, id),
+                    other => Err(format!("Unknown type \"{other}\". Use plugin, mcp, or skill.")),
+                };
+                match res {
+                    Ok(msg) => {
+                        self.settings = crate::settings::Settings::load();
+                        self.handle.send(Command::ReloadMcp);
+                        self.handle.send(Command::ReloadSkills);
+                        self.push(Kind::Notice(msg));
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            _ => self.push(Kind::Error("Usage: /marketplace [list | enable <kind> <id> | disable <kind> <id> | remove <kind> <id>]".to_string())),
         }
     }
 
