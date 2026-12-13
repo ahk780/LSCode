@@ -291,7 +291,9 @@
         badge.title = `${pending} pending pairing approval${pending === 1 ? "" : "s"}`;
         tail.append(badge);
       } else if (live > 0) {
-        tail.append(el("span", "live", `${live} live`));
+        const dot = el("span", "live", `${live} live`);
+        dot.title = `${live} channel${live === 1 ? "" : "s"} connected`;
+        tail.append(dot);
       }
     }
     b.setAttribute("aria-pressed", String(Ch.open));
@@ -2396,15 +2398,17 @@
   btn.title = "WhatsApp QR Scan, Telegram, Discord, Slack, Matrix, Mattermost, Signal & Webhooks";
   const ico = svgNode(CH_ICONS.hub);
   if (ico) btn.append(ico);
-  btn.append(el("span", "", "Channels"));
+  btn.append(el("span", "hub-lbl", "Channels"));
   const tail = el("span", "tail");
-  tail.style.marginLeft = "auto";
-  tail.style.display = "flex";
   btn.append(tail);
   btn.addEventListener("click", () => show(!Ch.open));
 
-  const anchor = $("open-crew") || $("new-session");
-  if (anchor) anchor.after(btn);
+  const hubs = $("side-hubs");
+  if (hubs) hubs.append(btn);
+  else {
+    const anchor = $("open-crew") || $("new-session");
+    if (anchor) anchor.after(btn);
+  }
 
   const section = el("section", "channels");
   section.id = "channels";

@@ -2,21 +2,123 @@
    Security-First Pre-Install Inspector & Unified Installed Manager.
    Loaded after studio.css and channels.css across Carbon Studio (dark) and Architectural Paper (light). */
 
-.mkt-btn {
-  justify-content: flex-start;
-  min-height: 34px;
-  padding: 0 11px;
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
-  color: var(--ink-2);
-  font-weight: 550;
-  position: relative;
+/* Compact 3-in-a-row Workspace Hubs dock (Crew · Channels · Marketplace) */
+.side-hubs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--line);
 }
-.mkt-btn:hover:not(:disabled) { background: var(--row-hover); color: var(--ink); border-color: transparent; }
-.mkt-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none; }
-.mkt-btn .mkt-tail { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 650; color: var(--ink-2); }
-.mkt-btn[aria-pressed="true"] { background: var(--row-on); color: var(--ink); border-color: transparent; }
+#side-hubs > button.btn.wide {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  height: auto;
+  padding: 6px 3px 5px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  color: var(--ink-2);
+  font-weight: 580;
+  position: relative;
+  transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease), box-shadow 0.14s var(--ease);
+}
+#side-hubs > button.btn.wide:hover:not(:disabled) {
+  background: var(--row-hover);
+  color: var(--ink);
+  border-color: transparent;
+}
+#side-hubs > button.btn.wide[aria-pressed="true"] {
+  background: var(--bg-3);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+:root[data-theme="light"] #side-hubs > button.btn.wide[aria-pressed="true"] {
+  background: #ffffff;
+  border-color: var(--line-strong);
+  box-shadow: 0 1px 3px rgba(40, 30, 60, 0.1);
+}
+#side-hubs > button.btn.wide svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.55;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#side-hubs > button.btn.wide[aria-pressed="true"] svg { color: var(--accent); }
+#side-hubs > button.btn.wide .hub-lbl {
+  font-size: 10.6px;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+#side-hubs > button.btn.wide .tail,
+#side-hubs > button.btn.wide .mkt-tail {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+#side-hubs > button.btn.wide .tail:empty,
+#side-hubs > button.btn.wide .mkt-tail:empty { display: none; }
+#side-hubs > button.btn.wide .badge {
+  margin: 0;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 9.8px;
+  font-weight: 700;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+#side-hubs > button.btn.wide .live {
+  margin: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ok) 75%, transparent);
+  font-size: 0;
+  line-height: 0;
+  overflow: hidden;
+  display: block;
+}
+#side-hubs > button.btn.wide .mkt-tail {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: 9.8px;
+  font-weight: 700;
+  line-height: 1;
+}
 
 #main.marketplace-open > #top,
 #main.marketplace-open > #find-bar,

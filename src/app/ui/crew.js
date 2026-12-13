@@ -2341,9 +2341,11 @@ function syncStageBindings(root, sp) {
   const b = el("button", "btn wide crew-btn");
   b.id = "open-crew";
   b.title = "Robots that keep working by themselves and hand work to each other";
-  b.innerHTML = `${ICON.robot}<span>Crew</span><span class="tail" style="margin-left:auto;display:flex"></span>`;
+  b.innerHTML = `${ICON.robot}<span class="hub-lbl">Crew</span><span class="tail"></span>`;
   b.addEventListener("click", () => show(!Crew.open));
-  $("new-session").after(b);
+  const hubs = $("side-hubs");
+  if (hubs) hubs.append(b);
+  else $("new-session").after(b);
   const page = el("section", "crew");
   page.id = "crew";
   page.hidden = true;

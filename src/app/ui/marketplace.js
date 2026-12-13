@@ -1270,11 +1270,15 @@
   btn.title = "Browse & install MCP servers, Agent Skills (skills.sh), and Open Plugins";
   const ico = svgNode(MKT_ICONS.store);
   if (ico) btn.append(ico);
-  btn.append(el("span", "", "Marketplace"), el("span", "mkt-tail", ""));
+  btn.append(el("span", "hub-lbl", "Marketplace"), el("span", "mkt-tail", ""));
   btn.addEventListener("click", () => show(!Mkt.open));
 
-  const anchor = $("open-channels") || $("open-crew") || $("new-session");
-  if (anchor) anchor.after(btn);
+  const hubs = $("side-hubs");
+  if (hubs) hubs.append(btn);
+  else {
+    const anchor = $("open-channels") || $("open-crew") || $("new-session");
+    if (anchor) anchor.after(btn);
+  }
 
   const section = el("section", "marketplace");
   section.id = "marketplace";
