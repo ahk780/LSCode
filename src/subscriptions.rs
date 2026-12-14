@@ -2478,17 +2478,16 @@ fn quote_windows_arg(arg: &str) -> String {
 /// safe to isolate inside a single-process Win32 Job Object during read-only metadata probes.
 #[cfg(any(windows, test))]
 fn should_isolate_probe_exe(binary: &Path, size_bytes: u64) -> bool {
-    let is_batch = binary
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    if is_batch {
+    let raw = binary.to_string_lossy();
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw.as_ref());
+    let (stem, ext) = match leaf.rsplit_once('.') {
+        Some((s, e)) => (s, e),
+        None => (leaf, ""),
+    };
+    if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
         return false;
     }
-    let is_agy = binary
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("agy"));
+    let is_agy = stem.eq_ignore_ascii_case("agy");
     size_bytes >= 10_000_000 || (is_agy && size_bytes >= 2_000_000)
 }
 
