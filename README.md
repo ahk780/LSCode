@@ -94,7 +94,7 @@ Most coding agents force a choice between a bare CLI or a heavy Electron app, or
 
 | Capability | What LS Code Gives You |
 |---|---|
-| **Desktop Studio + Native TUI** | Switch seamlessly between the native Desktop window (`lscode app`) and Ratatui terminal UI (`lscode`) — shared sessions, shared background daemon, zero Electron bloat, unified Model + Effort picker, Repeat Prompt & Short Replies, **no account required**. |
+| **Desktop Studio + Native TUI** | Switch seamlessly between the native Desktop window (`lscode app`) and Ratatui terminal UI (`lscode`) — shared sessions, shared background daemon, zero Electron bloat, unified Model + Effort picker, Repeat Prompt & Short Replies, inline PDF/video/audio/image viewers, message edit & delete with live context cleanup, **no account required**. |
 | **7 Two-Way Channels + Mobile Cockpit** | Code and steer LS Code from **WhatsApp (QR / Pairing Code / Cloud API), Telegram, Discord, Slack, Matrix, Mattermost, Signal**, plus **6 webhook platforms** — with photos, auto-transcribed voice notes, 15 MB file exchange, live-edited progress cards, instant `👀` receipt reactions, quoted replies, follow-up queuing, persistent sessions, strict inbound/outbound firewall, and `/diff`, `/undo`, `/crew`, `/schedule`. |
 | **Unified Marketplace (MCPs, Skills & Plugins)** | Discover, security-scan, install, toggle, and test **Official MCP Registry** servers, **Agent Skills (`skills.sh`)**, and **Open Plugin Directories** (`marketplace.json`) with pre-install Unicode/injection/SSRF protection and zero auto-executed hooks/scripts. |
 | **Connected AI Subscriptions** | Auto-detect and use your existing **Claude Code, Google Antigravity, Kimi Code (with video + 1M context), OpenAI Codex, Gemini CLI, Z.AI GLM Coding Plan, GitHub Copilot, and OpenCode** subscriptions with dynamic model discovery, reasoning efforts, live quota, and video/audio capabilities. |
@@ -102,7 +102,8 @@ Most coding agents force a choice between a bare CLI or a heavy Electron app, or
 | **Private BYOK Providers** | Connect **OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter**, or any OpenAI-compatible server. API keys stay strictly in your OS keychain; requests go directly to your provider; transcripts stay on your machine. |
 | **Autonomous Multi-Agent Crews** | Orchestrate teams of specialized agents passing items across a Kanban stage board — per-robot models, human approval gates, non-stop execution, live animated mission control, and mobile Crew alerts & approvals. |
 | **Goal Mode, Repeat Prompt & Short Replies** | Run `--goal` or `/goal` with an independent read-only **judge model**, arm `/repeat` to keep iterating automatically after each turn, or toggle `/short` for concise mobile-friendly replies. |
-| **Workspace Diffs & Instant Rewind** | Live Git status, unified & split diff viewer, `@` fuzzy file mentions, automatic pre-turn checkpoints, and instant `/undo`, `/rewind` & `/redo`. |
+| **Inline Media, PDFs & Deliverables** | When the AI creates PDFs, videos, audio, images, or reports, LS Code renders rich inline cards showing both the exact filename and full folder location — with embedded PDF slide viewing, streaming video/audio playback, fullscreen zoom lightbox, Quick View, one-click Open, Show in folder, and Copy path. |
+| **Workspace Diffs, Edit/Delete & Rewind** | Live Git status, unified & split diff viewer, `@` fuzzy file mentions, inline message **Edit** (save in context or regenerate from here) & **Delete** (prune single turns or from here onward from live LLM context), automatic pre-turn checkpoints, and instant `/undo`, `/rewind` & `/redo`. |
 | **Real Browser Automation** | Drives your own Chrome (with your existing logins) or an isolated LS Code browser window in background tabs, with a live visual pointer when you watch — never hijacking your mouse or keyboard. |
 | **Safety You Control** | Four explicit permission modes (`ask`, `auto-edit`, `plan`, `full`), a destructive-command **Guard**, outbound channel contact firewall (with mandatory confirmation on file attachments), and an optional **Secret Firewall** that redacts credentials before the model ever sees them. |
 
@@ -319,6 +320,7 @@ lscode update                       # Verified Ed25519-signed self-update
 | `/channel`, `/marketplace` | Manage all 7 messaging channels, pairing approvals, diagnostics, and Marketplace MCPs/skills/plugins |
 | `/review [branch \| PR]` | Second-look code review of uncommitted edits, a branch, or a pull request |
 | `/unload` | Immediately unload local models from GPU & system RAM |
+| `/edit`, `/delete` | Edit a sent message (update context in place or regenerate) or delete turns cleanly from live AI context and history |
 | `/compact`, `/undo`, `/rewind`, `/redo` | Summarize long context or undo/redo file checkpoints |
 | `/mcp`, `/skills`, `/settings` | Manage MCP servers, skills, hooks, schedules, and local models |
 | `Ctrl+K` / `Ctrl+Shift+D` / `@` | Command Palette / Workspace Git & Diff Inspector / Fuzzy file mention |
