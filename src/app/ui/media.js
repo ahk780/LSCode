@@ -30,6 +30,8 @@
     copy: '<rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.4"/><path d="M3.8 10.8H3.4A1.4 1.4 0 0 1 2 9.4V3.4A1.4 1.4 0 0 1 3.4 2h6a1.4 1.4 0 0 1 1.4 1.4v.4"/>',
     check: '<path d="M3 8.5l3.2 3.2L13 4.5"/>',
     play: '<path d="M4.5 3.2l8.5 4.8-8.5 4.8z"/>',
+    chev: '<path d="M4.5 6.2L8 9.8l3.5-3.6"/>',
+    files: '<path d="M4.5 2h5l3 3v7.5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"/><path d="M9.5 2v3h3"/><path d="M2.5 5.2v8.3a1 1 0 0 0 1 1h6"/>',
   };
 
   let statSeq = 0;
@@ -599,6 +601,167 @@
   }
 
   // ========================================================================
+  // COMPACT COLLAPSIBLE REFERENCED FILES DROPDOWN (for code/markdown/text/extra files)
+  // ========================================================================
+  function isRichMediaItem(item) {
+    if (!item || !item.exists) return false;
+    const k = item.kind || "file";
+    if (item.media_url && (k === "pdf" || k === "video" || k === "audio" || k === "image")) return true;
+    return k === "slides" || k === "doc" || k === "sheet" || k === "html" || k === "archive";
+  }
+
+  function buildCompactFileRow(item) {
+    const kind = item.kind || "file";
+    const km = KIND_META[kind] || KIND_META.file;
+    const exists = !!item.exists;
+    const { dir, name, full } = splitPathParts(item);
+
+    const wrap = el("div", `fc-ref-item${exists ? "" : " fc-missing"}`);
+    wrap.dataset.fileKey = normalizeDedupKey(item.path || item.raw);
+    wrap.dataset.rawKey = normalizeDedupKey(item.raw);
+    wrap._item = item;
+
+    const row = el("div", "fc-ref-row");
+    const tag = el("span", `fc-pill fc-k-${kind} fc-ref-tag`, (item.ext || km.label).toUpperCase().slice(0, 5));
+
+    const mid = el("div", "fc-ref-mid");
+    const top = el("div", "fc-ref-top");
+    const nameEl = el("span", "fc-ref-name", name);
+    nameEl.title = full;
+    top.appendChild(nameEl);
+    if (exists && item.size) {
+      top.appendChild(el("span", "fc-ref-size", formatBytes(item.size)));
+    } else if (!exists) {
+      top.appendChild(el("span", "fc-ref-miss", "not found"));
+    }
+    const pathEl = el("div", "fc-ref-path");
+    pathEl.title = `${full} (double-click to copy)`;
+    if (dir) pathEl.appendChild(el("span", "fc-loc-dir", dir));
+    pathEl.appendChild(el("span", "fc-loc-file", name));
+    pathEl.addEventListener("dblclick", () => {
+      navigator.clipboard.writeText(full).then(() => toast("Copied file path.", 1800));
+    });
+    mid.append(top, pathEl);
+
+    const acts = el("div", "fc-ref-acts");
+    const previewBox = el("div", "fc-ref-preview");
+    previewBox.hidden = true;
+    let previewLoaded = false;
+    let cachedText = null;
+
+    const canStream = exists && !!item.media_url && (kind === "pdf" || kind === "video" || kind === "audio" || kind === "image");
+    const canText = exists && !!item.text_previewable;
+
+    const openRowPreview = () => {
+      if (canStream) {
+        openLightbox(item);
+        return;
+      }
+      if (!canText) {
+        if (exists) post({ t: "open_file", path: item.path });
+        return;
+      }
+      const nextOpen = previewBox.hidden;
+      previewBox.hidden = !nextOpen;
+      wrap.classList.toggle("open", nextOpen);
+      if (!nextOpen || previewLoaded) return;
+      previewLoaded = true;
+      previewBox.appendChild(el("div", "fc-text-loading", "Loading preview…"));
+      const seq = ++previewSeq;
+      pendingPreviews.set(seq, (data) => {
+        previewBox.textContent = "";
+        if (!data || data.error) {
+          previewBox.appendChild(el("div", "fc-media-err", (data && data.error) || "Could not preview file."));
+          return;
+        }
+        if (data.binary) {
+          previewBox.appendChild(el("div", "fc-media-err", "Binary file — click Open to view."));
+          return;
+        }
+        cachedText = data;
+        const pre = el("pre", "fc-text-pre");
+        const code = el("code");
+        if (window.highlight && data.ext) code.innerHTML = window.highlight(data.content || "", data.ext);
+        else code.textContent = data.content || "";
+        pre.appendChild(code);
+        const foot = el("div", "fc-foot");
+        foot.appendChild(el("span", "fc-foot-note", `${data.lines || 0} line${data.lines === 1 ? "" : "s"}${data.truncated ? " · first 160 KB" : ""}`));
+        const footActs = el("div", "fc-foot-acts");
+        const exp = el("button", "fc-foot-btn", "Expand");
+        exp.type = "button";
+        exp.addEventListener("click", () => openLightbox(item, cachedText));
+        const hide = el("button", "fc-foot-btn", "Hide");
+        hide.type = "button";
+        hide.addEventListener("click", () => { previewBox.hidden = true; wrap.classList.remove("open"); });
+        footActs.append(exp, hide);
+        foot.appendChild(footActs);
+        previewBox.append(pre, foot);
+      });
+      post({ t: "local_file_preview", seq, path: item.path });
+    };
+
+    if (canStream || canText) {
+      acts.appendChild(makeActionBtn("eye", "View", canStream ? "View fullscreen" : "Quick view inline", "compact", openRowPreview));
+    }
+    if (exists) {
+      acts.appendChild(makeActionBtn("open", "Open", "Open with default app", "compact", () => post({ t: "open_file", path: item.path })));
+    }
+    acts.appendChild(makeActionBtn("folder", "Folder", "Show in folder", "compact", () => post({ t: "reveal_file", path: full })));
+    acts.appendChild(makeActionBtn("copy", "Copy", "Copy exact file path", "compact", (b) => copyWithFeedback(b, full, "Copy")));
+
+    row.append(tag, mid, acts);
+    wrap.append(row, previewBox);
+    wrap._openPreview = openRowPreview;
+    return wrap;
+  }
+
+  function buildReferencedFilesDropdown(items, labelWord) {
+    const group = el("div", "fc-ref-group");
+    const head = el("button", "fc-ref-head");
+    head.type = "button";
+    head.setAttribute("aria-expanded", "false");
+
+    const ico = el("span", "fc-ref-hico");
+    ico.appendChild(svgEl(ACT_ICONS.files));
+
+    const count = el("span", "fc-ref-count", `${items.length} ${labelWord}${items.length === 1 ? "" : "s"}`);
+
+    const names = items.slice(0, 3).map((it) => it.name || splitPathParts(it).name);
+    const previewTxt = names.join(", ") + (items.length > 3 ? ` +${items.length - 3} more` : "");
+    const summary = el("span", "fc-ref-summary", previewTxt);
+
+    const chev = el("span", "fc-ref-chev");
+    chev.appendChild(svgEl(ACT_ICONS.chev));
+
+    head.append(ico, count, summary, chev);
+
+    const list = el("div", "fc-ref-list");
+    list.hidden = true;
+    let built = false;
+
+    const ensureBuilt = () => {
+      if (built) return;
+      built = true;
+      for (const it of items) {
+        list.appendChild(buildCompactFileRow(it));
+      }
+    };
+
+    const setOpen = (open) => {
+      if (open) ensureBuilt();
+      list.hidden = !open;
+      group.classList.toggle("open", open);
+      head.setAttribute("aria-expanded", String(open));
+    };
+
+    head.addEventListener("click", () => setOpen(list.hidden));
+    group.append(head, list);
+    group._setOpen = setOpen;
+    group._ensureBuilt = ensureBuilt;
+    return group;
+  }
+
+  // ========================================================================
   // MESSAGE SCANNER & ASYNC STAT HYDRATION
   // ========================================================================
   function collectCandidates(msgEl) {
@@ -695,23 +858,42 @@
     const old = msgEl.querySelector(":scope > .fc-tray");
     if (old) old.remove();
 
+    // Split into primary rich media/deliverables (PDF, video, audio, image, slides, docs, HTML)
+    // vs. referenced code/markdown/text files so coding replies never push the AI answer off-screen.
+    const richItems = [];
+    const refItems = [];
+    for (const item of valid) {
+      if (isRichMediaItem(item)) richItems.push(item);
+      else refItems.push(item);
+    }
+
+    // Keep at most 2 rich deliverable cards directly visible; fold any extra into the compact dropdown.
+    const primaryRich = richItems.slice(0, 2);
+    const overflowRich = richItems.slice(2);
+    const dropdownItems = [...overflowRich, ...refItems];
+
     const tray = el("div", "fc-tray");
     let autoPdfCount = 0;
     let autoMediaCount = 0;
 
-    for (const item of valid) {
+    for (const item of primaryRich) {
       let autoExpand = false;
       if (item.exists && item.media_url) {
         if (item.kind === "pdf") {
-          autoExpand = autoPdfCount < 2;
+          autoExpand = autoPdfCount < 1;
           autoPdfCount++;
         } else if (item.kind === "video" || item.kind === "audio" || item.kind === "image") {
-          autoExpand = autoMediaCount < 4;
+          autoExpand = autoMediaCount < 2;
           autoMediaCount++;
         }
       }
       const card = buildMediaCard(item, { autoExpand });
       tray.appendChild(card);
+    }
+
+    if (dropdownItems.length > 0) {
+      const labelWord = primaryRich.length > 0 ? "more file" : "referenced file";
+      tray.appendChild(buildReferencedFilesDropdown(dropdownItems, labelWord));
     }
 
     // Insert before .turn-acts so the floating action bar stays at the bottom-right cleanly.
@@ -726,12 +908,13 @@
       if (!match) return;
       a.dataset.resolvedPath = match.path || "";
       a.title = match.exists
-        ? `${match.path}${match.size ? ` (${formatBytes(match.size)})` : ""} — click to jump to viewer`
+        ? `${match.path}${match.size ? ` (${formatBytes(match.size)})` : ""} — click to preview or reveal`
         : `${match.path || match.raw} (not found on disk)`;
       a.classList.toggle("fl-missing", !match.exists);
     });
 
-    if (S.stick && !S.loading) follow();
+    // Only nudge scroll if the added tray is compact (never push the AI's reply text above the viewport!).
+    if (S.stick && !S.loading && primaryRich.length === 0) follow();
   }
 
   function enhanceMediaInNode(root) {
@@ -771,6 +954,28 @@
           setTimeout(() => card.classList.remove("fc-flash"), 900);
         });
         return;
+      }
+      // Also check compact referenced-files dropdown: expand it, jump to the row, and toggle its preview.
+      const refGroup = msgEl.querySelector(".fc-ref-group");
+      if (refGroup && refGroup._ensureBuilt) {
+        refGroup._setOpen(true);
+        const row = [...refGroup.querySelectorAll(".fc-ref-item")].find(
+          (r) => r.dataset.fileKey === key || r.dataset.rawKey === key,
+        );
+        if (row) {
+          if (e && (e.ctrlKey || e.metaKey)) {
+            post({ t: "open_file", path: row._item?.path || raw });
+            return;
+          }
+          row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          row.classList.remove("fc-flash");
+          requestAnimationFrame(() => {
+            row.classList.add("fc-flash");
+            setTimeout(() => row.classList.remove("fc-flash"), 900);
+          });
+          if (row._openPreview) row._openPreview();
+          return;
+        }
       }
     }
     if (raw) post({ t: "open_file", path: raw });
