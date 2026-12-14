@@ -21,10 +21,12 @@ const Crew = {
   clock: null,
   feedTick: 0,
   lastItems: "",
+  itemsLate: false,
   lastFeed: "",
   saving: false,
   counts: {},
   els: null,
+  openPicker: null,
 };
 
 function pulseClass(node, cls) {
@@ -357,45 +359,492 @@ const current = () => Crew.crews.find((c) => c.id === Crew.sel) || Crew.crews[0]
 const needsCount = (c) => (c && c.needs ? (c.needs.ok || 0) + (c.needs.questions || 0) + (c.needs.stuck || 0) : 0);
 
 // ---- Models: each robot can work with one of its own ----
-const allModels = () => (S.boot && S.boot.models) || [];
-const robotModels = () => allModels().filter((m) => m.capabilities && m.capabilities.tools);
+// Reads live S.models (kept fresh across subscription discovery, local model scans, BYOK & team reloads)
+// and shares the exact same pinned favorites (`lscode:pinned_models`) and visual design as the chat selector.
+const allModels = () => (Array.isArray(S.models) && S.models.length ? S.models : (S.boot && S.boot.models) || []);
+const robotModels = () => allModels().filter((m) => !m.capabilities || m.capabilities.tools !== false);
+const modelInfo = (id) => allModels().find((x) => x.id === id) || null;
 const modelName = (id) => {
-  const m = allModels().find((x) => x.id === id);
+  const m = modelInfo(id);
   return (m && m.name) || id;
 };
 const usualName = () => (Crew.usualModel ? modelName(Crew.usualModel) : "");
 
-function modelSelect(value, on) {
-  const sel = el("select", "field");
-  const usual = el("option", "", usualName() ? `Your usual model (${usualName()})` : "Your usual model");
-  usual.value = "";
-  sel.append(usual);
-  const list = robotModels();
-  const groups = list.some((m) => m.provider || m.local);
-  let group = null;
-  let into = sel;
-  for (const m of list) {
-    const g = m.local ? "Local" : m.provider || "LessStrict";
-    if (groups && g !== group) {
-      group = g;
-      into = document.createElement("optgroup");
-      into.label = m.local ? "Local (on this device)" : m.provider ? `${g} (your key)` : g;
-      sel.append(into);
-    }
-    const o = el("option", "", `${m.name || m.id}${m.free ? " · free now" : ""}`);
-    o.value = m.id;
-    into.append(o);
-  }
-  if (value && !list.some((m) => m.id === value)) {
-    const o = el("option", "", `${value} (not among your models)`);
-    o.value = value;
-    sel.append(o);
-  }
-  sel.value = value || "";
-  sel.setAttribute("aria-label", "Model");
-  sel.addEventListener("change", () => on(sel.value));
-  return sel;
+const CREW_MODEL_CAP_ICONS = {
+  reasoning: { title: "Reasoning / thinking", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.1 3.3 3.3 1.1-3.3 1.1L8 11l-1.1-3.3L3.6 6.6l3.3-1.1z"/></svg>' },
+  vision: { title: "Vision (sees images)", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></svg>' },
+  video: { title: "Video understanding", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="4" width="8.5" height="8" rx="1.5"/><path d="M10.5 6.8l3.5-2v6.4l-3.5-2z"/></svg>' },
+  audio: { title: "Audio understanding", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M5 5.5v5M11 5.5v5M2.4 7v2M13.6 7v2"/></svg>' },
+};
+const CREW_STAR_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4-3.6-1.9-3.6 1.9.7-4-2.9-2.8 4-.6z"/></svg>';
+const CREW_CHECK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
+const CREW_CHEV_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 6.2L8 10l3.8-3.8"/></svg>';
+const CREW_SPARK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.2 3.6 3.6 1.2-3.6 1.2L8 11.8 6.8 8.2 3.2 7l3.6-1.2z"/></svg>';
+
+function crewModelBrand(m) {
+  if (typeof modelBrand === "function") return modelBrand(m);
+  const ch = (((m && (m.name || m.id)) || "M").trim()[0] || "M").toUpperCase();
+  return { glyph: ch, cls: "b-default" };
 }
+function crewModelSource(m) {
+  if (typeof modelSource === "function") return modelSource(m);
+  if (m.subscription) return "sub";
+  if (m.local) return "local";
+  if (m.team_name || m.team_provider) return "team";
+  if (m.provider) return "byok";
+  return "cloud";
+}
+function crewLoadPinned() {
+  if (typeof loadPinnedModels === "function") return loadPinnedModels();
+  try {
+    const arr = JSON.parse(localStorage.getItem("lscode:pinned_models") || "[]");
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+  } catch (_) { return new Set(); }
+}
+function crewSavePinned(set) {
+  if (typeof savePinnedModels === "function") savePinnedModels(set);
+  else { try { localStorage.setItem("lscode:pinned_models", JSON.stringify([...set])); } catch (_) {} }
+  const chatMenu = $("model-select")?.querySelector(".menu");
+  if (chatMenu) {
+    delete chatMenu.dataset.sig;
+    chatMenu.dataset.dirty = "1";
+    if (!chatMenu.hidden && typeof drawModelMenu === "function" && S.state) {
+      drawModelMenu(chatMenu, S.state);
+    }
+  }
+}
+
+function closeCrewModelPicker(restoreFocus) {
+  const cur = Crew.openPicker;
+  if (!cur) return;
+  Crew.openPicker = null;
+  cur.cleanup();
+  cur.menu.remove();
+  cur.trigger.classList.remove("open");
+  cur.trigger.setAttribute("aria-expanded", "false");
+  if (restoreFocus && cur.trigger.isConnected) cur.trigger.focus();
+}
+
+function positionCrewModelMenu(trigger, menu) {
+  const rect = trigger.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const pad = 12;
+  const desiredW = Math.min(Math.max(rect.width, 468), Math.min(510, vw - pad * 2));
+  menu.style.width = `${desiredW}px`;
+  let left = rect.left;
+  if (left + desiredW > vw - pad) left = vw - pad - desiredW;
+  if (left < pad) left = pad;
+
+  const below = vh - rect.bottom - pad - 6;
+  const above = rect.top - pad - 6;
+  const openAbove = below < 280 && above > below;
+  const maxH = Math.max(200, Math.min(540, openAbove ? above : below));
+  menu.style.maxHeight = `${maxH}px`;
+  menu.style.left = `${Math.round(left)}px`;
+  if (openAbove) {
+    menu.style.top = "auto";
+    menu.style.bottom = `${Math.round(vh - rect.top + 6)}px`;
+  } else {
+    menu.style.bottom = "auto";
+    menu.style.top = `${Math.round(rect.bottom + 6)}px`;
+  }
+}
+
+function modelSelect(value, on) {
+  let curVal = value || "";
+  const wrap = el("div", "crew-model-wrap");
+  const trigger = el("button", "field crew-model-btn");
+  trigger.type = "button";
+  // It opens a dialog (search, source tabs, rows with a pin button), so it says so: aria-haspopup matches role="dialog".
+  trigger.setAttribute("aria-haspopup", "dialog");
+  trigger.setAttribute("aria-expanded", "false");
+
+  const syncTrigger = () => {
+    trigger.textContent = "";
+    const m = curVal ? modelInfo(curVal) : null;
+    const pinned = crewLoadPinned();
+    const isPinned = !!(curVal && pinned.has(curVal));
+
+    if (m) {
+      const b = crewModelBrand(m);
+      const dot = el("span", `model-brand-dot ${b.cls}`);
+      dot.setAttribute("aria-hidden", "true");
+      trigger.appendChild(dot);
+    } else if (!curVal) {
+      const sp = el("span", "cm-auto-ico");
+      sp.setAttribute("aria-hidden", "true");
+      sp.innerHTML = CREW_SPARK_SVG;
+      trigger.appendChild(sp);
+    } else {
+      const dot = el("span", "model-brand-dot b-default");
+      dot.setAttribute("aria-hidden", "true");
+      trigger.appendChild(dot);
+    }
+
+    const labelText = !curVal
+      ? (usualName() ? `Your usual model (${usualName()})` : "Your usual model")
+      : (m ? (m.name || m.id) : `${curVal} (not connected)`);
+    // The name carries the model it is set to, so a screen reader hears the value as well (WCAG 4.1.2, 2.5.3).
+    trigger.setAttribute("aria-label", `Model: ${labelText}`);
+    const nameEl = el("span", "cm-name" + (!curVal ? " is-usual" : ""), labelText);
+    trigger.appendChild(nameEl);
+
+    const badges = el("span", "cm-right");
+    if (isPinned) {
+      const st = el("span", "cm-star");
+      st.title = "Pinned model";
+      st.innerHTML = CREW_STAR_SVG;
+      badges.appendChild(st);
+    }
+    if (m) {
+      if (m.free) badges.appendChild(el("span", "tag free", "free"));
+      else if (m.team_provider) badges.appendChild(el("span", "tag team", "team key"));
+      else if (m.team_name) badges.appendChild(el("span", "tag team", "team"));
+      else if (m.subscription) badges.appendChild(el("span", "tag sub", "sub"));
+      else if (m.local) badges.appendChild(el("span", "tag local", m.local_runtime || "local"));
+      else if (m.provider) badges.appendChild(el("span", "tag", m.provider));
+    }
+    const chev = el("span", "cm-chev");
+    chev.setAttribute("aria-hidden", "true");
+    chev.innerHTML = CREW_CHEV_SVG;
+    badges.appendChild(chev);
+    trigger.appendChild(badges);
+    trigger.title = m && m.subscription ? `${m.name || m.id} (${m.subscription})` : labelText;
+  };
+
+  const openPopover = () => {
+    if (Crew.openPicker && Crew.openPicker.trigger === trigger) {
+      closeCrewModelPicker(false);
+      return;
+    }
+    closeCrewModelPicker(false);
+
+    const all = robotModels();
+    const counts = { cloud: 0, sub: 0, local: 0, team: 0, byok: 0 };
+    for (const m of all) counts[crewModelSource(m)]++;
+    const pinned = crewLoadPinned();
+    let activeTab = "all";
+    let typedQuery = "";
+
+    const menu = el("div", "crew-model-menu");
+    menu.setAttribute("role", "dialog");
+    menu.setAttribute("aria-label", "Choose robot model");
+    menu.addEventListener("click", (e) => e.stopPropagation());
+    menu.addEventListener("mousedown", (e) => e.stopPropagation());
+
+    const headBox = el("div", "menu-find");
+    const searchWrap = el("div", "menu-search-wrap");
+    const searchIco = el("span", "menu-search-ico");
+    searchIco.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg>';
+    const find = el("input", "field menu-search-input");
+    find.type = "search";
+    find.placeholder = all.length ? `Search ${all.length} models, subscriptions, or capabilities…` : "No tool-capable models connected yet";
+    find.setAttribute("aria-label", "Find a robot model");
+    find.autocomplete = "off";
+    const countBadge = el("span", "menu-search-count", all.length ? String(all.length) : "0");
+    searchWrap.append(searchIco, find, countBadge);
+    headBox.appendChild(searchWrap);
+
+    const tabsRow = el("div", "menu-tabs");
+    tabsRow.setAttribute("role", "tablist");
+    tabsRow.setAttribute("aria-label", "Filter robot models by source");
+    headBox.appendChild(tabsRow);
+    menu.appendChild(headBox);
+
+    const list = el("div", "menu-list");
+    // A group, not a listbox: a listbox may own only options (WAI-ARIA 1.2), and these rows hold a pick
+    // button and a pin button with headings between them. The model in use is marked aria-current.
+    list.setAttribute("role", "group");
+    list.setAttribute("aria-label", "Models");
+
+    const choose = (nextVal) => {
+      curVal = nextVal || "";
+      syncTrigger();
+      closeCrewModelPicker(true);
+      on(curVal);
+    };
+
+    const renderUsualRow = () => {
+      const isCurrent = !curVal;
+      const row = el("div", "m-row cm-usual-row" + (isCurrent ? " on" : ""));
+      const pick = el("button", "m-pick");
+      pick.type = "button";
+      if (isCurrent) pick.setAttribute("aria-current", "true");
+      const badge = el("span", "m-brand b-usual");
+      badge.setAttribute("aria-hidden", "true");
+      badge.innerHTML = CREW_SPARK_SVG;
+      const main = el("span", "m-main");
+      const top = el("span", "m-top");
+      top.appendChild(el("span", "n", "Your usual model"));
+      top.appendChild(el("span", "tag", "default"));
+      const sub = el("span", "d", usualName() ? `Follows chat default · ${usualName()}` : "Follows your default model for new chats");
+      main.append(top, sub);
+      const ck = el("span", "m-check" + (isCurrent ? " on" : ""));
+      ck.setAttribute("aria-hidden", "true");
+      if (isCurrent) ck.innerHTML = CREW_CHECK_SVG;
+      pick.append(badge, main, ck);
+      pick.addEventListener("click", () => choose(""));
+      row.appendChild(pick);
+      return row;
+    };
+
+    const renderRow = (m) => {
+      const isCurrent = m.id === curVal;
+      const isPinned = pinned.has(m.id);
+      const brand = crewModelBrand(m);
+      const row = el("div", "m-row" + (isCurrent ? " on" : "") + (isPinned ? " pinned" : ""));
+
+      const pick = el("button", "m-pick");
+      pick.type = "button";
+      if (isCurrent) pick.setAttribute("aria-current", "true");
+      const badge = el("span", `m-brand ${brand.cls}`, brand.glyph);
+      badge.setAttribute("aria-hidden", "true");
+
+      const main = el("span", "m-main");
+      const top = el("span", "m-top");
+      top.appendChild(el("span", "n", m.name || m.id));
+      if (m.free) top.appendChild(el("span", "tag free", m.free_until ? `free ${m.free_until}` : "free"));
+      else if (m.team_provider) top.appendChild(el("span", "tag team", "team key"));
+      else if (m.team_name) top.appendChild(el("span", "tag team", "team"));
+      else if (m.subscription) top.appendChild(el("span", "tag sub", "sub"));
+      else if (m.local) top.appendChild(el("span", "tag local", m.local_runtime || "local"));
+
+      const priced = m.pricing && (m.pricing.input_per_1m || m.pricing.output_per_1m);
+      const price = m.subscription
+        ? `${m.subscription} · $0`
+        : m.local
+          ? [m.local_size, "local · $0"].filter(Boolean).join(" · ")
+          : m.team_provider
+            ? (priced ? `~$${+m.pricing.input_per_1m.toFixed(2)}/$${+m.pricing.output_per_1m.toFixed(2)} per 1M` : `via ${m.team_provider}`)
+            : m.provider
+              ? (priced ? `$${+m.pricing.input_per_1m.toFixed(2)}/$${+m.pricing.output_per_1m.toFixed(2)} per 1M` : `via ${m.provider}`)
+              : m.pricing
+                ? `$${m.pricing.input_per_1m}/$${m.pricing.output_per_1m} per 1M`
+                : "";
+      const holds = m.context_length >= 1e6 ? `${+(m.context_length / 1e6).toFixed(1)}M ctx` : m.context_length ? `${Math.round(m.context_length / 1000)}k ctx` : "";
+      const meta = el("span", "d", [holds, price].filter(Boolean).join(" · "));
+      main.append(top, meta);
+
+      const caps = el("span", "m-caps");
+      if (m.capabilities) {
+        for (const k of ["reasoning", "vision", "video", "audio"]) {
+          if (m.capabilities[k]) {
+            const ic = el("span", `m-cap c-${k}`);
+            ic.title = CREW_MODEL_CAP_ICONS[k].title;
+            ic.innerHTML = CREW_MODEL_CAP_ICONS[k].svg;
+            caps.appendChild(ic);
+          }
+        }
+      }
+
+      pick.append(badge, main);
+      if (caps.childNodes.length) pick.appendChild(caps);
+      const ck = el("span", "m-check" + (isCurrent ? " on" : ""));
+      ck.setAttribute("aria-hidden", "true");
+      if (isCurrent) ck.innerHTML = CREW_CHECK_SVG;
+      pick.appendChild(ck);
+      pick.addEventListener("click", () => choose(m.id));
+
+      const pin = el("button", "m-pin" + (isPinned ? " on" : ""));
+      pin.type = "button";
+      pin.title = isPinned ? "Unpin model" : "Pin to top";
+      pin.setAttribute("aria-label", isPinned ? `Unpin ${m.name || m.id}` : `Pin ${m.name || m.id}`);
+      pin.innerHTML = CREW_STAR_SVG;
+      pin.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (pinned.has(m.id)) pinned.delete(m.id);
+        else pinned.add(m.id);
+        crewSavePinned(pinned);
+        syncTrigger();
+        renderTabs();
+        fill();
+      });
+
+      row.append(pick, pin);
+      return row;
+    };
+
+    const renderTabs = () => {
+      tabsRow.textContent = "";
+      const pinnedCount = all.filter((m) => pinned.has(m.id)).length;
+      const sourcesPresent = Object.values(counts).filter((n) => n > 0).length;
+      if (sourcesPresent < 2 && pinnedCount === 0) {
+        tabsRow.hidden = true;
+        activeTab = "all";
+        return;
+      }
+      tabsRow.hidden = false;
+      const defs = [{ id: "all", label: "All", n: all.length }];
+      if (pinnedCount > 0) defs.push({ id: "pinned", label: "★ Pinned", n: pinnedCount });
+      if (counts.cloud > 0) defs.push({ id: "cloud", label: "Cloud", n: counts.cloud });
+      if (counts.sub > 0) defs.push({ id: "sub", label: "Subscriptions", n: counts.sub });
+      if (counts.local > 0) defs.push({ id: "local", label: "Local", n: counts.local });
+      if (counts.team > 0) defs.push({ id: "team", label: "Team", n: counts.team });
+      if (counts.byok > 0) defs.push({ id: "byok", label: "API keys", n: counts.byok });
+      if (!defs.some((d) => d.id === activeTab)) activeTab = "all";
+      for (const d of defs) {
+        const b = el("button", "menu-tab" + (activeTab === d.id ? " on" : ""));
+        b.type = "button";
+        b.setAttribute("role", "tab");
+        b.setAttribute("aria-selected", String(activeTab === d.id));
+        b.append(el("span", "", d.label), el("span", "menu-tab-n", String(d.n)));
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          activeTab = d.id;
+          renderTabs();
+          fill();
+        });
+        tabsRow.appendChild(b);
+      }
+    };
+
+    const fill = () => {
+      list.textContent = "";
+      const want = typedQuery.trim().toLowerCase();
+      const showUsual = activeTab === "all" && (!want || `your usual model default ${usualName()}`.toLowerCase().includes(want));
+      if (showUsual) list.appendChild(renderUsualRow());
+
+      if (curVal && !all.some((m) => m.id === curVal) && (!want || curVal.toLowerCase().includes(want))) {
+        const miss = el("div", "cm-missing", `Currently set to "${curVal}" (not among your connected models right now). Pick another model below or reconnect its source in Settings.`);
+        list.appendChild(miss);
+      }
+
+      const fits = (m) => {
+        if (activeTab === "pinned" && !pinned.has(m.id)) return false;
+        if (activeTab !== "all" && activeTab !== "pinned" && crewModelSource(m) !== activeTab) return false;
+        if (!want) return true;
+        return `${m.name || ""} ${m.id} ${m.subscription ? `subscription ${m.subscription}` : m.local ? `local ${m.local_runtime || ""}` : m.team_provider ? `team ${m.team_name || ""} ${m.team_provider}` : m.provider || (m.team_name ? `team ${m.team_name} lessstrict` : "lessstrict cloud")} ${m.free ? "free" : ""} ${m.capabilities?.reasoning ? "reasoning thinking" : ""} ${m.capabilities?.vision ? "vision image pictures" : ""} ${m.capabilities?.video ? "video" : ""} ${m.capabilities?.audio ? "audio" : ""}`.toLowerCase().includes(want);
+      };
+      const matched = all.filter(fits);
+      countBadge.textContent = String(matched.length);
+      const grouped = Object.values(counts).filter((n) => n > 0).length > 1 || counts.sub > 0 || counts.local > 0 || counts.byok > 0 || counts.team > 0;
+
+      const showPinnedTop = activeTab === "all" && !want;
+      const pinnedList = showPinnedTop ? matched.filter((m) => pinned.has(m.id)) : [];
+      if (pinnedList.length) {
+        const ph = el("div", "menu-group", "Pinned");
+        ph.appendChild(el("span", "", "· quick access"));
+        list.appendChild(ph);
+        for (const m of pinnedList) list.appendChild(renderRow(m));
+      }
+
+      const buckets = new Map();
+      for (const m of matched) {
+        if (showPinnedTop && pinned.has(m.id)) continue;
+        const g = m.subscription ? m.subscription : m.local ? "Local" : m.team_provider ? `Team · ${m.team_provider}` : m.provider ? m.provider : m.team_name ? `Team · ${m.team_name}` : (grouped ? "LessStrict Cloud" : "");
+        if (!buckets.has(g)) buckets.set(g, { first: m, items: [] });
+        buckets.get(g).items.push(m);
+      }
+      for (const [g, bucket] of buckets) {
+        const m = bucket.first;
+        if (g) {
+          const h = el("div", "menu-group", g);
+          if (m.subscription) h.appendChild(el("span", "", "· subscription"));
+          else if (m.local) h.appendChild(el("span", "", "· on device"));
+          else if (m.team_provider) h.appendChild(el("span", "", `· ${m.team_name || "team"}`));
+          else if (m.provider) h.appendChild(el("span", "", "· API key"));
+          else if (m.team_name) h.appendChild(el("span", "", "· team plan"));
+          list.appendChild(h);
+        }
+        for (const item of bucket.items) list.appendChild(renderRow(item));
+      }
+      if (!matched.length && !showUsual) {
+        list.appendChild(el("div", "menu-none", all.length ? "No models match your filter." : "No tool-capable models connected yet — connect a subscription, local model, or API key below."));
+      }
+    };
+
+    find.addEventListener("input", () => { typedQuery = find.value; fill(); });
+    find.addEventListener("keydown", (e) => {
+      const first = list.querySelector("button.m-pick");
+      if (e.key === "Enter" && first) { e.preventDefault(); first.click(); }
+      if (e.key === "ArrowDown" && first) { e.preventDefault(); first.focus(); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeCrewModelPicker(true); }
+    });
+    list.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeCrewModelPicker(true); return; }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const items = [...list.querySelectorAll("button.m-pick")];
+      const at = items.indexOf(document.activeElement);
+      const next = items[at + (e.key === "ArrowDown" ? 1 : -1)];
+      if (next) next.focus(); else if (e.key === "ArrowUp") find.focus();
+    });
+
+    menu.appendChild(list);
+
+    const foot = el("div", "cm-foot");
+    const manageBtn = el("button", "cm-foot-btn", "Manage subscriptions, local models & keys →");
+    manageBtn.type = "button";
+    manageBtn.addEventListener("click", () => {
+      closeCrewModelPicker(false);
+      if (!$("modal").hidden) hideCrewModal();
+      $("open-settings")?.click();
+      if (typeof showSettingsPage === "function") showSettingsPage("subscriptions");
+    });
+    foot.appendChild(manageBtn);
+    menu.appendChild(foot);
+
+    renderTabs();
+    fill();
+    document.body.appendChild(menu);
+    positionCrewModelMenu(trigger, menu);
+    trigger.classList.add("open");
+    trigger.setAttribute("aria-expanded", "true");
+
+    const onOutside = (e) => {
+      if (!menu.contains(e.target) && !trigger.contains(e.target)) closeCrewModelPicker(false);
+    };
+    const onResize = () => {
+      if (!trigger.isConnected) return closeCrewModelPicker(false);
+      positionCrewModelMenu(trigger, menu);
+    };
+    const onScroll = (e) => {
+      if (e.target && (menu.contains(e.target) || e.target === menu)) return;
+      if (!trigger.isConnected) return closeCrewModelPicker(false);
+      positionCrewModelMenu(trigger, menu);
+    };
+    setTimeout(() => {
+      document.addEventListener("mousedown", onOutside, true);
+      window.addEventListener("resize", onResize);
+      window.addEventListener("scroll", onScroll, true);
+    }, 0);
+
+    Crew.openPicker = {
+      trigger,
+      menu,
+      cleanup: () => {
+        document.removeEventListener("mousedown", onOutside, true);
+        window.removeEventListener("resize", onResize);
+        window.removeEventListener("scroll", onScroll, true);
+      },
+    };
+    requestAnimationFrame(() => find.focus());
+  };
+
+  trigger.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openPopover();
+  });
+  wrap.appendChild(trigger);
+  wrap._syncLabel = syncTrigger;
+  Object.defineProperty(wrap, "value", {
+    get: () => curVal,
+    set: (v) => { curVal = v || ""; syncTrigger(); },
+  });
+  syncTrigger();
+  return wrap;
+}
+
+window.onCrewModelsRefreshed = function () {
+  document.querySelectorAll(".crew-model-wrap").forEach((w) => {
+    if (typeof w._syncLabel === "function") w._syncLabel();
+  });
+  if (Crew.open && Crew.mode === "floor") {
+    drawFloor();
+    if (Crew.sheetId && !$("modal").hidden && !Crew.openPicker) refreshRobotSheet(Crew.sheetId);
+  }
+};
 
 // ---- Reusable Live Character & Chassis Color Picker ----
 function buildLookPicker(selectedLook, selectedColor, onPickLook, onPickColor, compact) {
@@ -530,12 +979,14 @@ function show(on) {
     draw();
     ask();
   } else {
+    closeCrewModelPicker(false);
     Crew.sheetId = null;
     $("input")?.focus();
   }
 }
 
 function draw() {
+  closeCrewModelPicker(false);
   const box = $("crew");
   if (Crew.mode === "form") return drawForm(box);
   Crew.built = "";
@@ -743,25 +1194,33 @@ function drawFloor() {
       const st = Crew.stage;
       confirmBox(`Clear "${st}"?`, `Remove all items currently waiting in "${st}" (items held by a working robot stay untouched).`, `Clear ${st}`, () => sendDo("crew_stage_clear", { crew: cur.id, stage: st }));
     });
+    // A change that came while the user typed in one of the items' fields waited for them (see drawItems): it is
+    // drawn as soon as focus leaves the field.
+    inn.querySelector("#crew-items").addEventListener("focusout", () => {
+      if (Crew.itemsLate) setTimeout(() => Crew.open && Crew.mode === "floor" && Crew.els && drawItems(current()), 0);
+    });
 
     const robots = inn.querySelector(".robots");
     const robotRefs = new Map();
     c.robots.forEach((r, i) => {
       const cIdx = robotColorIdx(r, i);
       const b = el("div", `robot c${cIdx}`);
-      b.setAttribute("role", "button");
-      b.tabIndex = 0;
+      // The card is a group named after the robot, not a button: a button's children are presentational
+      // (WAI-ARIA 1.2), so the quick controls could not live inside one. Its open action is the real button on
+      // the name, stretched over the whole card in CSS, and the quick controls follow it in the Tab order.
+      b.setAttribute("role", "group");
+      b.setAttribute("aria-label", r.name);
       b.dataset.id = r.id;
       b.dataset.look = r.look || "bot";
       b.innerHTML =
         `<span class="unit">${String(i + 1).padStart(2, "0")}</span>` +
-        `<div class="r-quick" aria-label="Quick controls">` +
+        `<span class="figwrap">${figure(r.look)}<span class="sign"></span></span>` +
+        `<button type="button" class="name"></button>` +
+        `<div class="r-quick" role="group" aria-label="Quick controls">` +
         `<button type="button" class="rq-btn rq-now" title="Take a turn now" aria-label="Take a turn now">${ICON.bolt}</button>` +
         `<button type="button" class="rq-btn rq-pause" title="Pause or resume" aria-label="Pause or resume">${ICON.pause}</button>` +
         `<button type="button" class="rq-btn rq-look" title="Customize character" aria-label="Customize character">${ICON.sparkle}</button>` +
         `</div>` +
-        `<span class="figwrap">${figure(r.look)}<span class="sign"></span></span>` +
-        `<span class="name"></span>` +
         `<span class="state"><i></i><span></span></span>` +
         `<span class="live-chip" hidden></span>` +
         `<span class="doing"></span>` +
@@ -769,16 +1228,14 @@ function drawFloor() {
         `<span class="model"></span>` +
         `<span class="tally"></span>`;
 
+      // A click anywhere on the card still opens it (the figure and its badge sit above the stretched button);
+      // Enter and Space come from the button itself. The keyboard goes to that button, so it is where focus
+      // comes back to when the sheet closes, as it did when the whole card took focus.
+      const open = b.querySelector(".name");
       b.addEventListener("click", (e) => {
         if (e.target.closest(".r-quick")) return;
+        if (document.activeElement !== open) open.focus({ preventScroll: true });
         robotSheet(r.id);
-      });
-      b.addEventListener("keydown", (e) => {
-        if (e.target.closest(".r-quick")) return;
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          robotSheet(r.id);
-        }
       });
       b.querySelector(".rq-now").addEventListener("click", (e) => {
         e.stopPropagation();
@@ -1037,6 +1494,11 @@ function drawFloor() {
       if (node.textContent !== text) node.textContent = text;
     };
     set(refs.name, r.name);
+    // Names follow a rename in place (the floor is not rebuilt for one). They hold the robot's name only,
+    // never the ticking timer or the step, so a screen reader is not read a name that changes every second.
+    if (b.getAttribute("aria-label") !== r.name) b.setAttribute("aria-label", r.name);
+    const openLabel = `${r.name} — open details`;
+    if (refs.name.getAttribute("aria-label") !== openLabel) refs.name.setAttribute("aria-label", openLabel);
     const took = Math.max(0, nowSecs() - (r.since || nowSecs()));
     set(
       refs.stateSpan,
@@ -1072,7 +1534,9 @@ function drawFloor() {
 
     set(refs.model, r.model ? modelName(r.model) : usualName() || "Usual model");
     refs.model.classList.toggle("own", !!r.model);
-    const mdlTitle = r.model ? `${r.name} works with ${modelName(r.model)}. Open it to change that.` : `${r.name} works with your usual model. Open it to give it one of its own.`;
+    const rmInfo = r.model ? modelInfo(r.model) : null;
+    const rmSrc = rmInfo && rmInfo.subscription ? ` (${rmInfo.subscription})` : rmInfo && rmInfo.local ? " (local)" : "";
+    const mdlTitle = r.model ? `${r.name} works with ${modelName(r.model)}${rmSrc}. Open it to change that.` : `${r.name} works with your usual model. Open it to give it one of its own.`;
     if (refs.model.title !== mdlTitle) refs.model.title = mdlTitle;
     const btnTitle = `${r.name}: open to see its job, customize character, change model, or read its notebook`;
     if (b.title !== btnTitle) b.title = btnTitle;
@@ -1171,7 +1635,9 @@ function buildItemMore(c, i, waits, fresh) {
   for (const [k, v] of Object.entries(i.fields || {})) {
     dl.append(el("dt", "", k), el("dd", "", v));
   }
-  dl.append(el("dt", "", "stage"), el("dd", "", i.stage), el("dt", "", "added by"), el("dd", "", `${i.by} · changed ${ago(i.updated)}`));
+  const changed = el("dd", "", `${i.by} · changed ${ago(i.updated)}`);
+  changed.dataset.changed = "";
+  dl.append(el("dt", "", "stage"), el("dd", "", i.stage), el("dt", "", "added by"), changed);
   more.append(dl);
 
   if (i.question) more.append(el("div", "ask", `A robot asks: ${i.question}`));
@@ -1191,40 +1657,42 @@ function buildItemMore(c, i, waits, fresh) {
   // Inline item editor when active
   if (Crew.editingItem === i.n) {
     const ef = el("div", "item-edit-box");
+    // data-edit names each field, so a redraw finds it again (focus, and words the user typed: see keepTyped).
+    // The title is its default value, so a title the user changed can be told from one they did not.
     const tIn = el("input", "field");
-    tIn.value = i.title || "";
+    tIn.defaultValue = i.title || "";
     tIn.placeholder = "Item title";
     tIn.setAttribute("aria-label", "Edit title");
+    tIn.dataset.edit = "title";
     const nIn = el("input", "field");
     nIn.placeholder = "Add a note for the robots (optional)";
     nIn.setAttribute("aria-label", "Add note");
+    nIn.dataset.edit = "note";
     const fKey = el("input", "field");
     fKey.placeholder = "Field name (optional)";
     fKey.setAttribute("aria-label", "Field name");
+    fKey.dataset.edit = "field";
     const fVal = el("input", "field");
     fVal.placeholder = "Field value (blank removes key)";
     fVal.setAttribute("aria-label", "Field value");
+    fVal.dataset.edit = "value";
     const saveEd = el("button", "btn small primary", "Save");
     saveEd.type = "button";
+    saveEd.dataset.act = "save";
     const cancelEd = el("button", "btn small ghost", "Cancel");
     cancelEd.type = "button";
+    cancelEd.dataset.act = "cancel";
     const commit = () => {
       const title = tIn.value.trim();
       if (!title) return tIn.focus();
       const payload = { crew: c.id, item: i.n, title, note: nIn.value.trim() };
       const fk = fKey.value.trim();
       if (fk) payload.fields = { [fk]: fVal.value.trim() };
-      Crew.editingItem = null;
       sendDo("crew_item_edit", payload);
-      Crew.lastItems = "";
-      drawItems(current());
+      closeItemEdit(i.n);
     };
     saveEd.addEventListener("click", commit);
-    cancelEd.addEventListener("click", () => {
-      Crew.editingItem = null;
-      Crew.lastItems = "";
-      drawItems(current());
-    });
+    cancelEd.addEventListener("click", () => closeItemEdit(i.n));
     tIn.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -1242,24 +1710,31 @@ function buildItemMore(c, i, waits, fresh) {
   }
 
   const acts = el("div", "row-acts");
-  const small = (label, fn, cls) => {
+  // data-act names each control, so when a redraw replaces the panel, focus finds the same one again.
+  const small = (label, fn, cls, act) => {
     const x = el("button", `btn small ${cls || ""}`, label);
     x.type = "button";
+    x.dataset.act = act;
     x.addEventListener("click", fn);
     acts.append(x);
     return x;
   };
   if (waits(i)) {
-    small("Approve", () => sendDo("crew_decide", { crew: c.id, yes: true, items: [i.n] }), "primary");
-    small("Decline", () => sendDo("crew_decide", { crew: c.id, yes: false, items: [i.n] }));
+    small("Approve", () => sendDo("crew_decide", { crew: c.id, yes: true, items: [i.n] }), "primary", "approve");
+    small("Decline", () => sendDo("crew_decide", { crew: c.id, yes: false, items: [i.n] }), "", "decline");
   }
   if (i.question) {
     const input = el("input", "field");
     input.placeholder = "Your answer for the robot";
     input.setAttribute("aria-label", "Your answer for the robot");
+    input.dataset.edit = "answer";
     const send = () => {
       const val = input.value;
-      input.blur();
+      // Focus leaves the field for the item's own button, not for the page, so the answered question can be
+      // drawn away (a field with focus holds redraws back).
+      const own = more.parentElement?.firstElementChild;
+      if (own) own.focus();
+      else input.blur();
       sendDo("crew_answer", { crew: c.id, item: i.n, text: val });
     };
     input.addEventListener("keydown", (e) => {
@@ -1269,11 +1744,11 @@ function buildItemMore(c, i, waits, fresh) {
       }
     });
     acts.append(input);
-    small("Send the answer", send, "primary");
+    small("Send the answer", send, "primary", "answer");
   } else if (i.stuck) {
-    small("Try it again", () => sendDo("crew_item_retry", { crew: c.id, item: i.n }), "primary");
+    small("Try it again", () => sendDo("crew_item_retry", { crew: c.id, item: i.n }), "primary", "retry");
   } else if (i.ok === false) {
-    small("Retry", () => sendDo("crew_item_retry", { crew: c.id, item: i.n }), "primary");
+    small("Retry", () => sendDo("crew_item_retry", { crew: c.id, item: i.n }), "primary", "retry");
   }
 
   // Stage move dropdown
@@ -1281,6 +1756,7 @@ function buildItemMore(c, i, waits, fresh) {
     const mvWrap = el("span", "move-wrap");
     const sel = el("select", "field move-sel");
     sel.setAttribute("aria-label", "Move item to stage");
+    sel.dataset.act = "move";
     for (const st of c.stages) {
       const o = el("option", "", `Move → ${st.name}`);
       o.value = st.name;
@@ -1299,14 +1775,167 @@ function buildItemMore(c, i, waits, fresh) {
   small(Crew.editingItem === i.n ? "Close edit" : "Edit", () => {
     Crew.editingItem = Crew.editingItem === i.n ? null : i.n;
     Crew.lastItems = "";
-    drawItems(current());
-  }, "ghost");
-  small("Remove from the board", () => sendDo("crew_item_remove", { crew: c.id, item: i.n }), "quiet");
+    // The editor opens with focus on its title, and when it closes focus comes back to Edit.
+    drawItems(current(), true, { n: i.n, sel: Crew.editingItem === i.n ? '[data-edit="title"]' : '[data-act="edit"]' });
+  }, "ghost", "edit");
+  small("Remove from the board", () => sendDo("crew_item_remove", { crew: c.id, item: i.n }), "quiet", "remove");
   more.append(acts);
   return more;
 }
 
-function drawItems(c) {
+// ---- The board's items: patched in place, never rebuilt from under the user's focus ----
+// WCAG 2.1 SC 2.4.3 and 3.2.2, WAI-ARIA APG Disclosure: opening an item, or a robot's update to the board, must
+// not take away the control the user is on. Every item is one element keyed by its number (data-n), made once and
+// patched after that: its button stays, aria-expanded changes on it, and its details are added or taken away
+// beside it. Only another crew or the other view (List, Kanban) starts the items over.
+
+/** The control `want.sel` (its data-act or data-edit) of item `want.n`, once the board is drawn. */
+const itemControl = (want) => (want ? $("crew-items")?.querySelector(`.item[data-n="${want.n}"] ${want.sel}`) : null);
+
+/** Closes item n's inline editor at once, even from inside one of its fields, and focus goes back to its Edit. */
+function closeItemEdit(n) {
+  Crew.editingItem = null;
+  Crew.lastItems = "";
+  drawItems(current(), true, { n, sel: '[data-act="edit"]' });
+}
+
+/** Lays `wanted` into `parent` in this order and takes every other child out. A node already in its place is left
+ * alone, and the one that holds focus never moves (the others move around it), so it keeps focus. */
+function syncChildren(parent, wanted) {
+  const keep = new Set(wanted);
+  for (const n of [...parent.children]) if (!keep.has(n)) n.remove();
+  const lay = (from, to, ref) => {
+    for (let k = from; k < to; k++) {
+      if (wanted[k] === ref) ref = ref.nextElementSibling;
+      else parent.insertBefore(wanted[k], ref);
+    }
+  };
+  const focus = document.activeElement;
+  const pin = wanted.findIndex((n) => n.parentNode === parent && n.contains(focus));
+  if (pin < 0) return lay(0, wanted.length, parent.firstElementChild);
+  lay(0, pin, parent.firstElementChild);
+  lay(pin + 1, wanted.length, wanted[pin].nextElementSibling);
+}
+
+/** Where focus is among the board's items, so it can be found again if a redraw took its control away. */
+function itemsFocus(items) {
+  const a = document.activeElement;
+  if (!a || !items.contains(a)) return null;
+  const row = a.closest(".item[data-n]");
+  const hook = ["act", "edit", "kact"].find((k) => a.dataset[k]);
+  return {
+    node: a,
+    n: row ? row.dataset.n : null,
+    sel: hook ? `[data-${hook}="${a.dataset[hook]}"]` : "",
+    // Its place in its list, or in its own Kanban column.
+    at: row ? [...row.parentElement.children].filter((x) => x.matches(".item[data-n]")).indexOf(row) : -1,
+    stage: a.closest(".k-col")?.dataset.stage ?? null,
+  };
+}
+
+/** After a redraw, focus is where it was. If its control is gone it goes to the nearest one left: the same control
+ * of the same item, the item's own button, the item now in its place (in the same Kanban column), that column's
+ * "+", and last the board's filter. */
+function itemsRefocus(items, was) {
+  if (!was || document.activeElement === was.node) return;
+  const row = was.n != null ? items.querySelector(`.item[data-n="${was.n}"]`) : null;
+  const col = was.stage != null ? [...items.querySelectorAll(".k-col")].find((k) => k.dataset.stage === was.stage) : null;
+  const rows = (col || items).querySelectorAll(".item[data-n]");
+  const near = was.at >= 0 && rows.length ? rows[Math.min(was.at, rows.length - 1)] : null;
+  const to =
+    (was.node.isConnected && items.contains(was.node) && was.node) ||
+    (was.sel && (was.n != null ? row : col)?.querySelector(was.sel)) ||
+    row?.firstElementChild ||
+    near?.firstElementChild ||
+    col?.querySelector('[data-kact="add"]') ||
+    $("crew-find");
+  to?.focus({ preventScroll: true });
+}
+
+/** A field the user typed in keeps their words when the open item is drawn again under it. */
+function keepTyped(old, next) {
+  for (const f of old.querySelectorAll("input[data-edit]")) {
+    if (f.value === f.defaultValue) continue;
+    const twin = next.querySelector(`input[data-edit="${f.dataset.edit}"]`);
+    if (twin) twin.value = f.value;
+  }
+}
+
+/** One item of the board, as a List row or a Kanban card: made the first time, patched after that. */
+function itemRow(have, c, i, waits, kanban, justOpened) {
+  let row = have.get(String(i.n));
+  if (!row) {
+    row = el("div", kanban ? "item k-card" : "item");
+    row.dataset.n = String(i.n);
+    const b = el("button", kanban ? "k-btn" : "");
+    b.type = "button";
+    b.addEventListener("click", () => {
+      Crew.openItem = Crew.openItem === i.n ? null : i.n;
+      Crew._justOpenedItem = Crew.openItem;
+      Crew.editingItem = null;
+      Crew.lastItems = "";
+      drawItems(current());
+    });
+    row.append(b);
+  }
+  const b = row.firstElementChild;
+  const open = Crew.openItem === i.n;
+  if (kanban) row.classList.toggle("open", open);
+  if (b.getAttribute("aria-expanded") !== String(open)) b.setAttribute("aria-expanded", String(open));
+  const tag = i.question ? ["needs you", "warn"] : i.stuck ? ["stuck", "bad"] : waits(i) ? ["needs your OK", "warn"] : i.ok === false ? ["declined", "bad"] : i.held ? [`with ${i.held}`, "ok"] : kanban ? null : [i.stage, ""];
+  const html = `<span class="t">${esc(i.title)}</span><span class="k">${esc(i.key)}</span>${tag ? `<span class="tag ${tag[1]}">${esc(tag[0])}</span>` : ""}`;
+  if (b._html !== html) {
+    b._html = html;
+    b.innerHTML = html;
+  }
+  const had = row.querySelector(":scope > .more");
+  if (!open) {
+    had?.remove();
+    return row;
+  }
+  // The details are drawn again only when something they show has changed.
+  const sig = JSON.stringify([i.title, i.stage, i.fields, i.by, i.updated, i.notes, i.question, i.stuck, i.ok, !!waits(i), Crew.editingItem === i.n, c.stages.map((s) => s.name)]);
+  if (!had || had._sig !== sig) {
+    const more = buildItemMore(c, i, waits, justOpened === i.n);
+    more._sig = sig;
+    if (had) {
+      keepTyped(had, more);
+      had.replaceWith(more);
+    } else row.append(more);
+  } else {
+    // "changed … ago" moves on with the clock on every redraw, as when each redraw made the details again.
+    const when = had.querySelector("dd[data-changed]");
+    const text = `${i.by} · changed ${ago(i.updated)}`;
+    if (when && when.textContent !== text) when.textContent = text;
+  }
+  return row;
+}
+
+/** One Kanban column, made once per stage; drawItems patches its count, its OK button and its cards. */
+function kanbanCol(st) {
+  const col = el("div", "k-col");
+  col.dataset.stage = st.name;
+  const kh = el("div", "k-head");
+  const kActs = el("div", "k-acts");
+  const addHere = el("button", "k-mini", "+");
+  addHere.type = "button";
+  addHere.dataset.kact = "add";
+  addHere.title = `Add item to ${st.name}`;
+  addHere.addEventListener("click", () => {
+    Crew.addingItem = true;
+    drawAddItemForm(current(), st.name);
+  });
+  kActs.append(addHere);
+  kh.append(el("span", "k-name", st.name), el("span", "k-cnt"), kActs);
+  const body = el("div", "k-cards");
+  body.dataset.stage = st.name;
+  col.append(kh, body);
+  return col;
+}
+
+/** Draws the board's items and the feed. `force` draws even while the user is in one of the items' fields (their
+ * own Save, Cancel or Esc in the editor); `want` ({ n, sel }) is the control the user's own action moves focus to. */
+function drawItems(c, force, want) {
   if (!c) return;
   const special = Crew.stage === "!needs";
   const q = (Crew.query || "").trim().toLowerCase();
@@ -1332,46 +1961,68 @@ function drawItems(c) {
     clearStage.hidden = !(stObj && stObj.count > 0);
   }
 
-  // Board tools: List / Kanban view switcher + stage-scoped Approve all
+  // Board tools: List / Kanban view switcher + stage-scoped Approve all. Made once and patched (data-tool), so the
+  // List or Kanban button just pressed keeps focus.
   const tools = $("crew-board-tools");
   const curStageObj = !special && Crew.stage ? c.stages.find((s) => s.name === Crew.stage) : null;
   const toolsKey = `${Crew.view}|${curStageObj ? curStageObj.name + ":" + curStageObj.waiting : ""}`;
   if (tools && tools.dataset.key !== toolsKey) {
     tools.dataset.key = toolsKey;
-    tools.textContent = "";
-    if (curStageObj && curStageObj.waiting > 0) {
-      const ap = iconBtn("btn small primary", ICON.check, `Approve ${curStageObj.waiting}`);
-      ap.title = `Approve all ${curStageObj.waiting} waiting items in ${curStageObj.name}`;
-      ap.addEventListener("click", () => sendDo("crew_approve_all", { crew: c.id, stage: curStageObj.name, yes: true }));
-      tools.append(ap);
+    let seg = tools.querySelector(".view-seg");
+    if (!seg) {
+      seg = el("div", "view-seg");
+      seg.setAttribute("role", "group");
+      seg.setAttribute("aria-label", "Board view");
+      const bList = iconBtn("seg-btn", ICON.list, "List");
+      bList.dataset.tool = "list";
+      bList.addEventListener("click", () => {
+        Crew.view = "list";
+        Crew.lastItems = "";
+        drawItems(current());
+      });
+      const bKan = iconBtn("seg-btn", ICON.board, "Kanban");
+      bKan.dataset.tool = "kanban";
+      bKan.addEventListener("click", () => {
+        Crew.view = "kanban";
+        Crew.stage = null;
+        Crew.lastItems = "";
+        drawFloor();
+      });
+      seg.append(bList, bKan);
+      tools.append(seg);
     }
-    const seg = el("div", "view-seg");
-    seg.setAttribute("role", "group");
-    seg.setAttribute("aria-label", "Board view");
-    const bList = iconBtn("seg-btn", ICON.list, "List");
-    bList.setAttribute("aria-pressed", String(Crew.view !== "kanban"));
-    bList.addEventListener("click", () => {
-      Crew.view = "list";
-      Crew.lastItems = "";
-      drawItems(current());
-    });
-    const bKan = iconBtn("seg-btn", ICON.board, "Kanban");
-    bKan.setAttribute("aria-pressed", String(Crew.view === "kanban"));
-    bKan.addEventListener("click", () => {
-      Crew.view = "kanban";
-      Crew.stage = null;
-      Crew.lastItems = "";
-      drawFloor();
-    });
-    seg.append(bList, bKan);
-    tools.append(seg);
+    seg.querySelector('[data-tool="list"]').setAttribute("aria-pressed", String(Crew.view !== "kanban"));
+    seg.querySelector('[data-tool="kanban"]').setAttribute("aria-pressed", String(Crew.view === "kanban"));
+    let ap = tools.querySelector('[data-tool="approve"]');
+    if (curStageObj && curStageObj.waiting > 0) {
+      if (!ap) {
+        ap = iconBtn("btn small primary", ICON.check, "");
+        ap.dataset.tool = "approve";
+        ap.addEventListener("click", () => {
+          const cur = current();
+          if (cur) sendDo("crew_approve_all", { crew: cur.id, stage: ap.dataset.stage, yes: true });
+        });
+        tools.prepend(ap);
+      }
+      ap.dataset.stage = curStageObj.name;
+      ap.querySelector("span").textContent = `Approve ${curStageObj.waiting}`;
+      ap.title = `Approve all ${curStageObj.waiting} waiting items in ${curStageObj.name}`;
+    } else if (ap) {
+      // Nothing is left to approve: focus on it goes to the view button that is on, not to the page.
+      const had = document.activeElement === ap;
+      ap.remove();
+      if (had) seg.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+    }
   }
 
   const listKey = list.map((i) => `${i.n}:${i.stage}:${i.title}:${i.key}:${i.ok}:${i.held || ""}:${i.stuck ? 1 : 0}:${i.question || ""}:${i.updated}:${(i.notes || []).length}:${i.fields ? Object.keys(i.fields).length : 0}`).join("|");
   const itemsSig = `${c.id}|${Crew.view}|${Crew.stage || ""}|${q}|${Crew.openItem ?? ""}|${Crew.editingItem ?? ""}|${there}|${c.stages.map((s) => `${s.name}:${s.count}:${s.waiting}`).join(",")}|${listKey}`;
   const items = $("crew-items");
   const typingInItems = items && document.activeElement && items.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
-  if (itemsSig !== Crew.lastItems && !typingInItems) {
+  // A change that comes while the user types in one of the items' fields waits, and is drawn when focus leaves
+  // the field (the focusout listener in drawFloor). Their own Save, Cancel or Esc in the editor passes `force`.
+  Crew.itemsLate = itemsSig !== Crew.lastItems && typingInItems && !force;
+  if (itemsSig !== Crew.lastItems && (force || !typingInItems)) {
     Crew.lastItems = itemsSig;
     const justOpened = Crew._justOpenedItem;
     Crew._justOpenedItem = null;
@@ -1388,95 +2039,87 @@ function drawItems(c) {
 
     const top = items.scrollTop;
     const leftScroll = items.scrollLeft;
+    // Each Kanban column scrolls on its own: like the board above, it stays where the user left it on a redraw.
+    const colTops = new Map([...items.querySelectorAll(".k-cards")].map((k) => [k.dataset.stage, k.scrollTop]));
     const isKanban = Crew.view === "kanban" && !special;
     items.classList.toggle("kanban-mode", isKanban);
     items.closest(".crew-cols")?.classList.toggle("kanban-wide", isKanban);
-    items.textContent = "";
+    const was = itemsFocus(items);
+    const mode = isKanban ? "kanban" : "list";
+    if (items.dataset.mode !== mode || items.dataset.crew !== c.id) {
+      items.textContent = "";
+      items.dataset.mode = mode;
+      items.dataset.crew = c.id;
+    }
+    const have = new Map([...items.querySelectorAll(".item[data-n]")].map((r) => [r.dataset.n, r]));
 
     if (isKanban) {
-      const board = el("div", "kanban");
+      const board = items.querySelector(":scope > .kanban") || el("div", "kanban");
+      const cols = [];
       for (const st of c.stages) {
-        const col = el("div", `k-col${st.waiting ? " asks" : ""}`);
-        const kh = el("div", "k-head");
-        kh.innerHTML = `<span class="k-name">${esc(st.name)}</span><span class="k-cnt">${st.count}</span>`;
-        const kActs = el("div", "k-acts");
+        const col = [...board.children].find((k) => k.dataset.stage === st.name) || kanbanCol(st);
+        col.classList.toggle("asks", st.waiting > 0);
+        const cnt = col.querySelector(".k-cnt");
+        if (cnt.textContent !== String(st.count)) cnt.textContent = String(st.count);
+        const kActs = col.querySelector(".k-acts");
+        let okAll = kActs.querySelector('[data-kact="ok"]');
         if (st.waiting > 0) {
-          const okAll = el("button", "k-mini ok", `OK ${st.waiting}`);
-          okAll.type = "button";
+          if (!okAll) {
+            okAll = el("button", "k-mini ok");
+            okAll.type = "button";
+            okAll.dataset.kact = "ok";
+            okAll.addEventListener("click", () => sendDo("crew_approve_all", { crew: c.id, stage: st.name, yes: true }));
+            kActs.prepend(okAll);
+          }
+          if (okAll.textContent !== `OK ${st.waiting}`) okAll.textContent = `OK ${st.waiting}`;
           okAll.title = `Approve all ${st.waiting} waiting in ${st.name}`;
-          okAll.addEventListener("click", () => sendDo("crew_approve_all", { crew: c.id, stage: st.name, yes: true }));
-          kActs.append(okAll);
-        }
-        const addHere = el("button", "k-mini", "+");
-        addHere.type = "button";
-        addHere.title = `Add item to ${st.name}`;
-        addHere.addEventListener("click", () => {
-          Crew.addingItem = true;
-          drawAddItemForm(c, st.name);
-        });
-        kActs.append(addHere);
-        kh.append(kActs);
-        col.append(kh);
+        } else okAll?.remove();
 
-        const body = el("div", "k-cards");
-        const stItems = list.filter((i) => i.stage === st.name);
-        if (!stItems.length) {
-          body.append(el("div", "k-empty", q ? "No matches" : "Empty"));
+        const cards = list.filter((i) => i.stage === st.name).map((i) => itemRow(have, c, i, waits, true, justOpened));
+        const body = col.querySelector(".k-cards");
+        if (!cards.length) {
+          const none = body.querySelector(":scope > .k-empty") || el("div", "k-empty");
+          if (none.textContent !== (q ? "No matches" : "Empty")) none.textContent = q ? "No matches" : "Empty";
+          cards.push(none);
         }
-        for (const i of stItems) {
-          const card = el("div", `item k-card${Crew.openItem === i.n ? " open" : ""}`);
-          const b = el("button", "k-btn");
-          b.type = "button";
-          b.setAttribute("aria-expanded", String(Crew.openItem === i.n));
-          const tag = i.question ? ["needs you", "warn"] : i.stuck ? ["stuck", "bad"] : waits(i) ? ["needs your OK", "warn"] : i.ok === false ? ["declined", "bad"] : i.held ? [`with ${i.held}`, "ok"] : null;
-          b.innerHTML = `<span class="t">${esc(i.title)}</span><span class="k">${esc(i.key)}</span>${tag ? `<span class="tag ${tag[1]}">${esc(tag[0])}</span>` : ""}`;
-          b.addEventListener("click", () => {
-            Crew.openItem = Crew.openItem === i.n ? null : i.n;
-            Crew._justOpenedItem = Crew.openItem;
-            Crew.editingItem = null;
-            Crew.lastItems = "";
-            drawItems(current());
-          });
-          card.append(b);
-          if (Crew.openItem === i.n) card.append(buildItemMore(c, i, waits, justOpened === i.n));
-          body.append(card);
-        }
-        col.append(body);
-        board.append(col);
+        syncChildren(body, cards);
+        cols.push(col);
       }
-      items.append(board);
+      syncChildren(board, cols);
+      syncChildren(items, [board]);
     } else {
-      if (!list.length) {
-        items.append(
-          el(
-            "div",
-            "crew-empty",
-            q ? `No items match "${Crew.query.trim()}".` : special ? "Nothing is waiting for you." : Crew.stage ? `Nothing in ${Crew.stage}.` : c.on ? "Nothing on the board yet. The robots are on it." : "Nothing on the board yet. Start the crew and the robots fill it."
-          )
-        );
+      const rows = list.map((i) => itemRow(have, c, i, waits, false, justOpened));
+      if (!rows.length) {
+        const none = items.querySelector(":scope > .crew-empty") || el("div", "crew-empty");
+        const text = q ? `No items match "${Crew.query.trim()}".` : special ? "Nothing is waiting for you." : Crew.stage ? `Nothing in ${Crew.stage}.` : c.on ? "Nothing on the board yet. The robots are on it." : "Nothing on the board yet. Start the crew and the robots fill it.";
+        if (none.textContent !== text) none.textContent = text;
+        rows.push(none);
       }
-      for (const i of list) {
-        const row = el("div", "item");
-        const b = el("button");
-        b.type = "button";
-        b.setAttribute("aria-expanded", String(Crew.openItem === i.n));
-        const tag = i.question ? ["needs you", "warn"] : i.stuck ? ["stuck", "bad"] : waits(i) ? ["needs your OK", "warn"] : i.ok === false ? ["declined", "bad"] : i.held ? [`with ${i.held}`, "ok"] : [i.stage, ""];
-        b.innerHTML = `<span class="t">${esc(i.title)}</span><span class="k">${esc(i.key)}</span><span class="tag ${tag[1]}">${esc(tag[0])}</span>`;
-        b.addEventListener("click", () => {
-          Crew.openItem = Crew.openItem === i.n ? null : i.n;
-          Crew._justOpenedItem = Crew.openItem;
-          Crew.editingItem = null;
-          Crew.lastItems = "";
-          drawItems(current());
-        });
-        row.append(b);
-        if (Crew.openItem === i.n) row.append(buildItemMore(c, i, waits, justOpened === i.n));
-        items.append(row);
-      }
+      syncChildren(items, rows);
     }
+    // Focus stays where it was, unless the user's own action sends it on (below, once the scroll is restored, so
+    // the browser can bring that control into view): then it moves once, straight there.
+    if (!itemControl(want)) itemsRefocus(items, was);
     items.scrollTop = top;
     items.scrollLeft = leftScroll;
+    if (isKanban) {
+      for (const k of items.querySelectorAll(".k-cards")) k.scrollTop = colTops.get(k.dataset.stage) || 0;
+      // A card just opened grows past its column's edge: bring it into view inside that column only (the
+      // nearest way, as scrollIntoView does, but without moving the page or the board).
+      const opened = justOpened != null ? items.querySelector(".k-card.open") : null;
+      if (opened) {
+        const box = opened.parentElement;
+        const pad = parseFloat(getComputedStyle(box).paddingTop) || 0;
+        const view = box.getBoundingClientRect().top + box.clientTop;
+        const above = opened.getBoundingClientRect().top - (view + pad);
+        const below = opened.getBoundingClientRect().bottom - (view + box.clientHeight - pad);
+        if (above < 0) box.scrollTop += above;
+        else if (below > 0) box.scrollTop += Math.min(below, above);
+      }
+    }
   }
+  const asked = itemControl(want);
+  if (asked && document.activeElement !== asked) asked.focus();
 
   // Feed robot filter pills
   const ff = $("crew-feed-filters");
@@ -1597,6 +2240,7 @@ function ordersBox(c, robot, list, placeholder, typed, after) {
 
 // ---- One robot, opened ----
 function hideCrewModal() {
+  closeCrewModelPicker(false);
   Crew.sheetId = null;
   if (typeof closeDialog === "function") closeDialog();
   else $("modal").hidden = true;
@@ -1762,6 +2406,7 @@ function refreshRobotSheet(id) {
     hideCrewModal();
     return;
   }
+  if (Crew.openPicker) return;
   if (document.activeElement && b.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
   const sig = JSON.stringify([r.state, r.next_in, r.look, r.color, r.doing, r.step, r.trouble, r.last_result, r.notebook, r.orders, r.model, r.on_model, r.turns, r.handled, r.streak, r.last_duration, r.spent, r.paused, c.nonstop]);
   if (sig === Crew.sheetSig) return;
@@ -2214,7 +2859,7 @@ function drawForm(box) {
     const givesRow = el("div", "field-row");
     givesRow.append(el("span", "lab", "It puts its work into"), gives);
 
-    const line2 = el("div", "line");
+    const line2 = el("div", r.takes ? "line line-model-2" : "line line-model-3");
     if (!r.takes) {
       const restRow = labelled("Rest between turns", input(r.every || "30m", (v) => (r.every = v), "", "30m"), sp.nonstop ? "Not used while non-stop" : "30m, 2h, 1d (5m at the least)");
       restRow.querySelector(".muted")?.classList.add("rest-hint");
@@ -2361,11 +3006,22 @@ function syncStageBindings(root, sp) {
     "keydown",
     (e) => {
       if (e.key !== "Escape" || !Crew.open || !$("settings").hidden) return;
-      if (document.querySelector(".palette:not([hidden]), .acct-pop:not([hidden])") || $("shell")?.classList.contains("side-open")) return;
+      // What is drawn over the page has its Esc first: the file viewer's listener comes after this one (media.js loads last).
+      if (document.querySelector(".palette:not([hidden]), .acct-pop:not([hidden]), #media-lightbox:not([hidden])") || $("shell")?.classList.contains("side-open")) return;
       e.stopImmediatePropagation();
       e.preventDefault();
+      if (Crew.openPicker) {
+        closeCrewModelPicker(true);
+        return;
+      }
       if (!$("modal").hidden) {
         hideCrewModal();
+        return;
+      }
+      // Esc while an item's inline editor is open, with focus in that item's panel, closes the editor (as its Cancel
+      // does) and not the whole page. The next Esc goes back to the conversation, as before.
+      if (Crew.editingItem != null && document.activeElement?.closest("#crew-items .more")?.querySelector(".item-edit-box")) {
+        closeItemEdit(Crew.editingItem);
         return;
       }
       if (Crew.mode !== "floor" && Crew.crews.length) {

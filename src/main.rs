@@ -209,6 +209,16 @@ enum Sub {
         #[command(subcommand)]
         action: Option<MarketplaceAction>,
     },
+    /// Internal board bridge invoked by CLI subscription crew robots in full-access mode.
+    #[command(name = "_crew-board", hide = true)]
+    CrewBoard {
+        #[arg(long)]
+        crew: String,
+        #[arg(long)]
+        robot: String,
+        #[arg(long)]
+        json: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -887,6 +897,25 @@ async fn run() -> Result<()> {
         Some(Sub::Mcp { action }) => run_mcp(action).await,
         Some(Sub::Daemon { action }) => run_daemon(action).await,
         Some(Sub::Crew { action, name }) => run_crew(action, name).await,
+        Some(Sub::CrewBoard { crew, robot, json }) => {
+            let raw = if json.trim() == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).map_err(|e| anyhow!("Could not read board JSON from stdin: {e}"))?;
+                buf
+            } else {
+                json
+            };
+            let val: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|e| anyhow!("Invalid board JSON: {e}"))?;
+            let (_, out) = crew::board_call(&crew::Seat { crew, robot }, &val);
+            if !out.content.is_empty() {
+                println!("{}", out.content);
+            }
+            if !out.ok {
+                bail!("{}", out.content);
+            }
+            Ok(())
+        }
         Some(Sub::Sessions) => run_sessions().await,
         Some(Sub::DesignCheck { path, url }) => run_design_check(path, url).await,
         Some(Sub::Attach { id }) => Box::pin(tui::run(Settings::for_new_session(), std::env::current_dir()?, Some(id), tui::Open::Fresh, None)).await,

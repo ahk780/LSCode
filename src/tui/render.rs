@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::markdown::{self, wrap_spans};
+use super::markdown::{self, DiffLine, DiffReader, wrap_spans};
 use super::{App, Item, Kind, Overlay, ToolItem, ToolStatus, theme};
 use crate::agent::GoalPhase;
 use crate::api::VERSION;
@@ -139,27 +139,29 @@ fn cut(s: &str, width: usize) -> String {
     out
 }
 
-fn diff_style(line: &str) -> Style {
-    if line.starts_with("+++") || line.starts_with("---") {
-        theme::faint()
-    } else if line.starts_with("@@") {
-        theme::diff_hunk()
-    } else if line.starts_with('+') {
-        theme::diff_add()
-    } else if line.starts_with('-') {
-        theme::diff_del()
-    } else {
-        theme::dim()
+fn diff_style(kind: DiffLine) -> Style {
+    match kind {
+        DiffLine::File => theme::faint(),
+        DiffLine::Hunk => theme::diff_hunk(),
+        DiffLine::Add => theme::diff_add(),
+        DiffLine::Del => theme::diff_del(),
+        DiffLine::Other => theme::dim(),
     }
+}
+
+/// A change as it is shown, each line with its colour. Only the file's own "--- name" and "+++ name"
+/// headings are left out: read with its hunks, a removed "-- note" or an added "++i;" stays in.
+fn diff_rows(detail: &str) -> Vec<(&str, Style)> {
+    let mut reader = DiffReader::default();
+    detail.lines().map(|l| (l, reader.read(l))).filter(|(_, kind)| *kind != DiffLine::File).map(|(l, kind)| (l, diff_style(kind))).collect()
 }
 
 /// A diff or command as indented lines, at most `max` of them.
 fn detail_lines(detail: &str, is_diff: bool, width: usize, max: usize) -> Vec<Line<'static>> {
-    let body: Vec<&str> = if is_diff { detail.lines().filter(|l| !l.starts_with("+++") && !l.starts_with("---")).collect() } else { detail.lines().collect() };
+    let body: Vec<(&str, Style)> = if is_diff { diff_rows(detail) } else { detail.lines().map(|l| (l, theme::dim())).collect() };
     let mut out = Vec::new();
-    for l in body.iter().take(max) {
-        let style = if is_diff { diff_style(l) } else { theme::dim() };
-        out.push(Line::from(vec![Span::styled("  │ ", theme::faint()), Span::styled(cut(&l.replace('\t', "    "), width.saturating_sub(5)), style)]));
+    for (l, style) in body.iter().take(max) {
+        out.push(Line::from(vec![Span::styled("  │ ", theme::faint()), Span::styled(cut(&l.replace('\t', "    "), width.saturating_sub(5)), *style)]));
     }
     if body.len() > max {
         out.push(plain(format!("  │ … {} more lines", body.len() - max), theme::faint()));
@@ -679,7 +681,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if app.settings.short_replies {
         left.push(Span::styled("  ·  short replies", theme::ok()));
     }
-    left.push(Span::styled("  ·  / commands", theme::faint()));
+    // While a sent message is edited, "/" types a slash and opens no commands (the input box says how the edit ends).
+    if app.editing.is_none() {
+        left.push(Span::styled("  ·  / commands", theme::faint()));
+    }
 
     let mut right = String::new();
     right.push_str(&app.state.model);
@@ -836,7 +841,15 @@ fn input_rows(text: &str, cursor: usize, width: usize) -> (Vec<String>, usize, u
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect, layout: (Vec<String>, usize, usize)) {
     let border = if app.busy { theme::faint() } else { theme::accent() };
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(border).padding(Padding::horizontal(1));
+    let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(border).padding(Padding::horizontal(1));
+    // A sent message being edited says so on the box itself, with the keys that end the edit (the
+    // desktop app's edit box says the same). The footer line is no place for it: a long model name
+    // and the costs there push its whole left side out.
+    if let Some(edit) = &app.editing {
+        let turns = app.user_turns.len().saturating_sub(edit.index);
+        let title = if turns > 1 { format!(" Editing message #{} · replaces {turns} turns on resend ", edit.index + 1) } else { format!(" Editing message #{} ", edit.index + 1) };
+        block = block.title(Span::styled(title, theme::accent_bold())).title_bottom(Span::styled(" enter save & resend · shift+enter new line · esc cancel ", theme::faint()));
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     let text_w = inner.width.saturating_sub(2) as usize;
@@ -845,12 +858,19 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect, layout: (Vec<String>, usize,
     let first = if cur_row >= visible { cur_row + 1 - visible } else { 0 };
     let mut lines = Vec::new();
     if app.input.is_empty() {
-        let placeholder = if app.busy { "Type your next message; it is sent when this task finishes" } else { "What should I do?" };
+        let placeholder = if app.editing.is_some() {
+            "Type the new words for this message, or press esc to leave it as it was"
+        } else if app.busy {
+            "Type your next message; it is sent when this task finishes"
+        } else {
+            "What should I do?"
+        };
         lines.push(Line::from(vec![Span::styled("› ", theme::accent_bold()), Span::styled(cut(placeholder, text_w), theme::faint())]));
     } else {
         for (i, row) in rows.into_iter().enumerate().skip(first).take(visible) {
             let prompt = if i == 0 { Span::styled("› ", theme::accent_bold()) } else { Span::raw("  ") };
-            let style = if app.input.starts_with('/') && i == 0 { theme::accent() } else { theme::text() };
+            // A message being edited is not a command, whatever it starts with.
+            let style = if app.editing.is_none() && app.input.starts_with('/') && i == 0 { theme::accent() } else { theme::text() };
             lines.push(Line::from(vec![prompt, Span::styled(row, style)]));
         }
     }
@@ -1010,16 +1030,15 @@ fn draw_permission(f: &mut Frame, app: &mut App, area: Rect) {
     let mut body: Vec<Line> = vec![plain(cut(summary, width), theme::bold())];
     if let Some(d) = detail {
         let is_diff = matches!(access, Access::Write { .. });
-        let all: Vec<&str> = if is_diff { d.lines().filter(|l| !l.starts_with("+++") && !l.starts_with("---")).collect() } else { d.lines().collect() };
+        let all: Vec<(&str, Style)> = if is_diff { diff_rows(d) } else { d.lines().map(|l| (l, theme::text())).collect() };
         // Rows inside the box: the summary, the detail, a spacer and the answers. When the detail does
         // not fit, one more row goes to the "lines x-y of z" note.
         let fits = (inner.height as usize).saturating_sub(3);
         let room = if all.len() > fits { fits.saturating_sub(1) } else { fits };
         let max_scroll = all.len().saturating_sub(room);
         *scroll = (*scroll).min(max_scroll);
-        for l in all.iter().skip(*scroll).take(room) {
-            let style = if is_diff { diff_style(l) } else { theme::text() };
-            body.push(Line::from(vec![Span::styled("│ ", theme::faint()), Span::styled(cut(&l.replace('\t', "    "), width.saturating_sub(2)), style)]));
+        for (l, style) in all.iter().skip(*scroll).take(room) {
+            body.push(Line::from(vec![Span::styled("│ ", theme::faint()), Span::styled(cut(&l.replace('\t', "    "), width.saturating_sub(2)), *style)]));
         }
         if max_scroll > 0 {
             body.push(plain(format!("  lines {}-{} of {} · ↑↓ to scroll", *scroll + 1, (*scroll + room).min(all.len()), all.len()), theme::faint()));
@@ -1040,7 +1059,7 @@ fn draw_permission(f: &mut Frame, app: &mut App, area: Rect) {
 fn permission_height(app: &App, screen: Rect) -> u16 {
     let Some(Overlay::Permission { detail, access, .. }) = &app.overlay else { return 0 };
     let is_diff = matches!(access, Access::Write { .. });
-    let detail_lines = detail.as_deref().map(|d| d.lines().filter(|l| !is_diff || !(l.starts_with("+++") || l.starts_with("---"))).count()).unwrap_or(0) as u16;
+    let detail_lines = detail.as_deref().map(|d| if is_diff { diff_rows(d).len() } else { d.lines().count() }).unwrap_or(0) as u16;
     (detail_lines + 5).min(screen.height * 3 / 5).max(6).min(screen.height.saturating_sub(2))
 }
 
@@ -1118,23 +1137,43 @@ fn draw_picker(f: &mut Frame, app: &App, above: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Zero-allocation slice of the last `max` Unicode scalar values of `s`.
-fn tail_chars(s: &str, max: usize) -> &str {
-    if max == 0 {
-        return "";
+/// The end of `s` that fits in `max_cols` terminal columns, so a long value keeps in view the part
+/// being typed. Columns, not characters: a CJK character or most emoji take two (Unicode UAX #11).
+/// A mark that joins the character before it (an accent, U+FE0F) never starts the slice on its own.
+fn tail_width(s: &str, max_cols: usize) -> &str {
+    let mut w = 0;
+    let mut start = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > max_cols || (cw == 0 && w == max_cols) {
+            break;
+        }
+        w += cw;
+        start = idx;
     }
-    match s.char_indices().rev().nth(max - 1) {
-        Some((idx, _)) => &s[idx..],
-        None => s,
+    let mut tail = &s[start..];
+    // Some sequences are wider than their characters added up: a heart with its picture mark
+    // (U+2764 U+FE0F) is drawn two columns wide. The terminal draws the whole, so the whole must fit.
+    while tail.width() > max_cols {
+        let mut rest = tail.chars();
+        rest.next();
+        tail = rest.as_str();
     }
+    if tail.len() < s.len() {
+        tail = tail.trim_start_matches(|c: char| c.width() == Some(0));
+    }
+    tail
+}
+
+/// A value that may hold line breaks, on one row with a "↵" where each line ends. A break left in is
+/// not drawn, yet it still counts as a column, which put the cursor past the end of the text.
+fn one_row(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', " ↵ ")
 }
 
 fn draw_prompt(f: &mut Frame, app: &App, above: Rect) {
     let Some(Overlay::Prompt { title, hint, value, kind }) = &app.overlay else { return };
     let mark = if matches!(kind, super::PromptKind::Budget) { "$ " } else { "› " };
-    // A long value keeps its end in view, where the typing happens.
-    let room = (above.width as usize).saturating_sub(8);
-    let shown = tail_chars(value, room);
     let w = above.width;
     let hint_lines = wrap_spans(vec![Span::styled(hint.clone(), theme::dim())], w.saturating_sub(4) as usize, "", "", theme::dim());
     let h = hint_lines.len() as u16 + 4;
@@ -1148,11 +1187,15 @@ fn draw_prompt(f: &mut Frame, app: &App, above: Rect) {
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     f.render_widget(block, area);
+    // A long value keeps its end in view, where the typing happens, with a column after it for the cursor.
+    let flat = one_row(value);
+    let shown = tail_width(&flat, (inner.width as usize).saturating_sub(mark.width() + 1));
     let mut lines = hint_lines;
     lines.push(Line::default());
     lines.push(Line::from(vec![Span::styled(mark, theme::accent_bold()), Span::styled(shown.to_string(), theme::text())]));
     f.render_widget(Paragraph::new(lines), inner);
-    f.set_cursor_position((inner.x + 2 + shown.width() as u16, inner.y + inner.height.saturating_sub(1)));
+    let x = inner.x + (mark.width() + shown.width()) as u16;
+    f.set_cursor_position((x.min(inner.right().saturating_sub(1)), inner.y + inner.height.saturating_sub(1)));
 }
 
 fn draw_form(f: &mut Frame, app: &App, above: Rect) {
@@ -1189,19 +1232,20 @@ fn draw_form(f: &mut Frame, app: &App, above: Rect) {
         let shown = if field.secret {
             "•".repeat(char_count.min(value_w))
         } else {
-            let flat = field.value.replace('\n', " ↵ ");
-            let flat_chars = flat.chars().count();
-            if flat_chars > value_w {
+            // Measured in columns, as the terminal draws it: a CJK character or most emoji take two.
+            let flat = one_row(&field.value);
+            if flat.width() > value_w {
                 let note = format!("[{} lines, {char_count} characters] …", field.value.lines().count().max(1));
-                let keep = value_w.saturating_sub(note.chars().count());
-                if keep >= 12 { format!("{note}{}", tail_chars(&flat, keep)) } else { tail_chars(&flat, value_w).to_string() }
+                let keep = value_w.saturating_sub(note.width());
+                if keep >= 12 { format!("{note}{}", tail_width(&flat, keep)) } else { tail_width(&flat, value_w).to_string() }
             } else {
                 flat
             }
         };
         let active = i == *index;
         if active {
-            cursor = (inner.x + (label_w + 3 + shown.width()) as u16, inner.y + i as u16);
+            let x = inner.x + (label_w + 3 + shown.width()) as u16;
+            cursor = (x.min(inner.right().saturating_sub(1)), (inner.y + i as u16).min(inner.bottom().saturating_sub(1)));
         }
         lines.push(Line::from(vec![
             Span::styled(if active { "› " } else { "  " }, theme::accent_bold()),
@@ -1298,7 +1342,38 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::input_rows;
+    use super::{input_rows, one_row, tail_width};
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn the_end_of_a_value_is_cut_by_columns_not_characters() {
+        assert_eq!(tail_width("hello world", 5), "world");
+        assert_eq!(tail_width("abc", 10), "abc");
+        assert_eq!(tail_width("abc", 0), "");
+        assert_eq!(tail_width("", 4), "");
+        // CJK characters and most emoji take two columns; one that would not fit whole is left out.
+        assert_eq!(tail_width("你好尾巴", 4), "尾巴");
+        assert_eq!(tail_width("你好尾巴", 5), "尾巴");
+        assert_eq!(tail_width("😀😀Z", 3), "😀Z");
+        // A heart with its picture mark: its characters add up to one column (1 + 0), but it is drawn two wide.
+        assert_eq!(tail_width("❤\u{fe0f}❤\u{fe0f}Z", 3), "❤\u{fe0f}Z");
+        // An accent stays with its letter, and never starts the slice without it.
+        assert_eq!(tail_width("ae\u{301}", 1), "e\u{301}");
+        assert_eq!(tail_width("e\u{301}x", 1), "x");
+        assert_eq!(tail_width("a你\u{301}", 1), "");
+        for s in ["plain ascii text", "你好尾巴你好尾巴", "😀a😀b😀c", "❤\u{fe0f}x❤\u{fe0f}y", "e\u{301}你e\u{301}😀"] {
+            for max in 0..=12 {
+                let t = tail_width(s, max);
+                assert!(s.ends_with(t) && t.width() <= max, "{s:?} in {max} columns gave {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_breaks_become_one_mark_each() {
+        assert_eq!(one_row("a\r\nb\rc\nd"), "a ↵ b ↵ c ↵ d");
+        assert_eq!(one_row("one line"), "one line");
+    }
 
     #[test]
     fn cursor_follows_wrapping_and_newlines() {

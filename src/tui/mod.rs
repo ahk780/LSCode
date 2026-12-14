@@ -171,8 +171,6 @@ pub enum PromptKind {
     Budget,
     /// A name for the session.
     Rename,
-    /// Edited text for a sent user message at 0-based visible turn index.
-    EditMessage(usize),
     Temperature,
     /// A proxy address.
     Proxy,
@@ -305,6 +303,15 @@ pub struct FormField {
     pub secret: bool,
 }
 
+/// A sent message being edited in the input (`/edit`): which one it is, and what was in the input
+/// before, which comes back when the edit is sent or given up.
+pub struct EditDraft {
+    /// 0-based, as in `user_turns` and `Command::EditMessage`.
+    pub index: usize,
+    pub saved_input: String,
+    pub saved_cursor: usize,
+}
+
 pub struct App {
     pub cwd: PathBuf,
     pub email: String,
@@ -366,6 +373,8 @@ pub struct App {
     own_messages: std::collections::VecDeque<String>,
     /// Visible user-sent turns (1:1 with engine `Event::UserMessage` indices) for `/edit` and `/delete`.
     user_turns: Vec<String>,
+    /// Set while the input holds a sent message being edited: enter resends it in its place, esc gives up.
+    pub editing: Option<EditDraft>,
     /// The site has remote control set up.
     remote_available: bool,
     /// The account may add AI providers of its own (the site's switch is on).
@@ -421,7 +430,8 @@ impl App {
     /// while settings/setup commands live under `/settings`. Typing any filter after "/" searches
     /// ALL built-in commands (including settings shortcuts) plus skills so power users can jump directly.
     pub fn menu(&self) -> Vec<MenuItem> {
-        if self.overlay.is_some() || !self.input.starts_with('/') || self.input.contains(char::is_whitespace) {
+        // A message being edited is never a command, also when it starts with "/".
+        if self.overlay.is_some() || self.editing.is_some() || !self.input.starts_with('/') || self.input.contains(char::is_whitespace) {
             return Vec::new();
         }
         let typed = self.input[1..].to_lowercase();
@@ -1006,6 +1016,11 @@ impl App {
             Event::Cleared => {
                 self.items.clear();
                 self.user_turns.clear();
+                // The message being edited may be gone or have another number now, so the edit stops.
+                // What was typed stays in the input, to send as a new message or to clear with esc.
+                if self.editing.take().is_some() {
+                    self.flash("The conversation changed, so editing stopped. Your text is kept in the input");
+                }
                 self.push(Kind::Welcome);
                 self.scroll = 0;
                 // A message typed just before the screen was wiped is shown again when the session echoes it.
@@ -1018,6 +1033,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.editing.is_some() {
+            return self.submit_edit();
+        }
         let text = self.input.trim().to_string();
         if text.is_empty() {
             return;
@@ -1047,13 +1065,72 @@ impl App {
             return;
         }
         // The screen keeps the short tags; the engine gets the files they stand for.
-        let mut sent = text.clone();
-        for (i, path) in self.pasted.iter().enumerate() {
-            sent = sent.replace(&format!("[Image #{}]", i + 1), &format!("\"{}\"", path.display()));
-        }
+        let sent = self.with_image_paths(&text);
         self.push(Kind::User(text));
         self.own_messages.push_back(sent.clone());
         self.handle.send(Command::Submit(sent));
+    }
+
+    /// The words as the engine gets them: each "[Image #n]" tag becomes the file it stands for.
+    fn with_image_paths(&self, text: &str) -> String {
+        let mut sent = text.to_string();
+        for (i, path) in self.pasted.iter().enumerate() {
+            sent = sent.replace(&format!("[Image #{}]", i + 1), &format!("\"{}\"", path.display()));
+        }
+        sent
+    }
+
+    /// Puts a sent message into the input to be edited there, with all the input can do: line breaks,
+    /// cursor and word keys, pasting, any length. What was being typed is kept aside until the edit ends.
+    fn start_edit(&mut self, idx: usize) {
+        let Some(orig) = self.user_turns.get(idx).cloned() else { return };
+        let (saved_input, saved_cursor) = match self.editing.take() {
+            // Switching to another message keeps the draft from before the first one.
+            Some(earlier) => (earlier.saved_input, earlier.saved_cursor),
+            None => (std::mem::take(&mut self.input), self.cursor),
+        };
+        self.editing = Some(EditDraft { index: idx, saved_input, saved_cursor });
+        // Line breaks as the input has them (see `insert`).
+        self.input = orig.replace("\r\n", "\n").replace('\r', "\n");
+        self.cursor = self.input.len();
+        self.history_pos = None;
+        self.menu_selected = 0;
+        // A note left from before ("Edit cancelled") would contradict the box that now says what is going on.
+        self.hint = None;
+    }
+
+    /// Gives up editing a sent message: the message stays as it was, and the earlier draft comes back.
+    fn cancel_edit(&mut self) {
+        let Some(edit) = self.editing.take() else { return };
+        self.input = edit.saved_input;
+        self.cursor = edit.saved_cursor.min(self.input.len());
+        self.history_pos = None;
+        self.menu_selected = 0;
+        self.flash("Edit cancelled. The message was not changed");
+    }
+
+    /// Enter while a sent message is being edited: the edited text takes its place and the conversation
+    /// carries on from there (`Command::EditMessage` with `resend`). What was typed before comes back.
+    fn submit_edit(&mut self) {
+        // The session refuses an edit in the middle of a task, so the text stays here until it can go.
+        if self.busy {
+            return self.flash("Wait for the current task to finish (or stop it with ctrl+c), then press enter to resend");
+        }
+        if self.input.trim().is_empty() {
+            return self.flash("Message cannot be empty; use /delete to remove it");
+        }
+        let Some(edit) = self.editing.take() else { return };
+        let text = self.input.trim_end().to_string();
+        let typed = text.trim().to_string();
+        if self.history.last() != Some(&typed) {
+            self.history.push(typed);
+        }
+        self.handle.send(Command::EditMessage { index: edit.index, text: self.with_image_paths(&text), resend: true });
+        self.input = edit.saved_input;
+        self.cursor = edit.saved_cursor.min(self.input.len());
+        self.history_pos = None;
+        self.menu_selected = 0;
+        self.scroll = 0;
     }
 
     fn run_slash(&mut self, name: &str, arg: &str) {
@@ -1405,13 +1482,8 @@ impl App {
                                 self.handle.send(Command::EditMessage { index: idx, text: rest.to_string(), resend: true });
                                 return;
                             }
-                            self.overlay = Some(Overlay::Prompt {
-                                title: format!("Edit message #{num} (updates context & resends)"),
-                                hint: "Edit the message and press Enter to replace & resend from here, or Esc to cancel.".to_string(),
-                                value: self.user_turns[idx].clone(),
-                                kind: PromptKind::EditMessage(idx),
-                            });
-                            return;
+                            // Edited in the input itself: enter resends it from here, esc gives up.
+                            return self.start_edit(idx);
                         }
                     }
                 }
@@ -4581,14 +4653,7 @@ impl App {
             }
             PickKind::EditMessage => {
                 if let Ok(idx) = value.parse::<usize>() {
-                    if let Some(orig) = self.user_turns.get(idx).cloned() {
-                        self.overlay = Some(Overlay::Prompt {
-                            title: format!("Edit message #{} (updates context & resends)", idx + 1),
-                            hint: "Edit your message and press Enter to replace & resend from here, or Esc to cancel.".to_string(),
-                            value: orig,
-                            kind: PromptKind::EditMessage(idx),
-                        });
-                    }
+                    self.start_edit(idx);
                 }
             }
             PickKind::DeleteMessage => {
@@ -4719,6 +4784,8 @@ impl App {
                 self.handle.cancel();
             } else if self.overlay.is_some() {
                 self.overlay = None;
+            } else if self.editing.is_some() {
+                self.cancel_edit();
             } else if !self.input.is_empty() {
                 self.input.clear();
                 self.cursor = 0;
@@ -4795,7 +4862,11 @@ impl App {
                 self.set_mode(all[(i + 1) % all.len()]);
             }
             KeyCode::Esc => {
-                if self.busy {
+                // One esc closes one thing: an edit in progress goes first, as an open box would.
+                if self.editing.is_some() {
+                    self.last_esc = None;
+                    self.cancel_edit();
+                } else if self.busy {
                     // Esc is easy to hit by accident, so stopping takes two presses.
                     if self.last_esc.map(|t| t.elapsed() < Duration::from_secs(3)).unwrap_or(false) {
                         self.last_esc = None;
@@ -4823,7 +4894,8 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page()),
             KeyCode::Up => {
                 // In a multi-line draft the arrows move the cursor; otherwise they walk the history.
-                if self.input.contains('\n') {
+                // A message being edited is never swapped for an earlier one.
+                if self.input.contains('\n') || self.editing.is_some() {
                     self.move_vertical(-1);
                 } else if !self.history.is_empty() {
                     let pos = match self.history_pos {
@@ -4836,7 +4908,7 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                if self.input.contains('\n') {
+                if self.input.contains('\n') || self.editing.is_some() {
                     self.move_vertical(1);
                 } else if let Some(p) = self.history_pos {
                     if p + 1 < self.history.len() {
@@ -5076,7 +5148,7 @@ impl App {
                     value.pop();
                     Act::None
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && value.chars().count() < match kind { PromptKind::Budget => 12, PromptKind::EditMessage(_) => 4000, _ => 400 } => {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && value.chars().count() < match kind { PromptKind::Budget => 12, _ => 400 } => {
                     value.push(c);
                     Act::None
                 }
@@ -5099,13 +5171,6 @@ impl App {
                 match kind {
                     PromptKind::Budget => self.set_budget(&v),
                     PromptKind::Rename => self.handle.send(Command::Rename(v.trim().to_string())),
-                    PromptKind::EditMessage(idx) => {
-                        if !v.trim().is_empty() {
-                            self.handle.send(Command::EditMessage { index: idx, text: v.trim_end().to_string(), resend: true });
-                        } else {
-                            self.flash("Message cannot be empty; use /delete to remove it");
-                        }
-                    }
                     PromptKind::Temperature => self.set_temperature(&v),
                     PromptKind::Limit(key) => {
                         let typed = v.trim();
@@ -5253,7 +5318,7 @@ impl App {
         };
         match self.overlay.as_mut() {
             None => self.insert(&text),
-            Some(Overlay::Prompt { value, kind, .. }) => add(value, &one_line(&text), match kind { PromptKind::Budget => 12, PromptKind::EditMessage(_) => 4000, _ => 400 }),
+            Some(Overlay::Prompt { value, kind, .. }) => add(value, &one_line(&text), match kind { PromptKind::Budget => 12, _ => 400 }),
             Some(Overlay::Form { title, fields, index }) => {
                 let field = &mut fields[*index];
                 if long_field(title, field.label) {
@@ -5452,6 +5517,7 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         replaying: handle_is_remote,
         own_messages: std::collections::VecDeque::new(),
         user_turns: Vec::new(),
+        editing: None,
         remote_available: remote.features.remote,
         own_allowed: remote.features.own_models,
         local_allowed: remote.local_models_allowed(),

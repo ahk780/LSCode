@@ -455,7 +455,15 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             true => Ok(format!("\"{name}\" is removed.")),
             false => Err(format!("There is no notification called {name}.")),
         },
-        what if what.starts_with("crew_") => crate::crew::act(msg, cwd, models),
+        what if what.starts_with("crew_") => {
+            if matches!(what, "crew_create" | "crew_change" | "crew_robot_model") && !models.is_empty() {
+                let mut live = models.to_vec();
+                crate::subscriptions::extend(&mut live);
+                crate::crew::act(msg, cwd, &live)
+            } else {
+                crate::crew::act(msg, cwd, models)
+            }
+        }
         "schedule_add" => {
             let when = text(msg, "when");
             let task = text(msg, "task");

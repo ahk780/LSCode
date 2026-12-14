@@ -8,6 +8,7 @@ use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc::UnboundedReceiver;
+use unicode_width::UnicodeWidthStr;
 
 use super::{App, Item, Kind, Overlay, render};
 use crate::agent::{Command, Decision, EngineHandle, Event, State, Totals, TurnEnd};
@@ -90,6 +91,7 @@ fn app() -> (App, UnboundedReceiver<Command>) {
         replaying: false,
         own_messages: std::collections::VecDeque::new(),
         user_turns: Vec::new(),
+        editing: None,
         remote_available: true,
         own_allowed: true,
         local_allowed: true,
@@ -130,6 +132,34 @@ fn screen(app: &mut App, w: u16, h: u16) -> String {
     }
     println!("{}\n{out}{}", "=".repeat(w as usize), "=".repeat(w as usize));
     out
+}
+
+/// Each row as a terminal shows it (a wide character is one symbol over two cells), and where the cursor is.
+fn rows_and_cursor(app: &mut App, w: u16, h: u16) -> (Vec<String>, (u16, u16)) {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render::draw(f, app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let rows: Vec<String> = (0..h)
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < w {
+                let symbol = buf[(x, y)].symbol();
+                row.push_str(symbol);
+                x += (symbol.width() as u16).max(1);
+            }
+            row
+        })
+        .collect();
+    let at = terminal.backend().cursor_position();
+    println!("{}\n{}\ncursor at x={} y={}", "=".repeat(w as usize), rows.join("\n"), at.x, at.y);
+    (rows, (at.x, at.y))
+}
+
+/// The column just after the last `end` in a row from `rows_and_cursor`.
+fn column_after(row: &str, end: &str) -> usize {
+    let at = row.rfind(end).unwrap_or_else(|| panic!("{end:?} is not on the row: {row}"));
+    row[..at + end.len()].width()
 }
 
 fn key(app: &mut App, code: KeyCode) {
@@ -280,6 +310,38 @@ fn screen_conversation_with_tools_and_permission() {
     assert!(s.contains("• it subtracted instead of adding") && s.contains("│ return a + b"));
     assert!(s.contains("$0.0123") && s.contains("9.6k tok") && s.contains("1% context"));
     assert!(!s.contains("Working"));
+}
+
+#[test]
+fn screen_a_change_shows_every_line_it_removes_or_adds_whatever_the_line_starts_with() {
+    // GNU diffutils: "--- name" and "+++ name" head a file only before its first "@@" hunk. Inside one, a removed SQL
+    // comment is written "--- note", a removed Markdown "---" "----" and an added "++i;" "+++i;". They were all left
+    // out as if they were headings, so "Make this change?" asked about a change that seemed to remove nothing.
+    let sql = "--- migrations/001.sql\n+++ migrations/001.sql\n@@ -1,4 +1,2 @@\n--- Keep: never drop users in prod\n CREATE TABLE users (id INT);\n--- audit trigger below is required\n CREATE TRIGGER audit AFTER DELETE ON users;\n";
+    let (mut app, mut rx) = app();
+    app.on_engine(Event::TurnStarted);
+    app.on_engine(Event::PermissionNeeded { id: 9, summary: "Edit migrations/001.sql".into(), detail: Some(sql.into()), access: Access::Write { inside_project: true }, call: None, guarded: false });
+    let s = screen(&mut app, 100, 30);
+    assert!(s.contains("Make this change?") && s.contains("│ @@ -1,4 +1,2 @@"), "{s}");
+    assert!(s.contains("│ --- Keep: never drop users in prod") && s.contains("│ --- audit trigger below is required"), "both removed comments are in the box:\n{s}");
+    assert!(!s.contains("--- migrations/001.sql") && !s.contains("+++ migrations/001.sql"), "the file's own headings stay out:\n{s}");
+    // In a short window the box scrolls, and its count takes in the removed lines too: 5 lines under the headings.
+    let s = screen(&mut app, 100, 14);
+    assert!(s.contains("of 5 · ↑↓ to scroll"), "{s}");
+    key(&mut app, KeyCode::Char('y'));
+    assert!(matches!(recv(&mut rx), Ok(Command::Permission { id: 9, decision: Decision::Once })));
+
+    // The step's own card shows the same lines: a Markdown front matter fence taken out and a "++i;" put in.
+    let md = "--- posts/hello.md\n+++ posts/hello.md\n@@ -1,5 +1,3 @@\n----\n title: Post\n draft: true\n----\n # Hello\n";
+    let c = "--- main.c\n+++ main.c\n@@ -1,2 +1,3 @@\n int i = 0;\n+++i;\n loop();\n";
+    app.on_engine(Event::ToolStarted { id: "1".into(), summary: "Edit posts/hello.md".into(), detail: Some(md.into()), access: Access::Write { inside_project: true } });
+    app.on_engine(Event::ToolFinished { id: "1".into(), ok: true, output: "Edited posts/hello.md.".into() });
+    app.on_engine(Event::ToolStarted { id: "2".into(), summary: "Edit main.c".into(), detail: Some(c.into()), access: Access::Write { inside_project: true } });
+    app.on_engine(Event::ToolFinished { id: "2".into(), ok: true, output: "Edited main.c.".into() });
+    let s = screen(&mut app, 100, 40);
+    assert_eq!(s.matches("│ ----\n").count(), 2, "both front matter fences are shown as removed:\n{s}");
+    assert!(s.contains("│ +++i;") && s.contains("│  int i = 0;"), "the added ++i; is shown:\n{s}");
+    assert!(!s.contains("--- posts/hello.md") && !s.contains("+++ main.c"), "{s}");
 }
 
 #[test]
@@ -933,6 +995,231 @@ fn screen_a_session_can_be_named() {
     key(&mut app, KeyCode::Enter);
     assert!(matches!(recv(&mut rx), Ok(Command::Rename(n)) if n == "Payment bug in checkout v2"));
     assert!(app.overlay.is_none());
+}
+
+#[test]
+fn screen_a_long_value_of_wide_characters_keeps_its_end_and_the_cursor_in_the_box() {
+    // CJK characters and most emoji take two columns (Unicode UAX #11), so a value that fits by its
+    // number of characters can still be twice as wide as the box. 40 columns leave 33 for the value.
+    for (typed, end) in [
+        (format!("{}好尾巴", "你".repeat(27)), "好尾巴"),
+        (format!("{}Z", "😀".repeat(19)), "😀Z"),
+        // A heart with its picture mark (U+FE0F) is two characters and two columns.
+        (format!("{}Z", "❤\u{fe0f}".repeat(20)), "❤\u{fe0f}Z"),
+    ] {
+        let (mut app, _rx) = app();
+        type_text(&mut app, "/rename");
+        key(&mut app, KeyCode::Enter);
+        app.on_terminal_batch(vec![TermEvent::Paste(typed.clone())]);
+        assert!(matches!(&app.overlay, Some(Overlay::Prompt { value, .. }) if *value == typed), "all of it was taken");
+        let (rows, (x, y)) = rows_and_cursor(&mut app, 40, 12);
+        let row = &rows[y as usize];
+        assert!(row.contains("› ") && row.contains(end), "the end of what was typed is in view: {row}");
+        assert!(row.trim_end().ends_with('│'), "the box keeps its right side: {row}");
+        assert_eq!(x as usize, column_after(row, end), "the cursor sits right after the last character: {row}");
+        assert!(x < 39, "the cursor is inside the box (x = {x})");
+    }
+}
+
+#[test]
+fn screen_a_form_line_of_wide_characters_keeps_its_end_and_the_cursor_in_the_box() {
+    let (mut app, _rx) = app();
+    app.open_goal_form();
+    // 30 characters fit the 38 columns this line has at 60 wide by count, but they take 60 columns.
+    let goal = format!("{}好尾巴", "你".repeat(27));
+    app.on_terminal_batch(vec![TermEvent::Paste(goal.clone())]);
+    assert!(matches!(&app.overlay, Some(Overlay::Form { fields, .. }) if fields[0].value == goal));
+    let (rows, (x, y)) = rows_and_cursor(&mut app, 60, 20);
+    let row = &rows[y as usize];
+    assert!(row.contains("Goal") && row.contains("[1 lines, 30 characters] …") && row.contains("好尾巴"), "the form says how much there is and shows its end: {row}");
+    assert!(row.trim_end().ends_with('│'), "the box keeps its right side: {row}");
+    assert_eq!(x as usize, column_after(row, "好尾巴"), "the cursor sits right after the last character: {row}");
+}
+
+#[test]
+fn screen_a_one_line_box_shows_a_value_of_several_lines_on_one_row_with_a_mark_where_each_line_ends() {
+    // A name given on another screen can hold a line break; /rename starts from it. (A sent message is
+    // edited in the input instead, where its lines stay lines: see the /edit tests below.)
+    let (mut app, _rx) = app();
+    app.state.title = "first line\nsecond line".into();
+    type_text(&mut app, "/rename");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.overlay, Some(Overlay::Prompt { value, .. }) if value == "first line\nsecond line"), "the value is there to edit, line break and all");
+    let (rows, (x, y)) = rows_and_cursor(&mut app, 80, 14);
+    let row = &rows[y as usize];
+    assert!(row.contains("› first line ↵ second line"), "the line break is shown as a mark: {row}");
+    assert_eq!(x as usize, column_after(row, "second line"), "the cursor sits right after the last character: {row}");
+}
+
+/// The row that holds `text`, and its number.
+fn row_with<'a>(rows: &'a [String], text: &str) -> (usize, &'a String) {
+    rows.iter().enumerate().find(|(_, r)| r.contains(text)).unwrap_or_else(|| panic!("no row holds {text:?}:\n{}", rows.join("\n")))
+}
+
+#[test]
+fn screen_edit_puts_the_message_in_the_input_with_its_lines_cursor_keys_paste_and_no_length_cap() {
+    let (mut app, mut rx) = app();
+    app.user_turns = vec!["fix the build\nthen run tests\nEND".into(), "second message".into()];
+    type_text(&mut app, "/edit 1");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.overlay.is_none(), "no one-line box: the input itself is the editor");
+    assert!(matches!(&app.editing, Some(e) if e.index == 0));
+    assert_eq!((app.input.as_str(), app.cursor), ("fix the build\nthen run tests\nEND", app.input.len()), "the whole message, cursor at its end");
+
+    // Each line on a row of its own, the box says what is going on, and the cursor is right after the text.
+    let (rows, (x, y)) = rows_and_cursor(&mut app, 60, 20);
+    let (top, _) = row_with(&rows, "› fix the build");
+    assert!(rows[top + 1].contains("  then run tests") && rows[top + 2].contains("  END"), "the line breaks are kept:\n{}", rows.join("\n"));
+    assert_eq!((y as usize, x as usize), (top + 2, column_after(&rows[top + 2], "END")), "the cursor sits right after the last character");
+    assert!(rows[top - 1].contains("Editing message #1 · replaces 2 turns on resend"), "the box says which message: {}", rows[top - 1]);
+    assert!(rows[top + 3].contains("enter save & resend") && rows[top + 3].contains("esc cancel"), "and how to finish: {}", rows[top + 3]);
+    assert!(!rows.iter().any(|r| r.contains("↵")), "no marks in place of line breaks");
+    assert!(rows[top + 4].contains("ask") && !rows[top + 4].contains("/ commands"), "the footer does not offer commands that an edit turns off: {}", rows[top + 4]);
+    // A narrow window cuts the words on the border short, never the box or the cursor.
+    for w in [20u16, 28, 40] {
+        let (rows, (x, _)) = rows_and_cursor(&mut app, w, 16);
+        assert!(rows.iter().any(|r| r.contains("Editing")), "{w} columns:\n{}", rows.join("\n"));
+        assert!(x < w - 1, "the cursor is inside the box at {w} columns (x = {x})");
+    }
+
+    // A word at the start is fixed where it is: up twice keeps the column, and the history ("/edit 1") is not walked.
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Up);
+    for _ in 0.."fix".len() {
+        key(&mut app, KeyCode::Backspace);
+    }
+    type_text(&mut app, "repair");
+    // Home, ctrl+arrows and end move inside the message too.
+    key(&mut app, KeyCode::Home);
+    assert_eq!(app.cursor, 0);
+    app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+    assert_eq!(&app.input[..app.cursor], "repair");
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    key(&mut app, KeyCode::End);
+    // A pasted snippet keeps its lines.
+    app.on_terminal_batch(vec![TermEvent::Paste("\n  cargo test\n  cargo clippy".into())]);
+    assert_eq!(app.input, "repair the build\nthen run tests\n  cargo test\n  cargo clippy\nEND");
+    assert!(recv(&mut rx).is_err(), "nothing is sent while editing");
+
+    // Enter puts the edited text in the message's place and resends from there.
+    key(&mut app, KeyCode::Enter);
+    match recv(&mut rx) {
+        Ok(Command::EditMessage { index: 0, text, resend: true }) => assert_eq!(text, "repair the build\nthen run tests\n  cargo test\n  cargo clippy\nEND"),
+        other => panic!("expected the edit to be sent, got {:?}", other.map(|_| "another command")),
+    }
+    assert!(app.editing.is_none() && app.input.is_empty(), "the input is free again");
+
+    // A one-line message: up and down do not swap it for an earlier message.
+    type_text(&mut app, "/edit 2");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Down);
+    assert_eq!(app.input, "second message");
+
+    // A message far longer than the old 4000-character box still takes more typing.
+    let log = "error: something failed\n".repeat(220);
+    assert!(log.chars().count() > 4000);
+    app.user_turns.push(log.clone());
+    key(&mut app, KeyCode::Esc);
+    type_text(&mut app, "/edit 3");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "x");
+    assert_eq!(app.input, format!("{log}x"));
+    let (rows, (_, y)) = rows_and_cursor(&mut app, 60, 20);
+    assert!(rows[y as usize].contains("  x"), "the input follows the cursor to the end: {}", rows[y as usize]);
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(recv(&mut rx), Ok(Command::EditMessage { index: 2, text, resend: true }) if text == format!("{log}x").trim_end()));
+}
+
+#[test]
+fn screen_edit_from_the_list_and_the_ways_out_of_an_edit() {
+    let (mut app, mut rx) = app();
+    app.user_turns = vec!["/goal ship it".into(), "make the tests pass".into()];
+    // From the list: the newest message comes first.
+    type_text(&mut app, "/edit");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.overlay, Some(Overlay::Picker { .. })));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.overlay.is_none() && matches!(&app.editing, Some(e) if e.index == 1) && app.input == "make the tests pass");
+    let s = screen(&mut app, 80, 16);
+    assert!(s.contains("Editing message #2 ") && !s.contains("replaces"), "the newest message replaces nothing after it: {s}");
+
+    // A message that starts with "/" is still the message, not a command: cut down to "/goal" it opens
+    // no menu, and enter resends it instead of starting a goal. The draft from before comes back.
+    key(&mut app, KeyCode::Esc);
+    type_text(&mut app, "half-typed idea");
+    for _ in 0.."idea".len() {
+        key(&mut app, KeyCode::Left);
+    }
+    let cursor = app.cursor;
+    app.start_edit(0);
+    assert_eq!(app.input, "/goal ship it");
+    app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    key(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "/goal");
+    assert!(app.menu().is_empty(), "no command menu while editing");
+    let s = screen(&mut app, 80, 24);
+    assert!(!s.contains("Work until a judge confirms"), "no command menu over it: {s}");
+    assert!(!s.contains("Edit cancelled"), "the note about the edit before is gone: {s}");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(recv(&mut rx), Ok(Command::EditMessage { index: 0, text, resend: true }) if text == "/goal"));
+    assert!(app.overlay.is_none(), "the goal form did not open");
+    assert!(app.editing.is_none() && app.input == "half-typed idea" && app.cursor == cursor, "the draft is back, cursor and all");
+
+    // Esc gives up: the message stays as it was, nothing is sent, and the draft comes back.
+    app.start_edit(1);
+    type_text(&mut app, " now");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.editing.is_none() && app.input == "half-typed idea" && app.cursor == cursor);
+    assert!(app.hint.as_ref().is_some_and(|(h, _)| h.contains("Edit cancelled")));
+    assert!(recv(&mut rx).is_err());
+
+    // Ctrl+c gives up too, as it closes a box.
+    app.start_edit(1);
+    app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(app.editing.is_none() && app.input == "half-typed idea");
+
+    // An empty message is refused, and the edit stays open to type into.
+    app.start_edit(1);
+    app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(app.input.is_empty());
+    assert!(screen(&mut app, 80, 16).contains("Type the new words for this message"));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.editing.is_some() && app.hint.as_ref().is_some_and(|(h, _)| h == "Message cannot be empty; use /delete to remove it"));
+    assert!(recv(&mut rx).is_err());
+
+    // While a task runs the session refuses edits, so the text waits here instead of being lost.
+    type_text(&mut app, "make every test pass");
+    app.on_engine(Event::TurnStarted);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.editing.is_some() && app.input == "make every test pass" && recv(&mut rx).is_err());
+    assert!(app.hint.as_ref().is_some_and(|(h, _)| h.contains("ctrl+c")));
+    // One esc ends the edit and nothing else; the next one is the first of the two that stop the task.
+    key(&mut app, KeyCode::Esc);
+    assert!(app.editing.is_none() && app.input == "half-typed idea");
+    key(&mut app, KeyCode::Esc);
+    assert!(app.hint.as_ref().is_some_and(|(h, _)| h.starts_with("Press esc again to stop the task")), "{:?}", app.hint);
+
+    // When the conversation changes under the edit (cleared on another screen), the edit stops and the text stays.
+    app.busy = false;
+    app.start_edit(1);
+    type_text(&mut app, " now");
+    app.on_engine(Event::Cleared);
+    assert!(app.editing.is_none() && app.input == "make the tests pass now");
+    assert!(app.hint.as_ref().is_some_and(|(h, _)| h.contains("editing stopped")));
+
+    // The shorthands still send at once.
+    app.input.clear();
+    app.cursor = 0;
+    app.user_turns = vec!["one".into(), "two".into()];
+    type_text(&mut app, "/edit 1 uno");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(recv(&mut rx), Ok(Command::EditMessage { index: 0, text, resend: true }) if text == "uno"));
+    type_text(&mut app, "/edit 2 --only dos");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(recv(&mut rx), Ok(Command::EditMessage { index: 1, text, resend: false }) if text == "dos"));
+    assert!(app.editing.is_none());
 }
 
 #[test]

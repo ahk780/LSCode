@@ -294,7 +294,8 @@ const UNDONE: &str = "A start that did not come from your own Start was undone: 
 /// is switched off again, in the file and in `crews`.
 fn settle(known: &mut Switches, crews: &mut [Store]) {
     let at = now();
-    known.retain(|id, _| crews.iter().any(|s| &s.crew.id == id));
+    // Only drop a crew's switch when its file is truly gone, never on a transient Windows read glitch.
+    known.retain(|id, _| crews.iter().any(|s| &s.crew.id == id) || file(id).exists());
     for s in crews.iter_mut() {
         let sw = match known.get(&s.crew.id).copied() {
             // Set up since the service last looked: off, and the user's to start.
@@ -321,14 +322,17 @@ fn settle(known: &mut Switches, crews: &mut [Store]) {
 }
 
 /// Every crew, as the service that keeps the switches sees them (see [`settle`]).
+/// Reads disk while holding the switches lock so a concurrent `switch()` cannot write `on = true`
+/// between `all()` reading `on = false` and `settle()` comparing against `known` (which would
+/// falsely look like a user stop in the file and undo the start on the next tick).
 fn all_settled() -> Vec<Store> {
-    let mut crews = all();
     switches(|known| {
+        let mut crews = all();
         if let Some(known) = known {
             settle(known, &mut crews);
         }
-    });
-    crews
+        crews
+    })
 }
 
 impl Crew {
@@ -613,20 +617,29 @@ fn load_checked(id: &str) -> Result<Option<Store>, ()> {
             }
         }
     }
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<Store>(&text) {
-            Ok(store) => {
-                cache_put(&path, &store);
-                Ok(Some(store))
+    for attempt in 0..3u64 {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Store>(&text) {
+                Ok(store) => {
+                    cache_put(&path, &store);
+                    return Ok(Some(store));
+                }
+                Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(15)),
+                Err(_) => return Err(()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if attempt < 2 && dir().join(format!("{id}.tmp")).exists() {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                cache_remove(&path);
+                return Ok(None);
             }
-            Err(_) => Err(()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            cache_remove(&path);
-            Ok(None)
+            Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => return Err(()),
         }
-        Err(_) => Err(()),
     }
+    Err(())
 }
 
 pub fn all() -> Vec<Store> {
@@ -1229,6 +1242,11 @@ pub fn set_on_since(id: &str, on: bool, who: Who, since: Option<u64>) -> Result<
         keep_switches();
     }
     if let Some(done) = switches(|known| known.map(|known| switch(known, id, on, who, since))) {
+        // Wake the scheduler ONLY AFTER `change()` has written `on = true` to disk and `SWITCHES`
+        // has been released, so `all_settled()` always observes the updated file atomically.
+        if on && done.is_ok() {
+            wake_scheduler();
+        }
         return done;
     }
     use crate::daemon::Switched;
@@ -1309,9 +1327,6 @@ fn switch(known: &mut Switches, id: &str, on: bool, who: Who, since: Option<u64>
         // The page says who did it, so a crew that starts or stops is never a riddle.
         if was != on || told {
             s.say("", said(on, who));
-        }
-        if on {
-            wake_scheduler();
         }
         Ok(Ok(s.crew.clone()))
     })?
@@ -2037,6 +2052,209 @@ pub fn board_call(seat: &Seat, args: &Value) -> (String, ToolOutput) {
         }
         other => done("Board", Err(format!("There is no action \"{other}\". Use take, add, move, release, look, status or notebook."))),
     }
+}
+
+/// Locates the `lscode` CLI executable for external CLI subscription robots in full-access mode.
+fn board_cli_exe() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name.eq_ignore_ascii_case("lscode-app.exe") {
+        let sibling = exe.with_file_name("lscode.exe");
+        if sibling.is_file() {
+            return Some(sibling.display().to_string());
+        }
+    }
+    Some(exe.display().to_string())
+}
+
+/// Bridge instructions appended when a crew robot runs via an external subscription CLI
+/// (Claude Code, Antigravity, Kimi Code, Codex, Gemini CLI, Copilot, OpenCode) that does not
+/// natively expose LS Code's built-in `board` function tool.
+pub fn cli_board_bridge_prompt(seat: &Seat, mode: PermissionMode) -> String {
+    let cli_hint = if mode == PermissionMode::Full {
+        board_cli_exe()
+            .map(|exe| {
+                format!(
+                    "\n- For immediate mid-turn board feedback (`look`, `take`, `status`, `add`, `move`, `release`, `notebook`), you may also run:\n  `\"{exe}\" _crew-board --crew {crew} --robot {robot} --json '<JSON>'`\n  (Avoid repeating the same `add`/`move` in both the CLI command and `<lscode_board>` blocks.)",
+                    crew = seat.crew,
+                    robot = seat.robot
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    format!(
+        "\n\n# Board tool bridge (subscription CLI)\n\
+Because you are running through an external subscription CLI, LS Code's built-in `board` tool is bridged for you automatically:\n\
+- Include one `<lscode_board>{{...}}</lscode_board>` block in your final reply for each board action (`add`, `move`, `release`, `status`, `notebook`) using the exact JSON fields described above (e.g. `<lscode_board>{{\"action\":\"move\",\"item\":1,\"to\":\"checked\",\"note\":\"...\"}}</lscode_board>` or `<lscode_board>{{\"action\":\"notebook\",\"text\":\"...\"}}</lscode_board>`).\n\
+- LS Code executes every `<lscode_board>` block on the real crew board as soon as your turn ends (works in look, edit, and full access modes) and strips the tags from your human summary.{cli_hint}"
+    )
+}
+
+/// Extracts and executes `<lscode_board>...</lscode_board>` JSON blocks emitted by a CLI
+/// subscription robot, returning `(cleaned_human_summary, applied_actions)`.
+///
+/// No block is left out without a word: one that cannot be run (JSON that does not parse even after
+/// [`sanitize_board_json`], a value that is not an action object, an open tag with no closing tag)
+/// comes back as a failed step, and its text stays in the summary. A block is taken out of the
+/// summary only once something in it ran. The tag named in prose (such as `` `<lscode_board>` `` in
+/// backticks) is not a block: it is left as it is, and the search goes on after it.
+pub fn apply_board_blocks(seat: &Seat, text: &str) -> (String, Vec<(String, ToolOutput)>) {
+    const OPEN: &str = "<lscode_board>";
+    const CLOSE: &str = "</lscode_board>";
+    let mut cleaned = String::with_capacity(text.len());
+    let mut applied = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        let after_open = &rest[start + OPEN.len()..];
+        // The tag named in prose: it stays as it is, and the search goes on after it.
+        if !looks_like_board_block(after_open) {
+            cleaned.push_str(&rest[..start + OPEN.len()]);
+            rest = after_open;
+            continue;
+        }
+        // A block runs to the first closing tag (its JSON may name the open tag in a string). When
+        // that does not parse and another block starts before it, this block's closing tag is missing.
+        let opens_another = |end: usize| after_open[..end].match_indices(OPEN).any(|(i, _)| looks_like_board_block(&after_open[i + OPEN.len()..]));
+        let block = after_open.find(CLOSE).map(|end| (end, parse_board_json(strip_board_fence(after_open[..end].trim()))));
+        let (end, ran) = match block {
+            Some((end, Ok(value))) => (Some(end), run_board_value(seat, value, &mut applied)),
+            Some((end, Err(e))) if !opens_another(end) => {
+                applied.push(board_block_not_run(format!("{e}. Send strict JSON on one line; write line breaks as \\n.")));
+                (Some(end), false)
+            }
+            _ => {
+                applied.push(board_block_not_run(format!("it has no closing {CLOSE} tag before the next block or the end of the reply.")));
+                (None, false)
+            }
+        };
+        let Some(end) = end else {
+            cleaned.push_str(&rest[..start + OPEN.len()]);
+            rest = after_open;
+            continue;
+        };
+        let block_end = start + OPEN.len() + end + CLOSE.len();
+        cleaned.push_str(&rest[..if ran { start } else { block_end }]);
+        rest = &rest[block_end..];
+    }
+    cleaned.push_str(rest);
+    (cleaned.trim().to_string(), applied)
+}
+
+/// Whether the text after an `<lscode_board>` tag starts a block: JSON (an object or a list) or a
+/// code fence. Anything else is the tag named in prose.
+fn looks_like_board_block(after_open: &str) -> bool {
+    let inner = after_open.trim_start();
+    inner.starts_with(['{', '[']) || inner.starts_with("```")
+}
+
+/// A board block that could not be run, as a failed step: shown to the user and kept in the transcript.
+fn board_block_not_run(why: String) -> (String, ToolOutput) {
+    ("Board block not run".to_string(), ToolOutput::err(format!("Board block not run: {why}")))
+}
+
+/// Runs what one `<lscode_board>` block holds: one action object, or a list of them. What cannot be
+/// run comes back as a failed step. Returns whether any action ran.
+fn run_board_value(seat: &Seat, value: Value, applied: &mut Vec<(String, ToolOutput)>) -> bool {
+    const SHAPE: &str = r#"an action object such as {"action":"status","text":"..."}"#;
+    let kind = |v: &Value| match v {
+        Value::Null => "null",
+        Value::Bool(_) => "true/false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    };
+    match value {
+        Value::Object(_) => {
+            applied.push(board_call(seat, &value));
+            true
+        }
+        Value::Array(list) if list.is_empty() => {
+            applied.push(board_block_not_run(format!("the list holds no action. Send {SHAPE}, or a list of them.")));
+            false
+        }
+        Value::Array(list) => {
+            let mut ran = false;
+            for (i, item) in list.iter().enumerate() {
+                if item.is_object() {
+                    applied.push(board_call(seat, item));
+                    ran = true;
+                } else {
+                    applied.push(board_block_not_run(format!("item {} of the list is {}, not {SHAPE}.", i + 1, kind(item))));
+                }
+            }
+            ran
+        }
+        other => {
+            applied.push(board_block_not_run(format!("it holds {}, not {SHAPE}.", kind(&other))));
+            false
+        }
+    }
+}
+
+/// The JSON inside a Markdown code fence when the block is fenced (three backticks, bare or with a
+/// `json`, `JSON` or `jsonc` tag), with or without the closing fence. Anything else is returned as it is.
+fn strip_board_fence(block: &str) -> &str {
+    let Some(body) = block.strip_prefix("```") else {
+        return block;
+    };
+    let body = body.trim_end();
+    let body = body.strip_suffix("```").unwrap_or(body);
+    let tag_len = body.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(body.len());
+    let tag = &body[..tag_len];
+    if tag.eq_ignore_ascii_case("json") || tag.eq_ignore_ascii_case("jsonc") { body[tag_len..].trim() } else { body.trim() }
+}
+
+/// Parses a board block's JSON. Strict JSON (RFC 8259) is tried first; only when that fails is it
+/// tried once more after [`sanitize_board_json`]. When both fail, the strict error is returned: its
+/// line and column point into what the robot sent.
+fn parse_board_json(json: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(json).or_else(|strict| serde_json::from_str(&sanitize_board_json(json)).map_err(|_| strict))
+}
+
+/// Mends the two slips CLI models make most often in a board block's JSON, and nothing else: a raw
+/// line break or tab inside a string becomes `\n` or `\t` (RFC 8259 §7 allows no raw control
+/// character in a string; CRLF and a lone CR become one `\n`), and a single trailing comma before `}`
+/// or `]` is dropped (RFC 8259 §4, §5). Escapes such as `\\` and `\"` are kept exactly, and any other
+/// control character is left for the parser to refuse.
+fn sanitize_board_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let (mut in_string, mut escaped) = (false, false);
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !in_string {
+            match c {
+                '"' => in_string = true,
+                ',' if s[i + 1..].trim_start().starts_with(['}', ']']) => continue,
+                _ => {}
+            }
+            out.push(c);
+        } else if escaped {
+            escaped = false;
+            out.push(c);
+        } else {
+            match c {
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                '\r' | '\n' => {
+                    if c == '\r' && chars.peek().is_some_and(|&(_, n)| n == '\n') {
+                        chars.next();
+                    }
+                    out.push_str("\\n");
+                    continue;
+                }
+                '\t' => {
+                    out.push_str("\\t");
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(c);
+        }
+    }
+    out
 }
 
 // ---------- The tool a conversation sets crews up with ----------
@@ -3067,7 +3285,7 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
                                             let fresh_set = Settings::for_new_session();
                                             match fresh_set.model_main.clone() {
                                                 Some(m) => Some(m),
-                                                None => crate::connect().await.ok().and_then(|s| crate::agent::starting_model(&fresh_set, &s.remote, &s.models)),
+                                                None => crate::connect_fast().await.ok().and_then(|s| crate::agent::starting_model(&fresh_set, &s.remote, &s.models)),
                                             }
                                         }
                                     };
@@ -4126,5 +4344,225 @@ mod tests {
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&cwd.parent().unwrap());
+    }
+
+    #[test]
+    fn crew_picks_subscription_models_and_applies_cli_board_blocks() {
+        let dir = std::env::temp_dir().join(format!("lscode-crew-sub-{}", uuid::Uuid::new_v4().simple()));
+        let cwd = dir.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.clone()));
+
+        let models: Vec<ModelInfo> = serde_json::from_value(json!([
+            { "id": "cloud/fast", "name": "Cloud Fast", "capabilities": { "tools": true } },
+            { "id": "sub:antigravity/claude-opus-4-6", "name": "Claude Opus 4.6", "subscription": "Antigravity · Google AI", "capabilities": { "tools": true, "vision": true, "reasoning": true } },
+            { "id": "sub:kimi/kimi-for-coding", "name": "Kimi for Coding", "subscription": "Kimi Code", "capabilities": { "tools": true, "video": true } }
+        ]))
+        .unwrap();
+
+        assert_eq!(pick_model(&models, "sub:antigravity/claude-opus-4-6").unwrap().as_deref(), Some("sub:antigravity/claude-opus-4-6"));
+        assert_eq!(pick_model(&models, "Kimi for Coding").unwrap().as_deref(), Some("sub:kimi/kimi-for-coding"));
+        assert_eq!(pick_model(&models, "default").unwrap(), None);
+
+        let created = create(&spec(), &cwd).unwrap();
+        let cid = created.crew.id.clone();
+        let scout_id = created.crew.robots[0].id.clone();
+        let checker_id = created.crew.robots[1].id.clone();
+
+        let msg = act(&json!({ "what": "crew_robot_model", "crew": cid, "robot": scout_id, "model": "sub:antigravity/claude-opus-4-6" }), &cwd, &models).unwrap();
+        assert!(msg.contains("Claude Opus 4.6"), "{msg}");
+        assert_eq!(load(&cid).unwrap().robot(&scout_id).unwrap().model.as_deref(), Some("sub:antigravity/claude-opus-4-6"));
+
+        // Verify CLI subscription board bridge prompt + <lscode_board> block execution.
+        let seat = Seat { crew: cid.clone(), robot: scout_id.clone() };
+        let bridge = cli_board_bridge_prompt(&seat, PermissionMode::Ask);
+        assert!(bridge.contains("<lscode_board>"));
+        assert!(!bridge.contains("_crew-board"), "look mode should not suggest shell bridge");
+        let full_bridge = cli_board_bridge_prompt(&seat, PermissionMode::Full);
+        assert!(full_bridge.contains("_crew-board"), "full mode should include CLI bridge hint");
+
+        let reply = "Found one strong lead and saved notes.\n\
+<lscode_board>{\"action\":\"add\",\"title\":\"Northwind Labs\",\"key\":\"northwind.dev\",\"fields\":{\"url\":\"https://northwind.dev\"},\"note\":\"Matches criteria\"}</lscode_board>\n\
+<lscode_board>```json\n[{\"action\":\"notebook\",\"text\":\"Checked batch 1\"}]\n```</lscode_board>\n\
+Ready for Checker.";
+        let (cleaned, applied) = apply_board_blocks(&seat, reply);
+        assert_eq!(applied.len(), 2);
+        assert!(applied.iter().all(|(_, out)| out.ok), "{applied:?}");
+        assert!(!cleaned.contains("<lscode_board>"));
+        assert!(cleaned.contains("Found one strong lead"));
+        assert!(cleaned.contains("Ready for Checker."));
+
+        let after = load(&cid).unwrap();
+        assert_eq!(after.items.len(), 1);
+        assert_eq!(after.items[0].title, "Northwind Labs");
+        assert_eq!(after.items[0].stage, "found");
+        assert_eq!(after.status[&scout_id].notebook, "Checked batch 1");
+
+        // Checker moves the item via <lscode_board> after claiming it.
+        change(&cid, |s| {
+            s.take(&checker_id, 1, now())?;
+            Ok(())
+        }).unwrap();
+        let checker_seat = Seat { crew: cid.clone(), robot: checker_id };
+        let (c_clean, c_applied) = apply_board_blocks(
+            &checker_seat,
+            "Verified domain.\n<lscode_board>{\"action\":\"move\",\"item\":1,\"to\":\"verified\",\"note\":\"Active site\"}</lscode_board>",
+        );
+        assert_eq!(c_applied.len(), 1);
+        assert!(c_applied[0].1.ok);
+        assert_eq!(c_clean, "Verified domain.");
+        assert_eq!(load(&cid).unwrap().items[0].stage, "verified");
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_board_json_is_mended_only_where_it_is_safe() {
+        // Strict JSON (RFC 8259) is left exactly as it is.
+        assert_eq!(sanitize_board_json(r#"{"a":"x\ny","b":[1,2]}"#), r#"{"a":"x\ny","b":[1,2]}"#);
+        // A raw line break or tab inside a string becomes an escape; CRLF and a lone CR become one \n.
+        assert_eq!(sanitize_board_json("{\"t\":\"a\r\nb\rc\nd\te\"}"), r#"{"t":"a\nb\nc\nd\te"}"#);
+        // Escapes are kept exactly: \" does not end the string, and \\ before " does.
+        assert_eq!(sanitize_board_json("{\"t\":\"say \\\"hi\\\"\nC:\\\\\",}"), r#"{"t":"say \"hi\"\nC:\\"}"#);
+        // One trailing comma before } or ] is dropped; one inside a string, or a doubled one, is not.
+        assert_eq!(sanitize_board_json("[{\"t\":\",}\"},\n]"), "[{\"t\":\",}\"}\n]");
+        assert_eq!(sanitize_board_json("[1,,]"), "[1,]");
+        // Whitespace between values is not touched.
+        assert_eq!(sanitize_board_json("{\n\t\"a\": 1,\n}"), "{\n\t\"a\": 1\n}");
+        // Any other control character is left for the parser to refuse.
+        assert!(sanitize_board_json("{\"t\":\"a\u{0}b\"}").contains('\u{0}'));
+        assert!(parse_board_json("{\"t\":\"a\u{0}b\"}").is_err());
+
+        // Strict first; the mended text is parsed only when that fails, and a block that cannot be
+        // mended reports the strict error, which points into what was sent.
+        assert_eq!(parse_board_json("{\"t\":\"a\nb\",}").unwrap(), json!({ "t": "a\nb" }));
+        let err = parse_board_json("{\"t\":\"a\nb\" \"u\"}").unwrap_err().to_string();
+        assert!(err.contains("control character"), "{err}");
+
+        for fenced in ["```json\n{\"a\":1}\n```", "```JSON\n{\"a\":1}\n```", "```jsonc\n{\"a\":1}\n```", "```\n{\"a\":1}\n```", "```json {\"a\":1}```", "```{\"a\":1}```", "```json\n{\"a\":1}"] {
+            assert_eq!(strip_board_fence(fenced), "{\"a\":1}", "{fenced}");
+        }
+        assert_eq!(strip_board_fence("{\"a\":1}"), "{\"a\":1}");
+        assert!(looks_like_board_block(" \n{\"a\":1}") && looks_like_board_block("[") && looks_like_board_block("```json"));
+        assert!(!looks_like_board_block("` block") && !looks_like_board_block("") && !looks_like_board_block("\"text\""));
+    }
+
+    #[test]
+    fn cli_board_blocks_are_mended_or_reported_but_never_dropped() {
+        let cwd = home("board-blocks");
+        let created = create(&spec(), &cwd).unwrap();
+        let cid = created.crew.id.clone();
+        let scout = Seat { crew: cid.clone(), robot: created.crew.robots[0].id.clone() };
+        let mine = || load(&cid).unwrap().status[&scout.robot].clone();
+        let failed = |done: &[(String, ToolOutput)]| done.iter().filter(|(s, out)| !out.ok && s == "Board block not run").count();
+
+        // (A) A raw line break inside a JSON string: mended and run, and the block leaves the summary.
+        let (clean, done) = apply_board_blocks(&scout, "Saved my notes.\n<lscode_board>{\"action\":\"notebook\",\"text\":\"TURN 2 covered X.\nNEXT: Y.\"}</lscode_board>");
+        assert_eq!((done.len(), done[0].1.ok), (1, true), "{done:?}");
+        assert_eq!(clean, "Saved my notes.");
+        assert_eq!(mine().notebook, "TURN 2 covered X.\nNEXT: Y.");
+
+        // (B) A trailing comma before the closing brace.
+        let (clean, done) = apply_board_blocks(&scout, "<lscode_board>{\"action\":\"status\",\"text\":\"Checking batch 2\",}</lscode_board>");
+        assert_eq!((done.len(), done[0].1.ok, clean.as_str()), (1, true, ""), "{done:?}");
+        assert_eq!(mine().doing, "Checking batch 2");
+
+        // (C) A valid add next to a notebook with a raw line break (CRLF this time): both run.
+        let (clean, done) = apply_board_blocks(&scout, "Added one.\n<lscode_board>{\"action\":\"add\",\"title\":\"Contoso\",\"key\":\"contoso.dev\"}</lscode_board>\n<lscode_board>{\"action\":\"notebook\",\"text\":\"TURN 3 covered Z.\r\nNEXT: W.\"}</lscode_board>");
+        assert_eq!(done.len(), 2, "{done:?}");
+        assert!(done.iter().all(|(_, out)| out.ok), "{done:?}");
+        assert_eq!(clean, "Added one.");
+        assert_eq!(load(&cid).unwrap().items.iter().filter(|i| i.title == "Contoso").count(), 1);
+        assert_eq!(mine().notebook, "TURN 3 covered Z.\nNEXT: W.");
+
+        // (D) The tag named in prose (in backticks) stays as text and does not swallow the real block.
+        let prose = "I put the action in a `<lscode_board>` block, written with angle brackets.";
+        let (clean, done) = apply_board_blocks(&scout, &format!("{prose}\n<lscode_board>{{\"action\":\"status\",\"text\":\"Checking batch 3\"}}</lscode_board>\nDone."));
+        assert_eq!((done.len(), done[0].1.ok), (1, true), "{done:?}");
+        assert_eq!(clean, format!("{prose}\n\nDone."));
+        assert_eq!(mine().doing, "Checking batch 3");
+        let named = "Wrap each action in `<lscode_board>` and `</lscode_board>` tags.";
+        let (clean, done) = apply_board_blocks(&scout, named);
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(clean, named);
+        // A block whose own text names the open tag still runs, as it did before.
+        for note in ["Put each action in <lscode_board> blocks.", "Write <lscode_board>{...} for each action."] {
+            let (clean, done) = apply_board_blocks(&scout, &format!("<lscode_board>{}</lscode_board>", json!({ "action": "notebook", "text": note })));
+            assert_eq!((done.len(), done[0].1.ok, clean.as_str()), (1, true, ""), "{done:?}");
+            assert_eq!(mine().notebook, note);
+        }
+        // One whose text holds the closing tag cannot be told from a cut-off block: it is reported, never dropped.
+        let cut = format!("<lscode_board>{}</lscode_board>", json!({ "action": "notebook", "text": "Close each block with </lscode_board>." }));
+        let (clean, done) = apply_board_blocks(&scout, &cut);
+        assert_eq!((done.len(), failed(&done)), (1, 1), "{done:?}");
+        assert!(done[0].1.content.contains("while parsing a string"), "{done:?}");
+        assert_eq!(clean, cut);
+        assert_eq!(mine().notebook, "Write <lscode_board>{...} for each action.");
+
+        // JSON that cannot be mended is not run: a failed step says why, and the block stays in the summary.
+        let broken = "<lscode_board>{\"action\":\"notebook\",\"text\":\"He said \"hi\" today\"}</lscode_board>";
+        let (clean, done) = apply_board_blocks(&scout, &format!("Notes below.\n{broken}\nBye."));
+        assert_eq!((done.len(), failed(&done)), (1, 1), "{done:?}");
+        let why = &done[0].1.content;
+        assert!(why.starts_with("Board block not run: ") && why.contains("at line 1 column"), "{why}");
+        assert!(why.ends_with("Send strict JSON on one line; write line breaks as \\n."), "{why}");
+        assert_eq!(clean, format!("Notes below.\n{broken}\nBye."));
+        assert_eq!(mine().notebook, "Write <lscode_board>{...} for each action.", "a block that was not run changes nothing");
+        // A NUL inside a string is not mended either.
+        let (_, done) = apply_board_blocks(&scout, "<lscode_board>{\"action\":\"status\",\"text\":\"a\u{0}b\"}</lscode_board>");
+        assert_eq!((done.len(), failed(&done)), (1, 1), "{done:?}");
+        assert!(done[0].1.content.contains("control character"), "{done:?}");
+
+        // An open tag whose closing tag is missing is reported, and the next block still runs.
+        let open = "<lscode_board>{\"action\":\"status\",\"text\":\"never closed\"}";
+        let (clean, done) = apply_board_blocks(&scout, &format!("{open}\n<lscode_board>{{\"action\":\"status\",\"text\":\"Checking batch 4\"}}</lscode_board>"));
+        assert_eq!((done.len(), failed(&done)), (2, 1), "{done:?}");
+        assert!(done[0].1.content.contains("no closing </lscode_board> tag") && done[1].1.ok, "{done:?}");
+        assert_eq!(clean, open);
+        assert_eq!(mine().doing, "Checking batch 4");
+
+        // A fence with an upper-case tag.
+        let (clean, done) = apply_board_blocks(&scout, "<lscode_board>```JSON\n{\"action\":\"status\",\"text\":\"Fenced\"}\n```</lscode_board>");
+        assert_eq!((done.len(), done[0].1.ok, clean.as_str()), (1, true, ""), "{done:?}");
+        assert_eq!(mine().doing, "Fenced");
+
+        // What is not an action object is reported: a fenced string, an empty list, a number in a list.
+        let text_block = "<lscode_board>```json\n\"just text\"\n```</lscode_board>";
+        let (clean, done) = apply_board_blocks(&scout, text_block);
+        assert_eq!((done.len(), failed(&done)), (1, 1), "{done:?}");
+        assert!(done[0].1.content.contains("it holds text, not an action object"), "{done:?}");
+        assert_eq!(clean, text_block);
+        let (clean, done) = apply_board_blocks(&scout, "<lscode_board>[]</lscode_board>");
+        assert_eq!((done.len(), failed(&done), clean.as_str()), (1, 1, "<lscode_board>[]</lscode_board>"), "{done:?}");
+        let (clean, done) = apply_board_blocks(&scout, "<lscode_board>[{\"action\":\"status\",\"text\":\"From a list\"}, 7]</lscode_board>");
+        assert_eq!((done.len(), failed(&done)), (2, 1), "{done:?}");
+        assert!(done[0].1.ok && done[1].1.content.contains("item 2 of the list is a number"), "{done:?}");
+        assert_eq!(clean, "", "a block in which something ran leaves the summary");
+        assert_eq!(mine().doing, "From a list");
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(cwd.parent().unwrap());
+    }
+
+    #[test]
+    fn starting_crew_never_races_with_all_settled() {
+        let cwd = home("start-race");
+        let crew = create(&spec(), &cwd).unwrap().crew;
+        keep_switches();
+        for _ in 0..25 {
+            set_on(&crew.id, false, Who::User).unwrap();
+            let settled_off = all_settled();
+            assert!(!settled_off.iter().find(|s| s.crew.id == crew.id).unwrap().crew.on);
+            set_on(&crew.id, true, Who::User).unwrap();
+            let settled_on = all_settled();
+            let cur = settled_on.iter().find(|s| s.crew.id == crew.id).unwrap();
+            assert!(cur.crew.on, "crew must stay on right after set_on(true)");
+            assert!(
+                !cur.feed.iter().any(|l| l.text.contains("A start that did not come")),
+                "legitimate start must never be undone: {:?}",
+                cur.feed
+            );
+        }
     }
 }

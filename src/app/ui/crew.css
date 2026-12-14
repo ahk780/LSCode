@@ -152,7 +152,13 @@
 /* Individual Robot Cyber-Bay */
 .robot { --rc: #f09632; --sc: var(--ink-3); --ro: color-mix(in srgb, var(--rc) 32%, #0d1017); position: relative; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 3px; padding: 30px 14px 16px; cursor: pointer; overflow: hidden; background-color: var(--bg-2); background-image: radial-gradient(circle at 50% 34%, color-mix(in srgb, var(--rc) 7%, transparent), transparent 62%), radial-gradient(color-mix(in srgb, var(--ink-3) 22%, transparent) 1px, transparent 1.25px); background-size: 100% 100%, 20px 20px; background-position: 0 0, 10px 10px; color: inherit; font: inherit; min-width: 0; transition: background-color 0.2s var(--ease), box-shadow 0.25s var(--ease); }
 .robot:hover { background-color: color-mix(in srgb, var(--bg-3) 76%, var(--bg-2)); }
-.robot:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* The card is a named group; the name is its real button, stretched over the whole bay (Inclusive Components
+   "Cards"). The quick controls (z-index 3) and the model line (it keeps its own tooltip) stay above that layer.
+   Focus ring: not removed but moved, from the name to the whole bay, drawn exactly as when the bay itself took
+   focus (2px accent, -2px offset, the global ring's 6px radius). */
+.robot > .name::after { content: ""; position: absolute; inset: 0; }
+.robot > .name:focus-visible { outline: none; }
+.robot:has(> .name:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
 .robot.s-working { background-image: radial-gradient(circle at 50% 36%, color-mix(in srgb, var(--rc) 18%, transparent), transparent 66%), radial-gradient(color-mix(in srgb, var(--sc) 24%, transparent) 1px, transparent 1.25px); }
 /* 8 calibrated futuristic chassis palettes */
 .robot.c0, .look.c0, .rob-form.c0, .c-dot.c0 { --rc: #f09632; }
@@ -203,7 +209,7 @@
 .robot .route { font-size: 12px; color: var(--ink-3); margin-top: auto; padding-top: 10px; line-height: 1.9; }
 .robot .route b { display: inline-block; line-height: 1.5; padding: 0 7px; border-radius: 6px; background: var(--bg-4); color: var(--ink-2); font-weight: 600; font-size: 11.5px; }
 .robot .route b.src { background: transparent; border: 1px dashed var(--line-strong); color: var(--ink-3); }
-.robot .model { font-size: 11.5px; color: var(--ink-3); margin-top: 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.robot .model { position: relative; font-size: 11.5px; color: var(--ink-3); margin-top: 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .robot .model.own { color: var(--ink-2); font-weight: 600; padding: 1px 8px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--bg-1); line-height: 1.5; }
 .robot .tally { font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; margin-top: 2px; }
 
@@ -375,7 +381,7 @@
 
 /* Deploy entrance */
 .robots.enter .robot .figwrap { animation: deploy 0.72s var(--ease) both; }
-.robots.enter .robot > span:not(.figwrap) { animation: crew-in 0.48s var(--ease) both; animation-delay: 0.3s; }
+.robots.enter .robot > span:not(.figwrap), .robots.enter .robot > .name { animation: crew-in 0.48s var(--ease) both; animation-delay: 0.3s; }
 .robots.enter .robot:nth-child(2) .figwrap { animation-delay: 0.08s; }
 .robots.enter .robot:nth-child(3) .figwrap { animation-delay: 0.16s; }
 .robots.enter .robot:nth-child(4) .figwrap { animation-delay: 0.24s; }
@@ -475,16 +481,21 @@
 .kanban { display: flex; gap: 10px; align-items: flex-start; min-width: 100%; }
 .k-col { flex: 1 1 220px; min-width: 195px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-1); display: flex; flex-direction: column; max-height: 460px; overflow: hidden; }
 .k-col.asks { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
-.k-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--bg-2); }
+.k-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--bg-2); }
 .k-name { font-weight: 700; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .k-cnt { font: 700 11px/1 var(--mono); padding: 2px 6px; border-radius: 10px; background: var(--bg-4); color: var(--ink-2); }
 .k-acts { margin-left: auto; display: inline-flex; gap: 4px; }
 .k-mini { height: 21px; padding: 0 7px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--bg-3); color: var(--ink-2); font-size: 11px; font-weight: 600; }
 .k-mini:hover { color: var(--ink); border-color: var(--ink-3); }
 .k-mini.ok { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-.k-cards { padding: 8px; display: grid; gap: 7px; overflow-y: auto; }
+/* The column (at most 460px) scrolls its cards; a card is never squashed to fit it. As grid rows, cards with
+   overflow: hidden had an automatic minimum height of 0 (CSS Grid 1 §6.6), so an open card was cut to the
+   column's height and its actions could not be reached. As flex: none items they keep their full height.
+   scroll-padding keeps a control that Tab scrolls into view as far from the edge as the padding, so its whole
+   focus ring (2px, 2px out) shows. */
+.k-cards { flex: 1 1 auto; min-height: 0; padding: 8px; scroll-padding-block: 8px; display: flex; flex-direction: column; gap: 7px; overflow-y: auto; }
 .k-empty { padding: 16px 8px; text-align: center; font-size: 12px; color: var(--ink-3); }
-.k-card { border: 1px solid var(--line); border-radius: 8px; background: var(--bg-2); overflow: hidden; }
+.k-card { flex: none; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-2); overflow: hidden; }
 .k-card > button.k-btn { display: grid; gap: 3px; width: 100%; text-align: left; padding: 8px 10px; color: inherit; font: inherit; }
 .k-card > button.k-btn:hover { background: var(--bg-3); }
 .k-card .t { font-size: 13px; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
@@ -516,6 +527,17 @@
 .item .row-acts .field { flex: 1; min-width: 150px; width: auto; height: 30px; }
 .move-wrap { display: inline-flex; }
 .move-sel { height: 28px !important; min-width: 130px !important; max-width: 175px; padding: 0 8px !important; font-size: 12px !important; cursor: pointer; }
+/* An open Kanban card is only as wide as its column (195px at least, about 132px of text once the column shows
+   its scrollbar). The card clips (overflow: hidden) and keyboard focus would slide a clipped control into view,
+   so nothing in it may grow sideways: the detail and the edit box keep the card's width, long words wrap, the
+   values keep at least 2.5em beside their field names (names up to about 85px still take one line, as before),
+   the Move list (up to 175px with a long stage name) and the answer and edit fields fit the card instead of
+   keeping their list-view widths. */
+.k-card .more, .k-card .item-edit-box { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.k-card dl { grid-template-columns: minmax(0, max-content) minmax(2.5em, 1fr); }
+.k-card .row-acts .field { flex: 1 1 100%; min-width: 0; }
+.k-card .move-wrap { max-width: 100%; }
+.k-card .item-add-row .field { min-width: 0; }
 .crew-empty { padding: 28px 16px; color: var(--ink-3); font-size: 13.5px; text-align: center; }
 
 /* Feed */
@@ -625,6 +647,8 @@ input.sw:checked::after, .rob-form .field-row.check input:checked::after { trans
 .rob-form .pic .cap { font-weight: 700; font-size: 14px; text-align: center; overflow-wrap: anywhere; max-width: 100%; }
 .rob-form .grid { display: grid; gap: 11px; min-width: 0; }
 .rob-form .line { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; align-items: start; }
+.rob-form .line.line-model-3 { grid-template-columns: minmax(115px, 0.75fr) minmax(115px, 0.75fr) minmax(230px, 1.7fr); }
+.rob-form .line.line-model-2 { grid-template-columns: minmax(120px, 0.8fr) minmax(240px, 1.8fr); }
 .rob-form .gives { display: flex; gap: 6px; flex-wrap: wrap; }
 .rob-form .gives label { position: relative; display: inline-flex; align-items: center; padding: 4px 12px; border-radius: 20px; border: 1px solid var(--line-strong); background: var(--bg-2); color: var(--ink-2); font-size: 13px; font-weight: 600; cursor: pointer; transition: background 0.15s var(--ease), border-color 0.15s var(--ease), color 0.15s var(--ease); }
 .rob-form .gives label input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer; }
@@ -653,8 +677,229 @@ input.sw:checked::after, .rob-form .field-row.check input:checked::after { trans
 .robot-sheet .box { padding: 9px 11px; border-radius: 9px; background: var(--bg-1); border: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; max-height: 170px; overflow-y: auto; }
 .robot-sheet .box.bad { border-color: var(--bad); background: var(--bad-soft); }
 .sheet-model .model-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 5px; }
-.sheet-model .model-row select { flex: 1 1 240px; min-width: 0; }
+.sheet-model .model-row select,
+.sheet-model .model-row .crew-model-wrap { flex: 1 1 240px; min-width: 0; }
 .sheet-model .muted { font-size: 12.5px; }
+
+/* ---- Rich Crew Model Selector (matches chat window model selector) ---- */
+.crew-model-wrap { position: relative; min-width: 0; width: 100%; }
+.crew-model-btn {
+  width: 100%;
+  min-height: 36px;
+  padding: 5px 10px 5px 11px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  background: var(--bg-1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  color: var(--ink);
+  font: 500 13px/1.25 var(--sans);
+  transition: border-color 0.15s var(--ease), background 0.15s var(--ease), box-shadow 0.2s var(--ease);
+}
+.crew-model-btn:hover {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line-strong));
+  background: var(--bg-2);
+}
+.crew-model-btn.open,
+.crew-model-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.crew-model-btn .cm-auto-ico {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  color: var(--accent);
+}
+.crew-model-btn .cm-auto-ico svg { width: 13px; height: 13px; stroke: currentColor; stroke-width: 1.7; fill: none; }
+.crew-model-btn .cm-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.crew-model-btn .cm-name.is-usual { font-weight: 500; color: var(--ink-2); }
+.crew-model-btn .cm-right {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.crew-model-btn .cm-star {
+  display: inline-grid;
+  place-items: center;
+  color: var(--accent);
+}
+.crew-model-btn .cm-star svg { width: 12px; height: 12px; stroke: currentColor; fill: currentColor; stroke-width: 1.5; }
+.crew-model-btn .cm-right .tag { font-size: 9.5px; padding: 1.5px 5.5px; margin: 0; }
+.crew-model-btn .cm-chev {
+  display: inline-grid;
+  place-items: center;
+  color: var(--ink-3);
+  transition: transform 0.16s var(--ease), color 0.15s var(--ease);
+}
+.crew-model-btn .cm-chev svg { width: 14px; height: 14px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.crew-model-btn.open .cm-chev { transform: rotate(180deg); color: var(--accent); }
+
+.crew-model-menu {
+  position: fixed;
+  z-index: 130;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 15px;
+  background: var(--menu-bg, var(--bg-2));
+  border: 1px solid color-mix(in srgb, var(--line-2, var(--line-strong)) 86%, rgba(255, 255, 255, 0.1));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 20px 50px -14px rgba(0, 0, 0, 0.66);
+  animation: crew-in 0.14s var(--ease) both;
+}
+.crew-model-menu .menu-find {
+  position: static;
+  margin: 0;
+  padding: 10px 10px 8px;
+  flex: none;
+  background: color-mix(in srgb, var(--bg-1) 42%, var(--menu-bg, var(--bg-2)));
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+}
+.crew-model-menu .menu-search-input {
+  width: 100%;
+  height: 33px;
+  padding: 0 36px 0 31px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2, var(--line-strong));
+  background: var(--bg-2);
+  color: var(--ink);
+  font-size: 13px;
+}
+.crew-model-menu .menu-search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.crew-model-menu .menu-tabs { flex-wrap: wrap; gap: 3px; }
+.crew-model-menu .menu-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  flex: none;
+  padding: 3.5px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font: 600 11.5px/1.2 var(--sans);
+  cursor: pointer;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease), border-color 0.12s var(--ease);
+}
+.crew-model-menu .menu-tab:hover { background: var(--bg-3); color: var(--ink); }
+.crew-model-menu .menu-tab.on { background: var(--bg-3); border-color: var(--line-2, var(--line-strong)); color: var(--ink); }
+.crew-model-menu .menu-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+.crew-model-menu .menu-group {
+  padding: 9px 8px 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.crew-model-menu .menu-group:first-child { padding-top: 3px; }
+.crew-model-menu .menu-group span {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 500;
+  opacity: 0.82;
+}
+.crew-model-menu .m-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+  padding: 7px 6px 7px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.crew-model-menu .m-pick:hover { background: transparent; }
+.crew-model-menu .m-brand.b-usual {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  color: var(--accent);
+}
+.crew-model-menu .m-brand.b-usual svg { width: 13px; height: 13px; stroke: currentColor; stroke-width: 1.75; fill: none; }
+.crew-model-menu .cm-usual-row { margin-bottom: 4px; }
+.crew-model-menu .m-pin {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  opacity: 0.24;
+  cursor: pointer;
+  transition: opacity 0.12s var(--ease), color 0.12s var(--ease), background 0.12s var(--ease);
+}
+.crew-model-menu .m-row:hover .m-pin,
+.crew-model-menu .m-row.pinned .m-pin,
+.crew-model-menu .m-pin:focus-visible { opacity: 1; }
+.crew-model-menu .m-pin:hover { background: var(--bg-2); color: var(--accent); }
+.crew-model-menu .m-pin.on { color: var(--accent); background: transparent; }
+.crew-model-menu .cm-missing {
+  margin: 4px 4px 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--warn, #e5a93c);
+  background: color-mix(in srgb, var(--warn, #e5a93c) 11%, var(--bg-3));
+  border: 1px solid color-mix(in srgb, var(--warn, #e5a93c) 32%, transparent);
+}
+.crew-model-menu .cm-foot {
+  flex: none;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-1) 52%, var(--menu-bg, var(--bg-2)));
+  padding: 5px;
+}
+.crew-model-menu .cm-foot-btn {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: 600 12px/1.25 var(--sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease);
+}
+.crew-model-menu .cm-foot-btn:hover { background: var(--bg-3); color: var(--ink); }
 .budget-edit { display: grid; gap: 10px; }
 .budget-presets { display: flex; gap: 6px; flex-wrap: wrap; }
 
@@ -670,6 +915,7 @@ input.sw:checked::after, .rob-form .field-row.check input:checked::after { trans
   .crew-cols { grid-template-columns: minmax(0, 1fr); }
   .crew-head .crew-in { display: flex; flex-wrap: wrap; }
   .crew-form .two, .rob-form { grid-template-columns: minmax(0, 1fr); }
+  .rob-form .line.line-model-3, .rob-form .line.line-model-2 { grid-template-columns: minmax(0, 1fr); }
   .stage-row { grid-template-columns: 24px minmax(0, 1fr) 28px; }
   .stage-row > .field:nth-of-type(2), .stage-row > .switch-lab { grid-column: 2 / 3; }
   .floor-head .hint { display: none; }
@@ -708,3 +954,9 @@ input.sw:checked::after, .rob-form .field-row.check input:checked::after { trans
 :root[data-theme="light"] .robot-sheet .top,
 :root[data-theme="light"] .robot-sheet .box,
 :root[data-theme="light"] .tele-item { background: var(--bg-1); }
+:root[data-theme="light"] .crew-model-btn { background: #ffffff; border-color: var(--line-strong); }
+:root[data-theme="light"] .crew-model-btn:hover { background: #faf8f4; }
+:root[data-theme="light"] .crew-model-menu {
+  border-color: rgba(25, 22, 18, 0.14);
+  box-shadow: 0 18px 46px -14px rgba(20, 18, 15, 0.25), 0 1px 3px rgba(20, 18, 15, 0.08);
+}

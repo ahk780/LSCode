@@ -183,7 +183,8 @@ window.highlight = function (raw, lang) {
   lang = String(lang || "").toLowerCase();
   if (!lang || lang === "text" || lang === "txt" || lang === "plain") return esc(raw);
   if (lang === "diff" || lang === "patch") {
-    return raw.split("\n").map((l) => (l.startsWith("+++") || l.startsWith("---") || l.startsWith("@@") ? `<span class="tok-k">${esc(l)}</span>` : l.startsWith("+") ? `<span class="tok-add">${esc(l)}</span>` : l.startsWith("-") ? `<span class="tok-del">${esc(l)}</span>` : esc(l))).join("\n");
+    // Read line by line with hunk state (readDiff, app.js): inside a hunk a removed "-- note" is a removal, not a heading.
+    return readDiff(raw).map(({ line: l, kind }) => (kind === "file" || kind === "hunk" ? `<span class="tok-k">${esc(l)}</span>` : kind === "add" ? `<span class="tok-add">${esc(l)}</span>` : kind === "del" ? `<span class="tok-del">${esc(l)}</span>` : esc(l))).join("\n");
   }
   if (lang === "json" || lang === "jsonc") {
     return raw.replace(/(\/\/[^\n]*)|("(?:\\.|[^"\\\n])*")(\s*:)?|\b(true|false|null)\b|\b(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/g, (m, c, s, colon, kw, num) => {
@@ -401,8 +402,9 @@ $("side").addEventListener("click", (e) => {
   if (!$("shell").classList.contains("side-open")) return;
   if (e.target.closest("#new-session, .session .open, #open-settings, .crew-btn, .channels-btn")) setSideOpen(false);
 });
+// Esc closes the drawer, unless the account menu is open over it (.acct-pop z-index 80 > #side 55): that goes first (app.js).
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && $("shell").classList.contains("side-open")) {
+  if (e.key === "Escape" && $("shell").classList.contains("side-open") && !document.querySelector(".acct-pop:not([hidden])")) {
     e.preventDefault();
     e.stopImmediatePropagation();
     setSideOpen(false);

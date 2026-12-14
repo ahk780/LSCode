@@ -326,6 +326,9 @@
       if (savedW >= 300 && savedW <= 760) ins.style.width = Math.min(savedW, Math.floor(window.innerWidth * 0.52)) + "px";
       ins.hidden = false;
     }
+    // At 980px and below the drawer floats above the composer and the top bar (studio.css), so a menu or popover
+    // still open there would end up under it: put them away, as a click outside them does.
+    if (window.matchMedia("(max-width: 980px)").matches) closeCoveredPops();
     // Auto-collapse sidebar on medium viewports so the conversation & composer stay spacious.
     if (!wasOpen && window.innerWidth < 1260 && window.innerWidth > 860 && !$("shell").classList.contains("side-collapsed")) {
       ST.autoCollapsedSide = true;
@@ -349,6 +352,20 @@
   function toggleInspector(tab) {
     if (ST.insOpen && (!tab || ST.insTab === tab)) closeInspector();
     else openInspector(tab || ST.insTab);
+  }
+  // The composer's and the top bar's menus and popovers (model, mode, tools, folder, More, usage, / commands, @ files).
+  // Focus that was inside one goes back to the button that opened it (WAI-ARIA APG Menu Button), not to <body>.
+  function closeCoveredPops() {
+    const had = document.activeElement;
+    const pop = had && had.closest ? had.closest(".menu, #usage-pop") : null;
+    if (typeof closeMenus === "function") closeMenus();
+    if (typeof closeSlash === "function") closeSlash();
+    closeMention();
+    if ($("usage-pop")) $("usage-pop").hidden = true;
+    if (pop) {
+      const opener = pop.id === "usage-pop" ? $("usage") : pop.parentElement && pop.parentElement.querySelector(".select-btn");
+      if (opener) opener.focus({ preventScroll: true });
+    }
   }
   function syncInspectorTabs() {
     document.querySelectorAll("#inspector .ins-tab").forEach((b) => {
@@ -399,21 +416,22 @@
     const table = el("table", "diff-table");
     const tb = document.createElement("tbody");
     let oldN = 0, newN = 0;
-    const lines = String(diffText || "").split("\n");
-    for (const raw of lines) {
-      if (raw.startsWith("diff --git") || raw.startsWith("index ") || raw.startsWith("--- ") || raw.startsWith("+++ ")) continue;
+    // readDiff (app.js) knows where each hunk starts and ends: only a heading outside a hunk is left out, so a
+    // removed "-- note" or an added "++i" is shown and counted, and a line of neither file gets no number.
+    for (const { line: raw, kind } of readDiff(diffText)) {
+      if (kind === "file" || (kind === "meta" && (raw.startsWith("diff --git") || raw.startsWith("index ")))) continue;
       const tr = document.createElement("tr");
-      if (raw.startsWith("@@")) {
+      if (kind === "hunk") {
         const m = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
         if (m) { oldN = +m[1]; newN = +m[2]; }
         tr.className = "diff-row hunk";
         tr.append(el("td", "diff-ln", "…"), el("td", "diff-ln", "…"), el("td", "diff-txt", raw));
-      } else if (raw.startsWith("+")) {
+      } else if (kind === "add") {
         tr.className = "diff-row add";
         const txt = el("td", "diff-txt");
         txt.innerHTML = "+" + (window.highlight ? window.highlight(raw.slice(1), ext) : esc(raw.slice(1)));
         tr.append(el("td", "diff-ln", ""), el("td", "diff-ln", String(newN++)), txt);
-      } else if (raw.startsWith("-")) {
+      } else if (kind === "del") {
         tr.className = "diff-row del";
         const txt = el("td", "diff-txt");
         txt.innerHTML = "−" + (window.highlight ? window.highlight(raw.slice(1), ext) : esc(raw.slice(1)));
@@ -423,7 +441,8 @@
         const body = raw.startsWith(" ") ? raw.slice(1) : raw;
         const txt = el("td", "diff-txt");
         txt.innerHTML = " " + (window.highlight ? window.highlight(body, ext) : esc(body));
-        tr.append(el("td", "diff-ln", oldN ? String(oldN++) : ""), el("td", "diff-ln", newN ? String(newN++) : ""), txt);
+        const numbered = kind === "ctx";
+        tr.append(el("td", "diff-ln", numbered && oldN ? String(oldN++) : ""), el("td", "diff-ln", numbered && newN ? String(newN++) : ""), txt);
       }
       tb.appendChild(tr);
     }
@@ -434,25 +453,26 @@
   function renderSplitDiff(diffText, ext) {
     const left = [], right = [];
     let oldN = 0, newN = 0;
-    for (const raw of String(diffText || "").split("\n")) {
-      if (raw.startsWith("diff --git") || raw.startsWith("index ") || raw.startsWith("--- ") || raw.startsWith("+++ ")) continue;
-      if (raw.startsWith("@@")) {
+    for (const { line: raw, kind } of readDiff(diffText)) {
+      if (kind === "file" || (kind === "meta" && (raw.startsWith("diff --git") || raw.startsWith("index ")))) continue;
+      if (kind === "hunk") {
         while (left.length < right.length) left.push(["", "", ""]);
         while (right.length < left.length) right.push(["", "", ""]);
         const m = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
         if (m) { oldN = +m[1]; newN = +m[2]; }
         left.push(["hunk", "…", raw]);
         right.push(["hunk", "", ""]);
-      } else if (raw.startsWith("-")) {
+      } else if (kind === "del") {
         left.push(["del", String(oldN++), raw.slice(1)]);
-      } else if (raw.startsWith("+")) {
+      } else if (kind === "add") {
         right.push(["add", String(newN++), raw.slice(1)]);
       } else {
         while (left.length < right.length) left.push(["", "", ""]);
         while (right.length < left.length) right.push(["", "", ""]);
         const b = raw.startsWith(" ") ? raw.slice(1) : raw;
-        left.push(["", oldN ? String(oldN++) : "", b]);
-        right.push(["", newN ? String(newN++) : "", b]);
+        const numbered = kind === "ctx";
+        left.push(["", numbered && oldN ? String(oldN++) : "", b]);
+        right.push(["", numbered && newN ? String(newN++) : "", b]);
       }
     }
     while (left.length < right.length) left.push(["", "", ""]);
@@ -1154,7 +1174,9 @@
     $("find-in-chat").addEventListener("input", () => { clearTimeout(ft); ft = setTimeout(() => runFind($("find-in-chat").value), 100); });
     $("find-in-chat").addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); jumpFind(e.shiftKey ? -1 : 1); }
-      else if (e.key === "Escape") { e.preventDefault(); closeFind(); }
+      // The Esc that closes the find box stops here: it never also says No to a waiting permission or counts
+      // towards stopping the task (app.js's Esc listener is on the document, after this field).
+      else if (e.key === "Escape" && !e.isComposing) { e.preventDefault(); e.stopPropagation(); closeFind(); }
     });
   }
 
@@ -1792,15 +1814,32 @@
     };
   }
 
+  // Esc for the account menu, the find bar and the usage popover. app.js's Esc listener is on the document before this
+  // file's (index.html order), so it calls this before it says No to a waiting permission or counts a press towards
+  // stopping the task, and one press closes one of them only: the one that has focus, else the one drawn on top
+  // (.acct-pop z-index 80 > #find-bar 45 > the composer's #usage-pop). Focus that was inside goes back to what opened it
+  // (WAI-ARIA APG Menu Button and Dialog). Says whether one was closed.
+  window.closeStudioPopups = function () {
+    const at = document.activeElement;
+    const open = [acctPop, $("find-bar"), $("usage-pop")].filter((p) => p && !p.hidden && p.getClientRects().length);
+    if (!open.length) return false;
+    const pop = open.find((p) => p.contains(at)) || open[0];
+    if (pop.id === "find-bar") { closeFind(); return true; }
+    const inside = pop.contains(at);
+    pop.hidden = true;
+    if (inside) {
+      const opener = pop === acctPop ? $("account") : $("usage");
+      const to = opener && opener.tabIndex >= 0 && opener.offsetParent !== null ? opener : $("input");
+      if (to) to.focus({ preventScroll: true });
+    }
+    return true;
+  };
+
   // Global Studio hotkeys (scoped so they never hijack open modals, Settings, or Command Palette)
   const MODES = ["ask", "auto-edit", "plan", "full"];
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if ($("find-bar") && !$("find-bar").hidden) { e.preventDefault(); closeFind(); }
-      else if ($("usage-pop") && !$("usage-pop").hidden) { e.preventDefault(); $("usage-pop").hidden = true; }
-      else if (!acctPop.hidden) { e.preventDefault(); acctPop.hidden = true; }
-      return;
-    }
+    // Esc is app.js's: it closes the account menu, the find bar or the usage popover through closeStudioPopups (above).
+    if (e.key === "Escape") return;
     const overlayOpen = ($("settings") && !$("settings").hidden) || ($("modal") && !$("modal").hidden) || ($("media-lightbox") && !$("media-lightbox").hidden) || !!document.querySelector(".palette:not([hidden])");
     if (overlayOpen) return;
     const mod = e.ctrlKey || e.metaKey;

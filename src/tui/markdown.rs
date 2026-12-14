@@ -469,23 +469,100 @@ fn table(header: &[String], aligns: &[Align], rows: &[Vec<String>], width: usize
     out
 }
 
+/// What a line of a unified diff is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiffLine {
+    /// A file's "--- name" or "+++ name" heading.
+    File,
+    /// An "@@ -a,b +c,d @@" hunk heading.
+    Hunk,
+    Add,
+    Del,
+    /// An unchanged line, "\ No newline at end of file", or a line between files ("diff --git", "index ...").
+    Other,
+}
+
+/// Reads a unified diff a line at a time. A file's "--- name" and "+++ name" headings come only before its
+/// first "@@" hunk (GNU diffutils, "Detailed Description of Unified Format"); inside a hunk the first
+/// character alone decides, so a removed "-- note" (written "--- note"), a removed "---" fence or an added
+/// "++i;" is a change like any other. A hunk ends once the lines counted in its "@@" heading have come, or
+/// at the next "@@" or "diff" line. The desktop app reads diffs the same way (`readDiff` in app.js).
+#[derive(Default)]
+pub(super) struct DiffReader {
+    /// The old and new lines still to come in this hunk (`u64::MAX` when its heading gives no counts);
+    /// `None` outside a hunk.
+    left: Option<(u64, u64)>,
+}
+
+impl DiffReader {
+    pub(super) fn read(&mut self, line: &str) -> DiffLine {
+        let kind = if line.starts_with("@@") {
+            self.left = Some(hunk_counts(line).unwrap_or((u64::MAX, u64::MAX)));
+            DiffLine::Hunk
+        } else if line.starts_with("diff ") {
+            self.left = None;
+            DiffLine::Other
+        } else if let Some((old, new)) = &mut self.left {
+            match line.as_bytes().first() {
+                Some(b'+') => {
+                    *new = new.saturating_sub(1);
+                    DiffLine::Add
+                }
+                Some(b'-') => {
+                    *old = old.saturating_sub(1);
+                    DiffLine::Del
+                }
+                Some(b'\\') => DiffLine::Other,
+                _ => {
+                    *old = old.saturating_sub(1);
+                    *new = new.saturating_sub(1);
+                    DiffLine::Other
+                }
+            }
+        } else if ["--- ", "+++ ", "---\t", "+++\t"].iter().any(|head| line.starts_with(head)) {
+            DiffLine::File
+        } else if line.starts_with('+') {
+            DiffLine::Add
+        } else if line.starts_with('-') {
+            DiffLine::Del
+        } else {
+            DiffLine::Other
+        };
+        if self.left == Some((0, 0)) {
+            self.left = None;
+        }
+        kind
+    }
+}
+
+/// The old and new line counts of an "@@ -a,b +c,d @@" heading; a count that is left out is 1.
+fn hunk_counts(line: &str) -> Option<(u64, u64)> {
+    let mut parts = line.strip_prefix("@@ ")?.split(' ');
+    let mut count = |sign: char| -> Option<u64> {
+        let range = parts.next()?.strip_prefix(sign)?;
+        let (start, n) = range.split_once(',').unwrap_or((range, "1"));
+        start.parse::<u64>().ok()?;
+        n.parse().ok()
+    };
+    let old = count('-')?;
+    let new = count('+')?;
+    parts.next().is_some_and(|end| end.starts_with("@@")).then_some((old, new))
+}
+
+fn diff_line_style(kind: DiffLine) -> Style {
+    match kind {
+        DiffLine::File | DiffLine::Hunk => theme::diff_hunk(),
+        DiffLine::Add => theme::diff_add(),
+        DiffLine::Del => theme::diff_del(),
+        DiffLine::Other => theme::code_block(),
+    }
+}
+
 /// Lightweight, zero-dependency syntax highlighting for fenced code lines in the terminal.
 /// Uses the existing theme palette so TrueColor, 256-color, 16-color and plain terminals all stay readable.
+/// A fenced diff is not coloured here but by `DiffReader`, which needs the lines before it.
 fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
     let l = lang.trim().to_ascii_lowercase();
-    if matches!(l.as_str(), "diff" | "patch") {
-        let style = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
-            theme::diff_hunk()
-        } else if line.starts_with('+') {
-            theme::diff_add()
-        } else if line.starts_with('-') {
-            theme::diff_del()
-        } else {
-            theme::code_block()
-        };
-        return vec![Span::styled(line.to_string(), style)];
-    }
-
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut out: Vec<Span<'static>> = Vec::new();
@@ -586,6 +663,8 @@ pub fn render_from(text: &str, width: usize, in_code_start: bool) -> Vec<Line<'s
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut in_code = in_code_start;
     let mut code_lang = String::new();
+    // A fenced diff is read with its hunks, so each line is coloured by what it is (and all of a wrapped line alike).
+    let mut diff: Option<DiffReader> = None;
     let plain = Style::default();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
@@ -598,18 +677,24 @@ pub fn render_from(text: &str, width: usize, in_code_start: bool) -> Vec<Line<'s
             if in_code {
                 let lang = trimmed.trim_start_matches('`').trim();
                 code_lang = lang.to_string();
+                diff = matches!(lang.to_ascii_lowercase().as_str(), "diff" | "patch").then(DiffReader::default);
                 if !lang.is_empty() {
                     out.push(Line::from(Span::styled(format!("  {lang}"), theme::dim())));
                 }
             } else {
                 code_lang.clear();
+                diff = None;
             }
             continue;
         }
         if in_code {
+            let kind = diff.as_mut().map(|d| d.read(raw));
             for piece in hard_wrap(raw, width.saturating_sub(4)) {
                 let mut spans = vec![Span::styled("  │ ", theme::faint())];
-                spans.extend(highlight_code_line(&piece, &code_lang));
+                match kind {
+                    Some(kind) => spans.push(Span::styled(piece, diff_line_style(kind))),
+                    None => spans.extend(highlight_code_line(&piece, &code_lang)),
+                }
                 out.push(Line::from(spans));
             }
             continue;
@@ -692,6 +777,57 @@ mod tests {
         let t = text_of(&render("before\n```rust\nfn main() {}\n```\nafter", 40));
         assert!(t.iter().any(|l| l.contains("fn main() {}")));
         assert!(!t.iter().any(|l| l.contains("```")));
+    }
+
+    #[test]
+    fn a_unified_diff_is_read_by_its_hunks() {
+        use DiffLine::*;
+        let kinds = |diff: &str| -> Vec<DiffLine> {
+            let mut reader = DiffReader::default();
+            diff.lines().map(|l| reader.read(l)).collect()
+        };
+        // GNU diffutils: "--- name" and "+++ name" head a file only before its first hunk. Inside one, a removed SQL
+        // comment, a removed Markdown or YAML "---" and an added "++i;" are changes (written as tools.rs writes them).
+        assert_eq!(
+            kinds("--- migrations/001.sql\n+++ migrations/001.sql\n@@ -1,4 +1,2 @@\n--- Keep: never drop users in prod\n CREATE TABLE users (id INT);\n--- audit trigger below is required\n CREATE TRIGGER audit AFTER DELETE ON users;\n"),
+            [File, File, Hunk, Del, Other, Del, Other]
+        );
+        assert_eq!(kinds("--- posts/hello.md\n+++ posts/hello.md\n@@ -1,5 +1,3 @@\n----\n title: Post\n draft: true\n----\n # Hello\n"), [File, File, Hunk, Del, Other, Other, Del, Other]);
+        assert_eq!(kinds("--- main.c\n+++ main.c\n@@ -1,2 +1,3 @@\n int i = 0;\n+++i;\n loop();\n"), [File, File, Hunk, Other, Add, Other]);
+        // A hunk ends when the lines it counts have come (a count left out is 1), so the next file's headings are
+        // headings again even with no "diff --git" between the files; "\ No newline at end of file" is no line of either.
+        assert_eq!(
+            kinds("--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n--- b.txt\n+++ b.txt\n@@ -0,0 +1,2 @@\n+--- x\n++++\n"),
+            [File, File, Hunk, Del, Other, Add, File, File, Hunk, Add, Add]
+        );
+        // git's lines between files, and a heading without counts, which lasts until the next "@@" or "diff".
+        assert_eq!(
+            kinds("diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@\n--- y\n+++ y\ndiff --git a/z b/z\n--- a/z\n+++ b/z\n"),
+            [Other, Other, File, File, Hunk, Del, Add, Other, File, File]
+        );
+        // Without any heading the first character still decides; a bare "---" names no file, so it is a removal.
+        assert_eq!(kinds("-old\n+new\n same\n---\n+++\n"), [Del, Add, Other, Del, Add]);
+        assert_eq!(kinds("---\ta.txt\t2026-12-14\n+++\ta.txt\n"), [File, File]);
+        assert_eq!(hunk_counts("@@ -1,4 +1,2 @@"), Some((4, 2)));
+        assert_eq!(hunk_counts("@@ -3 +3 @@ fn main() {"), Some((1, 1)));
+        assert_eq!(hunk_counts("@@ -0,0 +1,12 @@"), Some((0, 12)));
+        assert_eq!(hunk_counts("@@"), None);
+        assert_eq!(hunk_counts("@@ -a,b +c,d @@"), None);
+    }
+
+    #[test]
+    fn a_fenced_diff_colours_each_line_by_what_it_is() {
+        let drawn = render("```diff\n--- q.sql\n+++ q.sql\n@@ -1,2 +1,2 @@\n--- old note\n+++i;\n SELECT 1;\n```", 40);
+        let style_of = |text: &str| drawn.iter().flat_map(|l| l.spans.iter()).find(|s| s.content == text).map(|s| s.style).unwrap_or_else(|| panic!("{text:?} is drawn"));
+        assert_eq!(style_of("--- old note"), theme::diff_del());
+        assert_eq!(style_of("+++i;"), theme::diff_add());
+        assert_eq!(style_of("--- q.sql"), theme::diff_hunk());
+        assert_eq!(style_of("@@ -1,2 +1,2 @@"), theme::diff_hunk());
+        assert_eq!(style_of(" SELECT 1;"), theme::code_block());
+        // A long line keeps its colour on every row it wraps onto.
+        let wrapped = render(&format!("```diff\n@@ -1 +0,0 @@\n-{}\n```", "x".repeat(60)), 30);
+        let rows: Vec<&Span> = wrapped.iter().filter_map(|l| l.spans.get(1)).filter(|s| s.content.contains('x')).collect();
+        assert!(rows.len() >= 2 && rows.iter().all(|s| s.style == theme::diff_del()), "{rows:?}");
     }
 
     #[test]

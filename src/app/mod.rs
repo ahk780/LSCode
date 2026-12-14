@@ -3303,6 +3303,504 @@ mod tests {
     }
 
     #[test]
+    fn a_crew_robot_card_holds_no_button_inside_a_button() {
+        // WAI-ARIA 1.2: a button's children are presentational, so the floor card must not be a button that holds the
+        // quick controls. It is a group named after the robot, its open action is the real button on the name, and
+        // the quick controls are a named group that comes after it in the Tab order.
+        let card = CREW
+            .split("const b = el(\"div\", `robot c${cIdx}`);")
+            .nth(1)
+            .and_then(|rest| rest.split("robots.append(b);").next())
+            .expect("the floor card is built in crew.js");
+        assert!(!card.contains("\"role\", \"button\"") && !card.contains("tabIndex"), "the card itself is not a button");
+        assert!(card.contains("b.setAttribute(\"role\", \"group\");") && card.contains("b.setAttribute(\"aria-label\", r.name);"));
+        let open = card.find("<button type=\"button\" class=\"name\"></button>").expect("the card opens from a real button");
+        let quick = card.find("<div class=\"r-quick\" role=\"group\" aria-label=\"Quick controls\">").expect("the quick controls are a named group");
+        assert!(open < quick, "Tab reaches the robot's own button before its quick controls");
+        assert!(CREW_STYLE.contains(".robot > .name::after"), "the button is stretched over the whole card");
+        assert!(CREW_STYLE.contains(".robot:has(> .name:focus-visible)"), "the keyboard ring still frames the whole card");
+    }
+
+    #[test]
+    fn an_open_kanban_card_keeps_its_height_and_its_column_scrolls() {
+        // CSS Grid 1 §6.6: a grid item whose overflow is not visible has an automatic minimum size of 0, so as grid
+        // rows the open card (overflow: hidden, for its rounded corners) was squashed into the 460px column and its
+        // Approve, Decline, Move, Edit and Remove were cut off. The cards are a flex column now and never shrink, and
+        // the column scrolls them.
+        let rule = |selector: &str| {
+            CREW_STYLE
+                .lines()
+                .find(|l| l.starts_with(&format!("{selector} {{")))
+                .unwrap_or_else(|| panic!("crew.css has a {selector} rule"))
+        };
+        let cards = rule(".k-cards");
+        assert!(cards.contains("display: flex;") && cards.contains("flex-direction: column;") && !cards.contains("display: grid"), "the cards are a flex column, not grid rows");
+        assert!(cards.contains("min-height: 0;") && cards.contains("overflow-y: auto;"), "the column scrolls its cards");
+        let card = rule(".k-card");
+        assert!(card.contains("flex: none;"), "a card is never squashed below its own height");
+        assert!(card.contains("overflow: hidden;") && card.contains("border-radius: 8px;"), "the rounded corners still clip");
+        assert!(rule(".k-head").contains("flex: none;") && rule(".k-col").contains("max-height: 460px;"), "the header keeps its height and the column its limit");
+        // Nothing in an open card grows sideways past its narrow column, where the card would clip it.
+        assert!(CREW_STYLE.contains(".k-card .more, .k-card .item-edit-box { grid-template-columns: minmax(0, 1fr);"));
+        assert!(CREW_STYLE.contains(".k-card .row-acts .field { flex: 1 1 100%; min-width: 0; }"));
+        assert!(CREW_STYLE.contains(".k-card .move-wrap { max-width: 100%; }"));
+        // A redraw keeps each column where the user scrolled it, and a card just opened is brought into view inside
+        // its own column.
+        assert!(CREW.contains("body.dataset.stage = st.name;") && CREW.contains("k.scrollTop = colTops.get(k.dataset.stage) || 0;"));
+        assert!(CREW.contains("const opened = justOpened != null ? items.querySelector(\".k-card.open\") : null;"));
+    }
+
+    #[test]
+    fn the_crew_board_keeps_focus_when_its_items_are_drawn_again() {
+        // WCAG 2.1 SC 2.4.3 and 3.2.2, WAI-ARIA APG Disclosure: opening an item, or any robot's update to the board,
+        // emptied the list (`items.textContent = ""`) and made every item again, so the button under the user's focus
+        // was taken away and focus fell to <body>. The items are keyed by their number and patched in place now: the
+        // button stays, aria-expanded changes on it, and only another view or another crew starts the list over.
+        let draw = CREW
+            .split("function drawItems(c, force, want) {")
+            .nth(1)
+            .and_then(|rest| rest.split("// Feed robot filter pills").next())
+            .expect("crew.js draws the board's items in drawItems");
+        assert_eq!(draw.matches("items.textContent = \"\";").count(), 1, "the list is emptied in one place only");
+        assert!(draw.contains("if (items.dataset.mode !== mode || items.dataset.crew !== c.id) {\n      items.textContent = \"\";"), "and only for another view or crew");
+        assert!(!draw.contains("tools.textContent = \"\""), "the List and Kanban buttons are patched, not made again");
+        assert!(draw.contains("const was = itemsFocus(items);") && draw.contains("itemsRefocus(items, was)"), "focus is found again if its control went away");
+        let row = CREW
+            .split("function itemRow(have, c, i, waits, kanban, justOpened) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function kanbanCol(st) {").next())
+            .expect("crew.js draws one item in itemRow");
+        assert!(row.contains("let row = have.get(String(i.n));") && row.contains("row.dataset.n = String(i.n);"), "an item is made once, keyed by its number");
+        assert!(row.contains("b.setAttribute(\"aria-expanded\", String(open));"), "aria-expanded changes on the live button");
+        let lay = CREW
+            .split("function syncChildren(parent, wanted) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("crew.js lays the items out in syncChildren");
+        assert!(lay.contains("if (wanted[k] === ref) ref = ref.nextElementSibling;"), "an item already in its place is not moved");
+        assert!(lay.contains("n.contains(focus)"), "the item that holds focus is never moved; the others move around it");
+        // A change that comes while the user types waits for them and is drawn when focus leaves the field; their own
+        // Save, Cancel or Esc in the editor closes it at once, with focus back on Edit.
+        assert!(draw.contains("Crew.itemsLate = itemsSig !== Crew.lastItems && typingInItems && !force;"));
+        assert!(CREW.contains("addEventListener(\"focusout\", () => {\n      if (Crew.itemsLate)"));
+        assert!(CREW.contains("drawItems(current(), true, { n, sel: '[data-act=\"edit\"]' });"));
+        assert!(CREW.contains("closeItemEdit(Crew.editingItem);"), "Esc in the editor closes the editor, not the page");
+    }
+
+    #[test]
+    fn every_settings_field_is_named_by_the_words_shown_with_it() {
+        // WCAG 2.1 SC 4.1.2 and 1.3.1: a placeholder ("no limit", "100") is not a name and a <select> has none, so the
+        // Settings rows name their fields by the title shown beside them and describe them by the words under it.
+        let helper = SCRIPT
+            .split("function nameRowFields(title, about, ...controls) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function settingsSig()").next())
+            .expect("app.js names Settings fields in one place");
+        assert!(helper.contains("\"input, select, textarea\""), "inputs, selects and text boxes are all named");
+        assert!(helper.contains("f.setAttribute(\"aria-labelledby\", title.id);") && helper.contains("f.setAttribute(\"aria-describedby\", about.id);"));
+        assert!(helper.contains("f.hasAttribute(\"aria-label\")") && helper.contains("f.hasAttribute(\"aria-labelledby\")"), "a field that already has a name keeps it");
+        let row = SCRIPT
+            .split("const row = (g, name, about, control) => {")
+            .nth(1)
+            .and_then(|rest| rest.split('\n').next())
+            .expect("the General rows are built by row() in app.js");
+        assert!(row.contains("nameRowFields(n, a, control);") && row.contains("control.setAttribute(\"aria-label\", name)"), "row() names its fields and still names its switch");
+        let line = MORE
+            .split("const line = (box, name, about, ...controls) => {")
+            .nth(1)
+            .and_then(|rest| rest.split('\n').next())
+            .expect("the other Settings rows are built by line() in more.js");
+        assert!(line.contains("nameRowFields(n, a, ...controls);") && line.contains("k.setAttribute(\"aria-label\", name)"), "line() names its fields and still names its switches");
+        // Fields outside a row: the two hook boxes by the headings above them, the recommended-model filter by what it does.
+        assert!(MORE.contains("nameRowFields(aTitle, null, a); nameRowFields(fTitle, null, f);"));
+        assert!(MORE.contains("find.setAttribute(\"aria-label\", \"Filter recommended models\");"));
+    }
+
+    #[test]
+    fn the_file_viewer_holds_the_keyboard_like_the_other_dialogs() {
+        // WAI-ARIA APG Dialog (Modal); WCAG 2.1 SC 2.1.1, 2.4.3; WCAG 2.2 SC 2.4.11: the file viewer is an aria-modal
+        // dialog, but media.js makes it after theme.js had listed the layers that hold the keyboard. Focus stayed on the
+        // covered button that opened it, Tab went through the controls behind it, and Esc dropped focus on <body>.
+        let layers = THEME
+            .split("// ---------- Settings, a dialog, the command list and the file viewer hold the keyboard")
+            .nth(1)
+            .expect("theme.js keeps the layers that hold the keyboard");
+        assert!(layers.contains("window.registerFocusLayer = (node, pick) => {") && layers.contains("window.syncFocusLayers = sync;"), "a layer made later joins them and can move the keyboard at once");
+        assert!(layers.contains("for (const id of [\"side\", \"main\", \"inspector\"]) if ($(id)) $(id).inert = any;"), "the inspector beside the conversation is shut out too");
+        assert!(layers.contains("l.el.inert = open.indexOf(true, i + 1) > -1;"), "every layer under the top one is inert");
+        let sync = layers
+            .split("const sync = () => {")
+            .nth(1)
+            .and_then(|rest| rest.split("const watch = new MutationObserver(sync);").next())
+            .expect("theme.js moves the keyboard in sync()");
+        assert!(sync.contains("back = now && now !== document.body && !inLayer(now) ? now : outside;"), "it remembers what opened the top layer");
+        let inert = sync.find("$(id).inert = any;").expect("sync() sets inert");
+        let restore = sync.find("if (lost && to.offsetParent !== null) to.focus({ preventScroll: true });").expect("sync() gives focus back");
+        assert!(inert < restore, "inert comes off before focus goes back: nothing inside an inert part can take focus");
+        assert!(THEME.contains("|| ($(\"media-lightbox\") && !$(\"media-lightbox\").hidden)) return;"), "voice typing never starts behind the viewer");
+        // The viewer joins on top, with Close as the control the keyboard starts on, and moves the keyboard as it opens
+        // and as it closes.
+        assert!(MEDIA.contains("window.registerFocusLayer(overlay, () => closeBtn);"));
+        assert_eq!(MEDIA.matches("if (window.syncFocusLayers) window.syncFocusLayers();").count(), 2, "once on open, once on close");
+        // Tab and Shift+Tab go round inside it through two stops at its edges, which leave the controls of a video, an
+        // audio player or a PDF their own Tab order; the stops are out of sight but still focusable.
+        assert!(MEDIA.contains("overlay.append(edge(-1), sheet, edge(1));") && MEDIA.contains("stop.tabIndex = 0;") && MEDIA.contains("stop.setAttribute(\"aria-hidden\", \"true\");"));
+        let stop = MEDIA_STYLE.lines().find(|l| l.starts_with(".mlb-trap {")).expect("media.css hides the two stops");
+        assert!(stop.contains("position: absolute;") && stop.contains("opacity: 0;") && !stop.contains("display: none") && !stop.contains("visibility: hidden"));
+        assert!(MEDIA_STYLE.contains(".mlb-stage > :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }"), "focus on the video or a scrolled stage is drawn where the stage does not clip it");
+        // A click on the backdrop still closes it, without the click taking focus off what the viewer hands it back to.
+        let backdrop = MEDIA
+            .split("overlay.addEventListener(\"mousedown\", (e) => {")
+            .nth(1)
+            .and_then(|rest| rest.split("});").next())
+            .expect("a click on the backdrop closes the viewer");
+        assert!(backdrop.find("e.preventDefault();").zip(backdrop.find("closeLightbox();")).is_some_and(|(kept, closed)| kept < closed));
+        // It has the keys before anything under it: Esc closes the viewer (and never reaches the double Esc that stops a
+        // task), and Ctrl+K does not open the command list underneath it.
+        let keys = MEDIA
+            .split("window.addEventListener(\"keydown\", (e) => {\n    if (!lightbox || lightbox.overlay.hidden) return;")
+            .nth(1)
+            .and_then(|rest| rest.split("}, true);").next())
+            .expect("media.js takes the keys first while the viewer is open");
+        assert!(keys.contains("if (e.key === \"Escape\") {") && keys.contains("e.stopPropagation();\n      closeLightbox();"));
+        assert!(keys.contains("e.key.toLowerCase() === \"k\""));
+    }
+
+    #[test]
+    fn the_sign_in_card_holds_the_keyboard_like_the_other_dialogs() {
+        // WAI-ARIA APG Dialog (Modal); WCAG 2.1 SC 2.1.1, 2.4.3, 4.1.2, 4.1.3; WCAG 2.2 SC 2.4.11. Opened from inside LS Code
+        // (the Welcome "LessStrict Cloud" card, Ctrl+K, Settings, the account menu, the model menu) the sign-in card covered
+        // the window but was no dialog: focus stayed on the covered card that opened it, Tab went through 11 controls behind
+        // it before reaching its only button, and a prompt could be typed and sent behind it (or a waiting "Make this
+        // change?" answered with Y).
+        let card = INDEX
+            .split("<section id=\"signin\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</section>").next())
+            .expect("index.html has the sign-in card");
+        assert!(card.starts_with(" class=\"center-screen signin-overlay\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"signin-title\" aria-describedby=\"signin-about\" hidden>"), "a named modal dialog");
+        assert!(card.contains("<div id=\"signin-code\" class=\"code-box\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\" hidden>"), "the code to confirm is announced");
+        assert!(card.contains("<i class=\"dot\" aria-hidden=\"true\"></i>"));
+        assert!(card.contains("<p id=\"signin-error\" class=\"error-text\" role=\"alert\" hidden></p>"), "so is what went wrong");
+        for id in ["signin-go", "signin-noproxy", "signin-skip"] {
+            let button = card.split(&format!("<button id=\"{id}\"")).nth(1).and_then(|rest| rest.split('>').next()).expect("the card keeps its three buttons");
+            assert!(button.contains("type=\"button\""), "{id} is a plain button");
+        }
+        // theme.js: it is one of the layers that hold the keyboard, above the command list as it is drawn (z-index 90 > 80),
+        // and the keyboard starts on a control that can be seen ("Sign in with browser" is hidden while the code is awaited).
+        let layers = THEME
+            .split("const layers = [")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .expect("theme.js lists the layers");
+        let order = layers.find("{ el: palette, pick: field },").zip(layers.find("{ el: $(\"signin\"), pick: field },"));
+        assert!(order.is_some_and(|(list, card)| list < card), "the card is listed above the command list");
+        assert!(THEME.contains("const shown = (n) => !n.disabled && n.getClientRects().length > 0;"));
+        assert!(THEME.contains("const field = (t) => [...t.querySelectorAll(\"input:not([type=checkbox]), textarea, select\")].find(shown) || [...t.querySelectorAll(\"button\")].find(shown);"), "a hidden button is never picked");
+        assert!(THEME.contains("if (!at || !top.el.contains(at) || at.getClientRects().length === 0) {"), "focus on a button the top layer just hid moves on");
+        assert!(THEME.contains("|| !palette.hidden || !$(\"signin\").hidden ||"), "voice typing never starts behind the card");
+        // app.js: after every change to the card the layers follow at once, so focus is never left on a hidden button or
+        // on <body>, and #main is no longer inert when the message box takes focus after boot.
+        assert!(SCRIPT.contains("function holdSignIn() { if (window.syncFocusLayers) window.syncFocusLayers(); }"));
+        let open = SCRIPT
+            .split("function openSignIn(startNow) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("app.js opens the card in openSignIn");
+        assert!(open.trim_end().ends_with("holdSignIn();"), "focus goes into the card as it opens");
+        for case in ["case \"signin\":", "case \"signin_done\":"] {
+            let line = SCRIPT.split(case).nth(1).and_then(|rest| rest.split('\n').next()).expect("app.js takes the card's messages");
+            assert!(line.ends_with("holdSignIn(); break;"), "{case}");
+        }
+        let failed = SCRIPT.split("case \"signin_error\": {").nth(1).and_then(|rest| rest.split("break;").next()).expect("app.js shows what went wrong");
+        assert!(failed.trim_end().ends_with("holdSignIn();"));
+        let boot = SCRIPT.split("case \"boot\": {").nth(1).and_then(|rest| rest.split("scheduleReveal();").next()).expect("app.js boots");
+        assert!(boot.find("holdSignIn();").zip(boot.find("$(\"input\").focus();")).is_some_and(|(held, focus)| held < focus), "inert comes off #main before the message box takes focus");
+        assert!(SCRIPT.contains("post({ t: \"signin\" }); holdSignIn(); });") && SCRIPT.matches("holdSignIn(); });").count() == 2, "pressing Sign in or Connect without the proxy hides the pressed button: focus moves on");
+        assert!(SCRIPT.contains("$(\"signin-skip\").addEventListener(\"click\", closeSignIn);"));
+        // It has the keys before anything else: app.js is the first script after first.js, which listens to no key, and this
+        // is app.js's first listener on the window, capturing.
+        let scripts: Vec<&str> = INDEX.split("<script src=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        assert_eq!(scripts.first().copied(), Some("first.js"));
+        assert_eq!(scripts.get(1).copied(), Some("app.js"), "app.js is the first script after first.js");
+        assert!(!FIRST.contains("keydown"));
+        let guard = "window.addEventListener(\"keydown\", (e) => {\n  if ($(\"signin\").hidden || ($(\"media-lightbox\") && !$(\"media-lightbox\").hidden)) return;";
+        assert_eq!(SCRIPT.find("window.addEventListener(\"keydown\""), SCRIPT.find(guard), "the card's listener is app.js's first on the window");
+        let keys = SCRIPT
+            .split(guard)
+            .nth(1)
+            .and_then(|rest| rest.split("}, true);").next())
+            .expect("app.js gives the card the keys first");
+        assert!(keys.trim_start().starts_with("e.stopImmediatePropagation();"), "nothing behind the card gets a key");
+        assert!(keys.contains("if (e.key === \"Tab\") {\n    e.preventDefault();\n    const all = signinControls();"), "Tab goes round the card's buttons");
+        assert!(keys.contains("% all.length];"));
+        // Esc closes it once LS Code is running, and does nothing on the first screen, where the card is the way in.
+        assert!(keys.contains("} else if (e.key === \"Escape\") {\n    e.preventDefault();\n    if (S.boot && (S.boot.ready || S.boot.signedIn)) closeSignIn();"));
+        assert!(SCRIPT.contains("function closeSignIn() { $(\"signin\").hidden = true; post({ t: \"signin_cancel\" }); holdSignIn(); }"));
+        assert!(!SCRIPT.contains("if (!$(\"signin\").hidden && S.boot"), "Esc for the card is taken in one place");
+        // The wording of the optional sign-in stays (INTENTIONAL-FEATURES, "No Account Required / Guest & Local Mode").
+        for words in ["Continue without an account", "Cancel — stay in local mode", "Try again", "Connect without the proxy", "Continue in local mode"] {
+            assert!(INDEX.contains(words) || SCRIPT.contains(words), "{words}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_max_rounds_never_starts_an_unlimited_repeat() {
+        // HTML Living Standard, <input type="number">: a value that does not parse ("5-", "1e", "--5") is reported as ""
+        // with validity.badInput, so the Repeat prompt dialog read a typo as blank and posted RepeatSet { max_runs: null,
+        // start_now: true }: an unlimited auto-resend loop that started at once. Max rounds is a text field now, and
+        // readRepeatMax accepts exactly what the TUI accepts (src/tui/mod.rs start_repeat_form: u32 from_str, 1..=1000).
+        let dialog = MORE
+            .split("window.openRepeatDialog = function () {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n};\n").next())
+            .expect("more.js builds the Repeat prompt dialog");
+        let pattern = MORE
+            .split("const REPEAT_MAX_DIGITS = /")
+            .nth(1)
+            .and_then(|rest| rest.split("/;\n").next())
+            .expect("more.js checks the digits of Max rounds with one pattern");
+        let digits = regex::Regex::new(pattern).expect("the pattern reads the same in JS and in Rust");
+        let read = MORE
+            .split("function readRepeatMax(raw) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("more.js reads Max rounds in readRepeatMax");
+        assert!(read.contains("if (!s) return { ok: true, value: null };"), "blank is unlimited");
+        assert!(read.contains("if (!REPEAT_MAX_DIGITS.test(s)) return { ok: false, value: null };"));
+        assert!(read.contains("const n = Number(s);\n  return n >= 1 && n <= 1000 ? { ok: true, value: n } : { ok: false, value: null };"));
+        // readRepeatMax step by step (Number() of a string of digits is its decimal value) against the TUI's rule.
+        let window = |raw: &str| -> Result<Option<u32>, ()> {
+            let s = raw.trim();
+            if s.is_empty() {
+                return Ok(None);
+            }
+            if !digits.is_match(s) {
+                return Err(());
+            }
+            let n: f64 = s.parse().map_err(|_| ())?;
+            if (1.0..=1000.0).contains(&n) { Ok(Some(n as u32)) } else { Err(()) }
+        };
+        let tui = |raw: &str| -> Result<Option<u32>, ()> {
+            match raw.trim() {
+                "" => Ok(None),
+                s => match s.parse::<u32>() {
+                    Ok(n) if (1..=1000).contains(&n) => Ok(Some(n)),
+                    _ => Err(()),
+                },
+            }
+        };
+        for raw in [
+            "", "   ", "5", " 7 ", "+5", "05", "1", "1000", "1001", "0", "-0", "-5", "+", "5-", "1e", "--5", "1e2", "1.5", "1.0", "0x10", "1_000", "1,000",
+            "Infinity", "NaN", "\u{663}", "\u{ff15}", "99999999999999999999",
+        ] {
+            assert_eq!(window(raw), tui(raw), "{raw:?}");
+        }
+        for typo in ["5-", "1e", "--5", "1e2", "1.5", "0", "1001"] {
+            assert_eq!(window(typo), Err(()), "{typo:?} is an error, never unlimited");
+        }
+        // The field is plain text with the number keypad, and nothing is posted while a field is wrong.
+        assert!(!dialog.contains("maxInput.type = \"number\""));
+        assert!(dialog.contains("maxInput.type = \"text\";") && dialog.contains("maxInput.inputMode = \"numeric\";"));
+        let submit = dialog
+            .split("const submitRepeat = () => {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  };\n").next())
+            .expect("the dialog sends the repeat in submitRepeat");
+        let refused = submit.find("if (!prompt || !max.ok) {").expect("a wrong field stops the dialog");
+        let posted = submit.find("post({ t: \"cmd\", cmd: { RepeatSet: { prompt, max_runs: maxRuns, start_now: startNow } } });").expect("RepeatSet");
+        assert!(refused < posted, "it is refused before anything is posted");
+        assert!(submit.contains("const max = readRepeatMax(maxInput.value);") && submit.contains("const maxRuns = max.value;"));
+        // WCAG 2.1 SC 3.3.1, 4.1.3: the error is written under the field, announced, marked on it and read with it.
+        assert!(dialog.contains("field.setAttribute(\"aria-invalid\", \"true\");"));
+        assert!(dialog.contains("field.setAttribute(\"aria-describedby\", hint ? `${err.id} ${hint}` : err.id);"));
+        assert_eq!(dialog.matches(".setAttribute(\"role\", \"alert\");").count(), 2, "one for each field");
+        // One Cancel: dialog() adds it to every dialog that has actions.
+        assert!(!dialog.contains("[\"Cancel\""), "the dialog does not add a second Cancel");
+        let helper = MORE
+            .split("function dialog(title, build, actions) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("more.js has dialog()");
+        assert!(helper.contains("el(\"button\", \"btn\", actions && actions.length ? \"Cancel\" : \"Close\")"));
+        // WCAG 2.1 SC 1.3.1, 4.1.2: each field is named by the words shown above it; the hint is read with Max rounds.
+        assert!(dialog.contains("promptLabel.htmlFor = \"repeat-prompt-input\";") && dialog.contains("ta.id = \"repeat-prompt-input\";"));
+        assert!(dialog.contains("maxLabel.htmlFor = \"repeat-max-input\";") && dialog.contains("maxInput.id = \"repeat-max-input\";"));
+        assert!(dialog.contains("maxInput.setAttribute(\"aria-describedby\", MAX_HINT);") && dialog.contains("maxHint.id = MAX_HINT;"));
+        assert!(STUDIO_STYLE.contains(".repeat-max-wrap input[aria-invalid=\"true\"]") && STUDIO_STYLE.contains(".repeat-ta[aria-invalid=\"true\"]"));
+        // What Repeat prompt can do stays (INTENTIONAL-FEATURES, "Unified Composer").
+        for kept in [
+            "\"Use last message\"",
+            "\"Start round 1 immediately\"",
+            "\"Turn off repeat\"",
+            "\"Arm repeat\"",
+            "\"Save changes\"",
+            "\"Start repeating\"",
+            "if ((e.ctrlKey || e.metaKey) && e.key === \"Enter\") { e.preventDefault(); submitRepeat(); }",
+            "Kept.set(\"draft\", \"\");",
+            "if (!rep && !busy) {",
+        ] {
+            assert!(dialog.contains(kept), "{kept}");
+        }
+    }
+
+    #[test]
+    fn every_view_of_a_change_reads_the_diff_by_its_hunks() {
+        // GNU diffutils, "Detailed Description of Unified Format": "--- name" and "+++ name" head a file only before its
+        // first "@@" hunk, and inside a hunk the first character alone says what a line is. The views of a change left
+        // out every line that began with "---" or "+++", so a removed "-- note" (written "--- note"), a removed "---"
+        // fence or an added "++i;" vanished from "Make this change?", the step's card, its +/− count, the inspector's
+        // diffs and a ```diff block. They all read the diff with readDiff now.
+        let read = SCRIPT
+            .split("function readDiff(text) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfunction colourDiff(").next())
+            .expect("app.js reads a diff in readDiff");
+        assert!(read.contains("left = m ? [m[1] === undefined ? 1 : +m[1], m[2] === undefined ? 1 : +m[2]] : [Infinity, Infinity];"), "a hunk lasts as many lines as its heading counts");
+        assert!(read.contains("} else if (left) {") && read.contains(r#"} else if (/^(---|\+\+\+)[ \t]/.test(line)) {"#), "a heading is read only outside a hunk");
+        assert!(read.contains("if (left && left[0] <= 0 && left[1] <= 0) left = null;"), "a hunk ends when its lines have come");
+        let colour = SCRIPT
+            .split("function colourDiff(pre, text) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("app.js colours a diff in colourDiff");
+        assert!(colour.contains("of readDiff(text)") && colour.contains("if (kind === \"file\") continue;"), "only the headings are left out");
+        assert!(STEPS.contains("const kinds = readDiff(e.detail).map((d) => d.kind);"), "the +/− count of a step");
+        assert!(LOOK.contains("return readDiff(raw).map("), "a ```diff block");
+        assert_eq!(STUDIO.matches("of readDiff(diffText)) {").count(), 2, "the inspector's unified and side-by-side diffs");
+        for (name, script) in [("app.js", SCRIPT), ("steps.js", STEPS), ("look.js", LOOK), ("studio.js", STUDIO)] {
+            for stateless in ["startsWith(\"---\")", "startsWith(\"+++\")", "startsWith(\"--- \")", "startsWith(\"+++ \")"] {
+                assert!(!script.contains(stateless), "{name} still tells a heading by its first characters alone: {stateless}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_floating_inspector_paints_above_the_composer_and_under_the_overlays() {
+        // WCAG 2.2 SC 2.4.11, CSS Positioned Layout 3 (stacking contexts): media.css gives #composer z-index 20 so a PDF
+        // or video in the feed never paints over the input bar, and #main makes no stacking context of its own. At 980px
+        // and below, where the inspector floats over the conversation, its z-index 15 put it under the composer, which
+        // hid the last 138px of the drawer: the end of a diff, the last files and the oldest checkpoint, at full scroll.
+        fn rules<'a>(css: &'a str, selector: &str) -> Vec<&'a str> {
+            let open = format!("{selector} {{");
+            css.match_indices(&open)
+                .map(|(at, _)| at)
+                .filter(|&at| css[..at].rsplit('\n').next().is_some_and(|indent| indent.trim().is_empty()))
+                .map(|at| {
+                    let body = &css[at..];
+                    &body[..=body.find('}').expect("the rule is closed")]
+                })
+                .collect()
+        }
+        fn z(css: &str, selector: &str) -> i32 {
+            let rule = rules(css, selector).into_iter().find(|r| r.contains("z-index:")).unwrap_or_else(|| panic!("no {selector} rule sets a z-index"));
+            let value = rule.split("z-index:").nth(1).unwrap().trim_start();
+            value.chars().take_while(char::is_ascii_digit).collect::<String>().parse().expect("a whole number")
+        }
+        let narrow = STUDIO_STYLE
+            .split("@media (max-width: 980px) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("studio.css floats the inspector at 980px and below");
+        let floating = rules(narrow, ".inspector").into_iter().next().expect("the floating drawer has its own rule");
+        assert!(floating.contains("position: fixed;") && floating.contains("width: min(440px, 92vw);"), "it still floats, as wide as before");
+        assert!(floating.contains("max-width: 92vw;"), "the docked 56vw limit does not squeeze the floating drawer");
+        let (scroll, composer, docked, drawer) = (z(MEDIA_STYLE, "#scroll"), z(MEDIA_STYLE, "#composer"), z(STUDIO_STYLE, ".inspector"), z(narrow, ".inspector"));
+        assert!(scroll < composer, "a PDF or video in the feed still never paints over the input bar");
+        assert!(docked < composer, "beside the conversation the drawer keeps its old place in the stack");
+        assert!(drawer > composer, "the floating drawer paints above the composer");
+        // Everything that is meant to cover it still does.
+        for (css, selector) in [
+            (LOOK_STYLE, ".settings"),
+            (STUDIO_STYLE, ".find-bar"),
+            (STYLE, "#side-veil"),
+            (STYLE, "#side"),
+            (STYLE, ".modal"),
+            (LOOK_STYLE, ".palette"),
+            (STUDIO_STYLE, ".acct-pop"),
+            (STUDIO_STYLE, ".signin-overlay:not([hidden])"),
+            (MEDIA_STYLE, ".media-lightbox"),
+            (STUDIO_STYLE, ".drop-veil"),
+            (STUDIO_STYLE, ".toast"),
+        ] {
+            assert!(z(css, selector) > drawer, "{selector} still covers the floating drawer");
+        }
+        // The composer's own lists are painted inside its layer: while one is open the composer comes back above the
+        // drawer (under every overlay), and opening the drawer puts them away first, giving focus back to their button.
+        let lifted = z(narrow, "#composer:has(.menu:not([hidden]), #slash:not([hidden]), #mention-pop:not([hidden]), #usage-pop:not([hidden]))");
+        assert!(lifted > drawer && lifted < z(LOOK_STYLE, ".settings"), "an open list is never cut by the drawer");
+        assert!(STUDIO.contains("if (window.matchMedia(\"(max-width: 980px)\").matches) closeCoveredPops();"), "the same width as the CSS");
+        let close = STUDIO
+            .split("function closeCoveredPops() {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  }\n").next())
+            .expect("studio.js puts the composer's lists away in closeCoveredPops");
+        for call in ["closeMenus();", "closeSlash();", "closeMention();", "$(\"usage-pop\").hidden = true;", "opener.focus({ preventScroll: true });"] {
+            assert!(close.contains(call), "closeCoveredPops: {call}");
+        }
+    }
+
+    #[test]
+    fn an_esc_that_closes_a_popup_never_denies_a_permission_or_stops_the_task() {
+        // WAI-ARIA APG Menu Button and Dialog (Esc closes the popup on top and nothing under it, focus back to its button);
+        // WCAG 2.1 SC 3.2.2, 2.4.3. Esc = No on a waiting "Make this change?" and the two-press stop are kept (b78cbd6,
+        // INTENTIONAL-FEATURES), but an Esc that only closed the More, +, folder, model or mode menu, the find box, the usage
+        // popover, the account menu or the title editor also said No to the waiting permission, and two such presses
+        // stopped the running task. Only an Esc that closed nothing reaches them now.
+        let esc = SCRIPT
+            .split("  if (e.key === \"Escape\") {\n    // One Esc closes the one thing on top")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    return;\n  }").next())
+            .expect("app.js keeps one Esc listener for what nothing else took");
+        let at = |code: &str| esc.find(code).unwrap_or_else(|| panic!("app.js Esc: {code}"));
+        let taken = at("if (e.defaultPrevented || e.isComposing) return;");
+        let settings = at("if (!$(\"settings\").hidden) { e.preventDefault(); $(\"settings\").hidden = true; return; }");
+        let popups = at("if (closeMenus(true) || (window.closeStudioPopups && window.closeStudioPopups())) { e.preventDefault(); return; }");
+        let deny = at("if (S.permission) { e.preventDefault(); return decide(\"Deny\"); }");
+        let stop = at("if (S.escArmed && Date.now() - S.escArmed < 1500) { S.escArmed = 0; stop(); } else { S.lastEsc = Date.now(); toast(\"Press Esc again to stop the task\", 1500); }");
+        assert!(taken < settings && settings < popups && popups < deny && deny < stop, "what closed something ends the Esc before No and the stop");
+        // The menus say whether one was showing, and with Esc focus inside one goes back to its button; a click still
+        // closes them without moving focus.
+        let menus = SCRIPT
+            .split("function closeMenus(restoreFocus = false) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("app.js closes the menus in closeMenus");
+        assert!(menus.contains("if (m.getClientRects().length) closed = true;") && menus.trim_end().ends_with("return closed;"));
+        assert!(menus.contains("if (restoreFocus && m.contains(document.activeElement)) opener = m.parentElement && m.parentElement.querySelector(\".select-btn\");"));
+        assert!(menus.contains("if (opener && opener.offsetParent !== null) opener.focus({ preventScroll: true });"));
+        assert!(SCRIPT.contains("document.addEventListener(\"click\", (e) => {\n  closeMenus();"), "a click closes them as before");
+        // Two presses in a row: every Esc hands the first press on before anything can take it (app.js's second listener
+        // on the window, right after the sign-in card's, which clears it itself), so a press taken in between starts again.
+        let window: Vec<usize> = SCRIPT.match_indices("window.addEventListener(\"keydown\"").map(|(i, _)| i).collect();
+        assert!(window.get(1).is_some_and(|&i| SCRIPT[i..].starts_with("window.addEventListener(\"keydown\", (e) => { if (e.key === \"Escape\") { S.escArmed = S.lastEsc; S.lastEsc = 0; } }, true);")));
+        assert!(SCRIPT.contains("if (S.boot && (S.boot.ready || S.boot.signedIn)) closeSignIn();\n    S.lastEsc = 0;"));
+        // The title editor and the find box keep their Esc (and Enter) to themselves.
+        assert!(SCRIPT.contains("if ((e.key !== \"Enter\" && e.key !== \"Escape\") || e.isComposing) return;\n    e.preventDefault();\n    e.stopPropagation();\n    finish(e.key === \"Enter\");\n    b.focus({ preventScroll: true });"));
+        assert!(STUDIO.contains("else if (e.key === \"Escape\" && !e.isComposing) { e.preventDefault(); e.stopPropagation(); closeFind(); }"));
+        // studio.js's popups are closed from app.js's listener, which runs first (index.html order), one per press.
+        let scripts: Vec<&str> = INDEX.split("<script src=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        let place = |name: &str| scripts.iter().position(|s| *s == name);
+        assert!(place("app.js") < place("studio.js"));
+        let studio = STUDIO
+            .split("window.closeStudioPopups = function () {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  };\n").next())
+            .expect("studio.js closes its popups in closeStudioPopups");
+        assert!(studio.contains("[acctPop, $(\"find-bar\"), $(\"usage-pop\")]") && studio.contains("open.find((p) => p.contains(at)) || open[0]"));
+        assert!(studio.contains("if (!open.length) return false;") && studio.trim_end().ends_with("return true;"));
+        assert!(STUDIO.contains("if (e.key === \"Escape\") return;"), "studio.js's own key listener leaves Esc to app.js");
+        // A layer drawn on top has its Esc before the one under it: the command list over a dialog, the account menu over
+        // the drawer, the file viewer (media.js, the last script) over the Crew, Channels and Marketplace pages.
+        assert!(MORE.contains("if (e.key === \"Escape\" && !$(\"modal\").hidden && !document.querySelector(\".palette:not([hidden])\")) {"));
+        assert!(LOOK.contains("if (e.key === \"Escape\" && $(\"shell\").classList.contains(\"side-open\") && !document.querySelector(\".acct-pop:not([hidden])\")) {"));
+        for page in [CREW, CHANNELS, MARKETPLACE] {
+            assert!(page.contains("document.querySelector(\".palette:not([hidden]), .acct-pop:not([hidden]), #media-lightbox:not([hidden])\")"));
+        }
+        assert_eq!(scripts.last().copied(), Some("media.js"));
+    }
+
+    #[test]
     fn a_pasted_picture_is_saved_and_anything_else_is_refused() {
         use base64::Engine;
         let home = std::env::temp_dir().join(format!("lscode-app-test-{}", std::process::id()));

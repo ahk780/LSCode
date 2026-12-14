@@ -94,8 +94,8 @@ window.moreSettings = function (body) {
 // typing in the message box: what is said appears there as text, to read over and send like anything typed.
 (() => {
   const start = () => {
-    // Never behind Settings, a dialog or the command list: the words would go where nobody is looking.
-    if (!$("modal").hidden || !$("settings").hidden || !palette.hidden) return;
+    // Never behind Settings, a dialog, the command list, the sign-in card or the file viewer: the words would go where nobody is looking.
+    if (!$("modal").hidden || !$("settings").hidden || !palette.hidden || !$("signin").hidden || ($("media-lightbox") && !$("media-lightbox").hidden)) return;
     closeMenus();
     $("input").focus();
     post({ t: "dictate" });
@@ -135,27 +135,45 @@ window.moreSettings = function (body) {
   mic.addEventListener("click", start);
 })();
 
-// ---------- Settings, a dialog and the command list hold the keyboard while they are open ----------
-// What is behind them cannot be reached with Tab or clicked; the keyboard goes into the one that
-// opened, and back to where it was when the last one closes.
+// ---------- Settings, a dialog, the command list and the file viewer hold the keyboard while they are open ----------
+// What is behind them cannot be reached with Tab or clicked; the keyboard goes into the one on top, and
+// back to where it was when the last one closes. They are listed as they are drawn, lowest first, so the
+// one on top is the last open one. A layer made later (the file viewer, media.js) joins with registerFocusLayer.
+// The sign-in card (z-index 90, over the command list) is one of them wherever it is opened from; app.js gives it
+// the keys first and keeps the keyboard on one of its buttons as they come and go.
 (() => {
-  const layers = [$("settings"), $("modal"), palette];
-  let outside = null, back = null, was = [false, false, false];
-  document.addEventListener("focusin", (e) => { if (!layers.some((l) => l.contains(e.target))) outside = e.target; });
+  // The keyboard starts on the first field that is there to be seen, or else the first such button: a hidden one
+  // (the sign-in card hides "Sign in with browser" while it waits for the code) cannot take focus.
+  const shown = (n) => !n.disabled && n.getClientRects().length > 0;
+  const field = (t) => [...t.querySelectorAll("input:not([type=checkbox]), textarea, select")].find(shown) || [...t.querySelectorAll("button")].find(shown);
+  const layers = [
+    // Settings keeps most of its sections out of sight, so its list of sections is where the keyboard starts.
+    { el: $("settings"), pick: (t) => t.querySelector("#settings-nav button.on") || $("close-settings") },
+    { el: $("modal"), pick: field },
+    { el: palette, pick: field },
+    { el: $("signin"), pick: field },
+  ];
+  const inLayer = (n) => layers.some((l) => l.el.contains(n));
+  let outside = null, back = null, was = [];
+  document.addEventListener("focusin", (e) => { if (!inLayer(e.target)) outside = e.target; });
   const sync = () => {
-    const open = layers.map((l) => !l.hidden);
-    const [settings, modal, list] = open;
-    const any = settings || modal || list, had = was.some(Boolean);
-    if (any && !had) back = outside;
-    $("side").inert = any;
-    $("main").inert = any;
-    $("settings").inert = modal || list;
-    $("modal").inert = list;
+    const open = layers.map((l) => !l.el.hidden);
+    const any = open.includes(true), had = was.includes(true);
+    if (any && !had) {
+      // What opened it: the control that has the keyboard now, or else the last one outside them that had it.
+      const now = document.activeElement;
+      back = now && now !== document.body && !inLayer(now) ? now : outside;
+    }
+    // Inert goes on (and comes off) before focus moves: nothing inside an inert part can take focus.
+    // The inspector sits beside the conversation, so it is shut out as well; so is every layer under the top one.
+    for (const id of ["side", "main", "inspector"]) if ($(id)) $(id).inert = any;
+    layers.forEach((l, i) => { l.el.inert = open.indexOf(true, i + 1) > -1; });
     if (any) {
-      const top = list ? layers[2] : modal ? layers[1] : layers[0];
-      if (!top.contains(document.activeElement)) {
-        // Settings keeps most of its sections out of sight, so its list of sections is where the keyboard starts.
-        const to = top === layers[0] ? top.querySelector("#settings-nav button.on") || $("close-settings") : top.querySelector("input:not([type=checkbox]), textarea, select") || top.querySelector("button");
+      const top = layers[open.lastIndexOf(true)];
+      // Focus on a control the top layer has just hidden is focus lost: it moves on as well.
+      const at = document.activeElement;
+      if (!at || !top.el.contains(at) || at.getClientRects().length === 0) {
+        const to = top.pick(top.el);
         if (to) to.focus({ preventScroll: true });
       }
     } else if (had) {
@@ -167,6 +185,17 @@ window.moreSettings = function (body) {
     was = open;
   };
   const watch = new MutationObserver(sync);
-  for (const l of layers) watch.observe(l, { attributes: true, attributeFilter: ["hidden"] });
+  const follow = (l) => watch.observe(l.el, { attributes: true, attributeFilter: ["hidden"] });
+  layers.forEach(follow);
+  // A layer made later is drawn above these, so it goes on top. Its script calls syncFocusLayers as it opens
+  // and closes, so the keyboard moves at once rather than when the observer gets to it.
+  window.registerFocusLayer = (node, pick) => {
+    if (!node || layers.some((l) => l.el === node)) return;
+    const l = { el: node, pick: pick || field };
+    layers.push(l);
+    follow(l);
+    sync();
+  };
+  window.syncFocusLayers = sync;
   sync();
 })();

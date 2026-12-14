@@ -600,22 +600,18 @@ fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Loads previously detected subscription metadata from `~/.lscode/subscriptions-cache.json` (<1ms)
-/// so CLI startup never blocks spawning 20+ external CLI probes. Contains zero credentials.
-pub fn load_cached_from_disk() -> Vec<DetectedSub> {
-    if let Ok(r) = DETECTED.read() {
-        if !r.is_empty() {
-            return r.clone();
-        }
-    }
-    let Ok(raw) = std::fs::read_to_string(cache_disk_path()) else {
-        return Vec::new();
-    };
-    let Ok(mut disk) = serde_json::from_str::<SubCacheDisk>(&raw) else {
-        return Vec::new();
-    };
+static CACHE_DISK_STAMP: LazyLock<std::sync::RwLock<Option<(PathBuf, std::time::SystemTime)>>> =
+    LazyLock::new(|| std::sync::RwLock::new(None));
+
+fn disk_cache_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn read_disk_cache_items(path: &Path) -> Option<Vec<DetectedSub>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut disk = serde_json::from_str::<SubCacheDisk>(&raw).ok()?;
     if disk.items.is_empty() {
-        return Vec::new();
+        return None;
     }
     let cfg = load_config();
     for s in disk.items.iter_mut() {
@@ -625,12 +621,54 @@ pub fn load_cached_from_disk() -> Vec<DetectedSub> {
             refresh_sub_cap_flags(s);
         }
     }
-    if let Ok(mut w) = DETECTED.write() {
-        if w.is_empty() {
-            *w = disk.items.clone();
+    Some(disk.items)
+}
+
+/// Loads previously detected subscription metadata from `~/.lscode/subscriptions-cache.json` (<1ms)
+/// so CLI startup never blocks spawning 20+ external CLI probes. Contains zero credentials.
+pub fn load_cached_from_disk() -> Vec<DetectedSub> {
+    if let Ok(r) = DETECTED.read() {
+        if !r.is_empty() {
+            return r.clone();
         }
     }
-    disk.items
+    let path = cache_disk_path();
+    let mtime = disk_cache_mtime(&path);
+    let Some(items) = read_disk_cache_items(&path) else {
+        return Vec::new();
+    };
+    if let Ok(mut w) = DETECTED.write() {
+        if w.is_empty() {
+            *w = items.clone();
+        }
+    }
+    if let (Some(mt), Ok(mut st)) = (mtime, CACHE_DISK_STAMP.write()) {
+        *st = Some((path, mt));
+    }
+    items
+}
+
+/// Reloads `~/.lscode/subscriptions-cache.json` when another LS Code process (e.g. desktop window
+/// scanning/connecting subscriptions while the daemon is already running) wrote a newer cache.
+pub fn reload_cached_from_disk_if_newer() -> Option<Vec<DetectedSub>> {
+    let path = cache_disk_path();
+    let mtime = disk_cache_mtime(&path)?;
+    let same = CACHE_DISK_STAMP
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|(p, t)| p == path && t == mtime);
+    if same {
+        return None;
+    }
+    let items = read_disk_cache_items(&path)?;
+    if let Ok(mut w) = DETECTED.write() {
+        *w = items.clone();
+    }
+    if let Ok(mut st) = CACHE_DISK_STAMP.write() {
+        *st = Some((path, mtime));
+    }
+    Some(items)
 }
 
 /// True when the on-disk subscription detection cache exists and is newer than `max_age_secs`.
@@ -691,12 +729,20 @@ fn save_cached_to_disk(items: &[DetectedSub]) {
     let disk = SubCacheDisk { cached_at: now_epoch_secs(), items: items.to_vec() };
     if let Ok(text) = serde_json::to_string(&disk) {
         let tmp = path.with_extension("json.tmp");
-        let _ = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+        if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).is_ok() {
+            if let (Some(mt), Ok(mut st)) = (disk_cache_mtime(&path), CACHE_DISK_STAMP.write()) {
+                *st = Some((path, mt));
+            }
+        }
     }
 }
 
-/// Latest detected subscriptions from memory (hydrating once from disk cache if memory is empty).
+/// Latest detected subscriptions from memory (hydrating or refreshing from disk cache if another
+/// LS Code process wrote newer subscription scan results).
 pub fn cached() -> Vec<DetectedSub> {
+    if let Some(fresh) = reload_cached_from_disk_if_newer() {
+        return fresh;
+    }
     let mem = DETECTED.read().map(|v| v.clone()).unwrap_or_default();
     if !mem.is_empty() {
         return mem;

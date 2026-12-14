@@ -1294,7 +1294,8 @@
 
   window.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !Mkt.open || !$("settings").hidden || !$("modal").hidden) return;
-    if (document.querySelector(".palette:not([hidden]), .acct-pop:not([hidden])") || $("shell")?.classList.contains("side-open")) return;
+    // What is drawn over the page has its Esc first: the file viewer's listener comes after this one (media.js loads last).
+    if (document.querySelector(".palette:not([hidden]), .acct-pop:not([hidden]), #media-lightbox:not([hidden])") || $("shell")?.classList.contains("side-open")) return;
     const active = document.activeElement;
     if (active && section.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) {
       e.stopImmediatePropagation();

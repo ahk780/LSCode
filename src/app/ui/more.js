@@ -234,6 +234,7 @@ window.onMoreEvent = function (kind, v) {
     // The Crew page chooses robots' models from the same list.
     if (S.boot) S.boot.models = S.models;
     drawTop();
+    if (window.onCrewModelsRefreshed) window.onCrewModelsRefreshed();
     // The settings page for the user's own providers, when it is open, is brought up to date as well.
     const own = document.querySelector('.part[data-part="providers"]');
     if (own && own.open && !$("settings").hidden && !document.querySelector(".byo-add input:focus, .byo-find:focus")) post({ t: "q", what: "providers" });
@@ -289,7 +290,7 @@ window.onTeamStateChanged = function (d) {
     if (p && S.data[k] !== undefined) drawPart(k, p);
   }
 };
-const line = (box, name, about, ...controls) => { const r = el("div", "row"); const d = el("div"); d.append(el("div", "n", name), el("div", "d", about || "")); const c = el("div", "chips"); for (const k of controls) if (k.getAttribute("role") === "switch") k.setAttribute("aria-label", name); c.append(...controls); r.append(d, c); box.appendChild(r); return r; };
+const line = (box, name, about, ...controls) => { const r = el("div", "row"); const d = el("div"); const n = el("div", "n", name), a = el("div", "d", about || ""); d.append(n, a); const c = el("div", "chips"); for (const k of controls) if (k.getAttribute("role") === "switch") k.setAttribute("aria-label", name); nameRowFields(n, a, ...controls); c.append(...controls); r.append(d, c); box.appendChild(r); return r; };
 const button = (label, fn, cls) => { const b = el("button", "btn small " + (cls || ""), label); b.addEventListener("click", fn); return b; };
 const toggle = (on, fn) => { const b = el("button", "switch"); b.setAttribute("role", "switch"); b.setAttribute("aria-checked", String(!!on)); b.addEventListener("click", () => fn(!on)); return b; };
 const para = (box, text) => box.appendChild(el("p", "d", text));
@@ -594,7 +595,10 @@ let drawPart = function (key, box) {
     if (d.error) box.appendChild(el("p", "error-text", d.error));
     const a = el("textarea", "field long tall"); a.rows = 3; a.value = (d.after_edit || []).join("\n"); a.placeholder = "After a file change, e.g. npx prettier --write {file}";
     const f = el("textarea", "field long tall"); f.rows = 3; f.value = (d.on_finish || []).join("\n"); f.placeholder = "When a task finishes";
-    box.append(el("div", "sub", "After a file change"), a, el("div", "sub", "When a task finishes"), f, button("Save hooks", () => act("hooks_save", { after_edit: a.value.split("\n"), on_finish: f.value.split("\n") }), "primary"));
+    // Each box is named by the heading above it, not by its example text.
+    const aTitle = el("div", "sub", "After a file change"), fTitle = el("div", "sub", "When a task finishes");
+    nameRowFields(aTitle, null, a); nameRowFields(fTitle, null, f);
+    box.append(aTitle, a, fTitle, f, button("Save hooks", () => act("hooks_save", { after_edit: a.value.split("\n"), on_finish: f.value.split("\n") }), "primary"));
   } else if (key === "remote") {
     para(box, "Watch and control the sessions on this computer from your LessStrict dashboard.");
     if (!d.available) para(box, "Remote control is not switched on for your account at LessStrict yet.");
@@ -2437,6 +2441,7 @@ function drawLocalSection(box, d) {
       find.type = "search";
       find.dataset.locSearch = "recommended";
       find.placeholder = "Filter recommended models…";
+      find.setAttribute("aria-label", "Filter recommended models");
       find.value = LOCAL_UI.recQuery || "";
       const pills = el("div", "ms-pills");
       const grid = el("div", "mcp-cat-grid");
@@ -2817,6 +2822,17 @@ window.drawRepeatBar = function () {
   }
   syncToolsIndicator();
 };
+// "Max rounds" is read the way the TUI reads it (u32 from_str, then 1..=1000): blank means unlimited, and anything that
+// is not plain digits ("5-", "1e2", "1.5", "--5") is refused. The field was a type="number" input, which reports "" for
+// such typos (HTML: an unparsable number gives an empty value with validity.badInput), so a typo started an unlimited loop.
+const REPEAT_MAX_DIGITS = /^\+?[0-9]+$/;
+function readRepeatMax(raw) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return { ok: true, value: null };
+  if (!REPEAT_MAX_DIGITS.test(s)) return { ok: false, value: null };
+  const n = Number(s);
+  return n >= 1 && n <= 1000 ? { ok: true, value: n } : { ok: false, value: null };
+}
 window.openRepeatDialog = function () {
   closeMenus();
   const rep = S.state && S.state.repeat;
@@ -2825,21 +2841,36 @@ window.openRepeatDialog = function () {
   const initialPrompt = rep ? rep.prompt : (draft || S.lastRepeatPrompt || "");
   const initialMax = rep && rep.max_runs ? String(rep.max_runs) : "";
   const busy = !!S.busy;
-  let ta = null, maxInput = null, startCheck = null;
+  let ta = null, maxInput = null, startCheck = null, promptErr = null, maxErr = null;
+  // WCAG 2.1 SC 3.3.1 / 4.1.3: a wrong field is marked invalid, the error is written under it, announced, and read with it;
+  // typing in the field again takes the error away.
+  const MAX_HINT = "repeat-max-hint";
+  const flag = (field, err, text, hint) => {
+    err.textContent = text;
+    err.hidden = false;
+    field.setAttribute("aria-invalid", "true");
+    field.setAttribute("aria-describedby", hint ? `${err.id} ${hint}` : err.id);
+  };
+  const unflag = (field, err, hint) => {
+    err.textContent = "";
+    err.hidden = true;
+    field.removeAttribute("aria-invalid");
+    if (hint) field.setAttribute("aria-describedby", hint); else field.removeAttribute("aria-describedby");
+  };
   const submitRepeat = () => {
-    const prompt = (ta ? ta.value : "").trim();
-    if (!prompt) { toast("Enter a prompt to repeat."); if (ta) ta.focus(); return false; }
-    let maxRuns = null;
-    const rawMax = maxInput ? maxInput.value.trim() : "";
-    if (rawMax) {
-      const n = Number(rawMax);
-      if (!Number.isInteger(n) || n < 1 || n > 1000) {
-        toast("Max rounds must be a whole number from 1 to 1000 (or leave blank for unlimited).");
-        if (maxInput) maxInput.focus();
-        return false;
-      }
-      maxRuns = n;
+    if (!ta || !maxInput) return false;
+    const prompt = ta.value.trim();
+    const max = readRepeatMax(maxInput.value);
+    if (prompt) unflag(ta, promptErr); else flag(ta, promptErr, "Enter a prompt to repeat.");
+    if (max.ok) unflag(maxInput, maxErr, MAX_HINT);
+    else flag(maxInput, maxErr, "Max rounds must be a whole number from 1 to 1000, or blank for unlimited.", MAX_HINT);
+    if (!prompt || !max.ok) {
+      const bad = prompt ? maxInput : ta;
+      bad.focus();
+      if (bad === maxInput) maxInput.select();
+      return false;
     }
+    const maxRuns = max.value;
     const startNow = rep ? false : (!busy && (!startCheck || startCheck.checked));
     S.lastRepeatPrompt = prompt;
     if (useDraft && $("input").value.trim() === draft) {
@@ -2852,20 +2883,22 @@ window.openRepeatDialog = function () {
     closeDialog();
     return true;
   };
+  // dialog() adds the one Cancel button itself.
   const actions = [];
   if (rep) {
     actions.push(["Turn off repeat", "danger", () => { post({ t: "cmd", cmd: "RepeatStop" }); closeDialog(); }]);
   }
-  actions.push(["Cancel", "", closeDialog]);
   actions.push([rep ? "Save changes" : (busy ? "Arm repeat" : "Start repeating"), "primary", submitRepeat]);
   dialog(rep ? "Edit repeat prompt" : "Repeat prompt", (body) => {
     const lead = el("p", "d repeat-lead", busy
       ? "The AI is currently working. Arming a repeat prompt sends this prompt automatically the moment the current turn finishes — and keeps repeating after every finished turn until you turn it off."
       : "Every time the AI finishes a turn in this session, LS Code automatically sends this prompt back so it keeps working until you turn it off.");
     body.appendChild(lead);
-    const promptWrap = el("div", "field-wrap");
+    const promptWrap = el("div", "field-wrap repeat-prompt-wrap");
     const headRow = el("div", "repeat-field-head");
-    headRow.appendChild(el("label", "", "Prompt to repeat"));
+    const promptLabel = el("label", "", "Prompt to repeat");
+    promptLabel.htmlFor = "repeat-prompt-input";
+    headRow.appendChild(promptLabel);
     if (S.lastUserPrompt && S.lastUserPrompt !== initialPrompt) {
       const reuse = el("button", "repeat-reuse-btn", "Use last message");
       reuse.type = "button";
@@ -2873,31 +2906,52 @@ window.openRepeatDialog = function () {
       reuse.addEventListener("click", () => {
         if (!ta) return;
         ta.value = S.lastUserPrompt;
+        if (ta.hasAttribute("aria-invalid")) unflag(ta, promptErr);
         ta.focus();
         ta.setSelectionRange(ta.value.length, ta.value.length);
       });
       headRow.appendChild(reuse);
     }
     ta = el("textarea", "field repeat-ta");
+    ta.id = "repeat-prompt-input";
     ta.rows = 5;
+    ta.setAttribute("aria-required", "true");
     ta.placeholder = "e.g. Check the remaining TODOs, test your changes, fix any bugs or edge cases, and keep improving the implementation.";
     ta.value = initialPrompt;
     ta.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); submitRepeat(); }
     });
-    promptWrap.append(headRow, ta);
+    promptErr = el("p", "error-text repeat-err");
+    promptErr.id = "repeat-prompt-err";
+    promptErr.setAttribute("role", "alert");
+    promptErr.hidden = true;
+    ta.addEventListener("input", () => { if (ta.hasAttribute("aria-invalid")) unflag(ta, promptErr); });
+    promptWrap.append(headRow, ta, promptErr);
     body.appendChild(promptWrap);
 
     const optRow = el("div", "repeat-opts-row");
     const maxWrap = el("div", "field-wrap repeat-max-wrap");
-    maxWrap.appendChild(el("label", "", "Max rounds (optional)"));
+    const maxLabel = el("label", "", "Max rounds (optional)");
+    maxLabel.htmlFor = "repeat-max-input";
+    // A text field with the numeric keypad, not type="number": that one turns "5-" or "1e" into "" (GOV.UK Design
+    // System, "Asking for whole numbers"), and readRepeatMax checks the digits itself.
     maxInput = el("input", "field");
-    maxInput.type = "number";
-    maxInput.min = "1";
-    maxInput.max = "1000";
+    maxInput.id = "repeat-max-input";
+    maxInput.type = "text";
+    maxInput.inputMode = "numeric";
+    maxInput.autocomplete = "off";
+    maxInput.spellcheck = false;
     maxInput.placeholder = "Unlimited";
     maxInput.value = initialMax;
-    maxWrap.append(maxInput, el("div", "hint", "Leave blank to keep repeating until you click Turn off."));
+    maxInput.setAttribute("aria-describedby", MAX_HINT);
+    maxErr = el("p", "error-text repeat-err");
+    maxErr.id = "repeat-max-err";
+    maxErr.setAttribute("role", "alert");
+    maxErr.hidden = true;
+    maxInput.addEventListener("input", () => { if (maxInput.hasAttribute("aria-invalid")) unflag(maxInput, maxErr, MAX_HINT); });
+    const maxHint = el("p", "d repeat-hint", "Leave blank to keep repeating until you click Turn off.");
+    maxHint.id = MAX_HINT;
+    maxWrap.append(maxLabel, maxInput, maxErr, maxHint);
     optRow.appendChild(maxWrap);
     body.appendChild(optRow);
 
@@ -3186,4 +3240,6 @@ const submitSlash = submit;
 submit = function () { closeSlash(); return submitSlash(); };
 
 $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeDialog(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("modal").hidden) { e.stopImmediatePropagation(); closeDialog(); } }, true);
+// Esc closes the dialog, unless the command list was opened over it (Ctrl+K; .palette z-index 80 > #modal 70): that is on
+// top, so its own Esc (look.js) goes first and the dialog stays.
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("modal").hidden && !document.querySelector(".palette:not([hidden])")) { e.stopImmediatePropagation(); closeDialog(); } }, true);

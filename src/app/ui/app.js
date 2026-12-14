@@ -15,7 +15,9 @@ const S = {
   own: [], question: null, permission: null, replaying: false, sessions: [], running: [], mcp: [], attached: [],
   // A short id (the background service's) → the saved conversation it is. Both name the same thing.
   sessionsById: new Map(),
-  lastEsc: 0, stick: true, asked: "", scopes: new Map(),
+  // The two-press stop: lastEsc is when a first Esc that closed nothing was pressed; escArmed is that time handed on to
+  // the very next Esc press, and 0 if a press in between was taken by something else.
+  lastEsc: 0, escArmed: 0, stick: true, asked: "", scopes: new Map(),
   // A conversation is being put on screen: it is built out of sight and shown once, at its end.
   loading: false, opening: null, unseen: new Set(), unseenThink: new Set(),
 };
@@ -487,14 +489,48 @@ function userMessage(text, queued, isAnswer) {
 }
 function note(text, cls = "note") { endStream(); return add(el("div", cls, text)); }
 
+// Each line of a unified diff with what it is. A file's "--- name" and "+++ name" headings come only before
+// its first "@@" hunk (GNU diffutils, "Detailed Description of Unified Format"); inside a hunk the first
+// character alone decides, so a removed "-- note" (written "--- note"), a removed "---" fence or an added
+// "++i;" is a change like any other. A hunk ends once the lines counted in its "@@" heading have come, or at
+// the next "@@" or "diff" line. Kinds: file, hunk, add, del, ctx (an unchanged line of a hunk) and meta (the
+// rest: "diff --git", "index", "\ No newline at end of file", ...). Every view of a change reads it here.
+function readDiff(text) {
+  const out = [];
+  let left = null; // [old, new] lines still to come in this hunk; null outside a hunk
+  for (const line of String(text || "").split("\n")) {
+    let kind;
+    if (line.startsWith("@@")) {
+      const m = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+      left = m ? [m[1] === undefined ? 1 : +m[1], m[2] === undefined ? 1 : +m[2]] : [Infinity, Infinity];
+      kind = "hunk";
+    } else if (line.startsWith("diff ")) {
+      left = null;
+      kind = "meta";
+    } else if (left) {
+      const c = line[0];
+      if (c === "+") { left[1]--; kind = "add"; }
+      else if (c === "-") { left[0]--; kind = "del"; }
+      else if (c === "\\") kind = "meta";
+      else { left[0]--; left[1]--; kind = "ctx"; }
+    } else if (/^(---|\+\+\+)[ \t]/.test(line)) {
+      kind = "file";
+    } else {
+      kind = line[0] === "+" ? "add" : line[0] === "-" ? "del" : "meta";
+    }
+    if (left && left[0] <= 0 && left[1] <= 0) left = null;
+    out.push({ line, kind });
+  }
+  return out;
+}
+const DIFF_CLASS = { add: "diff-add", del: "diff-del", hunk: "diff-at" };
 function colourDiff(pre, text) {
   pre.textContent = "";
   pre.classList.add("is-diff");
   const frag = document.createDocumentFragment();
-  for (const line of text.split("\n")) {
-    if (line.startsWith("+++") || line.startsWith("---")) continue;
-    const cls = line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : line.startsWith("@@") ? "diff-at" : "diff-ctx";
-    frag.appendChild(el("span", cls, line));
+  for (const { line, kind } of readDiff(text)) {
+    if (kind === "file") continue;
+    frag.appendChild(el("span", DIFF_CLASS[kind] || "diff-ctx", line));
   }
   pre.appendChild(frag);
 }
@@ -948,9 +984,20 @@ function answer(text) {
 }
 
 // ---------- The bar at the top and the meter ----------
-function closeMenus() {
-  document.querySelectorAll(".menu").forEach((m) => (m.hidden = true));
+// Puts away the menus of the top bar and the composer (More, +, folder, model, mode) and says whether one was showing,
+// so the Esc that closed it goes no further. With restoreFocus (Esc), focus that was inside the menu goes back to the
+// button that opened it (WAI-ARIA APG Menu Button); a click outside or on an item leaves focus where the click put it.
+function closeMenus(restoreFocus = false) {
+  let closed = false, opener = null;
+  document.querySelectorAll(".menu").forEach((m) => {
+    if (m.hidden) return;
+    if (m.getClientRects().length) closed = true;
+    if (restoreFocus && m.contains(document.activeElement)) opener = m.parentElement && m.parentElement.querySelector(".select-btn");
+    m.hidden = true;
+  });
   document.querySelectorAll(".select-btn[aria-expanded]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+  if (opener && opener.offsetParent !== null) opener.focus({ preventScroll: true });
+  return closed;
 }
 function modelBrand(m) {
   const hay = `${(m && m.id) || ""} ${(m && m.name) || ""} ${(m && m.subscription) || ""} ${(m && m.provider) || ""}`.toLowerCase();
@@ -1094,14 +1141,14 @@ function drawModelMenu(menu, st) {
   // Someone is typing in it or moving through it: leave it as it is.
   if (!menu.hidden && menu.contains(document.activeElement)) return;
   const all = S.models;
-  const sig = JSON.stringify([!!(S.boot && S.boot.signedIn), S.boot && S.boot.team ? S.boot.team.id : "", st.model, all.map((m) => [m.id, m.name, m.provider, m.team_name, m.team_provider, m.local, m.local_runtime, m.local_size, m.subscription, m.free, m.free_until, m.context_length, m.capabilities?.vision, m.capabilities?.video, m.capabilities?.audio, m.capabilities?.reasoning, m.pricing?.input_per_1m, m.pricing?.output_per_1m])]);
+  const pinned = loadPinnedModels();
+  const sig = JSON.stringify([!!(S.boot && S.boot.signedIn), S.boot && S.boot.team ? S.boot.team.id : "", st.model, [...pinned].sort(), all.map((m) => [m.id, m.name, m.provider, m.team_name, m.team_provider, m.local, m.local_runtime, m.local_size, m.subscription, m.free, m.free_until, m.context_length, m.capabilities?.vision, m.capabilities?.video, m.capabilities?.audio, m.capabilities?.reasoning, m.pricing?.input_per_1m, m.pricing?.output_per_1m])]);
   if (menu.dataset.sig === sig) return;
   menu.dataset.sig = sig;
   menu.textContent = "";
 
   const counts = { cloud: 0, sub: 0, local: 0, team: 0, byok: 0 };
   for (const m of all) counts[modelSource(m)]++;
-  const pinned = loadPinnedModels();
   let activeTab = "all";
   let typedQuery = "";
 
@@ -1126,6 +1173,10 @@ function drawModelMenu(menu, st) {
   menu.appendChild(headBox);
 
   const list = el("div", "menu-list");
+  // The menu is a dialog (index.html); its rows hold a pick and a pin button, so they form a named group, not a
+  // listbox (which may own only options, WAI-ARIA 1.2). The model in use is marked aria-current.
+  list.setAttribute("role", "group");
+  list.setAttribute("aria-label", "Models");
   const CAP_ICONS = {
     reasoning: { title: "Reasoning / thinking", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.1 3.3 3.3 1.1-3.3 1.1L8 11l-1.1-3.3L3.6 6.6l3.3-1.1z"/></svg>' },
     vision: { title: "Vision (sees images)", svg: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></svg>' },
@@ -1143,6 +1194,7 @@ function drawModelMenu(menu, st) {
 
     const pick = el("button", "m-pick");
     pick.type = "button";
+    if (isCurrent) pick.setAttribute("aria-current", "true");
     const badge = el("span", `m-brand ${brand.cls}`, brand.glyph);
     badge.setAttribute("aria-hidden", "true");
 
@@ -1201,8 +1253,10 @@ function drawModelMenu(menu, st) {
       if (pinned.has(m.id)) pinned.delete(m.id);
       else pinned.add(m.id);
       savePinnedModels(pinned);
+      delete menu.dataset.sig;
       renderTabs();
       fill();
+      if (window.onCrewModelsRefreshed) window.onCrewModelsRefreshed();
     });
 
     row.append(pick, pin);
@@ -1404,6 +1458,24 @@ function drawSessions() {
 }
 
 // ---------- Settings ----------
+// A field in Settings is named by the title shown with it and described by the words under it
+// (WCAG 2.1 SC 4.1.2 and 1.3.1, techniques ARIA16 and ARIA1): a placeholder such as "no limit" or
+// "100" is not a name, and a <select> has none at all. A field that already has a name keeps it.
+let settingsFieldIds = 0;
+function nameRowFields(title, about, ...controls) {
+  for (const c of controls) {
+    if (!c || !c.matches) continue;
+    for (const f of c.matches("input, select, textarea") ? [c] : c.querySelectorAll("input, select, textarea")) {
+      if (f.type === "hidden" || f.hasAttribute("aria-label") || f.hasAttribute("aria-labelledby") || (f.labels && f.labels.length)) continue;
+      if (!title.id) title.id = `set-field-${++settingsFieldIds}`;
+      f.setAttribute("aria-labelledby", title.id);
+      if (about && about.textContent.trim() && !f.hasAttribute("aria-describedby")) {
+        if (!about.id) about.id = `${title.id}-about`;
+        f.setAttribute("aria-describedby", about.id);
+      }
+    }
+  }
+}
 function settingsSig() {
   const s = S.settings || {};
   const b = S.boot || {};
@@ -1433,7 +1505,7 @@ function drawSettingsNow() {
   const keep = body.scrollTop;
   body.textContent = "";
   const group = (title) => { const g = el("section", "group"); g.appendChild(el("h3", "", title)); body.appendChild(g); return g; };
-  const row = (g, name, about, control) => { const r = el("div", "row"); const d = el("div"); d.append(el("div", "n", name), el("div", "d", about)); if (control.getAttribute("role") === "switch") control.setAttribute("aria-label", name); r.append(d, control); g.appendChild(r); return r; };
+  const row = (g, name, about, control) => { const r = el("div", "row"); const d = el("div"); const n = el("div", "n", name), a = el("div", "d", about); d.append(n, a); if (control.getAttribute("role") === "switch") control.setAttribute("aria-label", name); nameRowFields(n, a, control); r.append(d, control); g.appendChild(r); return r; };
   const sw = (on, change) => {
     let cur = !!on;
     const b = el("button", "switch");
@@ -1627,6 +1699,15 @@ function drawAttached() {
 }
 function stop() { post({ t: "stop" }); }
 
+// The sign-in card is a modal dialog and holds the keyboard like Settings and the dialogs (theme.js lists it with
+// them; WAI-ARIA APG Dialog (Modal), WCAG 2.1 SC 2.1.1 and 2.4.3). Its buttons come and go as it waits for the code,
+// fails or closes, so after each change the layers follow at once: focus never stays on a button just hidden, on
+// <body>, or on the control behind the card that opened it, and #main is no longer inert when the message box takes focus.
+function holdSignIn() { if (window.syncFocusLayers) window.syncFocusLayers(); }
+function closeSignIn() { $("signin").hidden = true; post({ t: "signin_cancel" }); holdSignIn(); }
+// The controls in the card that can be seen, in order: the ones Tab goes round.
+function signinControls() { return [...$("signin").querySelectorAll("button, [href], input, select, textarea")].filter((n) => !n.disabled && n.getClientRects().length > 0); }
+
 function openSignIn(startNow) {
   $("signin-title").textContent = "Sign in to LessStrict";
   $("signin-about").textContent = "Optional — unlock LessStrict cloud models, free promotional models, one-click site deploys, and Remote Control. Subscriptions, local models, and API keys work without an account.";
@@ -1641,6 +1722,7 @@ function openSignIn(startNow) {
     $("signin-go").hidden = true;
     post({ t: "signin" });
   }
+  holdSignIn();
 }
 window.openSignIn = openSignIn;
 
@@ -1684,6 +1766,9 @@ window.ls = {
         $("signin").hidden = booted;
         $("shell").hidden = !booted;
         $("app").classList.remove("loading");
+        // Before the message box takes focus below: a sign-in card that just closed has left #main inert until the
+        // layers follow. On the first screen the keyboard goes into the card instead.
+        holdSignIn();
         if (booted) {
           $("version").textContent = m.version;
           if (typeof drawAccount === "function") drawAccount();
@@ -1716,8 +1801,8 @@ window.ls = {
         drawSessions();
         break;
       case "mcp": S.mcp = m.list; if (!$("settings").hidden) drawSettings(); break;
-      case "signin": $("signin").hidden = false; $("signin-code").hidden = false; $("signin-code-value").textContent = m.code; $("signin-go").hidden = true; $("signin-error").hidden = true; $("signin-skip").textContent = "Cancel — stay in local mode"; break;
-      case "signin_done": $("signin").hidden = true; $("signin-code").hidden = true; $("signin-go").hidden = false; break;
+      case "signin": $("signin").hidden = false; $("signin-code").hidden = false; $("signin-code-value").textContent = m.code; $("signin-go").hidden = true; $("signin-error").hidden = true; $("signin-skip").textContent = "Cancel — stay in local mode"; holdSignIn(); break;
+      case "signin_done": $("signin").hidden = true; $("signin-code").hidden = true; $("signin-go").hidden = false; holdSignIn(); break;
       case "signin_error": {
         $("signin").hidden = false;
         $("signin-error").textContent = m.text; $("signin-error").hidden = false; $("signin-code").hidden = true; $("signin-go").hidden = false; $("signin-go").textContent = "Try again";
@@ -1729,6 +1814,7 @@ window.ls = {
           : m.unreachable ? "Check your internet connection, then try again — or continue in local mode with your local models, subscriptions, and API keys."
           : "Optional — unlock LessStrict cloud models, free promotional models, one-click site deploys, and Remote Control.";
         $("signin-noproxy").hidden = !m.proxy;
+        holdSignIn();
         break;
       }
       case "image": S.attached.push({ path: m.path, name: m.name }); drawAttached(); break;
@@ -1781,9 +1867,37 @@ if (window.chrome && window.chrome.webview) {
 }
 
 // ---------- Wiring ----------
-$("signin-go").addEventListener("click", () => { $("signin-go").hidden = true; $("signin-error").hidden = true; post({ t: "signin" }); });
-$("signin-noproxy").addEventListener("click", () => { $("signin-noproxy").hidden = true; $("signin-error").hidden = true; post({ t: "proxy_off" }); post({ t: "signin" }); });
-if ($("signin-skip")) $("signin-skip").addEventListener("click", () => { $("signin").hidden = true; post({ t: "signin_cancel" }); });
+$("signin-go").addEventListener("click", () => { $("signin-go").hidden = true; $("signin-error").hidden = true; post({ t: "signin" }); holdSignIn(); });
+$("signin-noproxy").addEventListener("click", () => { $("signin-noproxy").hidden = true; $("signin-error").hidden = true; post({ t: "proxy_off" }); post({ t: "signin" }); holdSignIn(); });
+if ($("signin-skip")) $("signin-skip").addEventListener("click", closeSignIn);
+// While the sign-in card is open it has the keys before anything else on the page: app.js is the first script to
+// listen, and this listens on the window, capturing. Nothing behind the card (the message box, a waiting
+// "Make this change?" and its Y/A/N, an answer's 1-9, Ctrl+K, Ctrl+N, Ctrl+, and the other shortcuts) gets a key.
+// Tab and Shift+Tab go round its buttons, Enter and Space press the one with focus, and Esc closes it once LS Code
+// is running; on the first screen, where the card is the way in, Esc does nothing. The browser keeps its own keys
+// (zoom, copy) except the ones LS Code answers to. The file viewer, drawn above the card, has the keys itself (media.js).
+window.addEventListener("keydown", (e) => {
+  if ($("signin").hidden || ($("media-lightbox") && !$("media-lightbox").hidden)) return;
+  e.stopImmediatePropagation();
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const all = signinControls();
+    const at = all.indexOf(document.activeElement);
+    const to = all[at < 0 ? (e.shiftKey ? all.length - 1 : 0) : (at + (e.shiftKey ? all.length - 1 : 1)) % all.length];
+    if (to) to.focus();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    if (S.boot && (S.boot.ready || S.boot.signedIn)) closeSignIn();
+    S.lastEsc = 0;
+  } else if (((e.key === "Enter" || e.key === " ") && !$("signin").contains(e.target)) || ((e.ctrlKey || e.metaKey) && !e.altKey && /^[nkbfdm,/]$/i.test(e.key))) {
+    e.preventDefault();
+  }
+}, true);
+// The two-press stop (the Esc listener at the end of this file) needs two presses in a row that closed nothing. Every Esc
+// hands the first press on from S.lastEsc to S.escArmed here, before the / list, the Crew, Channels and Marketplace pages,
+// the file viewer (later scripts, on the window too), a dialog, the command list, the drawer or a popup can take it: a
+// press one of them took in between leaves nothing armed. The sign-in card, above, clears it itself.
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") { S.escArmed = S.lastEsc; S.lastEsc = 0; } }, true);
 $("send").addEventListener("click", () => (stopsNow() ? stop() : submit()));
 $("input").addEventListener("input", () => { grow(); clearTimeout(Kept.timer); Kept.timer = setTimeout(() => Kept.set("draft", $("input").value), 300); });
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } });
@@ -1905,7 +2019,15 @@ $("title").addEventListener("click", () => {
   input.focus(); input.select();
   let done = false;
   const finish = (save) => { if (done) return; done = true; if (save) post({ t: "cmd", cmd: { Rename: input.value.trim() } }); input.replaceWith(b); b.textContent = save && input.value.trim() ? input.value.trim() : S.state?.title || S.asked || "New conversation"; };
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); });
+  // Enter keeps the new name and Esc puts the old one back. The key is the field's alone: an Esc here never goes on to
+  // say No to a waiting permission or count towards stopping the task. Focus goes back to the title (WCAG 2.4.3).
+  input.addEventListener("keydown", (e) => {
+    if ((e.key !== "Enter" && e.key !== "Escape") || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    finish(e.key === "Enter");
+    b.focus({ preventScroll: true });
+  });
   input.addEventListener("blur", () => finish(true));
 });
 // Adaptive sidebar refresh: faster while tasks are running, calm when idle.
@@ -1927,12 +2049,18 @@ document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && e.key === ",") { e.preventDefault(); return $("open-settings").click(); }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
   if (e.key === "Escape") {
-    if (!$("signin").hidden && S.boot && (S.boot.ready || S.boot.signedIn)) { $("signin").hidden = true; post({ t: "signin_cancel" }); return; }
-    if (!$("settings").hidden) { $("settings").hidden = true; return; }
-    closeMenus();
-    if (S.permission) return decide("Deny");
-    // Stopping takes two presses, so a slip of the finger does not throw work away.
-    if (S.busy) { if (Date.now() - S.lastEsc < 1500) { stop(); S.lastEsc = 0; } else { S.lastEsc = Date.now(); toast("Press Esc again to stop the task", 1500); } }
+    // One Esc closes the one thing on top and nothing under it (WAI-ARIA APG Menu Button and Dialog). The sign-in card,
+    // the file viewer, the / and @ lists, the Crew, Channels and Marketplace pages, a dialog, the command list, the drawer,
+    // the find box, the title and message editors take their Esc before it gets here; one that marked it as taken
+    // (preventDefault) did too, and so did the input method when it cancels what is being composed. Settings, then a
+    // menu, then the account menu, find bar or usage popover come next. Only an Esc that closed none of these reaches
+    // the last two: No to a waiting "Make this change?", then the two-press stop.
+    if (e.defaultPrevented || e.isComposing) return;
+    if (!$("settings").hidden) { e.preventDefault(); $("settings").hidden = true; return; }
+    if (closeMenus(true) || (window.closeStudioPopups && window.closeStudioPopups())) { e.preventDefault(); return; }
+    if (S.permission) { e.preventDefault(); return decide("Deny"); }
+    // Stopping takes two presses in a row, so a slip of the finger does not throw work away.
+    if (S.busy) { if (S.escArmed && Date.now() - S.escArmed < 1500) { S.escArmed = 0; stop(); } else { S.lastEsc = Date.now(); toast("Press Esc again to stop the task", 1500); } }
     return;
   }
   if (S.permission && !window.channelsPage?.state?.open && !window.crewPage?.state?.open && !window.marketplacePage?.state?.open && (!typing || (document.activeElement === $("input") && $("input").value === ""))) {

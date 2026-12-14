@@ -536,6 +536,9 @@
   flex: none;
 }
 .mlb-close { flex: none; margin-left: 4px; }
+/* The two Tab stops at the viewer's edges (media.js) only hand the keyboard round to its other end: out of the
+   grid, no room, never seen, and still focusable (no display: none or visibility: hidden). */
+.mlb-trap { position: absolute; top: 0; left: 0; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; }
 
 .mlb-stage {
   flex: 1;
@@ -546,6 +549,9 @@
   justify-content: center;
   overflow: auto;
 }
+/* Keyboard focus on what fills the stage (the video, a picture or text that scrolls) is drawn inside its edge:
+   the stage clips whatever is drawn outside it. */
+.mlb-stage > :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .mlb-pdf {
   width: 100%;
   height: 100%;

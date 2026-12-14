@@ -26,20 +26,21 @@
     <p class="boot-note">Starting LS Code…</p>
   </section>
 
-  <section id="signin" class="center-screen signin-overlay" hidden>
+  <!-- A modal dialog wherever it is opened from: it holds the keyboard (theme.js layers, app.js keys). -->
+  <section id="signin" class="center-screen signin-overlay" role="dialog" aria-modal="true" aria-labelledby="signin-title" aria-describedby="signin-about" hidden>
     <div class="signin-card">
       <div class="mark" aria-hidden="true"><svg viewBox="0 0 64 64"><path class="m-fg" d="M13 13h9v29h14v9H13V13z"/><path class="m-fg" d="M28 13h23v23h-9V22H28V13z"/><rect class="m-ac" x="42" y="42" width="9" height="9" rx="1.5"/></svg></div>
       <h1 id="signin-title">Sign in to LessStrict</h1>
       <p class="muted" id="signin-about">Optional — unlock LessStrict cloud models, free promotional models, one-click site deploys, and Remote Control. Subscriptions, local models, and API keys work without an account.</p>
-      <div id="signin-code" class="code-box" hidden>
+      <div id="signin-code" class="code-box" role="status" aria-live="polite" aria-atomic="true" hidden>
         <span class="muted">Confirm this code in your browser</span>
         <strong id="signin-code-value"></strong>
-        <span class="waiting"><i class="dot"></i> Waiting for you to approve…</span>
+        <span class="waiting"><i class="dot" aria-hidden="true"></i> Waiting for you to approve…</span>
       </div>
-      <p id="signin-error" class="error-text" hidden></p>
-      <button id="signin-go" class="btn primary">Sign in with browser</button>
-      <button id="signin-noproxy" class="btn" hidden>Connect without the proxy</button>
-      <button id="signin-skip" class="btn">Continue without an account</button>
+      <p id="signin-error" class="error-text" role="alert" hidden></p>
+      <button id="signin-go" class="btn primary" type="button">Sign in with browser</button>
+      <button id="signin-noproxy" class="btn" type="button" hidden>Connect without the proxy</button>
+      <button id="signin-skip" class="btn" type="button">Continue without an account</button>
     </div>
   </section>
 
@@ -184,7 +185,7 @@
             </div>
             <span class="rule" aria-hidden="true"></span>
             <div class="select up" id="where"><button class="select-btn where-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="Project folder"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h6.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/></svg><span class="v" id="where-name"></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" role="listbox" hidden></div></div>
-            <div class="select up" id="model-select"><button class="select-btn model-effort-btn" aria-haspopup="listbox" aria-expanded="false" title="Choose AI model and thinking effort"><span id="model-brand-dot" class="model-brand-dot" aria-hidden="true"></span><span class="v" id="model-name"></span><span class="model-effort-pill" id="model-effort-pill" hidden></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu model-effort-menu" role="listbox" hidden></div></div>
+            <div class="select up" id="model-select"><button class="select-btn model-effort-btn" aria-haspopup="dialog" aria-expanded="false" title="Choose AI model and thinking effort"><span id="model-brand-dot" class="model-brand-dot" aria-hidden="true"></span><span class="v" id="model-name"></span><span class="model-effort-pill" id="model-effort-pill" hidden></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu model-effort-menu" role="dialog" aria-label="Choose AI model and thinking effort" hidden></div></div>
             <span class="grow"></span>
             <div class="select up" id="mode-select"><button class="select-btn mode-btn" aria-haspopup="listbox" aria-expanded="false" title="What the AI may do without asking"><i class="mode-dot" aria-hidden="true"></i><span class="v" id="mode-name">Ask</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button><div class="menu" id="mode" role="radiogroup" aria-label="What may happen without asking" hidden>
               <button data-mode="ask" role="radio"><span class="n">Ask</span><span class="d">Asks before every file change and every command</span></button>

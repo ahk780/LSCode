@@ -564,18 +564,24 @@ impl<'a> Scene<'a> {
         // Databases. The words of SQL only count where a database is being talked to.
         let quiet = matches!(first, "echo" | "printf" | "grep" | "rg" | "findstr" | "select-string" | "cat" | "type" | "get-content" | "write-host" | "write-output" | "gh");
         let sql_client = matches!(first, "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd") || any(&[" psql ", " mysql ", " mariadb ", " sqlite3 ", " sqlcmd "]);
-        let other_client = matches!(first, "mongosh" | "mongo" | "redis-cli" | "npx" | "node" | "python" | "python3" | "py" | "bun" | "deno" | "php" | "ruby" | "wrangler" | "supabase" | "turso") || any(&[" mongosh ", " redis-cli "]);
+        let other_client = matches!(first, "mongosh" | "mongo" | "redis-cli" | "valkey-cli" | "npx" | "pnpx" | "bunx" | "node" | "python" | "python3" | "py" | "bun" | "deno" | "php" | "ruby" | "wrangler" | "supabase" | "turso") || any(&[" mongosh ", " redis-cli ", " valkey-cli "]);
         // A line of a script fed to a database, which starts with the statement itself.
         let statement = first == "drop" || (first == "truncate" && second == "table") || (first == "delete" && second == "from");
         if sql_client || other_client || statement {
             if let Some(why) = sql_reason(&all, sql_client || statement) {
                 return Some(why);
             }
-            if any(&["dropdatabase(", ".drop()", "flushall", "flushdb", ".deletemany({})"]) {
+            // Read with their spaces, so "flush all" in a sentence is not FLUSHALL.
+            if any(&["flushall", "flushdb"]) {
+                return Some(DATA);
+            }
+            // A call says the same with or without spaces in it: deleteMany({ }) is deleteMany({}).
+            let compact: String = all.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            if WIPING_CALLS.iter().any(|n| compact.contains(n)) {
                 return Some(DATA);
             }
         }
-        if (!quiet && any(&["db:drop", "db:reset", "migrate reset", "migrate:fresh", "migrate:reset", "--force-reset", "db reset"])) || matches!(first, "dropdb" | "dropuser") {
+        if (!quiet && wipes_database(first, words, &all, &self.vars)) || matches!(first, "dropdb" | "dropuser") {
             return Some(DATA);
         }
         // Containers on this computer, and things in the cloud.
@@ -896,6 +902,111 @@ fn expression_from_the_internet(lower: &str) -> bool {
     let mut words = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
     let runs = words.clone().any(|w| w == "iex" || w == "invoke-expression");
     runs && (lower.contains("downloadstring") || words.any(|w| matches!(w, "irm" | "iwr" | "invoke-webrequest" | "invoke-restmethod" | "curl" | "wget")))
+}
+
+/// Calls in a one-line program that delete every record or a whole collection or database:
+/// MongoDB (mongosh, PyMongo, Mongoose) and Prisma Client. Written in small letters without
+/// spaces; a call that names the records it deletes (a filter, a where) does not match.
+const WIPING_CALLS: [&str; 12] = [
+    "dropdatabase(",
+    "drop_database(",
+    "dropcollection(",
+    "drop_collection(",
+    ".drop()",
+    ".deletemany()",
+    ".deletemany({})",
+    ".deletemany({},",
+    ".deletemany({where:{}})",
+    ".delete_many({})",
+    ".delete_many({},",
+    ".remove({})",
+];
+
+/// Tasks of database tools that throw away every table or every row, written the way their
+/// own documentation writes them, so a script name or a word in a sentence does not match.
+const WIPING_TASKS: [&str; 26] = [
+    // Rails.
+    "db:drop",
+    "db:reset",
+    "db:purge",
+    "db:truncate_all",
+    "db:seed:replant",
+    "schema:load",
+    "db:structure:load",
+    // Laravel and AdonisJS.
+    "db:wipe",
+    "migrate:fresh",
+    "migrate:reset",
+    "migrate:refresh",
+    "migration:fresh",
+    "migration:reset",
+    "migration:refresh",
+    // Prisma and Supabase.
+    "migrate reset",
+    "--force-reset",
+    "--accept-data-loss",
+    "db reset",
+    // TypeORM and Doctrine.
+    "schema:drop",
+    "database:drop",
+    // Sequelize.
+    "migrate:undo:all",
+    // Ecto.
+    "ecto.drop",
+    "ecto.reset",
+    // Flyway and Liquibase run from Maven or Gradle.
+    "flyway:clean",
+    "flywayclean",
+    "liquibase:dropall",
+];
+
+/// Whether a database tool is told to throw away a whole database: drop it, empty every table,
+/// or undo every migration (which drops the tables they made). The everyday commands of the
+/// same tools (migrate, push, undoing one step, deleting the rows a filter names) pass.
+/// `all` is the whole command in small letters; `vars` the names the line has set so far, as
+/// in `VERSION=0 rails db:migrate`.
+fn wipes_database(first: &str, words: &[String], all: &str, vars: &HashMap<String, String>) -> bool {
+    if WIPING_TASKS.iter().any(|n| all.contains(n)) {
+        return true;
+    }
+    let word = |w: &str| has(words, w);
+    // A program named anywhere in the line: `docker run flyway/flyway clean`, `./manage.py flush`.
+    let tool = |name: &str| words.iter().any(|w| head(w) == name);
+    // Words that follow one another.
+    let run = |seq: &[&str]| words.windows(seq.len()).any(|ws| ws.iter().zip(seq).all(|(w, s)| w.eq_ignore_ascii_case(s)));
+    // Django: flush empties every table; reset_db (django-extensions) drops the database.
+    let django = tool("manage.py") || tool("django-admin") || run(&["-m", "django"]);
+    if django && (word("flush") || word("reset_db")) {
+        return true;
+    }
+    // Every migration undone: Knex, Ecto, Diesel, AdonisJS, Rails, Alembic and Flask-Migrate.
+    if ((all.contains("migrate:rollback") || all.contains("ecto.rollback")) && word("--all"))
+        || (tool("diesel") && (word("revert") || word("redo")) && word("--all"))
+        || (all.contains("migration:rollback") && (word("--batch=0") || run(&["--batch", "0"])))
+        || (all.contains("db:migrate") && (word("version=0") || vars.get("version").is_some_and(|v| unquoted(v) == "0")))
+        || run(&["downgrade", "base"])
+    {
+        return true;
+    }
+    // EF Core, from the dotnet tool or the Package Manager Console: 0 undoes every migration.
+    let ef = (tool("dotnet") && word("ef")) || tool("dotnet-ef");
+    if (ef && (run(&["database", "drop"]) || run(&["database", "update", "0"]))) || first == "drop-database" || (first == "update-database" && word("0")) {
+        return true;
+    }
+    // SQLx and Diesel drop the database, or drop it and make it again.
+    if (tool("sqlx") || tool("diesel")) && (run(&["database", "drop"]) || run(&["database", "reset"])) {
+        return true;
+    }
+    // Drizzle Kit: --force says yes to every statement that loses data.
+    if tool("drizzle-kit") && word("push") && word("--force") {
+        return true;
+    }
+    // Flyway clean and Liquibase drop-all remove everything in the schemas they look after.
+    if (tool("flyway") && word("clean")) || (tool("liquibase") && (word("drop-all") || word("dropall"))) {
+        return true;
+    }
+    // Doctrine fixtures empty every table first, unless told to add to what is there.
+    all.contains("doctrine:fixtures:load") && !word("--append")
 }
 
 /// Why a statement would lose data, when it would. `text` is in small letters. `known` says the
@@ -1428,6 +1539,134 @@ mod tests {
         }
         for fine in ["select * from users where id = 1", "delete from sessions where expires < now()", "update users set name = 'x' where id = 3", "DELETE FROM t\nWHERE id = 1", "insert into t values (1)", "select last_update from t", "create table drops (id int)"] {
             assert_eq!(sql(fine), None, "{fine}");
+        }
+    }
+
+    #[test]
+    fn tools_that_wipe_a_whole_database_ask_and_their_everyday_commands_pass() {
+        all_caught(&[
+            // Prisma
+            ("npx prisma db push --accept-data-loss", "database"),
+            ("bunx prisma db push --accept-data-loss", "database"),
+            ("node -e \"await prisma.user.deleteMany()\"", "database"),
+            ("node -e \"await prisma.user.deleteMany({ where: {} })\"", "database"),
+            // Laravel and AdonisJS
+            ("php artisan db:wipe --force", "database"),
+            ("php artisan migrate:refresh --seed --force", "database"),
+            ("node ace migration:fresh", "database"),
+            ("node ace migration:rollback --batch=0", "database"),
+            ("node ace migration:rollback --batch 0", "database"),
+            // Django
+            ("python manage.py flush --noinput", "database"),
+            ("./manage.py flush", "database"),
+            ("django-admin flush --settings=app.settings", "database"),
+            ("python -m django flush", "database"),
+            ("python manage.py reset_db --noinput", "database"),
+            // Rails
+            ("bin/rails db:schema:load", "database"),
+            ("bin/rails db:structure:load", "database"),
+            ("bin/rails db:purge", "database"),
+            ("bin/rails db:truncate_all", "database"),
+            ("rails db:seed:replant", "database"),
+            ("rails db:migrate VERSION=0", "database"),
+            ("VERSION=0 bin/rails db:migrate", "database"),
+            ("$env:VERSION = 0; bin/rails db:migrate", "database"),
+            // TypeORM, Doctrine, Drizzle Kit, Sequelize, Knex
+            ("npx typeorm schema:drop -d src/data-source.ts", "database"),
+            ("php bin/console doctrine:schema:drop --force", "database"),
+            ("php bin/console doctrine:database:drop --force", "database"),
+            ("php bin/console doctrine:fixtures:load -n", "database"),
+            ("npx drizzle-kit push --force", "database"),
+            ("npx sequelize-cli db:migrate:undo:all", "database"),
+            ("npx knex migrate:rollback --all", "database"),
+            // Ecto, SQLx, Diesel, EF Core
+            ("mix ecto.drop", "database"),
+            ("mix ecto.reset", "database"),
+            ("mix ecto.rollback --all", "database"),
+            ("sqlx database drop -y", "database"),
+            ("cargo sqlx database reset -y", "database"),
+            ("diesel database reset", "database"),
+            ("diesel migration revert --all", "database"),
+            ("diesel migration redo --all", "database"),
+            ("dotnet ef database drop --force", "database"),
+            ("dotnet ef database update 0", "database"),
+            ("Drop-Database", "database"),
+            ("Update-Database -Migration 0", "database"),
+            // Alembic, Flask-Migrate, Flyway, Liquibase
+            ("alembic downgrade base", "database"),
+            ("flask db downgrade base", "database"),
+            ("flyway -cleanDisabled=false clean", "database"),
+            ("docker run --rm flyway/flyway clean", "database"),
+            ("mvn flyway:clean", "database"),
+            ("./gradlew flywayClean", "database"),
+            ("liquibase drop-all", "database"),
+            ("liquibase dropAll", "database"),
+            ("mvn liquibase:dropAll", "database"),
+            // MongoDB, PyMongo, Redis-like servers: spaces inside a call change nothing.
+            ("mongosh app --eval \"db.users.deleteMany({})\"", "database"),
+            ("mongosh app --eval \"db.users.deleteMany({ })\"", "database"),
+            ("mongosh app --eval \"db.users.deleteMany( {} )\"", "database"),
+            ("mongosh app --eval \"db.getCollection('users').deleteMany({})\"", "database"),
+            ("mongosh app --eval \"db.users.remove({})\"", "database"),
+            ("mongosh app --eval \"db.dropDatabase()\"", "database"),
+            ("python -c \"from pymongo import MongoClient; MongoClient().app.users.delete_many({})\"", "database"),
+            ("python -c \"from pymongo import MongoClient; MongoClient().drop_database('app')\"", "database"),
+            ("python -c \"from pymongo import MongoClient; MongoClient().app.drop_collection('users')\"", "database"),
+            ("valkey-cli FLUSHALL", "database"),
+            ("redis-cli -n 2 flushdb", "database"),
+        ]);
+        all_pass(&[
+            "npx prisma migrate dev",
+            "npx prisma db push",
+            "npx prisma generate",
+            "python manage.py migrate",
+            "python manage.py sqlflush",
+            "python manage.py shell -c \"print(1)\"",
+            "pytest tests/test_reset_db.py",
+            "python -m pytest -k flush",
+            "npx drizzle-kit push",
+            "npx drizzle-kit generate",
+            "rails db:migrate",
+            "rails db:migrate VERSION=20240101000000",
+            "rails db:rollback",
+            "bin/rails db:prepare",
+            "php artisan migrate --force",
+            "php artisan migrate:rollback",
+            "php artisan migrate:status",
+            "node ace migration:run",
+            "node ace migration:rollback",
+            "npx sequelize-cli db:migrate:undo",
+            "npx knex migrate:rollback",
+            "npx knex migrate:latest",
+            "mix ecto.migrate",
+            "mix ecto.rollback",
+            "sqlx migrate run",
+            "diesel migration run",
+            "diesel migration revert",
+            "dotnet ef database update",
+            "dotnet ef migrations add Init",
+            "Update-Database",
+            "alembic upgrade head",
+            "alembic downgrade -1",
+            "flask db upgrade",
+            "flyway migrate",
+            "liquibase update",
+            "php bin/console doctrine:fixtures:load --append",
+            "mongosh app --eval \"db.users.deleteMany({ status: 'old' })\"",
+            "mongosh app --eval \"db.users.find({})\"",
+            "node -e \"prisma.session.deleteMany({ where: { expired: true } })\"",
+            "python -c \"db.users.delete_many({'age': 1})\"",
+            "redis-cli GET key",
+            "yarn test -t \"drop table\"",
+            "pnpm test -- --grep \"deleteMany({})\"",
+            "grep -rn \"db:wipe\" app",
+            "rg \"manage.py flush\" docs",
+            "echo \"python manage.py flush\"",
+            "git commit -m \"Stop using migrate:refresh and db:wipe\"",
+        ]);
+        // On a server the same commands ask too.
+        for line in ["cd /srv/app && php artisan db:wipe --force", "python manage.py flush --noinput", "npx prisma db push --accept-data-loss"] {
+            assert!(remote(line).is_some_and(|s| s.contains("database")), "{line} -> {:?}", remote(line));
         }
     }
 

@@ -149,14 +149,42 @@
 
     const stage = el("div", "mlb-stage");
     sheet.append(head, stage);
-    overlay.appendChild(sheet);
+    // Tab past the last control comes round to the first, and Shift+Tab before the first goes round to the last:
+    // two stops at the edges that are never seen and hand the keyboard on at once. The controls of a video, an
+    // audio player or a PDF keep their own Tab order inside, which a check of the focused element cannot see.
+    const edge = (dir) => {
+      const stop = el("span", "mlb-trap");
+      stop.tabIndex = 0;
+      stop.setAttribute("aria-hidden", "true");
+      stop.addEventListener("focus", () => focusEdge(sheet, dir));
+      return stop;
+    };
+    overlay.append(edge(-1), sheet, edge(1));
 
     overlay.addEventListener("mousedown", (e) => {
-      if (e.target === overlay) closeLightbox();
+      if (e.target !== overlay) return;
+      // Kept from the click itself, which would take focus off what the viewer gives it back to.
+      e.preventDefault();
+      closeLightbox();
     });
     ($("app") || document.body).appendChild(overlay);
+    // It holds the keyboard as Settings and the dialogs do (theme.js): what is behind it is made inert, the
+    // keyboard starts on Close, and it goes back to what opened the viewer when the viewer closes.
+    if (window.registerFocusLayer) window.registerFocusLayer(overlay, () => closeBtn);
     lightbox = { overlay, sheet, badge, title, sub, actions, stage };
     return lightbox;
+  }
+
+  // The first (dir 1) or last (dir -1) control in the viewer that takes focus. A scrolled picture or text box
+  // is tried too: the browser lets the keyboard into one only when it can scroll.
+  const TABBABLE = "button, [href], input, select, textarea, iframe, video, audio, [tabindex], .mlb-code, .mlb-img-wrap";
+  function focusEdge(root, dir) {
+    const all = [...root.querySelectorAll(TABBABLE)].filter((n) => n.getAttribute("tabindex") !== "-1" && !n.disabled && n.getClientRects().length > 0);
+    if (dir < 0) all.reverse();
+    for (const n of all) {
+      n.focus({ preventScroll: true });
+      if (document.activeElement === n) return;
+    }
   }
 
   function closeLightbox() {
@@ -167,13 +195,21 @@
     lightbox.stage.textContent = "";
     lightbox.overlay.hidden = true;
     lbZoom = 0;
+    if (window.syncFocusLayers) window.syncFocusLayers();
   }
 
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && lightbox && !lightbox.overlay.hidden) {
+  // Drawn above everything else, so it has the keys first (window, capture): Esc closes the viewer and nothing
+  // under it, and Ctrl+K does not open the command list underneath it, where that list would take Enter and the
+  // arrow keys from the viewer's own buttons.
+  window.addEventListener("keydown", (e) => {
+    if (!lightbox || lightbox.overlay.hidden) return;
+    if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
       closeLightbox();
+    } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      e.stopPropagation();
     }
   }, true);
 
@@ -276,6 +312,7 @@
     );
 
     lb.overlay.hidden = false;
+    if (window.syncFocusLayers) window.syncFocusLayers();
   }
 
   // ========================================================================

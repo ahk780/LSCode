@@ -295,8 +295,8 @@ toolCard = function (e) {
       pre.textContent = step.command;
       t.body.insertBefore(el("div", "tool-label", "The command"), pre);
     } else if (pre && access === "Write") {
-      const lines = (e.detail || "").split("\n").filter((l) => !l.startsWith("+++") && !l.startsWith("---"));
-      const [plus, minus] = [lines.filter((l) => l.startsWith("+")).length, lines.filter((l) => l.startsWith("-")).length];
+      const kinds = readDiff(e.detail).map((d) => d.kind);
+      const [plus, minus] = [kinds.filter((k) => k === "add").length, kinds.filter((k) => k === "del").length];
       if (plus || minus) { const d = el("span", "tool-delta"); if (plus) d.appendChild(el("b", "add", `+${plus}`)); if (minus) d.appendChild(el("b", "del", `−${minus}`)); card.querySelector(".tool-head").insertBefore(d, t.meta); }
       t.body.insertBefore(el("div", "tool-label", "The change"), pre);
     }

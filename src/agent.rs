@@ -193,6 +193,58 @@ fn tell(events: &mpsc::UnboundedSender<Event>, transcript: &Mutex<Vec<Event>>, e
     let _ = events.send(e);
 }
 
+/// The tag a crew robot on a subscription CLI wraps each board action in (see `crew::apply_board_blocks`).
+const BOARD_TAG: &str = "<lscode_board>";
+
+/// Passes on one thing a subscription CLI says while it works. In a person's own session it is
+/// shown the moment it comes, as always. A crew robot's words (`seat_active`) are held back in
+/// `buffered_text` instead: the board blocks in them run only once the turn is over, and until then
+/// nobody can tell which part of them is a block. What the robot said before one of its own steps
+/// is shown just before that step and kept in `flushed`, unless it holds a board block: that waits
+/// for the end of the turn, where [`finish_robot_reply`] shows the rest. So each part of a robot's
+/// reply is shown once, in its place, and never with the raw JSON of a block that ran.
+fn forward_sub_event(ev: crate::subscriptions::SubEvent, seat_active: bool, buffered_text: &mut String, flushed: &mut Vec<String>, events: &mpsc::UnboundedSender<Event>, transcript: &Mutex<Vec<Event>>) {
+    use crate::subscriptions::SubEvent;
+    match ev {
+        SubEvent::Text(t) if seat_active => buffered_text.push_str(&t),
+        SubEvent::Text(t) => tell(events, transcript, Event::Text(t)),
+        SubEvent::Reasoning(r) => {
+            let _ = events.send(Event::Reasoning(r));
+        }
+        SubEvent::ToolStarted { id, summary, detail, access } => {
+            if !buffered_text.trim().is_empty() && !buffered_text.contains(BOARD_TAG) {
+                let said = std::mem::take(buffered_text);
+                tell(events, transcript, Event::Text(said.clone()));
+                flushed.push(said);
+            }
+            tell(events, transcript, Event::ToolStarted { id, summary, detail, access });
+        }
+        SubEvent::ToolFinished { id, ok, output } => tell(events, transcript, Event::ToolFinished { id, ok, output }),
+    }
+}
+
+/// Ends a crew robot's subscription CLI turn. The board blocks in what it said since its last step
+/// are run (`apply` is `crew::apply_board_blocks` for its seat) and shown as steps of their own;
+/// then the rest of its words is shown once, without the blocks that ran, or, when nothing else is
+/// left, what the blocks did. Returns the whole reply as it was shown, to keep in the conversation.
+fn finish_robot_reply(buffered_text: String, flushed: Vec<String>, apply: impl FnOnce(&str) -> (String, Vec<(String, ToolOutput)>), events: &mpsc::UnboundedSender<Event>, transcript: &Mutex<Vec<Event>>) -> String {
+    let (cleaned, applied) = apply(&buffered_text);
+    let last = if applied.is_empty() {
+        buffered_text
+    } else {
+        for (idx, (summary, out)) in applied.iter().enumerate() {
+            let id = format!("board-bridge-{idx}");
+            tell(events, transcript, Event::ToolStarted { id: id.clone(), summary: summary.clone(), detail: None, access: Access::Read });
+            tell(events, transcript, Event::ToolFinished { id, ok: out.ok, output: out.content.clone() });
+        }
+        if !cleaned.is_empty() { cleaned } else { applied.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join("; ") }
+    };
+    if !last.trim().is_empty() {
+        tell(events, transcript, Event::Text(last.clone()));
+    }
+    flushed.iter().chain([&last]).map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Totals {
     pub requests: u64,
@@ -4230,10 +4282,16 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         } else {
             prompt.to_string()
         };
-        if self.settings.short_replies {
+        if self.settings.short_replies && self.settings.seat.is_none() {
             full_prompt.push_str("\n\n[Reply style: Short replies enabled. Do the work thoroughly, then keep your final reply as short and easy for a human to scan as possible (1-4 brief lines or tight bullets; plain language, no long recap unless asked).]");
         }
+        if let Some(seat) = &self.settings.seat {
+            full_prompt.push_str(&crate::crew::cli_board_bridge_prompt(seat, self.mode));
+        }
         let (events, transcript) = (&self.events, &self.transcript);
+        // A crew robot's words wait until its board blocks have run (see `forward_sub_event`).
+        let seat_active = self.settings.seat.is_some();
+        let (mut buffered_text, mut flushed) = (String::new(), Vec::new());
         let outcome = crate::subscriptions::run_turn(
             &self.model,
             &full_prompt,
@@ -4243,25 +4301,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             resume_id.as_deref(),
             false,
             cancel,
-            |ev| match ev {
-                crate::subscriptions::SubEvent::Text(t) => tell(events, transcript, Event::Text(t)),
-                crate::subscriptions::SubEvent::Reasoning(r) => {
-                    let _ = events.send(Event::Reasoning(r));
-                }
-                crate::subscriptions::SubEvent::ToolStarted { id, summary, detail, access } => {
-                    tell(events, transcript, Event::ToolStarted { id, summary, detail, access });
-                }
-                crate::subscriptions::SubEvent::ToolFinished { id, ok, output } => {
-                    tell(events, transcript, Event::ToolFinished { id, ok, output });
-                }
-            },
+            |ev| forward_sub_event(ev, seat_active, &mut buffered_text, &mut flushed, events, transcript),
         )
         .await;
+        // A turn that did not end well runs no board block, as before: what a robot said and was
+        // not shown yet is shown as it was said.
+        if outcome.is_err() && !buffered_text.is_empty() {
+            tell(events, transcript, Event::Text(std::mem::take(&mut buffered_text)));
+        }
 
         match outcome {
-            Ok(res) => {
+            Ok(mut res) => {
                 if let Some(sid) = res.session_id.filter(|s| !s.is_empty()) {
                     self.external_sessions.insert(kind.id().to_string(), sid);
+                }
+                if let Some(seat) = &self.settings.seat {
+                    res.text = finish_robot_reply(buffered_text, flushed, |said| crate::crew::apply_board_blocks(seat, said), events, transcript);
                 }
                 if !res.text.is_empty() {
                     self.messages.push(Msg::Assistant {
@@ -7138,6 +7193,146 @@ mod tests {
         ] {
             assert!(!announces_more(done), "should end: {done}");
         }
+    }
+
+    #[test]
+    fn a_robots_cli_reply_is_shown_once_and_never_with_the_board_blocks_that_ran() {
+        use crate::subscriptions::SubEvent;
+        // A crew of its own in a home of its own, so the board blocks really run.
+        struct HomeGuard(PathBuf);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("lscode_robot_reply_{}", uuid::Uuid::new_v4().simple()));
+        let cwd = tmp.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(tmp.clone()));
+        let _guard = HomeGuard(tmp.clone());
+        let spec: crate::crew::Spec = serde_json::from_value(json!({
+            "name": "Reply Check",
+            "mission": "Find small web agencies and offer them our API.",
+            "stages": [{ "name": "found" }, { "name": "checked" }],
+            "robots": [{ "name": "Scout", "job": "Search the web for small web agencies and add each one.", "gives": ["found"], "every": "30m" }]
+        }))
+        .unwrap();
+        let crew = crate::crew::create(&spec, &cwd).unwrap().crew;
+        let seat = crate::crew::Seat { crew: crew.id.clone(), robot: crew.robots[0].id.clone() };
+
+        let said = |t: &str| SubEvent::Text(t.to_string());
+        let step = |id: &str, summary: &str| SubEvent::ToolStarted { id: id.to_string(), summary: summary.to_string(), detail: None, access: Access::Read };
+        let done = |id: &str| SubEvent::ToolFinished { id: id.to_string(), ok: true, output: "ok".to_string() };
+        // What a person reading the session sees, one line per entry.
+        let lines = |evs: &[Event]| -> Vec<String> {
+            evs.iter()
+                .map(|ev| match ev {
+                    Event::Text(t) => format!("text: {t}"),
+                    Event::ToolStarted { id, summary, .. } => format!("step {id}: {summary}"),
+                    Event::ToolFinished { id, ok, .. } => format!("done {id}: {ok}"),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        // One turn through the two helpers run_subscription_turn uses. Gives back what the transcript
+        // keeps, what went out live, the reply kept in the conversation, and the crew's feed line
+        // (crew.rs keeps the text after the last step).
+        let turn = |seat_active: bool, evs: Vec<SubEvent>| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let transcript = Mutex::new(Vec::new());
+            let (mut held, mut flushed) = (String::new(), Vec::new());
+            for ev in evs {
+                forward_sub_event(ev, seat_active, &mut held, &mut flushed, &tx, &transcript);
+            }
+            let reply = if seat_active { finish_robot_reply(held, flushed, |t| crate::crew::apply_board_blocks(&seat, t), &tx, &transcript) } else { held };
+            let (mut sent, mut answer) = (Vec::new(), String::new());
+            while let Ok(ev) = rx.try_recv() {
+                match &ev {
+                    Event::Text(t) => answer.push_str(t),
+                    Event::ToolStarted { .. } => answer.clear(),
+                    _ => {}
+                }
+                sent.push(ev);
+            }
+            (lines(&transcript.into_inner().unwrap()), lines(&sent), reply, answer)
+        };
+
+        // Words before a step of its own, then a reply with a block in it: each part once, in its
+        // place, and the block only as the step it became.
+        let (kept, sent, reply, answer) = turn(
+            true,
+            vec![
+                said("Let me look at the board first."),
+                step("cli-1", "Read crew.md"),
+                done("cli-1"),
+                said("Found one lead.\n"),
+                said("<lscode_board>{\"action\":\"add\",\"title\":\"Northwind Labs\",\"key\":\"northwind.dev\"}</lscode_board>"),
+                said("\nReady for Checker."),
+            ],
+        );
+        assert_eq!(
+            kept,
+            vec![
+                "text: Let me look at the board first.",
+                "step cli-1: Read crew.md",
+                "done cli-1: true",
+                "step board-bridge-0: Add to the board: Northwind Labs",
+                "done board-bridge-0: true",
+                "text: Found one lead.\n\nReady for Checker.",
+            ]
+        );
+        assert_eq!(sent, kept, "what went out live is what the transcript keeps");
+        assert!(kept.iter().all(|l| !l.contains(BOARD_TAG) && !l.contains("northwind.dev")), "{kept:#?}");
+        assert_eq!(reply, "Let me look at the board first.\n\nFound one lead.\n\nReady for Checker.");
+        assert_eq!(answer, "Found one lead.\n\nReady for Checker.", "the crew's feed line is the reply after the last step");
+        assert_eq!(crate::crew::load(&crew.id).unwrap().items.iter().filter(|i| i.title == "Northwind Labs").count(), 1, "the block ran once");
+
+        // Words that hold a block are not shown before the step that follows them: the block runs
+        // when the turn ends, and the words come once, after it, without it.
+        let (kept, _, reply, _) = turn(
+            true,
+            vec![
+                said("Noting where I am. <lscode_board>{\"action\":\"status\",\"text\":\"Checking batch 2\"}</lscode_board>"),
+                step("cli-2", "Run the tests"),
+                done("cli-2"),
+                said("Tests pass."),
+            ],
+        );
+        assert_eq!(kept, vec!["step cli-2: Run the tests", "done cli-2: true", "step board-bridge-0: Checking batch 2", "done board-bridge-0: true", "text: Noting where I am. Tests pass."]);
+        assert_eq!(reply, "Noting where I am. Tests pass.");
+        assert_eq!(crate::crew::load(&crew.id).unwrap().status[&seat.robot].doing, "Checking batch 2");
+
+        // Only blocks after the last step: what they did is the reply's last line.
+        let (kept, _, reply, answer) = turn(
+            true,
+            vec![said("Moving it on."), step("cli-3", "Read the notes"), done("cli-3"), said("<lscode_board>{\"action\":\"status\",\"text\":\"Done with batch 2\"}</lscode_board>")],
+        );
+        assert_eq!(kept, vec!["text: Moving it on.", "step cli-3: Read the notes", "done cli-3: true", "step board-bridge-0: Done with batch 2", "done board-bridge-0: true", "text: Done with batch 2"]);
+        assert_eq!((reply.as_str(), answer.as_str()), ("Moving it on.\n\nDone with batch 2", "Done with batch 2"));
+
+        // A reply without a block is shown once, as it was said.
+        let (kept, sent, reply, _) = turn(true, vec![said("All "), said("checked.")]);
+        assert_eq!((kept.clone(), reply.as_str()), (vec!["text: All checked.".to_string()], "All checked."));
+        assert_eq!(sent, kept);
+        // A block that could not run stays in the reply beside the failed step that says why.
+        let broken = "<lscode_board>{\"action\":\"status\",\"text\":\"He said \"hi\" today\"}</lscode_board>";
+        let (kept, _, _, _) = turn(true, vec![said(broken)]);
+        assert_eq!(kept, vec!["step board-bridge-0: Board block not run".to_string(), "done board-bridge-0: false".to_string(), format!("text: {broken}")]);
+
+        // A person's own session: every piece goes out the moment it comes, as before, and nothing
+        // is held back. A robot's words wait.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let transcript = Mutex::new(Vec::new());
+        let (mut held, mut flushed) = (String::new(), Vec::new());
+        forward_sub_event(said("Hello "), false, &mut held, &mut flushed, &tx, &transcript);
+        assert!(matches!(rx.try_recv(), Ok(Event::Text(t)) if t == "Hello "), "shown at once");
+        forward_sub_event(said("Hello "), true, &mut held, &mut flushed, &tx, &transcript);
+        assert!(rx.try_recv().is_err() && held == "Hello ", "a robot's words wait for the end of its turn");
+        let (kept, sent, reply, _) = turn(false, vec![said("Hello "), said("there."), step("cli-4", "Read a file"), done("cli-4"), said("Done.")]);
+        assert_eq!(sent, vec!["text: Hello ", "text: there.", "step cli-4: Read a file", "done cli-4: true", "text: Done."]);
+        assert_eq!(kept, vec!["text: Hello there.", "step cli-4: Read a file", "done cli-4: true", "text: Done."]);
+        assert_eq!(reply, "", "nothing is held back");
     }
 
     #[test]

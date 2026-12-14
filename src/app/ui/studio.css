@@ -17,7 +17,7 @@
   --line-strong: #343a48;
   --ink: #f2efe9;
   --ink-2: #a2a6b1;
-  --ink-3: #6c717e;
+  --ink-3: #8e93a0; /* muted text: >= 4.5:1 (WCAG 1.4.3) on --bg-0..--bg-4, --code-bg, --code-head */
   --accent: #ee8b2e;
   --accent-2: #f5a352;
   --accent-strong: #f5a352;
@@ -71,7 +71,7 @@
   --line-strong: #c7c3b7;
   --ink: #151619;
   --ink-2: #545761;
-  --ink-3: #7e828e;
+  --ink-3: #5c606a; /* muted text: >= 4.5:1 (WCAG 1.4.3) on --bg-0..--bg-4, --code-bg, --code-head */
   --accent: #c85a17;
   --accent-2: #a9480e;
   --accent-strong: #a9480e;
@@ -1867,6 +1867,14 @@ body {
 .repeat-field-head label {
   margin: 0;
 }
+/* The two field names read like every other form label in a dialog (.field-row .lab), and each sits above its field. */
+.repeat-field-head label,
+.repeat-max-wrap > label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+}
 .repeat-reuse-btn {
   padding: 3px 8px;
   border-radius: 7px;
@@ -1894,9 +1902,31 @@ body {
 }
 .repeat-max-wrap {
   flex: 1;
+  display: grid;
+  gap: 6px;
+  justify-items: start;
 }
 .repeat-max-wrap input {
   max-width: 170px;
+}
+/* What is wrong with a field is written under it in --bad and its border turns --bad as well (WCAG 2.1 SC 3.3.1, 1.4.1). */
+.repeat-err {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.repeat-ta + .repeat-err {
+  margin-top: 6px;
+}
+.repeat-ta[aria-invalid="true"],
+.repeat-max-wrap input[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+.repeat-ta[aria-invalid="true"]:focus,
+.repeat-max-wrap input[aria-invalid="true"]:focus {
+  border-color: var(--bad);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 32%, transparent);
 }
 .repeat-check {
   display: inline-flex;
@@ -2342,14 +2372,25 @@ mark.find-hit.cur { background: var(--accent); color: var(--accent-ink); }
 
 /* Responsive tightening */
 @media (max-width: 980px) {
+  /* Here the inspector floats over the conversation instead of sitting beside it, so it must paint above #composer
+     (z-index 20 in media.css), which otherwise hides its last rows at full scroll (WCAG 2.2 SC 2.4.11), and under
+     every layer meant to cover it. Ladder: #scroll 1 < #to-bottom 5 < docked .inspector 15 < #composer 20 < .menu 30
+     < this drawer 35 < #settings 40 < #find-bar 45 < #side-veil 50 < #side 55 < #modal 70 < .palette, .acct-pop 80
+     < .signin-overlay 90 < #media-lightbox 95 < #drop-veil 100 < .toast 120. Its width is not held to the docked 56vw. */
   .inspector {
     position: fixed;
     top: 0;
     right: 0;
     bottom: 0;
+    z-index: 35;
     width: min(440px, 92vw);
+    max-width: 92vw;
     box-shadow: var(--shadow-lg);
   }
+  /* The composer's own lists (tools, folder, model, mode, / commands, @ files, usage) are painted inside its layer, so
+     while one is open the composer comes back above the drawer and the list is never cut by it; it drops under the
+     drawer again as soon as the list closes. Opening the drawer closes them first (studio.js closeCoveredPops). */
+  #composer:has(.menu:not([hidden]), #slash:not([hidden]), #mention-pop:not([hidden]), #usage-pop:not([hidden])) { z-index: 36; }
   .welcome .ideas { grid-template-columns: 1fr !important; }
 }
 
