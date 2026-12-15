@@ -38,8 +38,28 @@ const LOCAL_KNOWN_EXT = /^(?:pdf|mp4|m4v|webm|mov|ogv|mkv|mp3|wav|ogg|oga|m4a|fl
 function unescHtml(s) {
   return String(s).replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 }
+function parseFileTarget(raw) {
+  let s = String(raw || "").trim();
+  if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1).trim();
+  let line = null;
+  // Strip #L123 or #L123-L456 fragment first
+  const hashM = s.match(/#L(\d+)(?:-L?\d+)?$/i);
+  if (hashM) {
+    line = parseInt(hashM[1], 10) || null;
+    s = s.slice(0, hashM.index);
+  }
+  // Strip query string / remaining fragment
+  s = s.split(/[?#]/)[0];
+  // Strip trailing :line, :line:col, or :line-line (preserving Windows drive letter C:\)
+  const colonM = s.match(/:(\d+)(?::\d+|-\d+)?$/);
+  if (colonM && colonM.index > 1) {
+    if (!line) line = parseInt(colonM[1], 10) || null;
+    s = s.slice(0, colonM.index);
+  }
+  return { clean: s, line };
+}
 function localExtOf(raw) {
-  const clean = String(raw).split(/[?#]/)[0];
+  const { clean } = parseFileTarget(raw);
   const m = clean.match(/\.([A-Za-z0-9]{1,10})$/);
   return m ? m[1].toLowerCase() : "";
 }
@@ -68,11 +88,10 @@ function isLocalLinkTarget(rawEsc) {
   return !/^[a-z0-9-]+\.(?:com|org|net|io|ai|sh|dev|app|co|gg|me|xyz|tv|uk|de|fr|jp)$/i.test(t);
 }
 function prettyFileHint(raw) {
-  let s = String(raw).trim();
-  if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1).trim();
+  let { clean: s } = parseFileTarget(raw);
   if (/^file:\/\//i.test(s)) {
     s = s.replace(/^file:\/\/(?:localhost)?/i, "");
-    try { s = decodeURIComponent(s.split(/[?#]/)[0]); } catch { s = s.split(/[?#]/)[0]; }
+    try { s = decodeURIComponent(s); } catch {}
     if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
   }
   return s;
@@ -80,13 +99,15 @@ function prettyFileHint(raw) {
 function renderLocalFileLink(labelEsc, targetEsc) {
   let raw = unescHtml(targetEsc).trim();
   if (raw.startsWith("<") && raw.endsWith(">")) raw = raw.slice(1, -1).trim();
+  const parsed = parseFileTarget(raw);
   const ext = localExtOf(raw);
   const kind = localKindOf(ext);
   const hint = prettyFileHint(raw);
   const baseName = hint.split(/[\\/]/).filter(Boolean).pop() || hint;
-  const shown = labelEsc && labelEsc.trim() ? fmtInline(labelEsc) : esc(baseName);
+  const shown = labelEsc && labelEsc.trim() ? fmtInline(labelEsc) : esc(parsed.line ? `${baseName}:${parsed.line}` : baseName);
   const badgeTxt = ext ? ext.toUpperCase().slice(0, 4) : "FILE";
-  return `<a class="file-link fl-${kind}" href="#" data-file-path="${esc(raw)}" data-file-label="${esc(unescHtml(labelEsc || "") || baseName)}" data-file-kind="${kind}" title="${esc(hint)}"><span class="fl-tag">${esc(badgeTxt)}</span><span class="fl-name">${shown}</span></a>`;
+  const lineAttr = parsed.line ? ` data-file-line="${parsed.line}"` : "";
+  return `<a class="file-link fl-${kind}" href="#" data-file-path="${esc(parsed.clean)}"${lineAttr} data-file-label="${esc(unescHtml(labelEsc || "") || baseName)}" data-file-kind="${kind}" title="${esc(parsed.line ? `${hint}:${parsed.line}` : hint)}"><span class="fl-tag">${esc(badgeTxt)}</span><span class="fl-name">${shown}</span></a>`;
 }
 function inline(s) {
   s = esc(s);
@@ -881,6 +902,7 @@ function onEvent(ev) {
       // Either a new conversation, or a saved one that follows at once. Which of the two is known
       // a moment later, so the page is drawn then: an empty one is not flashed in between.
       // Its task list is its own: the one on screen goes, and comes back when its conversation does.
+      if (window.clearStudioFind) window.clearStudioFind(true);
       beginLoad(null, true);
       $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); endStream(); S.thinking = null; S.lastThink = null; S.asked = ""; S.lastUserPrompt = ""; if (S.state) S.state.repeat = null; forgetPlan(); drawTop(); if (window.drawRepeatBar) window.drawRepeatBar();
       break;
@@ -1037,7 +1059,9 @@ const EFFORT_HINTS = {
   medium: "Thorough everyday coding",
   high: "Deep multi-step reasoning",
   max: "Maximum thinking depth",
-  xhigh: "Maximum thinking depth",
+  xhigh: "Extra-high thinking depth",
+  ultra: "Ultra-deep reasoning",
+  persistent: "Maximum sustained reasoning",
 };
 function drawModelButtonEffort(model, st) {
   const dot = $("model-brand-dot");
@@ -1483,7 +1507,7 @@ function settingsSig() {
     !!b.signedIn, b.version || "", b.email || "", b.plan || "", !!b.store,
     S.state ? S.state.budget_usd ?? "" : "",
     !!s.browser_own, !!s.browser_windows, !!s.browser_pointer_off, !!s.sounds_off,
-    !!s.short_replies, !!s.auto_route, !!s.compact_off, s.temperature ?? "",
+    !!s.short_replies, !!s.auto_route, !!s.compact_off, !!s.verify_on_finish_off, s.temperature ?? "",
     !!s.guard_off, !!s.browser_sensitive_off, !!s.secrets_hidden, !!s.auto_update_off,
     S.browserInfo ? (S.browserInfo.extensions || []).join("|") : "",
   ]);
@@ -1578,7 +1602,8 @@ function drawSettingsNow() {
   const g2 = group("Work");
   row(g2, "Short replies", "When work is done, keep replies as short and easy to scan as possible instead of long recaps. Off by default; stays on or off until you change it.", sw(!!s.short_replies, (on) => { set({ short_replies: on }); if (window.syncToolsIndicator) window.syncToolsIndicator(); }));
   row(g2, "Auto routing", "A faster, cheaper model takes the tasks it judges simple.", sw(s.auto_route, (on) => set({ auto_route: on })));
-  row(g2, "Make room by itself", "Clears old output and, if needed, summarizes a long conversation before it stops fitting.", sw(!s.compact_off, (on) => set({ compact_off: !on })));
+  row(g2, "Make room by itself", "Clears old output, pre-warms summaries in the background, and compacts before the conversation stops fitting.", sw(!s.compact_off, (on) => set({ compact_off: !on })));
+  row(g2, "Verify edits automatically", "Runs live LSP diagnostics and project build/test checks before accepting code edits as finished.", sw(!s.verify_on_finish_off, (on) => set({ verify_on_finish_off: !on })));
   const budget = el("input", "field");
   budget.type = "number"; budget.min = "0"; budget.step = "0.5"; budget.placeholder = "no limit";
   budget.value = S.state && S.state.budget_usd ? S.state.budget_usd : "";
@@ -1590,7 +1615,7 @@ function drawSettingsNow() {
   temp.addEventListener("change", () => set({ temperature: temp.value === "" ? null : Math.min(2, Math.max(0, Number(temp.value))) }));
   row(g2, "Temperature", "How freely the model picks its words, 0 to 2. Empty leaves it to the model.", temp);
   row(g2, "Guard", "In ask and auto-edit, asks before anything that can do real damage: deleting outside the project, dropping data, rewriting git history, running a program straight off the internet, publishing. Full access asks nothing.", sw(!s.guard_off, (on) => set({ guard_off: !on })));
-  row(g2, "Hold sensitive browser steps", "Off: the AI signs in, solves CAPTCHAs and checks out by itself. On: it asks you first before typing a password, a one-time code or card details, or pressing a button that pays, orders or closes an account. Full access asks nothing.", sw(!s.browser_sensitive_off, (on) => set({ browser_sensitive_off: !on })));
+  row(g2, "Hold sensitive browser steps", "Off: the AI signs in, solves CAPTCHAs and checks out by itself. On: it asks you first before typing a password, a one-time code or card details, pressing a button that pays, orders or closes an account, or giving a website a file from outside the project or with secrets in it. Full access asks nothing.", sw(!s.browser_sensitive_off, (on) => set({ browser_sensitive_off: !on })));
   row(g2, "Secret firewall", "Hides keys and passwords found in files and output from the AI.", sw(!!s.secrets_hidden, (on) => set({ secrets_hidden: on })));
 
   const g5 = group("About");
@@ -1608,8 +1633,15 @@ function drawSettingsNow() {
 // ---------- Sending ----------
 function submit() {
   const input = $("input");
-  let text = input.value.trim();
+  const rawTyped = input.value.trim();
+  let text = rawTyped;
   if (!text && !S.attached.length) return;
+  if (rawTyped && Array.isArray(S.sent)) {
+    if (S.sent[S.sent.length - 1] !== rawTyped) S.sent.push(rawTyped);
+    if (S.sent.length > 200) S.sent.shift();
+    S.sentAt = -1;
+    S.sentDraft = "";
+  }
   if (S.attached.length) text += `${text ? "\n\n" : ""}Attached: ${S.attached.map((a) => `"${a.path}"`).join(" ")}`;
   S.justAttached = S.attached;
   S.attached = [];
@@ -1623,6 +1655,13 @@ function submit() {
   S.stick = true;
   if (S.question && !S.permission) return answer(text);
   if (S.goalMode && window.sendGoal) return window.sendGoal(text);
+  // Inline `!command` shell execution directly from chat input (zero LLM tokens; output enters context).
+  if (text.startsWith("!")) {
+    const cmd = text.slice(1).trim();
+    if (!cmd) return toast("Type a shell command after `!`, e.g. !git status");
+    if (S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish before running an inline !command."); }
+    return post({ t: "cmd", cmd: { RunShellInline: cmd } });
+  }
   // A few commands, for people who know them from the terminal.
   // A skill's name may have hyphens in it: /code-review, /frontend-design.
   const slash = text.match(/^\/([\w-]+)\s*([\s\S]*)$/);
@@ -1640,7 +1679,67 @@ function submit() {
     if (name === "timers") return post({ t: "cmd", cmd: { Timers: rest.trim() } });
     if (name === "sites") return post({ t: "cmd", cmd: { Sites: rest.trim() } });
     if (name === "summary") return post({ t: "cmd", cmd: "ShowSummary" });
+    if (name === "context") {
+      if (window.openUsagePopover) { window.openUsagePopover(); return; }
+      return post({ t: "cmd", cmd: "ShowSummary" });
+    }
+    if (name === "diff") {
+      const arg = rest.trim();
+      if (!arg && window.openDiffInspector) { window.openDiffInspector(); return; }
+      return post({ t: "cmd", cmd: { Diff: arg } });
+    }
+    if (name === "undo") {
+      if (S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish before undoing."); }
+      const n = rest.trim() ? parseInt(rest.trim(), 10) : null;
+      return post({ t: "cmd", cmd: { Undo: Number.isFinite(n) && n > 0 ? n : null } });
+    }
+    if (name === "check" || name === "test") {
+      if (S.busy) { input.value = text; grow(); return toast(`Wait for the current task to finish before running /${name}.`); }
+      const arg = rest.trim();
+      const fullArg = name === "test" ? (arg ? `test ${arg}` : "test") : arg;
+      return post({ t: "cmd", cmd: { Check: fullArg } });
+    }
     if (name === "redo") return post({ t: "cmd", cmd: "Redo" });
+    if (name === "fork") {
+      if (S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish before forking."); }
+      return post({ t: "cmd", cmd: { Fork: { index: null, label: rest.trim() || null } } });
+    }
+    if (name === "resume") {
+      const id = rest.trim();
+      if (!id) return window.openGlobalSearchModal ? window.openGlobalSearchModal("") : toast("Usage: /resume <session-id>");
+      if (S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish before resuming another session."); }
+      return post({ t: "resume", id });
+    }
+    if (name === "init") {
+      if (S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish before running /init."); }
+      return post({ t: "cmd", cmd: "Init" });
+    }
+    if (name === "instructions") return post({ t: "cmd", cmd: "Instructions" });
+    if (name === "lsp") {
+      if (window.openLspInspector) { window.openLspInspector(); return; }
+      return post({ t: "cmd", cmd: "LspStatus" });
+    }
+    if (name === "jump" || name === "timeline") return window.openTimelineJump ? window.openTimelineJump() : toast("No turns in this conversation yet.");
+    if (name === "rules") {
+      if (!rest.trim() && window.openRulesSettings) { window.openRulesSettings(); return; }
+      return post({ t: "cmd", cmd: { Rules: rest.trim() } });
+    }
+    if (name === "search") {
+      if (window.openGlobalSearchModal) { window.openGlobalSearchModal(rest.trim()); return; }
+      return post({ t: "cmd", cmd: { SearchSessions: rest.trim() } });
+    }
+    if (name === "stats") {
+      const n = parseInt(rest.trim(), 10);
+      const days = Number.isFinite(n) && n > 0 ? n : null;
+      if (window.openAnalyticsModal) { window.openAnalyticsModal(days); return; }
+      return post({ t: "cmd", cmd: { Stats: days } });
+    }
+    if (name === "race") {
+      if (S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish before starting a race."); }
+      const parts = rest.trim().match(/^(\S+)\s+(\S+)\s+([\s\S]+)$/);
+      if (!parts) return toast("Usage: /race <model1> <model2> <task>", 5000);
+      return post({ t: "cmd", cmd: { Race: { models: [parts[1], parts[2]], task: parts[3].trim() } } });
+    }
     // A review is a task of its own: sent while another runs, it would reach the AI as the bare word.
     if (name === "review" && S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish first"); }
     if (name === "review") { const typed = `/review${rest.trim() ? " " + rest.trim() : ""}`; userMessage(typed, S.busy); S.own.push(typed); return post({ t: "cmd", cmd: { Submit: typed } }); }
@@ -1663,7 +1762,7 @@ function submit() {
       return;
     }
     if (window.trySkill && window.trySkill(name, rest)) return;
-    return toast(`/${name} is a terminal command. Here you have /goal, /repeat, /short, /review, /redo, /export, /compact, /unload, /clear, /jobs, /timers, /sites, /summary and your own commands (type / to see them all); the rest is in the menu at the top right and in Settings.`, 7000);
+    return toast(`/${name} is a terminal command. Here you have /diff, /undo, /check, /test, /context, /goal, /repeat, /short, /review, /fork, /jump, /resume, /init, /instructions, /race, /search, /stats, /lsp, /rules, /redo, /export, /compact, /unload, /clear, /jobs, /timers, /sites, /summary and your own commands (type / to see them all).`, 7000);
   }
   userMessage(text, S.busy);
   S.own.push(text);
@@ -1795,7 +1894,7 @@ window.ls = {
         if (S.loading) loadProgress();
         break;
       case "sessions":
-        S.sessions = m.list; S.running = m.running || []; S.pinned = m.pinned || []; S.hiddenProjects = m.hidden || []; if (m.cwd) S.cwd = m.cwd;
+        S.sessions = Array.isArray(m.list) ? m.list : []; S.running = m.running || []; S.pinned = m.pinned || []; S.hiddenProjects = m.hidden || []; if (m.cwd) S.cwd = m.cwd;
         // A running conversation is known by its short id; its saved one ties it to a row.
         for (const r of S.running) if (r.id && r.saved) noteSession(r.id, r.saved);
         drawSessions();
@@ -1848,9 +1947,33 @@ window.ls = {
         break;
       }
       case "data": if (m.what === "browser") { S.browserInfo = m.data || { extensions: [] }; if (!$("settings").hidden) drawSettingsIfChanged(); } if (window.onData) window.onData(m); break;
-      case "files": for (const f of m.list) if (!S.attached.some((a) => a.path === f.path)) S.attached.push(f); drawAttached(); $("input").focus(); break;
+      case "files": {
+        for (const f of m.list || []) if (!S.attached.some((a) => a.path === f.path)) S.attached.push(f);
+        drawAttached();
+        const dirs = Array.isArray(m.dirs) ? m.dirs : [];
+        const outside = [];
+        for (const d of dirs) {
+          if (d.rel) {
+            if (window.insertStudioMention) window.insertStudioMention(`${d.rel}/`);
+            else {
+              const inp = $("input");
+              const sp = inp.value && !/\s$/.test(inp.value) ? " " : "";
+              inp.value += `${sp}@${d.rel}/ `;
+              grow();
+            }
+          } else if (d.name) {
+            outside.push(d.name);
+          }
+        }
+        if (outside.length) {
+          toast(`Folder${outside.length > 1 ? "s" : ""} outside this project (${outside.join(", ")}) cannot be attached directly. Switch folders to work there.`, 5500);
+        }
+        $("input").focus();
+        break;
+      }
       case "reset":
         // Another session takes the screen. What it holds follows, and is shown when it is all here.
+        if (window.clearStudioFind) window.clearStudioFind(true);
         beginLoad(null, true);
         S.asked = ""; S.lastUserPrompt = ""; $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); S.streaming = null; S.thinking = null; S.lastThink = null; S.question = null; S.permission = null; S.state = null; S.totals = null; drawUsage(); setBusy(false); forgetPlan(); drawSheet(); if (window.drawRepeatBar) window.drawRepeatBar();
         break;
@@ -1967,8 +2090,15 @@ document.addEventListener("click", (e) => {
   if (a) {
     e.preventDefault();
     if (a.classList.contains("file-link") || a.dataset.filePath) {
-      if (window.onLocalFileLinkClick) window.onLocalFileLinkClick(a, e);
-      else if (a.dataset.filePath) post({ t: "open_file", path: a.dataset.filePath });
+      const line = a.dataset.fileLine ? parseInt(a.dataset.fileLine, 10) : null;
+      const rawPath = a.dataset.filePath || "";
+      if (line && a.dataset.fileKind === "file" && !e.ctrlKey && !e.metaKey && window.openWorkspaceFile && !/^file:\/\//i.test(rawPath) && !/^[A-Za-z]:[\\/]/.test(rawPath)) {
+        window.openWorkspaceFile(rawPath, line);
+      } else if (window.onLocalFileLinkClick) {
+        window.onLocalFileLinkClick(a, e);
+      } else if (rawPath) {
+        post({ t: "open_file", path: rawPath });
+      }
     } else {
       post({ t: "open", url: a.href });
     }
@@ -1992,6 +2122,8 @@ if (typeof ResizeObserver === "function") {
       // invalidate inherited styles across hundreds of messages in #feed.
       const btn = $("to-bottom");
       if (btn) btn.style.setProperty("--composer-h", `${h}px`);
+      const tEl = $("toast");
+      if (tEl) tEl.style.setProperty("--composer-h", `${h}px`);
       if (S.stick && !S.loading) follow();
     }
   }).observe($("composer"));
@@ -2045,8 +2177,22 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && S.boot && (S.boot.ready || S.boot.signedIn)) post({ t: "sessions" });
 });
 document.addEventListener("keydown", (e) => {
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); return $("new-session").click(); }
-  if (e.ctrlKey && e.key === ",") { e.preventDefault(); return $("open-settings").click(); }
+  const mod = e.ctrlKey || e.metaKey;
+  const anyOverlay =
+    ($("signin") && !$("signin").hidden) ||
+    ($("modal") && !$("modal").hidden) ||
+    ($("media-lightbox") && !$("media-lightbox").hidden) ||
+    !!document.querySelector(".palette:not([hidden])");
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
+    if (anyOverlay || ($("settings") && !$("settings").hidden)) return;
+    e.preventDefault();
+    return $("new-session").click();
+  }
+  if (mod && !e.altKey && e.key === ",") {
+    if (anyOverlay) return;
+    e.preventDefault();
+    return $("open-settings").click();
+  }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
   if (e.key === "Escape") {
     // One Esc closes the one thing on top and nothing under it (WAI-ARIA APG Menu Button and Dialog). The sign-in card,

@@ -658,6 +658,14 @@ the 16 basic ones, or none with `NO_COLOR` (`src/tui/colors.rs`). The chosen row
 carries a `›` mark, so it shows whatever the colours do. `LSCODE_COLORS=true|256|16|none` overrides
 the guess.
 
+The screen paints no background of its own, so its letters land on the terminal's background. There
+are two palettes (`src/tui/theme.rs`): one for dark terminals (the usual) and one for light ones,
+each with every text colour at least 4.5:1 (WCAG 2.2 SC 1.4.3) on the backgrounds it is made for and
+on the bars it draws; tests measure every coloured letter of real screens in both. Which one is
+used: `LSCODE_THEME=dark|light` in that terminal, else the choice made with `/theme dark|light|auto`
+or under `/settings` → Colours (saved for new sessions), else what the terminal says in `COLORFGBG`
+(rxvt, Konsole), else dark.
+
 ## MCP servers and skills
 
 MCP servers give the model extra tools. They are saved in `~/.lscode/mcp.json` (the common

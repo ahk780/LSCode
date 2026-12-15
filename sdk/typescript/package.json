@@ -1,0 +1,18 @@
+{
+  "name": "@lessstrict/lscode-sdk",
+  "version": "0.55.0",
+  "description": "Zero-dependency TypeScript / JavaScript SDK for embedding and automating LS Code via HTTP, SSE, Webhooks, and JSON-RPC 2.0.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "Apache-2.0"
+}

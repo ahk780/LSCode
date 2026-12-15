@@ -326,23 +326,28 @@ pub async fn run(sessions: Sessions) {
 
 async fn run_job(sessions: &Sessions, job: &Job) -> String {
     let folder = PathBuf::from(&job.folder);
+    run_headless_task(sessions, &folder, job.mode, &crate::history::scheduled_slot(&job.id), &job.task).await
+}
+
+/// Runs one headless autonomous LS Code turn (reused by both cron schedules and webhook workflows).
+pub async fn run_headless_task(sessions: &Sessions, folder: &std::path::Path, mode: PermissionMode, session_slot: &str, prompt: &str) -> String {
     if !folder.is_dir() {
-        return format!("Not run: the folder {} is not there any more.", job.folder);
+        return format!("Not run: the folder {} is not there any more.", folder.display());
     }
     let mut settings = Settings::for_new_session();
-    settings.permission_mode = job.mode;
+    settings.permission_mode = mode;
     settings.one_shot = true;
     // Saved under the job's own slot: each run replaces the one before. The slot also marks the
     // session as the task's and not the user's, which keeps it out of every list of conversations,
     // while it runs and afterwards.
-    let extras = crate::agent::Extras { session: Some(crate::history::scheduled_slot(&job.id)), ..Default::default() };
-    let session = match crate::daemon::new_session_with(sessions, folder, settings, extras).await {
+    let extras = crate::agent::Extras { session: Some(session_slot.to_string()), ..Default::default() };
+    let session = match crate::daemon::new_session_with(sessions, folder.to_path_buf(), settings, extras).await {
         Ok(s) => s,
         Err(e) => return format!("Not run: {e}"),
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, std::sync::Arc<Event>)>();
     session.shared.lock().unwrap().subs.push(tx);
-    session.handle.send(Command::Submit(job.task.clone()));
+    session.handle.send(Command::Submit(prompt.to_string()));
     let mut answer = String::new();
     let mut refused = 0u32;
     let outcome = tokio::time::timeout(MAX_RUN, async {

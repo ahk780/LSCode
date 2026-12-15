@@ -12,8 +12,9 @@
 //! It is a reader of commands, not a sandbox: it judges the text of what is about to run, so it
 //! catches what a careless or confused AI does, not a program written to get around it.
 //!
-//! Four doors: `command` for a command on this computer, `remote` for one sent to a server,
-//! `sql` for a statement sent to a database, and `file` for a file about to be written.
+//! Five doors: `command` for a command on this computer, `remote` for one sent to a server,
+//! `sql` for a statement sent to a database, `file` for a file about to be written, and
+//! `credential_file` for a file about to be given to a web page.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -1081,6 +1082,64 @@ fn under_home(p: &str) -> Option<String> {
     rest.split_once('/').map(|(_, rest)| rest.to_string())
 }
 
+/// The folders straight in the home folder where programs keep keys for signing in.
+const HOME_KEY_DIRS: &[&str] = &[".ssh/", ".aws/", ".gnupg/", ".kube/", ".docker/", ".config/gcloud/", ".config/gh/"];
+/// The files straight in the home folder where programs keep keys or passwords.
+const HOME_KEY_FILES: &[&str] = &[".git-credentials", ".pypirc", ".netrc", ".npmrc"];
+/// Places that keep keys or passwords wherever they are, as a path in small letters with `/`, and
+/// the names of the files browsers keep saved passwords and sign-ins in: the same ones a command
+/// reading them is asked about (see `check`).
+const KEY_PLACES: &[&str] = &[
+    "/.ssh/id_", "/.aws/credentials", "/.gnupg/", "/.config/gcloud/", "/microsoft/credentials/", "/etc/shadow", "/.kube/config", "/.docker/config.json", "/.netrc", "/keychains/", "/.git-credentials", "/.pypirc", "/.config/gh/hosts",
+];
+const KEY_NAMES: &[&str] = &["login data", "login data for account", "cookies.sqlite"];
+const KEYS_KEPT: &str = "it is where keys for signing in are kept";
+const LS_CODE_OWN: &str = "it is one of LS Code's own files, where its sign-in and settings are kept";
+
+/// Why handing this file to someone else (a web page, through the browser's "upload") should not
+/// happen without a yes: it is where keys, passwords or sign-ins are kept (the places a command
+/// reading them is asked about), or one of LS Code's own files, its sign-in among them. The
+/// pictures in LS Code's uploads folder and the workers' copies of a project are ordinary files.
+/// Looks at the path as written and as it resolves, so a link to a key is the key.
+pub fn credential_file(path: &Path) -> Option<String> {
+    if let Some(reason) = credential_lexical(path) {
+        return Some(reason);
+    }
+    let resolved = crate::tools::canonical_or_ancestor(path);
+    if resolved != path {
+        return credential_lexical(&resolved);
+    }
+    None
+}
+
+fn credential_lexical(path: &Path) -> Option<String> {
+    let p = flat(path);
+    let ordinary = |rest: &str| rest.starts_with("worktrees/") || rest.starts_with("uploads/");
+    let own = flat(&crate::settings::home_dir());
+    // The pictures in the uploads folder and the workers' copies of a project are ordinary, but
+    // a file of keys among them is still a file of keys: those are looked for below.
+    let in_own = p.strip_prefix(&format!("{own}/")).filter(|_| !own.is_empty());
+    if in_own.is_some_and(|rest| !ordinary(rest)) {
+        return Some(LS_CODE_OWN.to_string());
+    }
+    if let Some(rest) = under_home(&p) {
+        let rest = rest.as_str();
+        if HOME_KEY_DIRS.iter().any(|s| rest.starts_with(s)) || HOME_KEY_FILES.contains(&rest) {
+            return Some(KEYS_KEPT.to_string());
+        }
+        // LS Code's usual folder, also when this run keeps its settings somewhere else (an
+        // ordinary file of the folder this run keeps them in was settled above).
+        if in_own.is_none() && rest.strip_prefix(".lscode/").is_some_and(|r| !ordinary(r)) {
+            return Some(LS_CODE_OWN.to_string());
+        }
+    }
+    let name = p.rsplit('/').next().unwrap_or("");
+    if KEY_PLACES.iter().any(|k| p.contains(k)) || KEY_NAMES.contains(&name) || name.starts_with("login.keychain") {
+        return Some("it keeps keys or passwords saved on this computer".to_string());
+    }
+    None
+}
+
 /// Why writing this file should not happen without a yes: it is one of the places a program uses
 /// to start by itself, to sign in, or to run with the system's rights. It looks only at the
 /// path, and says nothing about an ordinary file of a project.
@@ -1115,8 +1174,8 @@ fn file_lexical(path: &Path) -> Option<String> {
     // Files that count because of where they are: straight in the home folder.
     if let Some(rest) = under_home(&p) {
         let rest = rest.as_str();
-        if [".ssh/", ".aws/", ".gnupg/", ".kube/", ".docker/", ".config/gcloud/", ".config/gh/"].iter().any(|s| rest.starts_with(s)) || matches!(rest, ".git-credentials" | ".pypirc" | ".netrc" | ".npmrc") {
-            return Some("it is where keys for signing in are kept".to_string());
+        if HOME_KEY_DIRS.iter().any(|s| rest.starts_with(s)) || HOME_KEY_FILES.contains(&rest) {
+            return Some(KEYS_KEPT.to_string());
         }
         if matches!(rest, ".bashrc" | ".bash_profile" | ".bash_login" | ".zshrc" | ".zprofile" | ".zlogin" | ".profile" | ".zshenv" | ".gitconfig" | ".config/git/config" | ".config/fish/config.fish") || rest.starts_with(".config/fish/conf.d/") || rest.starts_with(".config/autostart/") {
             return Some("it is a file that runs or is trusted every time you sign in or open a terminal".to_string());
@@ -1757,5 +1816,58 @@ mod tests {
         }
         assert_eq!(file(&own.join("worktrees").join("ab12cd34ef").join("src").join("main.rs")), None);
         assert!(file(&own.join("worktrees").join("ab12cd34ef").join(".git").join("hooks").join("pre-push")).is_some());
+    }
+
+    #[test]
+    fn a_file_of_keys_or_passwords_is_known_wherever_it_is() {
+        let home = if cfg!(windows) { r"C:\Users\me" } else { "/home/me" };
+        for risky in [
+            ".ssh/id_ed25519",
+            ".ssh/id_rsa",
+            ".ssh/config",
+            ".aws/credentials",
+            ".gnupg/private-keys-v1.d/x.key",
+            ".kube/config",
+            ".docker/config.json",
+            ".config/gh/hosts.yml",
+            ".config/gcloud/application_default_credentials.json",
+            ".git-credentials",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".lscode/auth.json",
+            ".lscode/mcp.json",
+            "AppData/Local/Google/Chrome/User Data/Default/Login Data",
+            "AppData/Roaming/Mozilla/Firefox/Profiles/ab.default/cookies.sqlite",
+            "AppData/Roaming/Microsoft/Credentials/DFBE70A7E5CC19A398EBF1B96859CE5D",
+            "Library/Keychains/login.keychain-db",
+        ] {
+            assert!(credential_file(&Path::new(home).join(risky)).is_some(), "{risky}");
+        }
+        // Wherever they are: a copy of a key folder on another drive, and with capital letters.
+        for risky in [r"D:\backup\.ssh\id_ed25519", r"C:\USERS\Me\.AWS\Credentials", "/etc/shadow", "/srv/old/.docker/config.json"] {
+            assert!(credential_file(Path::new(risky)).is_some(), "{risky}");
+        }
+        // LS Code's own folder, except the pictures in its uploads folder and the workers' copies.
+        let own = crate::settings::home_dir();
+        for risky in ["auth.json", "settings.json", "mcp.json", "crews/abc.json", "sessions/x.jsonl"] {
+            assert!(credential_file(&own.join(risky)).is_some_and(|s| s.contains("LS Code's own")), "{risky}");
+        }
+        for fine in [own.join("uploads").join("paste-1.png"), own.join("worktrees").join("ab12").join("src").join("main.rs"), Path::new(home).join(".lscode").join("uploads").join("shot.jpg")] {
+            assert_eq!(credential_file(&fine), None, "{}", fine.display());
+        }
+        // A file of keys is still one there: a key in a worker's copy, a browser's passwords pasted.
+        for risky in [
+            own.join("worktrees").join("ab12").join(".ssh").join("id_ed25519"),
+            own.join("worktrees").join("ab12").join("backup").join(".aws").join("credentials"),
+            own.join("uploads").join("Login Data"),
+            Path::new(home).join(".lscode").join("worktrees").join("ab12").join(".ssh").join("id_rsa"),
+        ] {
+            assert!(credential_file(&risky).is_some_and(|s| s.contains("keys or passwords saved")), "{}", risky.display());
+        }
+        // Ordinary files pass, also ones whose names only contain such a word.
+        for fine in ["Pictures/cat.png", "Documents/report.pdf", "projects/app/src/main.rs", "projects/ssh-notes/id_list.txt", "projects/app/credentials.md", "projects/app/.npmrc", "Documents/login data export.csv"] {
+            assert_eq!(credential_file(&Path::new(home).join(fine)), None, "{fine}");
+        }
     }
 }

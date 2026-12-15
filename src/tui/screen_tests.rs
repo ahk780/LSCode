@@ -72,6 +72,7 @@ fn app() -> (App, UnboundedReceiver<Command>) {
         busy: false,
         thinking: false,
         show_thinking: false,
+        expand_tools: false,
         settings_page: String::new(),
         pasted: Vec::new(),
         question: None,
@@ -1837,6 +1838,24 @@ fn screen_providers_are_added_from_a_list() {
     type_text(&mut app, "/providers add other");
     key(&mut app, KeyCode::Enter);
     assert!(matches!(&app.overlay, Some(Overlay::Form { title, fields, .. }) if title == super::FORM_PROVIDER_OTHER && fields.len() == 4 && fields[2].secret && !fields[1].secret));
+    assert_eq!(app.provider_form, "add other", "a new custom provider replaces none");
+    key(&mut app, KeyCode::Esc);
+    // A custom provider added before (its Change key row runs "add <id>"): the form changes that
+    // one, filled in with what it has, and says when the saved key is kept.
+    std::fs::write(crate::settings::home_dir().join("providers.json"), r#"{"providers":[{"id":"work-gateway","preset":"custom","name":"Work Gateway","base":"http://127.0.0.1:9/v1","wire":"openai","context":64000}]}"#).unwrap();
+    type_text(&mut app, "/providers add work-gateway");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.provider_form, "edit work-gateway");
+    assert!(
+        matches!(&app.overlay, Some(Overlay::Form { title, fields, .. }) if title == super::FORM_PROVIDER_EDIT && fields.len() == 4 && fields[0].value == "Work Gateway" && fields[1].value == "http://127.0.0.1:9/v1" && fields[2].secret && fields[2].value.is_empty() && fields[2].hint.contains("Leave blank to keep the saved key while the Base URL stays the same") && fields[3].value == "64000"),
+        "the edit form is filled in"
+    );
+    key(&mut app, KeyCode::Esc);
+    // "other" stays a new provider even with one saved.
+    type_text(&mut app, "/providers add other");
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.overlay, Some(Overlay::Form { title, fields, .. }) if title == super::FORM_PROVIDER_OTHER && fields[0].value.is_empty()));
+    assert_eq!(app.provider_form, "add other");
 }
 
 #[test]
@@ -2077,4 +2096,263 @@ fn screen_marketplace_and_channels_tui_parity_and_session_sync() {
     type_text(&mut app, "/team");
     let s = screen(&mut app, 110, 24);
     assert!(s.contains("/team") && s.contains("Settings & setup"), "{s}");
+}
+
+/// Every letter drawn in a colour of the theme, measured against what is behind it: the cell's own
+/// background, or the terminal's (`page`) where none is drawn. The ones under 4.5:1 (WCAG 2.2 SC
+/// 1.4.3) are returned. Letters in the terminal's own colour, and the 16 basic colours, which are
+/// the terminal's to choose, are not measured.
+fn unreadable(app: &mut App, w: u16, h: u16, page: (u8, u8, u8)) -> Vec<String> {
+    use super::theme::measure::{ratio, rgb};
+    use ratatui::style::Color;
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render::draw(f, app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let mut bad = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let cell = &buf[(x, y)];
+            let Some(fg) = rgb(cell.fg) else { continue };
+            let Some(bg) = (if cell.bg == Color::Reset { Some(page) } else { rgb(cell.bg) }) else { continue };
+            let r = ratio(fg, bg);
+            if !cell.symbol().trim().is_empty() && r < 4.5 {
+                bad.push(format!("({x},{y}) {:?} {:?} on {:?}: {r:.2}:1", cell.symbol(), cell.fg, cell.bg));
+            }
+        }
+    }
+    bad
+}
+
+#[test]
+fn screen_every_coloured_letter_is_readable_on_a_dark_and_on_a_light_terminal() {
+    use super::theme::{self, Mode};
+    // Windows Terminal's dark default, and a white light terminal.
+    for (mode, page) in [(Mode::Dark, (12u8, 12u8, 12u8)), (Mode::Light, (255u8, 255u8, 255u8))] {
+        theme::set_mode(mode);
+        let (mut app, _rx) = app();
+        let mut bad: Vec<String> = Vec::new();
+        let mut look = |app: &mut App, what: &str| bad.extend(unreadable(app, 100, 30, page).into_iter().map(|b| format!("{mode:?} {what}: {b}")));
+
+        // The welcome card, and what is being typed.
+        type_text(&mut app, "then add a test for it");
+        look(&mut app, "typing");
+        app.input.clear();
+        app.cursor = 0;
+        // The menu that opens on "/".
+        type_text(&mut app, "/");
+        look(&mut app, "slash menu");
+        key(&mut app, KeyCode::Esc);
+        app.input.clear();
+        app.cursor = 0;
+
+        // A conversation: the user's band, steps, a reply with every kind of Markdown, notices.
+        type_text(&mut app, "Fix the failing test");
+        key(&mut app, KeyCode::Enter);
+        app.on_engine(Event::TurnStarted);
+        app.on_engine(Event::ToolStarted { id: "1".into(), summary: "Read test_calc.py".into(), detail: None, access: Access::Read });
+        app.on_engine(Event::ToolFinished { id: "1".into(), ok: true, output: "...".into() });
+        app.on_engine(Event::ToolStarted { id: "2".into(), summary: "Run pytest".into(), detail: Some("pytest".into()), access: Access::Shell });
+        app.on_engine(Event::ToolFinished { id: "2".into(), ok: false, output: "1 failed".into() });
+        app.on_engine(Event::Text("# The fix\n\nIt **subtracted** in `src/calc.py`:\n\n- one\n- two\n\n> a quoted note\n\n```python\ndef add(a, b):\n    return a + b  # fixed\n```\n\n```diff\n@@ -1 +1 @@\n-    return a - b\n+    return a + b\n```\n".into()));
+        app.push(Kind::Notice("Room was made: older output was cleared.".into()));
+        app.push(Kind::Error("The provider did not answer.".into()));
+        look(&mut app, "conversation");
+
+        // The Ask box for a command (with "always"), then for an edit.
+        app.on_engine(Event::PermissionNeeded { id: 4, summary: "Run cargo test --workspace".into(), detail: Some("# Running the tests\ncargo test --workspace".into()), access: Access::Shell, call: None, guarded: false });
+        look(&mut app, "ask for a command");
+        key(&mut app, KeyCode::Char('y'));
+        app.on_engine(Event::PermissionNeeded { id: 5, summary: "Edit src/calc.py".into(), detail: Some(DIFF.into()), access: Access::Write { inside_project: true }, call: None, guarded: false });
+        look(&mut app, "ask for an edit");
+        key(&mut app, KeyCode::Char('n'));
+        app.on_engine(Event::TurnFinished(TurnEnd::Done));
+
+        // The settings list, and text picked with the mouse.
+        app.open_settings("main", "");
+        look(&mut app, "settings");
+        key(&mut app, KeyCode::Esc);
+        app.selection = Some(((2, 3), (40, 6)));
+        look(&mut app, "mouse selection");
+        app.selection = None;
+
+        theme::set_mode(Mode::Dark);
+        assert!(bad.is_empty(), "{} letters are too faint:\n{}", bad.len(), bad.join("\n"));
+    }
+}
+
+#[test]
+fn screen_theme_switches_the_colours_now_and_for_new_sessions() {
+    use super::theme::{self, Mode};
+    let (mut app, mut rx) = app();
+    assert_eq!(theme::mode(), Mode::Dark);
+    let _ = screen(&mut app, 100, 24);
+    let cached_dark = app.items[0].cache.as_ref().map(|(_, l)| l.iter().flat_map(|l| l.spans.iter().filter_map(|s| s.style.fg)).collect::<Vec<_>>()).unwrap();
+    assert!(cached_dark.contains(&theme::DARK.amber), "the welcome card is drawn in the dark palette");
+
+    type_text(&mut app, "/theme light");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(theme::mode(), Mode::Light);
+    assert_eq!(app.settings.tui_theme.as_deref(), Some("light"));
+    assert_eq!(Settings::load().tui_theme.as_deref(), Some("light"), "remembered for new sessions");
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, Command::Settings { settings, .. } if settings.tui_theme.as_deref() == Some("light"))));
+    // What was already on screen is drawn again in the new colours.
+    let s = screen(&mut app, 100, 24);
+    assert!(s.contains("Colours: light (your choice), here and in new sessions."), "{s}");
+    let welcome: Vec<_> = app.items[0].cache.as_ref().unwrap().1.iter().flat_map(|l| l.spans.iter().filter_map(|s| s.style.fg)).collect();
+    assert!(welcome.contains(&theme::LIGHT.amber) && !welcome.contains(&theme::DARK.amber), "{welcome:?}");
+
+    // /settings shows it and cycles it: light, dark, auto.
+    app.open_settings("main", "toggle:theme");
+    let s = screen(&mut app, 120, 40);
+    assert!(s.contains("›  Colours") && s.contains("light  ·  match your terminal's background"), "{s}");
+    app.settings_action("toggle:theme".into());
+    assert_eq!((theme::mode(), app.settings.tui_theme.as_deref()), (Mode::Dark, Some("dark")));
+    app.settings_action("toggle:theme".into());
+    assert_eq!(app.settings.tui_theme, None, "auto");
+    assert_eq!(Settings::load().tui_theme, None);
+    assert_eq!(theme::mode(), theme::choose(|k| std::env::var(k).ok(), None).0, "auto asks the terminal again");
+    key(&mut app, KeyCode::Esc);
+
+    // A word it does not know changes nothing and says what can be chosen.
+    let before = theme::mode();
+    type_text(&mut app, "/theme solarized");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!((theme::mode(), app.settings.tui_theme.as_deref()), (before, None));
+    let s = screen(&mut app, 100, 30);
+    assert!(s.contains("/theme light") && s.contains("/theme auto"), "{s}");
+    theme::set_mode(Mode::Dark);
+}
+
+#[test]
+fn screen_command_palette_inline_shell_and_new_slash_commands() {
+    let (mut app, mut rx) = app();
+    // 1. Ctrl+K opens the searchable Command Palette with quick actions & commands.
+    app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    let s = screen(&mut app, 110, 32);
+    assert!(s.contains("Command palette"), "{s}");
+    assert!(s.contains("@ Mention file / git / diagnostics"), "{s}");
+    key(&mut app, KeyCode::Esc);
+
+    // 2. Ctrl+P also opens the Command Palette.
+    app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(matches!(app.overlay, Some(Overlay::Picker { .. })));
+    key(&mut app, KeyCode::Esc);
+
+    // 3. `!git status` dispatches Command::RunShellInline cleanly.
+    type_text(&mut app, "!git status");
+    key(&mut app, KeyCode::Enter);
+    let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(cmds.iter().any(|c| matches!(c, Command::RunShellInline(s) if s == "git status")), "{cmds:?}");
+
+    // 4. `/fork` and `/stats 7` and `/lsp` and `/rules` dispatch their respective Commands.
+    type_text(&mut app, "/fork branch-a");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/stats 7");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/lsp");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/rules");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/instructions");
+    key(&mut app, KeyCode::Enter);
+    let cmds2: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(cmds2.iter().any(|c| matches!(c, Command::Fork { index: None, label: Some(l) } if l == "branch-a")), "{cmds2:?}");
+    assert!(cmds2.iter().any(|c| matches!(c, Command::Stats(Some(7)))), "{cmds2:?}");
+    assert!(cmds2.iter().any(|c| matches!(c, Command::LspStatus)), "{cmds2:?}");
+    assert!(cmds2.iter().any(|c| matches!(c, Command::Rules(a) if a.is_empty())), "{cmds2:?}");
+    assert!(cmds2.iter().any(|c| matches!(c, Command::Instructions)), "{cmds2:?}");
+
+    // 5. Turn-timeline jump picker (Ctrl+G) lists user turns and jumps cleanly.
+    app.push(Kind::User("First user prompt about database".into()));
+    app.on_engine(Event::Text("Sure, checking database.".into()));
+    app.push(Kind::User("Second user prompt about frontend".into()));
+    let _ = screen(&mut app, 110, 32);
+    app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    let j = screen(&mut app, 110, 32);
+    assert!(j.contains("Jump to turn"), "{j}");
+    assert!(j.contains("First user prompt") && j.contains("Second user prompt"), "{j}");
+    // Section header must appear ONCE, never duplicated above every item!
+    assert_eq!(j.matches("Conversation turns").count(), 1, "picker section header must not repeat:\n{j}");
+    key(&mut app, KeyCode::Esc);
+
+    // 6. `@symbol:` mention omits trailing space so `@symbol:Name` stays one valid mention token.
+    type_text(&mut app, "inspect @sym");
+    key(&mut app, KeyCode::Tab);
+    let m = screen(&mut app, 110, 32);
+    assert!(m.contains("@symbol:"), "{m}");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.input, "inspect @symbol:", "symbol: prefix must not append trailing space");
+}
+
+#[test]
+fn screen_wave4_streamed_diff_fence_context_ctrl_t_and_multiline_history() {
+    let (mut app, mut rx) = app();
+
+    // 1. Multi-chunk streamed ```diff code fence preserves fence state across chunks AND after TurnFinished!
+    app.on_engine(Event::Text("Changes:\n```diff\n@@ -1,2 +1,2 @@\n".into()));
+    let _ = screen(&mut app, 100, 30);
+    app.on_engine(Event::Text("-old_val = 1\n+new_val = 2\n```\nDone.".into()));
+    let mid = screen(&mut app, 100, 30);
+    assert!(mid.contains("-old_val = 1") && mid.contains("+new_val = 2") && mid.contains("Done."), "{mid}");
+    app.on_engine(Event::Usage(Totals {
+        input_tokens: 12_000,
+        output_tokens: 800,
+        cached_tokens: 6_000,
+        context_tokens: 40_000,
+        context_window: 100_000,
+        breakdown: Some(crate::agent::ContextBreakdown {
+            system: 2_000,
+            instructions: 1_200,
+            skills: 400,
+            builtin_tools: 3_000,
+            mcp_tools: 500,
+            conversation: 32_900,
+        }),
+        ..Totals::default()
+    }));
+    app.on_engine(Event::TurnFinished(TurnEnd::Done));
+    let done = screen(&mut app, 100, 30);
+    assert!(done.contains("-old_val = 1") && done.contains("+new_val = 2") && done.contains("40% context"), "{done}");
+
+    // 2. /context renders stacked context bar & per-category token breakdown!
+    type_text(&mut app, "/context");
+    key(&mut app, KeyCode::Enter);
+    let ctx_s = screen(&mut app, 100, 34);
+    assert!(ctx_s.contains("Context window") && ctx_s.contains("Project instructions") && ctx_s.contains("Conversation & outputs"), "{ctx_s}");
+
+    // 3. /diff, /undo, /check, /test dispatch cleanly to Engine!
+    type_text(&mut app, "/diff --staged");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/undo 2");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/check lint");
+    key(&mut app, KeyCode::Enter);
+    type_text(&mut app, "/test fix");
+    key(&mut app, KeyCode::Enter);
+    let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(cmds.iter().any(|c| matches!(c, Command::Diff(a) if a == "--staged")), "{cmds:?}");
+    assert!(cmds.iter().any(|c| matches!(c, Command::Undo(Some(2)))), "{cmds:?}");
+    assert!(cmds.iter().any(|c| matches!(c, Command::Check(a) if a == "lint")), "{cmds:?}");
+    assert!(cmds.iter().any(|c| matches!(c, Command::Check(a) if a == "test fix")), "{cmds:?}");
+
+    // 4. Ctrl+T toggles expanded tool output cleanly.
+    assert!(!app.expand_tools);
+    app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert!(app.expand_tools);
+    app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert!(!app.expand_tools);
+
+    // 5. Multi-line prompt history: Up at first line recalls previous multi-line prompt;
+    //    Up inside line 2 moves within the prompt instead of overwriting it!
+    app.history.push("line one\nline two".into());
+    app.history.push("second prompt".into());
+    app.input.clear();
+    app.cursor = 0;
+    key(&mut app, KeyCode::Up);
+    assert_eq!(app.input, "second prompt");
+    key(&mut app, KeyCode::Up);
+    assert_eq!(app.input, "line one\nline two");
+    // Cursor is at end (line 2); ArrowDown is at last line so it moves forward in history to "second prompt"!
+    key(&mut app, KeyCode::Down);
+    assert_eq!(app.input, "second prompt");
 }

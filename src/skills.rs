@@ -46,6 +46,7 @@ pub struct Skill {
 }
 
 /// Full skill content & metadata for the Settings viewer/editor.
+#[allow(dead_code)]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SkillDetail {
     pub name: String,
@@ -59,6 +60,7 @@ pub struct SkillDetail {
     pub chars: usize,
     pub lines: usize,
     pub tokens: usize,
+    pub uses: u64,
 }
 
 fn unquote_yaml(raw: &str) -> String {
@@ -504,6 +506,7 @@ fn load_part(skill: &Skill, part: &str) -> Result<String, String> {
 }
 
 /// Reads full skill details (or one part's body) for inspecting/editing in the desktop UI.
+#[allow(dead_code)]
 pub fn read_detail(cwd: &Path, name: &str, part: Option<&str>) -> Result<SkillDetail, String> {
     let all = discover_all(cwd);
     let Some(skill) = all.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim())) else {
@@ -520,6 +523,7 @@ pub fn read_detail(cwd: &Path, name: &str, part: Option<&str>) -> Result<SkillDe
     };
     let chars = body.chars().count();
     let lines = body.lines().count();
+    let uses = usage_counts().get(&skill.name.to_ascii_lowercase()).copied().unwrap_or(0);
     Ok(SkillDetail {
         name: skill.name.clone(),
         description: skill.description.clone(),
@@ -532,6 +536,7 @@ pub fn read_detail(cwd: &Path, name: &str, part: Option<&str>) -> Result<SkillDe
         chars,
         lines,
         tokens: approx_prompt_tokens(skill),
+        uses,
     })
 }
 
@@ -597,6 +602,471 @@ pub fn delete_skill(cwd: &Path, name: &str) -> Result<String, String> {
     Ok(skill.name.clone())
 }
 
+// ---- Self-Improving Procedural Skills (`skill_manage`), Telemetry & Automatic Maintenance ----
+
+fn skill_stats_path() -> PathBuf {
+    home_dir().join("skill-stats.json")
+}
+
+static SKILL_STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SkillTelemetry {
+    #[serde(default)]
+    pub uses: u64,
+    #[serde(default)]
+    pub successes: u64,
+    #[serde(default)]
+    pub failures: u64,
+    #[serde(default)]
+    pub last_used_at: i64,
+    #[serde(default)]
+    pub last_maintained_at: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum StoredStat {
+    Legacy(u64),
+    Rich(SkillTelemetry),
+}
+
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn load_telemetry() -> std::collections::BTreeMap<String, SkillTelemetry> {
+    let raw = std::fs::read_to_string(skill_stats_path()).unwrap_or_default();
+    let parsed: std::collections::BTreeMap<String, StoredStat> = serde_json::from_str(&raw).unwrap_or_default();
+    parsed
+        .into_iter()
+        .map(|(k, v)| {
+            let t = match v {
+                StoredStat::Legacy(n) => SkillTelemetry { uses: n, ..Default::default() },
+                StoredStat::Rich(r) => r,
+            };
+            (k, t)
+        })
+        .collect()
+}
+
+fn save_telemetry_locked(stats: &std::collections::BTreeMap<String, SkillTelemetry>) {
+    let p = skill_stats_path();
+    if let Ok(json) = serde_json::to_string_pretty(stats) {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let tmp = dir.join(format!("skill-stats.{}.tmp", uuid::Uuid::new_v4().simple()));
+            if std::fs::write(&tmp, &json).is_ok() {
+                if std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::write(&p, &json);
+                }
+            }
+        }
+    }
+}
+
+/// Records one invocation of `skill_name` into `~/.lscode/skill-stats.json` (atomic & thread-safe).
+pub fn record_use(skill_name: &str) {
+    let base = skill_name.trim().split('/').next().unwrap_or("").trim();
+    let key = base.to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let _guard = SKILL_STATS_LOCK.lock().ok();
+    let mut stats = load_telemetry();
+    let entry = stats.entry(key).or_default();
+    entry.uses += 1;
+    entry.last_used_at = now_epoch_secs();
+    save_telemetry_locked(&stats);
+}
+
+/// Records the turn outcome (`ok = true` for TurnEnd::Done, `false` for TurnEnd::Failed) for a
+/// skill that was loaded in the session, powering automatic failure-rate detection in `audit_skills`.
+pub fn record_outcome(skill_name: &str, ok: bool) {
+    let base = skill_name.trim().split('/').next().unwrap_or("").trim();
+    let key = base.to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let _guard = SKILL_STATS_LOCK.lock().ok();
+    let mut stats = load_telemetry();
+    let entry = stats.entry(key).or_default();
+    if ok {
+        entry.successes += 1;
+    } else {
+        entry.failures += 1;
+    }
+    save_telemetry_locked(&stats);
+}
+
+pub fn usage_counts() -> std::collections::BTreeMap<String, u64> {
+    load_telemetry().into_iter().map(|(k, v)| (k, v.uses)).collect()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DuplicateSkillPair {
+    pub a: String,
+    pub b: String,
+    pub similarity: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StaleSkill {
+    pub name: String,
+    pub origin: String,
+    pub days_unused: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FailingSkill {
+    pub name: String,
+    pub uses: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BloatedSkill {
+    pub name: String,
+    pub lines: usize,
+    pub chars: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SkillMaintenanceReport {
+    pub total_skills: usize,
+    pub custom_skills: usize,
+    pub duplicates: Vec<DuplicateSkillPair>,
+    pub stale: Vec<StaleSkill>,
+    pub failing: Vec<FailingSkill>,
+    pub bloated: Vec<BloatedSkill>,
+    pub orphan_stats: Vec<String>,
+}
+
+impl SkillMaintenanceReport {
+    pub fn is_healthy(&self) -> bool {
+        self.duplicates.is_empty()
+            && self.stale.is_empty()
+            && self.failing.is_empty()
+            && self.bloated.is_empty()
+            && self.orphan_stats.is_empty()
+    }
+
+    pub fn format_report(&self) -> String {
+        let mut out = format!(
+            "Skill maintenance audit: {} total skills ({} custom).\n",
+            self.total_skills, self.custom_skills
+        );
+        if self.is_healthy() {
+            out.push_str("All skills look clean: no duplicates, stale entries, high-failure skills, bloated files, or orphan stats found.");
+            return out;
+        }
+        if !self.duplicates.is_empty() {
+            out.push_str("\nDuplicate / overlapping custom skills (consider `skill_manage` action=consolidate):\n");
+            for d in &self.duplicates {
+                out.push_str(&format!("- `{}` ↔ `{}` ({:.0}% overlap — {})\n", d.a, d.b, d.similarity * 100.0, d.reason));
+            }
+        }
+        if !self.failing.is_empty() {
+            out.push_str("\nHigh-failure skills (consider refining with `skill_manage` action=patch):\n");
+            for f in &self.failing {
+                out.push_str(&format!(
+                    "- `{}` ({} uses, {}/{} succeeded = {:.0}%)\n",
+                    f.name, f.uses, f.successes, f.successes + f.failures, f.success_rate * 100.0
+                ));
+            }
+        }
+        if !self.bloated.is_empty() {
+            out.push_str("\nBloated custom skills (tighten or split into parts/):\n");
+            for b in &self.bloated {
+                out.push_str(&format!("- `{}` ({} lines, {} chars)\n", b.name, b.lines, b.chars));
+            }
+        }
+        if !self.stale.is_empty() {
+            out.push_str("\nStale custom skills (unused for 45+ days):\n");
+            for s in &self.stale {
+                out.push_str(&format!("- `{}` ({}, unused ~{} days)\n", s.name, s.origin, s.days_unused));
+            }
+        }
+        if !self.orphan_stats.is_empty() {
+            out.push_str(&format!(
+                "\nOrphan telemetry entries ({} — clean up with `skill_manage` action=prune_stale): {}\n",
+                self.orphan_stats.len(),
+                self.orphan_stats.join(", ")
+            ));
+        }
+        out.trim_end().to_string()
+    }
+}
+
+fn token_set(text: &str) -> std::collections::HashSet<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "when", "then", "your", "have",
+        "will", "use", "run", "not", "are", "all", "can", "should", "must", "before", "after",
+    ];
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    if union == 0.0 { 0.0 } else { inter / union }
+}
+
+/// Audits installed skills for overlapping duplicates, stale unused custom skills, high failure
+/// rates, oversized bodies, and orphaned telemetry entries.
+pub fn audit_skills(cwd: &Path) -> SkillMaintenanceReport {
+    let all = discover_all(cwd);
+    let telemetry = load_telemetry();
+    let now = now_epoch_secs();
+    let mut report = SkillMaintenanceReport {
+        total_skills: all.len(),
+        custom_skills: all.iter().filter(|s| s.builtin.is_none() && s.origin != "built-in").count(),
+        ..Default::default()
+    };
+
+    let custom: Vec<(&Skill, String, std::collections::HashSet<String>, std::collections::HashSet<String>)> = all
+        .iter()
+        .filter(|s| s.builtin.is_none() && s.origin != "built-in")
+        .map(|s| {
+            let raw = std::fs::read_to_string(s.dir.join("SKILL.md")).unwrap_or_default();
+            let (_, body) = split(&raw);
+            let body_s = body.to_string();
+            let full_toks = token_set(&format!("{} {} {}", s.name, s.description, body_s));
+            let desc_toks = token_set(&format!("{} {}", s.name, s.description));
+            (s, body_s, full_toks, desc_toks)
+        })
+        .collect();
+
+    // 1. Overlapping / duplicate custom skills
+    for i in 0..custom.len() {
+        for j in (i + 1)..custom.len() {
+            let full_sim = jaccard(&custom[i].2, &custom[j].2);
+            let desc_sim = jaccard(&custom[i].3, &custom[j].3);
+            if full_sim >= 0.50 || desc_sim >= 0.70 {
+                let sim = full_sim.max(desc_sim);
+                let reason = if full_sim >= 0.50 {
+                    "high instruction-body token overlap".to_string()
+                } else {
+                    "nearly identical trigger descriptions".to_string()
+                };
+                report.duplicates.push(DuplicateSkillPair {
+                    a: custom[i].0.name.clone(),
+                    b: custom[j].0.name.clone(),
+                    similarity: (sim * 1000.0).round() / 1000.0,
+                    reason,
+                });
+            }
+        }
+    }
+
+    // 2. Bloated & stale custom skills
+    for (s, body, _, _) in &custom {
+        let lines = body.lines().count();
+        let chars = body.len();
+        if lines > 350 || chars > 18_000 {
+            report.bloated.push(BloatedSkill { name: s.name.clone(), lines, chars });
+        }
+        let key = s.name.to_ascii_lowercase();
+        let last_activity = telemetry
+            .get(&key)
+            .map(|t| t.last_used_at.max(t.last_maintained_at))
+            .filter(|&ts| ts > 0)
+            .or_else(|| {
+                std::fs::metadata(s.dir.join("SKILL.md"))
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+            })
+            .unwrap_or(now);
+        let days = (now - last_activity).max(0) / 86_400;
+        if days >= 45 {
+            report.stale.push(StaleSkill {
+                name: s.name.clone(),
+                origin: s.origin.to_string(),
+                days_unused: days,
+            });
+        }
+    }
+
+    // 3. High-failure skills (all skills, including built-in)
+    let known: std::collections::HashSet<String> = all.iter().map(|s| s.name.to_ascii_lowercase()).collect();
+    for (slug, t) in &telemetry {
+        if !known.contains(slug) {
+            report.orphan_stats.push(slug.clone());
+            continue;
+        }
+        let total_outcomes = t.successes + t.failures;
+        if t.failures >= 2 && total_outcomes > 0 {
+            let rate = t.successes as f64 / total_outcomes as f64;
+            if rate < 0.60 {
+                report.failing.push(FailingSkill {
+                    name: slug.clone(),
+                    uses: t.uses,
+                    successes: t.successes,
+                    failures: t.failures,
+                    success_rate: (rate * 1000.0).round() / 1000.0,
+                });
+            }
+        }
+    }
+    report.orphan_stats.sort();
+    report
+}
+
+/// Consolidates two custom skills by merging unique sections/lines from `merge_name` into
+/// `keep_name`, combining their usage telemetry atomically, and removing `merge_name`.
+pub fn consolidate_skills(cwd: &Path, keep_name: &str, merge_name: &str) -> Result<String, String> {
+    let keep_q = keep_name.trim();
+    let merge_q = merge_name.trim();
+    if keep_q.is_empty() || merge_q.is_empty() {
+        return Err("Provide both `keep` (target skill) and `merge` (duplicate skill to fold in).".to_string());
+    }
+    if keep_q.eq_ignore_ascii_case(merge_q) {
+        return Err("`keep` and `merge` must be two different skills.".to_string());
+    }
+    let all = discover_all(cwd);
+    let Some(keep) = all.iter().find(|s| s.name.eq_ignore_ascii_case(keep_q)) else {
+        return Err(format!("Target skill \"{keep_q}\" does not exist."));
+    };
+    let Some(merge) = all.iter().find(|s| s.name.eq_ignore_ascii_case(merge_q)) else {
+        return Err(format!("Source skill \"{merge_q}\" does not exist."));
+    };
+    if keep.builtin.is_some() || keep.origin == "built-in" || merge.builtin.is_some() || merge.origin == "built-in" {
+        return Err("Built-in skills cannot be consolidated; only custom personal or project skills can be merged.".to_string());
+    }
+    let keep_raw = std::fs::read_to_string(keep.dir.join("SKILL.md")).map_err(|e| format!("Could not read {}: {e}", keep.name))?;
+    let merge_raw = std::fs::read_to_string(merge.dir.join("SKILL.md")).map_err(|e| format!("Could not read {}: {e}", merge.name))?;
+    let (_, keep_body) = split(&keep_raw);
+    let (_, merge_body) = split(&merge_raw);
+
+    let existing_norm: std::collections::HashSet<String> = keep_body
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let unique_lines: Vec<&str> = merge_body
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !existing_norm.contains(&t.to_ascii_lowercase())
+        })
+        .collect();
+
+    let merged_body = if unique_lines.is_empty() {
+        keep_body.trim().to_string()
+    } else {
+        format!(
+            "{}\n\n## Consolidated from {}\n\n{}",
+            keep_body.trim(),
+            merge.name,
+            unique_lines.join("\n")
+        )
+    };
+    let combined_desc = if keep.description.len() >= merge.description.len() || merge.description.is_empty() {
+        keep.description.clone()
+    } else {
+        format!("{} ({})", keep.description, merge.description)
+    };
+    let scope = if keep.origin == "project" { "project" } else { "personal" };
+    save_skill(cwd, scope, &keep.name, &combined_desc, &merged_body)?;
+    delete_skill(cwd, &merge.name)?;
+
+    // Merge telemetry counters atomically.
+    let _guard = SKILL_STATS_LOCK.lock().ok();
+    let mut stats = load_telemetry();
+    let old_stat = stats.remove(&merge.name.to_ascii_lowercase()).unwrap_or_default();
+    let dst = stats.entry(keep.name.to_ascii_lowercase()).or_default();
+    dst.uses += old_stat.uses;
+    dst.successes += old_stat.successes;
+    dst.failures += old_stat.failures;
+    dst.last_used_at = dst.last_used_at.max(old_stat.last_used_at);
+    dst.last_maintained_at = now_epoch_secs();
+    save_telemetry_locked(&stats);
+
+    Ok(format!(
+        "Consolidated \"{}\" into \"{}\" ({} unique line{} merged) and removed \"{}\".",
+        merge.name,
+        keep.name,
+        unique_lines.len(),
+        if unique_lines.len() == 1 { "" } else { "s" },
+        merge.name
+    ))
+}
+
+/// Removes telemetry entries for skills that no longer exist on disk.
+pub fn prune_orphan_stats(cwd: &Path) -> Result<usize, String> {
+    let all = discover_all(cwd);
+    let known: std::collections::HashSet<String> = all.iter().map(|s| s.name.to_ascii_lowercase()).collect();
+    let _guard = SKILL_STATS_LOCK.lock().ok();
+    let mut stats = load_telemetry();
+    let before = stats.len();
+    stats.retain(|k, _| known.contains(k));
+    let removed = before.saturating_sub(stats.len());
+    if removed > 0 {
+        save_telemetry_locked(&stats);
+    }
+    Ok(removed)
+}
+
+/// Patches an existing custom skill's body in place (`old_string` -> `new_string`), enabling the
+/// agent's closed-loop self-improvement workflow without rewriting the entire skill from scratch.
+pub fn patch_skill(cwd: &Path, name: &str, old_string: &str, new_string: &str) -> Result<PathBuf, String> {
+    let all = discover_all(cwd);
+    let Some(skill) = all.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim())) else {
+        return Err(format!("There is no skill called \"{}\".", name.trim()));
+    };
+    if skill.builtin.is_some() || skill.origin == "built-in" {
+        return Err("Built-in skills cannot be patched directly; create a custom project or personal skill instead.".to_string());
+    }
+    let file = skill.dir.join("SKILL.md");
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Refused to patch a symlinked SKILL.md.".to_string());
+    }
+    if new_string.contains(crate::secrets::HIDDEN) {
+        return Err(format!("Refused to write secret stand-in {} into SKILL.md.", crate::secrets::HIDDEN));
+    }
+    let raw_disk = std::fs::read_to_string(&file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+    let had_crlf = raw_disk.contains("\r\n");
+    let raw = raw_disk.replace("\r\n", "\n");
+    let old_norm = old_string.replace("\r\n", "\n");
+    let new_norm = new_string.replace("\r\n", "\n");
+    if old_norm.is_empty() {
+        return Err("old_string must not be empty.".to_string());
+    }
+    let count = raw.matches(&old_norm).count();
+    if count == 0 {
+        return Err("old_string was not found in SKILL.md.".to_string());
+    }
+    if count > 1 {
+        return Err(format!("old_string matched {count} times in SKILL.md; include more context so it matches once."));
+    }
+    let mut updated = raw.replacen(&old_norm, &new_norm, 1);
+    if had_crlf {
+        updated = updated.replace('\n', "\r\n");
+    }
+    let tmp = skill.dir.join(format!("SKILL.{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, &updated).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not update {}: {e}", file.display()));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,18 +1083,31 @@ mod tests {
 
     #[test]
     fn discovers_project_skills_and_loads_one() {
-        let root = std::env::temp_dir().join(format!("lscode-skill-test-{}", std::process::id()));
-        let dir = root.join(".lscode").join("skills").join("deploy");
+        let root = std::env::temp_dir().join(format!("lscode-skill-test-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let proj = root.join("proj");
+        let dir = proj.join(".lscode").join("skills").join("deploy");
+        std::fs::create_dir_all(&fake_home).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
+        struct HomeGuard;
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(fake_home.clone()));
+        let _home_guard = HomeGuard;
+
         std::fs::write(dir.join("SKILL.md"), "---\nname: deploy\ndescription: Ship to staging\n---\nRun the deploy script.").unwrap();
-        let found: Vec<Skill> = discover_all(&root).into_iter().filter(|s| s.origin == "project").collect();
+        let found: Vec<Skill> = discover_all(&proj).into_iter().filter(|s| s.origin == "project").collect();
         assert_eq!(found.len(), 1);
         // The user's own skills are on from the start; of ours, only the planning one.
         let mut settings = crate::settings::Settings::default();
-        let on: Vec<String> = discover_all(&root).into_iter().filter(|s| is_on(s, &settings)).map(|s| s.name).collect();
+        let on: Vec<String> = discover_all(&proj).into_iter().filter(|s| is_on(s, &settings)).map(|s| s.name).collect();
         assert_eq!(on, vec!["deploy".to_string(), "plan".to_string(), "frontend-design".to_string()]);
         // Switching one on, and the default one off, is remembered; switching back leaves nothing saved.
-        let everything = discover_all(&root);
+        let everything = discover_all(&proj);
         let (debug, plan) = (everything.iter().find(|s| s.name == "debug").unwrap(), everything.iter().find(|s| s.name == "plan").unwrap());
         toggle(debug, &mut settings);
         toggle(plan, &mut settings);
@@ -634,7 +1117,7 @@ mod tests {
         toggle(plan, &mut settings);
         assert!(settings.enabled_skills.is_empty() && settings.disabled_skills.is_empty());
         // The built-in pack is there too, each with a name, a description that says when to use it, and real instructions.
-        let all = discover_all(&root);
+        let all = discover_all(&proj);
         let builtin: Vec<&Skill> = all.iter().filter(|s| s.origin == "built-in").collect();
         assert!(builtin.len() >= 12);
         for b in &builtin {
@@ -664,10 +1147,10 @@ mod tests {
         assert!(body[..close].contains("def analyse") && body[..close].contains("def main"), "human_check.py is not the program");
         assert!(seo.contains("python seo\\human_check.py"), "the seo skill does not say how to run human_check.py");
         // A project skill with a built-in's name takes its place.
-        let own = root.join(".lscode").join("skills").join("debug");
+        let own = proj.join(".lscode").join("skills").join("debug");
         std::fs::create_dir_all(&own).unwrap();
         std::fs::write(own.join("SKILL.md"), "---\nname: debug\ndescription: Our way\n---\nAsk Sam first.").unwrap();
-        let again = discover_all(&root);
+        let again = discover_all(&proj);
         assert_eq!(again.iter().filter(|s| s.name == "debug").count(), 1);
         assert!(load(&again, "debug").unwrap().contains("Ask Sam first."));
         assert!(prompt_section(&found).contains("- deploy: Ship to staging"));
@@ -723,6 +1206,95 @@ mod tests {
         assert!(!saved.exists());
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn patch_skill_updates_body_and_tracks_usage() {
+        let home = std::env::temp_dir().join(format!("lscode-skill-patch-{}", uuid::Uuid::new_v4()));
+        let cwd = home.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+
+        save_skill(&cwd, "project", "release-check", "Pre-release checklist", "# Steps\n1. Run cargo check\n2. Tag release\n").unwrap();
+        let patched = patch_skill(&cwd, "release-check", "1. Run cargo check", "1. Run cargo test --locked").unwrap();
+        assert!(patched.is_file());
+        let detail = read_detail(&cwd, "release-check", None).unwrap();
+        assert!(detail.body.contains("cargo test --locked"), "{}", detail.body);
+        assert!(!detail.body.contains("cargo check"), "{}", detail.body);
+        assert!(patch_skill(&cwd, "release-check", "NONEXISTENT", "x").is_err());
+
+        record_use("release-check");
+        record_use("release-check");
+        let counts = usage_counts();
+        assert_eq!(counts.get("release-check").copied(), Some(2));
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn skill_maintenance_migrates_legacy_stats_audits_duplicates_and_consolidates() {
+        let home = std::env::temp_dir().join(format!("lscode-skill-maint-{}", uuid::Uuid::new_v4().simple()));
+        let cwd = home.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _g = Guard;
+
+        // 1. Legacy plain u64 stats file migrates cleanly without losing counts.
+        std::fs::write(home.join("skill-stats.json"), r#"{"deploy-prod": 4, "deleted-orphan": 2}"#).unwrap();
+        assert_eq!(usage_counts().get("deploy-prod").copied(), Some(4));
+
+        // 2. Two overlapping custom skills trigger duplicate detection in `audit_skills`.
+        save_skill(
+            &cwd,
+            "project",
+            "deploy-prod",
+            "Deploy production docker release to kubernetes cluster",
+            "# Production deploy\n1. Build docker container image\n2. Push image to registry\n3. Apply kubernetes deployment manifest\n",
+        )
+        .unwrap();
+        save_skill(
+            &cwd,
+            "project",
+            "prod-deploy-k8s",
+            "Deploy production docker release to kubernetes cluster",
+            "# Production deploy\n1. Build docker container image\n2. Push image to registry\n3. Apply kubernetes deployment manifest\n4. Verify pod rollout status\n",
+        )
+        .unwrap();
+
+        // Record outcomes so `deploy-prod` triggers high-failure detection (1 ok, 3 failures -> 25%).
+        record_use("prod-deploy-k8s");
+        record_outcome("deploy-prod", true);
+        record_outcome("deploy-prod", false);
+        record_outcome("deploy-prod", false);
+        record_outcome("deploy-prod", false);
+
+        let report = audit_skills(&cwd);
+        assert!(!report.is_healthy());
+        assert_eq!(report.duplicates.len(), 1, "expected 1 duplicate pair: {:?}", report.duplicates);
+        assert!(report.failing.iter().any(|f| f.name == "deploy-prod"), "{:?}", report.failing);
+        assert_eq!(report.orphan_stats, vec!["deleted-orphan".to_string()]);
+        assert!(report.format_report().contains("consolidate"));
+
+        // 3. Consolidate merges unique step #4, sums telemetry (4 + 1 = 5), and deletes duplicate.
+        let msg = consolidate_skills(&cwd, "deploy-prod", "prod-deploy-k8s").unwrap();
+        assert!(msg.contains("Consolidated"), "{msg}");
+        let kept = read_detail(&cwd, "deploy-prod", None).unwrap();
+        assert!(kept.body.contains("Verify pod rollout status"), "{}", kept.body);
+        assert!(read_detail(&cwd, "prod-deploy-k8s", None).is_err());
+        assert_eq!(usage_counts().get("deploy-prod").copied(), Some(5));
+
+        // 4. Prune orphan telemetry removes deleted-orphan.
+        assert_eq!(prune_orphan_stats(&cwd).unwrap(), 1);
+        assert!(audit_skills(&cwd).orphan_stats.is_empty());
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

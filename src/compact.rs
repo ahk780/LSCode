@@ -17,7 +17,7 @@
 //! Everything that is summarized away is first written, word for word, to a file beside the saved
 //! session, and the model is told where: an exact earlier detail can always be looked up.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -63,10 +63,13 @@ pub fn tokens_of_tools(defs: &[crate::api::ToolDef]) -> u64 {
 }
 
 /// Results that are instructions or state rather than output, and are never cleared.
-const KEPT_TOOLS: &[&str] = &["skill", "todo", "remember", "ask_user"];
+/// (`todo` is handled specially: the latest `todo` call/result is always kept, while superseded older ones are collapsed.)
+const KEPT_TOOLS: &[&str] = &["skill", "remember", "ask_user"];
 const CLEARED_MARK: &str = "[Cleared to save space";
 /// Output shorter than this is not worth clearing.
 const MIN_CLEAR_CHARS: usize = 600;
+/// Minimum tool-call argument payload size before inspecting for clearable long strings.
+const MIN_ARGS_CLEAR_CHARS: usize = 1600;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Cleared {
@@ -78,6 +81,91 @@ pub struct Cleared {
 fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     crate::tools::clip(line, max)
+}
+
+/// Extracts a concise target hint (file path, shell command, query, or url) from a tool call's JSON arguments
+/// so cleared `Msg::Tool` stubs remind the model *which* file or command was cleared.
+fn call_target_hint(args_str: &str) -> Option<String> {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_str) else { return None };
+    for key in ["path", "command", "pattern", "query", "url", "name"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let line = s.lines().next().unwrap_or(s).trim();
+            return Some(crate::tools::clip(line, 72));
+        }
+    }
+    if let Some(arr) = map.get("edits").and_then(Value::as_array) {
+        let mut paths: Vec<&str> = Vec::new();
+        for item in arr {
+            if let Some(p) = item.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        if !paths.is_empty() {
+            return Some(crate::tools::clip(&paths.join(", "), 72));
+        }
+    }
+    if map.contains_key("patch") {
+        let raw = crate::tools::apply_patch_raw_paths(&Value::Object(map));
+        let mut paths: Vec<String> = Vec::new();
+        for (p, _) in raw {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        if !paths.is_empty() {
+            return Some(crate::tools::clip(&paths.join(", "), 72));
+        }
+    }
+    None
+}
+
+/// Recursively replaces long string leaves (> 800 chars) inside nested JSON objects/arrays (including
+/// `multi_edit`'s `edits: [{path, old_string, new_string}]` and large MCP payloads) while preserving
+/// valid JSON structure and short metadata keys like `path`.
+fn prune_json_strings(v: &mut Value) -> bool {
+    match v {
+        Value::String(s) => {
+            if s.len() > 800 && !s.starts_with(CLEARED_MARK) {
+                *s = format!("{CLEARED_MARK}: {} lines. It began: {}]", s.lines().count(), first_line(s, 120));
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= prune_json_strings(item);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for (_, val) in map.iter_mut() {
+                changed |= prune_json_strings(val);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn has_prunable_json_strings(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.len() > 800 && !s.starts_with(CLEARED_MARK),
+        Value::Array(items) => items.iter().any(has_prunable_json_strings),
+        Value::Object(map) => map.values().any(has_prunable_json_strings),
+        _ => false,
+    }
+}
+
+fn latest_todo_indices(msgs: &[Msg]) -> (Option<usize>, Option<usize>) {
+    let last_call = msgs.iter().rposition(|m| {
+        matches!(m, Msg::Assistant { tool_calls, .. } if tool_calls.iter().any(|c| c.name == "todo"))
+    });
+    let last_result = msgs.iter().rposition(|m| matches!(m, Msg::Tool { name, .. } if name == "todo"));
+    (last_call, last_result)
 }
 
 fn protected_index(msgs: &[Msg], keep_recent: u64) -> usize {
@@ -93,51 +181,223 @@ fn protected_index(msgs: &[Msg], keep_recent: u64) -> usize {
     protected_from
 }
 
-/// Read-only estimate of how many tokens `clear_old_output` would free, without cloning `msgs`.
-pub fn estimate_clearable(msgs: &[Msg], keep_recent: u64) -> u64 {
-    let protected_from = protected_index(msgs, keep_recent);
-    let mut freed = 0u64;
-    for m in &msgs[..protected_from] {
-        match m {
-            Msg::Tool { name, content, .. } => {
-                if !KEPT_TOOLS.contains(&name.as_str()) && content.len() >= MIN_CLEAR_CHARS && !content.starts_with(CLEARED_MARK) {
-                    freed += tokens_of(content).saturating_sub(45);
+/// Extracts `(normalized_path, offset, limit)` for a `read_file` call, or modified paths for write/edit calls.
+enum FileTouch {
+    Read { path: String, offset: u64, limit: Option<u64> },
+    Write(Vec<String>),
+}
+
+fn call_file_touch(name: &str, args_str: &str) -> Option<FileTouch> {
+    let norm = |s: &str| {
+        let p = s.trim().replace('\\', "/");
+        let p = p.strip_prefix("./").unwrap_or(&p);
+        if cfg!(windows) { p.to_ascii_lowercase() } else { p.to_string() }
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args_str) else { return None };
+    match name {
+        "read_file" => {
+            let path = map.get("path").and_then(Value::as_str).map(norm).filter(|s| !s.is_empty())?;
+            let offset = map.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1);
+            let limit = map.get("limit").and_then(Value::as_u64);
+            Some(FileTouch::Read { path, offset, limit })
+        }
+        "write_file" | "edit_file" => {
+            let path = map.get("path").and_then(Value::as_str).map(norm).filter(|s| !s.is_empty())?;
+            Some(FileTouch::Write(vec![path]))
+        }
+        "multi_edit" => {
+            let paths: Vec<String> = map
+                .get("edits")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.get("path").and_then(Value::as_str).map(norm).filter(|s| !s.is_empty()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() { None } else { Some(FileTouch::Write(paths)) }
+        }
+        "apply_patch" => {
+            let paths: Vec<String> = crate::tools::apply_patch_raw_paths(&Value::Object(map))
+                .into_iter()
+                .map(|(p, _)| norm(&p))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if paths.is_empty() { None } else { Some(FileTouch::Write(paths)) }
+        }
+        _ => None,
+    }
+}
+
+/// Identifies `read_file` result indices whose snapshot is strictly superseded by a later:
+/// 1. `edit_file` / `write_file` / `multi_edit` of the exact same path (invalidating stale pre-edit lines), OR
+/// 2. `read_file` of the same path whose `(offset, limit)` covers the earlier slice (never collapsing
+///    disjoint paginated slices like lines 1-200 followed by lines 201-400!).
+fn superseded_read_indices(msgs: &[Msg]) -> std::collections::HashSet<usize> {
+    let mut call_reads: HashMap<String, (String, u64, Option<u64>)> = HashMap::new();
+    let mut later_writes: HashMap<String, usize> = HashMap::new();
+    let mut later_reads: HashMap<String, Vec<(usize, u64, Option<u64>)>> = HashMap::new();
+    for (i, m) in msgs.iter().enumerate() {
+        if let Msg::Assistant { tool_calls, .. } = m {
+            for call in tool_calls {
+                match call_file_touch(&call.name, &call.arguments) {
+                    Some(FileTouch::Read { path, offset, limit }) => {
+                        later_reads.entry(path.clone()).or_default().push((i, offset, limit));
+                        call_reads.insert(call.id.clone(), (path, offset, limit));
+                    }
+                    Some(FileTouch::Write(paths)) => {
+                        for p in paths {
+                            later_writes.insert(p, i);
+                        }
+                    }
+                    None => {}
                 }
             }
-            Msg::Images { images, .. } => {
-                freed += 1000 * images.len() as u64;
-            }
-            Msg::Assistant { tool_calls, .. } => {
-                for call in tool_calls.iter().filter(|c| c.arguments.len() > 2000) {
-                    if !call.arguments.contains(CLEARED_MARK) {
-                        freed += tokens_of(&call.arguments).saturating_sub(60);
+        }
+    }
+    let covers = |later_off: u64, later_lim: Option<u64>, prev_off: u64, prev_lim: Option<u64>| -> bool {
+        if later_off > prev_off {
+            return false;
+        }
+        match (later_lim, prev_lim) {
+            (None, _) => true,
+            (Some(ll), Some(pl)) => later_off.saturating_add(ll) >= prev_off.saturating_add(pl),
+            (Some(_), None) => false,
+        }
+    };
+    let mut stale = std::collections::HashSet::new();
+    for (i, m) in msgs.iter().enumerate() {
+        if let Msg::Tool { tool_call_id, name, content } = m {
+            if name == "read_file" && content.len() >= MIN_CLEAR_CHARS && !content.starts_with(CLEARED_MARK) {
+                if let Some((path, off, lim)) = call_reads.get(tool_call_id) {
+                    let written_later = later_writes.get(path).is_some_and(|&wi| wi > i);
+                    let reread_later = later_reads
+                        .get(path)
+                        .is_some_and(|list| list.iter().any(|&(ri, roff, rlim)| ri > i && covers(roff, rlim, *off, *lim)));
+                    if written_later || reread_later {
+                        stale.insert(i);
                     }
                 }
             }
-            Msg::User { .. } => {}
+        }
+    }
+    stale
+}
+
+/// Read-only estimate of how many tokens `clear_old_output` would free, without cloning `msgs`.
+pub fn estimate_clearable(msgs: &[Msg], keep_recent: u64) -> u64 {
+    let protected_from = protected_index(msgs, keep_recent);
+    let (last_todo_call, last_todo_res) = latest_todo_indices(msgs);
+    let stale_reads = superseded_read_indices(msgs);
+    let mut freed = 0u64;
+    for (i, m) in msgs.iter().enumerate() {
+        let in_old = i < protected_from;
+        match m {
+            Msg::Tool { name, content, .. } => {
+                if stale_reads.contains(&i) {
+                    freed += tokens_of(content).saturating_sub(28);
+                } else if in_old && name == "todo" {
+                    if Some(i) != last_todo_res && content.len() > 140 && !content.starts_with(CLEARED_MARK) {
+                        freed += tokens_of(content).saturating_sub(20);
+                    }
+                } else if in_old && !KEPT_TOOLS.contains(&name.as_str()) && content.len() >= MIN_CLEAR_CHARS && !content.starts_with(CLEARED_MARK) {
+                    freed += tokens_of(content).saturating_sub(32);
+                }
+            }
+            Msg::Images { images, .. } if in_old => {
+                freed += 1000 * images.len() as u64;
+            }
+            Msg::Assistant { tool_calls, reasoning_details, .. } if in_old => {
+                if !reasoning_details.is_empty() {
+                    freed += reasoning_details.iter().map(|v| json_byte_len(v).div_ceil(4)).sum::<u64>();
+                }
+                for call in tool_calls {
+                    if call.name == "todo" && Some(i) != last_todo_call && call.arguments.len() > 200 && !call.arguments.contains(CLEARED_MARK) {
+                        freed += tokens_of(&call.arguments).saturating_sub(20);
+                    } else if call.arguments.len() > MIN_ARGS_CLEAR_CHARS && !call.arguments.contains(CLEARED_MARK) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&call.arguments) {
+                            if has_prunable_json_strings(&v) {
+                                freed += tokens_of(&call.arguments).saturating_sub(65);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     freed
 }
 
-/// Step 1. Replaces old tool output, old pictures and the bodies of old file writes with short notes,
-/// leaving the newest `keep_recent` tokens of the conversation exactly as they are. What the model
-/// said and what the user said is never touched.
+/// Step 1. Replaces old tool output, superseded `todo` snapshots, superseded pre-edit/re-read
+/// `read_file` outputs, old pictures, old `reasoning_details`, and long bodies in old tool calls
+/// (including nested `multi_edit` hunks) with short target-aware notes, leaving the newest
+/// `keep_recent` tokens of the conversation word for word (except strictly superseded stale reads).
+/// What the model said and what the user said is never touched.
 pub fn clear_old_output(msgs: &mut [Msg], keep_recent: u64) -> Cleared {
     let mut out = Cleared::default();
     let protected_from = protected_index(msgs, keep_recent);
-    for m in msgs[..protected_from].iter_mut() {
+    let (last_todo_call, last_todo_res) = latest_todo_indices(msgs);
+    let stale_reads = superseded_read_indices(msgs);
+    // Collect call_id -> target hint before mutating tool call arguments so cleared tool results keep exact context.
+    let mut hints: HashMap<String, String> = HashMap::new();
+    for m in msgs.iter() {
+        if let Msg::Assistant { tool_calls, .. } = m {
+            for call in tool_calls {
+                if let Some(h) = call_target_hint(&call.arguments) {
+                    hints.insert(call.id.clone(), h);
+                }
+            }
+        }
+    }
+    for (i, m) in msgs.iter_mut().enumerate() {
+        let in_old = i < protected_from;
+        let is_stale_read = stale_reads.contains(&i);
+        if !in_old && !is_stale_read {
+            continue;
+        }
         let mut touched = false;
         let before = match m {
             Msg::User { .. } => continue,
-            Msg::Tool { name, content, .. } if KEPT_TOOLS.contains(&name.as_str()) || content.len() < MIN_CLEAR_CHARS || content.starts_with(CLEARED_MARK) => continue,
-            Msg::Assistant { tool_calls, .. } if !tool_calls.iter().any(|c| c.arguments.len() > 2000) => continue,
-            _ => tokens_of_msg(m),
+            Msg::Tool { name, content, .. } => {
+                if is_stale_read {
+                    // Always collapse superseded reads so the model never acts on stale line numbers.
+                } else if name == "todo" {
+                    if Some(i) == last_todo_res || content.len() <= 140 || content.starts_with(CLEARED_MARK) {
+                        continue;
+                    }
+                } else if KEPT_TOOLS.contains(&name.as_str()) || content.len() < MIN_CLEAR_CHARS || content.starts_with(CLEARED_MARK) {
+                    continue;
+                }
+                tokens_of_msg(m)
+            }
+            Msg::Assistant { tool_calls, reasoning_details, .. } => {
+                let any_todo = Some(i) != last_todo_call && tool_calls.iter().any(|c| c.name == "todo" && c.arguments.len() > 200 && !c.arguments.contains(CLEARED_MARK));
+                let any_big = tool_calls.iter().any(|c| c.arguments.len() > MIN_ARGS_CLEAR_CHARS);
+                if !any_todo && !any_big && reasoning_details.is_empty() {
+                    continue;
+                }
+                tokens_of_msg(m)
+            }
+            Msg::Images { .. } => tokens_of_msg(m),
         };
         match m {
-            Msg::Tool { name, content, .. } => {
-                let lines = content.lines().count();
-                *content = format!("{CLEARED_MARK}: the output of {name}, {lines} line{} long. It began: {}. Run the tool again if this is needed.]", if lines == 1 { "" } else { "s" }, first_line(content, 160));
+            Msg::Tool { tool_call_id, name, content } => {
+                if is_stale_read {
+                    let target = hints.get(tool_call_id).map(|h| format!(" ({h})")).unwrap_or_default();
+                    let lines = content.lines().count();
+                    *content = format!("{CLEARED_MARK}: superseded read_file{target}, {lines} lines — newer read/edit later in session.]");
+                } else if name == "todo" {
+                    *content = format!("{CLEARED_MARK}: superseded todo snapshot — see latest todo state.]");
+                } else {
+                    let lines = content.lines().count();
+                    let target = hints.get(tool_call_id).map(|h| format!(" ({h})")).unwrap_or_default();
+                    *content = format!(
+                        "{CLEARED_MARK}: {name}{target}, {lines} line{} ({}).]",
+                        if lines == 1 { "" } else { "s" },
+                        first_line(content, 80)
+                    );
+                }
                 touched = true;
             }
             Msg::Images { content, images } => {
@@ -145,22 +405,23 @@ pub fn clear_old_output(msgs: &mut [Msg], keep_recent: u64) -> Cleared {
                 *m = Msg::User { content: format!("{content}\n{CLEARED_MARK}: {n} picture{} shown here.]", if n == 1 { "" } else { "s" }) };
                 touched = true;
             }
-            Msg::Assistant { tool_calls, .. } => {
-                // The text of a file that was written is on disk; it does not need to stay in the conversation too.
-                for call in tool_calls.iter_mut().filter(|c| c.arguments.len() > 2000) {
-                    let Ok(Value::Object(mut args)) = serde_json::from_str::<Value>(&call.arguments) else { continue };
-                    let mut changed = false;
-                    for (_, v) in args.iter_mut() {
-                        if let Value::String(s) = v {
-                            if s.len() > 800 && !s.starts_with(CLEARED_MARK) {
-                                *v = Value::String(format!("{CLEARED_MARK}: {} lines. It began: {}]", s.lines().count(), first_line(s, 120)));
-                                changed = true;
-                            }
-                        }
-                    }
-                    if changed {
-                        call.arguments = Value::Object(args).to_string();
+            Msg::Assistant { tool_calls, reasoning_details, .. } => {
+                if !reasoning_details.is_empty() {
+                    reasoning_details.clear();
+                    touched = true;
+                }
+                for call in tool_calls.iter_mut() {
+                    if call.name == "todo" && Some(i) != last_todo_call && call.arguments.len() > 200 && !call.arguments.contains(CLEARED_MARK) {
+                        call.arguments = serde_json::json!({ "note": format!("{CLEARED_MARK}: superseded todo update]") }).to_string();
                         touched = true;
+                        continue;
+                    }
+                    if call.arguments.len() > MIN_ARGS_CLEAR_CHARS {
+                        let Ok(mut val) = serde_json::from_str::<Value>(&call.arguments) else { continue };
+                        if prune_json_strings(&mut val) {
+                            call.arguments = val.to_string();
+                            touched = true;
+                        }
                     }
                 }
             }
@@ -259,20 +520,49 @@ impl Ledger {
     /// Notes what a tool call did. Only calls that went through count.
     pub fn note(&mut self, tool: &str, args: &Value, ok: bool) {
         let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let record_file = |files: &mut Vec<FileNote>, raw_path: &str, created: bool| {
+            let path = raw_path.trim().replace('\\', "/");
+            if path.is_empty() {
+                return;
+            }
+            let existing = files.iter().position(|f| f.path == path);
+            let mut note = match existing {
+                Some(i) => files.remove(i),
+                None => FileNote { path, created, times: 0 },
+            };
+            note.times += 1;
+            files.push(note);
+            if files.len() > MAX_FILES {
+                files.remove(0);
+            }
+        };
         match tool {
             "write_file" | "edit_file" if ok => {
                 let Some(path) = text("path") else { return };
-                let path = path.replace('\\', "/");
-                let existing = self.files.iter().position(|f| f.path == path);
-                let mut note = match existing {
-                    Some(i) => self.files.remove(i),
-                    None => FileNote { path, created: tool == "write_file", times: 0 },
-                };
-                note.times += 1;
-                // The most recently touched file is last.
-                self.files.push(note);
-                if self.files.len() > MAX_FILES {
-                    self.files.remove(0);
+                record_file(&mut self.files, path, tool == "write_file");
+            }
+            "multi_edit" if ok => {
+                if let Some(arr) = args.get("edits").and_then(Value::as_array) {
+                    let mut seen = Vec::new();
+                    for item in arr {
+                        if let Some(p) = item.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            let norm = p.replace('\\', "/");
+                            if !seen.contains(&norm) {
+                                seen.push(norm.clone());
+                                record_file(&mut self.files, &norm, false);
+                            }
+                        }
+                    }
+                }
+            }
+            "apply_patch" if ok => {
+                let mut seen = Vec::new();
+                for (p, created) in crate::tools::apply_patch_raw_paths(args) {
+                    let norm = p.replace('\\', "/");
+                    if !seen.contains(&norm) {
+                        seen.push(norm.clone());
+                        record_file(&mut self.files, &norm, created);
+                    }
                 }
             }
             "shell" => {
@@ -571,5 +861,69 @@ mod tests {
         let again = summary_request(true, "the database schema");
         assert!(first.contains("## What the user wants") && first.contains("Quote error messages") && !first.contains("Bring the summary up to date"));
         assert!(again.contains("Bring the summary up to date") && again.contains("Do not drop something because it is old") && again.contains("kept in full: the database schema"));
+    }
+
+    #[test]
+    fn clears_nested_multi_edit_args_superseded_todos_stale_reads_and_reasoning() {
+        let big_old = long("fn old_impl()", 60);
+        let big_new = long("fn new_impl()", 60);
+        let mut msgs = vec![
+            user("Refactor auth and paginate data"),
+            // 1. Old multi_edit with huge nested strings + reasoning_details
+            Msg::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "me1".into(),
+                    name: "multi_edit".into(),
+                    arguments: json!({ "edits": [{ "path": "src/auth.rs", "old_string": big_old, "new_string": big_new }] }).to_string(),
+                }],
+                reasoning_details: vec![json!({ "type": "thinking", "text": "x".repeat(2000) })],
+            },
+            result("me1", "multi_edit", "Applied 1 edit."),
+            // 2. Superseded todo #1 vs latest todo #2
+            called("td1", "todo", json!({ "items": (0..10).map(|i| json!({ "text": format!("Long step description number {i}"), "status": "pending" })).collect::<Vec<_>>() })),
+            result("td1", "todo", &"Task list updated:\n".repeat(12)),
+            // 3. Stale read of src/a.rs BEFORE an edit_file of src/a.rs (even if inside keep_recent!)
+            called("r_a1", "read_file", json!({ "path": "src/a.rs", "offset": 1, "limit": 200 })),
+            result("r_a1", "read_file", &long("stale_a_line", 40)),
+            called("e_a", "edit_file", json!({ "path": "src/a.rs", "old_string": "x", "new_string": "y" })),
+            result("e_a", "edit_file", "Edited src/a.rs."),
+            // 4. Disjoint paginated reads of src/b.rs (lines 1-100 then 101-200) -> MUST NOT collapse slice 1!
+            called("r_b1", "read_file", json!({ "path": "src/b.rs", "offset": 1, "limit": 100 })),
+            result("r_b1", "read_file", &long("page1_b_line", 30)),
+            called("r_b2", "read_file", json!({ "path": "src/b.rs", "offset": 101, "limit": 100 })),
+            result("r_b2", "read_file", &long("page2_b_line", 30)),
+            // 5. Latest todo stays untouched
+            called("td2", "todo", json!({ "items": [{ "text": "Final step", "status": "done" }] })),
+            result("td2", "todo", "Updated todo list (1 done)."),
+        ];
+
+        let keep_recent = tokens_of_all(&msgs[5..]); // Protect msgs[5..] except strictly superseded reads!
+        let est = estimate_clearable(&msgs, keep_recent);
+        assert!(est > 1_000, "estimate_clearable should reflect multi_edit + reasoning + stale read + old todo, got {est}");
+
+        let cleared = clear_old_output(&mut msgs, keep_recent);
+        assert!(cleared.count >= 4 && cleared.freed_tokens > 1_500, "{cleared:?}");
+
+        // Nested multi_edit payload is pruned while preserving valid JSON and `path`.
+        if let Msg::Assistant { tool_calls, reasoning_details, .. } = &msgs[1] {
+            assert!(reasoning_details.is_empty(), "old reasoning_details must be cleared");
+            let parsed: Value = serde_json::from_str(&tool_calls[0].arguments).expect("still valid JSON");
+            assert_eq!(parsed["edits"][0]["path"], "src/auth.rs");
+            assert!(parsed["edits"][0]["old_string"].as_str().unwrap().starts_with(CLEARED_MARK));
+            assert!(parsed["edits"][0]["new_string"].as_str().unwrap().starts_with(CLEARED_MARK));
+        } else {
+            panic!("expected assistant msg");
+        }
+        // Old todo collapsed, latest todo kept intact.
+        assert!(matches!(&msgs[4], Msg::Tool { content, .. } if content.starts_with(CLEARED_MARK)));
+        assert!(matches!(&msgs[14], Msg::Tool { content, .. } if content.contains("Updated todo list")));
+        // Stale pre-edit read of src/a.rs collapsed even inside keep_recent!
+        assert!(matches!(&msgs[6], Msg::Tool { content, .. } if content.contains("superseded read_file (src/a.rs)")));
+        // Disjoint paginated reads of src/b.rs BOTH preserved verbatim!
+        assert!(matches!(&msgs[10], Msg::Tool { content, .. } if content.contains("page1_b_line")));
+        assert!(matches!(&msgs[12], Msg::Tool { content, .. } if content.contains("page2_b_line")));
+        // Idempotent on second run.
+        assert_eq!(clear_old_output(&mut msgs, keep_recent), Cleared::default());
     }
 }

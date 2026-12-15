@@ -34,7 +34,7 @@ const labTxt=n=>{let s='';for(const c of n.childNodes){if(c.nodeType===3)s+=c.no
 const label=e=>{let s=e.getAttribute('aria-label');if(s&&s.trim())return s;
 const by=e.getAttribute('aria-labelledby');if(by){s=by.split(/\s+/).map(i=>{const x=e.ownerDocument.getElementById(i);return x?x.innerText:''}).join(' ');if(s.trim())return s}
 const t=e.tagName;
-if(t==='INPUT'||t==='SELECT'||t==='TEXTAREA'){if(t==='INPUT'&&/^(submit|button|reset)$/i.test(e.type))return e.value||e.type;if(e.labels&&e.labels.length){const lt=labTxt(e.labels[0]);if(lt.trim())return lt}return e.placeholder||e.getAttribute('name')||e.title||e.id||''}
+if(t==='INPUT'||t==='SELECT'||t==='TEXTAREA'){if(t==='INPUT'&&/^(submit|button|reset)$/i.test(e.type))return e.value||e.type;if(t==='INPUT'&&/^image$/i.test(e.type))return e.alt||e.value||e.title||e.getAttribute('name')||e.id||'';if(e.labels&&e.labels.length){const lt=labTxt(e.labels[0]);if(lt.trim())return lt}return e.placeholder||e.getAttribute('name')||e.title||e.id||''}
 s=e.innerText;if(s&&s.trim())return s;
 const im=e.querySelector('img[alt],svg title');if(im){s=im.getAttribute('alt')||im.textContent;if(s&&s.trim())return s}
 return e.title||e.getAttribute('data-testid')||e.getAttribute('name')||e.id||''};
@@ -117,7 +117,14 @@ const keep=new Set();hit.slice(0,25).forEach(i=>{for(let j=Math.max(0,i-2);j<=Ma
 return{total:s.length,hits:hit.length,text:[...keep].sort((a,b)=>a-b).map(i=>ls[i]).join('\n')}}
 const from=Math.max(0,o.from|0),max=o.max||6000;return{total:s.length,from,text:s.slice(from,from+max)}};
 L.has=t=>{const b=document.body;if(!b)return false;const q=String(t).toLowerCase(),tc=(b.textContent||'').toLowerCase();if(!q.split(/\s+/).every(w=>!w||tc.includes(w)))return false;return(b.innerText||'').toLowerCase().includes(q)};
-L.box=i=>{const e=L.el(i);if(!e)return null;e.scrollIntoView({block:'center',behavior:'instant'});const r=e.getBoundingClientRect();return[r.left,r.top,r.width,r.height]};
+// Where a thing is, brought into view first: x, y, width and height in CSS pixels from the top left corner of the
+// whole page (through frames of the same site), which is what a picture is cut from (Page.captureScreenshot's clip),
+// not from the corner of the window as getBoundingClientRect counts; then whether all of it is on the screen now.
+L.box=i=>{const e=L.el(i);if(!e)return null;e.scrollIntoView({block:'center',behavior:'instant'});const r=e.getBoundingClientRect();
+let x=r.left,y=r.top,w=e.ownerDocument.defaultView;
+try{while(w&&w.frameElement){const f=w.frameElement,b=f.getBoundingClientRect(),c=f.ownerDocument.defaultView.getComputedStyle(f);x+=b.left+f.clientLeft+(parseFloat(c.paddingLeft)||0);y+=b.top+f.clientTop+(parseFloat(c.paddingTop)||0);w=w.parent}}catch(z){}
+const v=window.visualViewport,vx=v?v.offsetLeft:0,vy=v?v.offsetTop:0,vw=v?v.width:innerWidth,vh=v?v.height:innerHeight;
+return[x+scrollX,y+scrollY,r.width,r.height,x>=vx&&y>=vy&&x+r.width<=vx+vw&&y+r.height<=vy+vh]};
 L.find=(want,kind)=>{L.read({all:true});const w=String(want).replace(/\s+/g,' ').trim().toLowerCase();if(!w)return{none:true};
 let c=L.items.filter(o=>o.i&&(!kind||o.k.startsWith(kind)));
 const exact=c.filter(o=>o.n.toLowerCase()===w);
@@ -127,16 +134,25 @@ if(!c.length)return{none:true};
 // Several things carry the name: a field is what "type" means, a button or link what "click" means.
 return{many:c.slice(0,12).map(o=>o.s)}};
 L.state=()=>[document.readyState,Math.round(performance.now()-L.mut),location.href,L.doc,document.title];
-// What a thing is, for deciding whether acting on it needs the user's yes: a password or payment field, or a button by its words.
-L.sense=(id)=>{const e=L.el(id);if(!e)return null;const a=(n)=>(e.getAttribute&&e.getAttribute(n)||'');
-const t=a('type').toLowerCase(),ac=a('autocomplete').toLowerCase();
-const nm=((e.name||'')+' '+(e.id||'')+' '+a('placeholder')+' '+a('aria-label')).toLowerCase();
-const tag=(e.tagName||'').toLowerCase(),role=a('role').toLowerCase();
-return{pw:t==='password'||/current-password|new-password/.test(ac),
-card:/^cc-/.test(ac)||/card.?number|cardnumber|\bcvv\b|\bcvc\b|security.?code|\biban\b|routing.?number|account.?number/.test(nm),
-button:tag==='button'||role==='button'||(tag==='input'&&/^(submit|button|image)$/.test(t))||tag==='a',
-label:String(e.innerText||e.value||a('aria-label')||a('title')||'').replace(/\s+/g,' ').trim().slice(0,80),
-host:location.hostname,proto:location.protocol}};
+// What has the keyboard: the focused thing, looked for inside open shadow roots and frames from the same site.
+// A frame from another site cannot be looked into, so the frame itself is what comes back.
+const deepActive=()=>{let a=document.activeElement;for(let d=0;a&&d<20;d++){let n=null;try{n=a.shadowRoot?a.shadowRoot.activeElement:(a.tagName==='IFRAME'||a.tagName==='FRAME')&&a.contentDocument?a.contentDocument.activeElement:null}catch(x){}if(!n||n===a)break;a=n}return a};
+// What a thing is, for deciding whether acting on it needs the user's yes: a password, payment or one-time-code field
+// (by its type, its autocomplete tokens, or its words and label), a button by its words (anything a click presses, a
+// plain div too), and for a field in a form the words of the form's default button, which Enter in the field presses
+// (HTML implicit submission). With no id: what has the keyboard.
+L.sense=(id)=>{const e=id==null?deepActive():L.el(id);if(!e||!e.tagName)return null;const a=(n)=>(e.getAttribute&&e.getAttribute(n)||'');
+const t=a('type').toLowerCase(),ac=' '+a('autocomplete').toLowerCase()+' ',tag=e.tagName.toLowerCase(),role=a('role').toLowerCase(),lab=clip(label(e),80);
+const field=tag==='textarea'||!!e.isContentEditable||(tag==='input'&&!/^(submit|button|reset|image|checkbox|radio|file|hidden|range|color)$/.test(t));
+const nm=((e.name||'')+' '+(e.id||'')+' '+a('placeholder')+' '+a('aria-label')+(field?' '+lab:'')).toLowerCase();
+let button=tag==='button'||tag==='a'||(tag==='input'&&/^(submit|button|image)$/.test(t))||/^(button|link|menuitem)$/.test(role);
+if(!button&&!field&&!/^(body|html|iframe|frame|select)$/.test(tag)){try{button=kind(e)==='clickable'||(e.ownerDocument.defaultView||window).getComputedStyle(e).cursor==='pointer'}catch(x){}}
+let sub='';const f=tag==='input'&&!/^(submit|button|reset|image|file|hidden)$/.test(t)?e.form:null;
+if(f){const d=[...f.elements].find(x=>x.tagName==='BUTTON'?x.type==='submit':x.tagName==='INPUT'&&/^(submit|image)$/i.test(x.type));if(d)sub=clip(label(d),80)}
+return{pw:t==='password'||/\s(?:current|new)-password\s/.test(ac)||(field&&/pass.?word|passwd/.test(nm)),
+card:/\scc-/.test(ac)||/card.?number|cardnumber|\bcvv\b|\bcvc\b|security.?code|\biban\b|routing.?number|account.?number/.test(nm),
+otp:/\sone-time-code\s/.test(ac)||(field&&/(?:^|[^a-z0-9])(?:otp|totp|2fa|mfa)(?:[^a-z]|$)|otp.?code|one.?time.?(?:code|pass)|verif(?:y|ication).?code|two.?factor|2.?step|auth(?:entication|enticator)?.?code|passcode|sms.?code/.test(nm)),
+button,field,frame:id==null&&/^(iframe|frame)$/.test(tag),label:lab,sub,host:location.hostname,proto:location.protocol}};
 // What a field holds after typing: the field itself, or whatever now has the keyboard (some pages swap the field for another).
 L.held=(id)=>{const v=L.val(id);if(v&&String(v).trim())return v;const f=document.activeElement;return f&&('value' in f)&&f.value?String(f.value):v};
 })();"##;

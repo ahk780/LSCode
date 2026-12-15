@@ -191,7 +191,7 @@ fn tool_head_line(t: &ToolItem, width: usize, frame: usize) -> Line<'static> {
     Line::from(first)
 }
 
-fn tool_lines(t: &ToolItem, width: usize, frame: usize) -> Vec<Line<'static>> {
+fn tool_lines(t: &ToolItem, width: usize, frame: usize, expanded: bool) -> Vec<Line<'static>> {
     // Skills and MCP tools stand out from ordinary steps, and anything slow shows how long it has taken.
     // Making a picture or a clip also says what came of it: the file it saved and what it cost.
     let special = is_skill(t) || matches!(t.access, Access::Mcp) || is_media(t) || t.summary.starts_with("Design check ");
@@ -205,10 +205,12 @@ fn tool_lines(t: &ToolItem, width: usize, frame: usize) -> Vec<Line<'static>> {
         out.push(Line::from(vec![Span::styled("  ⎿ ", theme::faint()), Span::styled(line, theme::dim())]));
         return out;
     }
+    let diff_cap = if expanded { 120 } else { 14 };
+    let cmd_cap = if expanded { 40 } else { 6 };
     match (&t.access, &t.detail) {
-        (Access::Write { .. }, Some(d)) => out.extend(detail_lines(d, true, width, 14)),
-        (Access::Shell | Access::Server, Some(d)) if d.lines().count() > 1 => out.extend(detail_lines(d, false, width, 6)),
-        (Access::Database, Some(d)) => out.extend(detail_lines(d, false, width, 8)),
+        (Access::Write { .. }, Some(d)) => out.extend(detail_lines(d, true, width, diff_cap)),
+        (Access::Shell | Access::Server, Some(d)) if d.lines().count() > 1 => out.extend(detail_lines(d, false, width, cmd_cap)),
+        (Access::Database, Some(d)) => out.extend(detail_lines(d, false, width, if expanded { 40 } else { 8 })),
         // An MCP tool: what it was asked. A skill: what the skill is for.
         (Access::Mcp, Some(d)) => out.push(Line::from(vec![Span::styled("  ⎿ ", theme::faint()), Span::styled(cut(d, width.saturating_sub(5)), theme::dim())])),
         (Access::Read, Some(d)) if is_skill(t) => out.push(Line::from(vec![Span::styled("  ⎿ ", theme::faint()), Span::styled(cut(d, width.saturating_sub(5)), theme::dim())])),
@@ -229,13 +231,24 @@ fn tool_lines(t: &ToolItem, width: usize, frame: usize) -> Vec<Line<'static>> {
     let show_output = t.status == ToolStatus::Failed || (t.status == ToolStatus::Ok && (special || matches!(t.access, Access::Shell | Access::Server | Access::Database | Access::Browser)));
     if show_output && !t.output.trim().is_empty() {
         let lines: Vec<&str> = t.output.trim_end().lines().collect();
-        let max = if t.status == ToolStatus::Failed { 8 } else if special { 3 } else if matches!(t.access, Access::Browser) { 7 } else { 5 };
+        let max = if expanded {
+            40
+        } else if t.status == ToolStatus::Failed {
+            8
+        } else if special {
+            3
+        } else if matches!(t.access, Access::Browser) {
+            7
+        } else {
+            5
+        };
         let style = if t.status == ToolStatus::Failed { theme::bad() } else { theme::dim() };
         for l in lines.iter().take(max) {
             out.push(Line::from(vec![Span::styled("  ⎿ ", theme::faint()), Span::styled(cut(&l.replace('\t', "    "), width.saturating_sub(5)), style)]));
         }
         if lines.len() > max {
-            out.push(plain(format!("    … {} more lines", lines.len() - max), theme::faint()));
+            let hint = if expanded { "" } else { " · ctrl+t to expand" };
+            out.push(plain(format!("    … {} more lines{hint}", lines.len() - max), theme::faint()));
         }
     }
     out
@@ -308,12 +321,13 @@ fn item_lines(app: &App, kind: &Kind, width: usize) -> Vec<Line<'static>> {
                 let (first, rest) = if i == 0 { ("› ", "  ") } else { ("  ", "  ") };
                 out.extend(wrap_spans(vec![Span::styled(l.to_string(), theme::user())], width.saturating_sub(1), first, rest, theme::accent_bold()));
             }
+            let band = theme::band();
             for line in out.iter_mut() {
                 let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
                 for span in line.spans.iter_mut() {
-                    span.style = span.style.bg(theme::BAND);
+                    span.style = span.style.bg(band);
                 }
-                line.spans.push(Span::styled(" ".repeat(width.saturating_sub(w)), Style::new().bg(theme::BAND)));
+                line.spans.push(Span::styled(" ".repeat(width.saturating_sub(w)), Style::new().bg(band)));
             }
             out
         }
@@ -326,15 +340,31 @@ fn item_lines(app: &App, kind: &Kind, width: usize) -> Vec<Line<'static>> {
             out
         }
         Kind::Thinking { text, secs, .. } => thinking_lines(text, *secs, app.show_thinking, width),
-        Kind::Tool(t) => tool_lines(t, width, app.frame),
+        Kind::Tool(t) => tool_lines(t, width, app.frame, app.expand_tools),
         Kind::Notice(text) => {
+            let is_diff = text.starts_with("Diff (") && (text.contains("\n@@ ") || text.contains("\ndiff --git "));
             let mut out = Vec::new();
-            for l in text.lines() {
-                // Lines that start with spaces are laid out by hand (the help table); keep them as they are.
-                if l.starts_with("  ") {
-                    out.push(plain(cut(l, width), theme::dim()));
-                } else {
-                    out.extend(wrap_spans(vec![Span::styled(l.to_string(), theme::dim())], width, "", "", theme::dim()));
+            if is_diff {
+                let mut reader = markdown::DiffReader::default();
+                for l in text.lines() {
+                    let kind = reader.read(l);
+                    let style = match kind {
+                        markdown::DiffLine::Add => theme::ok(),
+                        markdown::DiffLine::Del => theme::bad(),
+                        markdown::DiffLine::Hunk => theme::info(),
+                        markdown::DiffLine::File => theme::accent(),
+                        markdown::DiffLine::Other => theme::dim(),
+                    };
+                    out.push(plain(cut(l, width), style));
+                }
+            } else {
+                for l in text.lines() {
+                    // Lines that start with spaces are laid out by hand (the help table); keep them as they are.
+                    if l.starts_with("  ") {
+                        out.push(plain(cut(l, width), theme::dim()));
+                    } else {
+                        out.extend(wrap_spans(vec![Span::styled(l.to_string(), theme::dim())], width, "", "", theme::dim()));
+                    }
                 }
             }
             out
@@ -391,13 +421,12 @@ fn render_assistant_incremental(text: &str, width: u16, stream: &mut Option<supe
         _ => true,
     };
     if reset {
-        *stream = Some(super::StreamCache { width, stable_bytes: 0, stable_in_code: false, stable_lines: Vec::new() });
+        *stream = Some(super::StreamCache { width, stable_bytes: 0, stable_fence: markdown::CodeFenceState::default(), stable_lines: Vec::new() });
     }
     let c = stream.as_mut().unwrap();
     let tail = &trimmed[c.stable_bytes..];
-    let mut in_code = c.stable_in_code;
+    let mut in_code = c.stable_fence.in_code;
     let mut commit_off = 0usize;
-    let mut commit_in_code = in_code;
     let mut pos = 0usize;
     while pos < tail.len() {
         let Some(rel_nl) = tail[pos..].find('\n') else { break };
@@ -409,28 +438,25 @@ fn render_assistant_incremental(text: &str, width: u16, stream: &mut Option<supe
             in_code = !in_code;
             if next_pos < tail.len() {
                 commit_off = next_pos;
-                commit_in_code = in_code;
             }
         } else if in_code {
             if next_pos < tail.len() {
                 commit_off = next_pos;
-                commit_in_code = true;
             }
         } else if line_trim.is_empty() && next_pos < tail.len() {
             commit_off = next_pos;
-            commit_in_code = false;
         }
         pos = next_pos;
     }
     if commit_off > 0 {
-        let mut newly = markdown::render_from(&tail[..commit_off], md_w, c.stable_in_code);
+        let mut newly = markdown::render_from_state(&tail[..commit_off], md_w, &mut c.stable_fence);
         prefix_assistant(&mut newly, c.stable_lines.is_empty());
         c.stable_lines.extend(newly);
         c.stable_bytes += commit_off;
-        c.stable_in_code = commit_in_code;
     }
     let rest = &trimmed[c.stable_bytes..];
-    let mut tail_lines = markdown::render_from(rest, md_w, c.stable_in_code);
+    let mut tail_state = c.stable_fence.clone();
+    let mut tail_lines = markdown::render_from_state(rest, md_w, &mut tail_state);
     prefix_assistant(&mut tail_lines, c.stable_lines.is_empty());
     let mut full = Vec::with_capacity(c.stable_lines.len() + tail_lines.len());
     full.extend(c.stable_lines.iter().cloned());
@@ -686,26 +712,40 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         left.push(Span::styled("  ·  / commands", theme::faint()));
     }
 
-    let mut right = String::new();
-    right.push_str(&app.state.model);
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    let mut model_part = app.state.model.clone();
     if let Some(e) = &app.state.effort {
-        right.push_str(&format!(" ({e})"));
+        model_part.push_str(&format!(" ({e})"));
     }
+    right_spans.push(Span::styled(model_part, theme::dim()));
     if app.totals.context_window > 0 && app.totals.context_tokens > 0 {
-        right.push_str(&format!("  ·  {}% context", (app.totals.context_tokens * 100 / app.totals.context_window).min(100)));
+        let pct = (app.totals.context_tokens * 100 / app.totals.context_window).min(100);
+        let pct_style = if pct >= 85 {
+            theme::bad()
+        } else if pct >= 70 {
+            theme::accent()
+        } else {
+            theme::dim()
+        };
+        right_spans.push(Span::styled("  ·  ", theme::dim()));
+        right_spans.push(Span::styled(format!("{pct}% context"), pct_style));
     }
     if app.totals.requests > 0 {
-        right.push_str(&format!("  ·  {} tok  ·  ${:.4}", fmt_tokens(app.totals.input_tokens + app.totals.output_tokens), app.totals.value_usd));
+        right_spans.push(Span::styled(
+            format!("  ·  {} tok  ·  ${:.4}", fmt_tokens(app.totals.input_tokens + app.totals.output_tokens), app.totals.value_usd),
+            theme::dim(),
+        ));
     }
-    right.push(' ');
+    right_spans.push(Span::raw(" "));
     let left_w: usize = left.iter().map(|s| s.content.width()).sum();
-    let right_w = right.width();
+    let right_w: usize = right_spans.iter().map(|s| s.content.width()).sum();
     let total = area.width as usize;
     if left_w + right_w + 1 <= total {
         left.push(Span::raw(" ".repeat(total - left_w - right_w)));
-        left.push(Span::styled(right, theme::dim()));
+        left.extend(right_spans);
     } else if right_w < total {
-        left = vec![Span::raw(" ".repeat(total - right_w)), Span::styled(right, theme::dim())];
+        left = vec![Span::raw(" ".repeat(total - right_w))];
+        left.extend(right_spans);
     }
     f.render_widget(Paragraph::new(Line::from(left)), area);
 }
@@ -981,7 +1021,7 @@ fn draw_menu(f: &mut Frame, app: &App, above: Rect) {
                 let gap = " ".repeat(inner_w.saturating_sub(name.width() + about.width() + tag.width() + 1));
                 if *i == selected {
                     Line::from(vec![
-                        Span::styled(name, theme::selected().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+                        Span::styled(name, theme::selected().fg(theme::pal().amber).add_modifier(Modifier::BOLD)),
                         Span::styled(format!(" {about}{gap}{tag}"), theme::selected()),
                     ])
                 } else {
@@ -1044,12 +1084,13 @@ fn draw_permission(f: &mut Frame, app: &mut App, area: Rect) {
             body.push(plain(format!("  lines {}-{} of {} · ↑↓ to scroll", *scroll + 1, (*scroll + room).min(all.len()), all.len()), theme::faint()));
         }
     }
-    let mut options = vec![Span::styled(" y ", theme::selected().fg(theme::GREEN).add_modifier(Modifier::BOLD)), Span::styled(" yes   ", theme::text())];
+    let p = theme::pal();
+    let mut options = vec![Span::styled(" y ", theme::selected().fg(p.green).add_modifier(Modifier::BOLD)), Span::styled(" yes   ", theme::text())];
     if let Some(a) = always {
-        options.push(Span::styled(" a ", theme::selected().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
+        options.push(Span::styled(" a ", theme::selected().fg(p.amber).add_modifier(Modifier::BOLD)));
         options.push(Span::styled(format!(" yes, and {}   ", cut(a, width.saturating_sub(40).max(16))), theme::text()));
     }
-    options.push(Span::styled(" n ", theme::selected().fg(theme::RED).add_modifier(Modifier::BOLD)));
+    options.push(Span::styled(" n ", theme::selected().fg(p.red).add_modifier(Modifier::BOLD)));
     options.push(Span::styled(" no", theme::text()));
     let body_h = inner.height.saturating_sub(1);
     f.render_widget(Paragraph::new(body), Rect::new(inner.x, inner.y, inner.width, body_h));
@@ -1075,9 +1116,11 @@ fn draw_picker(f: &mut Frame, app: &App, above: Rect) {
     let show_sections = filter.is_empty();
     let mut display: Vec<PickRow> = Vec::with_capacity(visible.len() + 6);
     let mut sel_row = 0usize;
+    let mut last_section = "";
     let sel_pos = visible.iter().position(|(n, _)| n == selected).unwrap_or(0);
     for (pos, (_, item)) in visible.iter().enumerate() {
-        if show_sections && !item.section.is_empty() {
+        if show_sections && !item.section.is_empty() && item.section != last_section {
+            last_section = item.section;
             display.push(PickRow::Header(item.section));
         }
         if pos == sel_pos {
@@ -1127,7 +1170,7 @@ fn draw_picker(f: &mut Frame, app: &App, above: Rect) {
                 let hint = cut(&item.hint, inner_w.saturating_sub(label.width() + 1));
                 if *pos == sel_pos {
                     let pad = " ".repeat(inner_w.saturating_sub(label.width() + hint.width()));
-                    lines.push(Line::from(vec![Span::styled(label, theme::selected().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(format!("{hint}{pad}"), theme::selected())]));
+                    lines.push(Line::from(vec![Span::styled(label, theme::selected().fg(theme::pal().amber).add_modifier(Modifier::BOLD)), Span::styled(format!("{hint}{pad}"), theme::selected())]));
                 } else {
                     lines.push(Line::from(vec![Span::styled(label, theme::text()), Span::styled(hint, theme::faint())]));
                 }
@@ -1278,7 +1321,7 @@ fn draw_selection(f: &mut Frame, app: &mut App) {
             let from = if line == l0 { x0 } else { 0 };
             let to = if line == l1 { x1 } else { area.width.saturating_sub(1) };
             for x in from..=to.min(area.width.saturating_sub(1)) {
-                buf[(x, y)].set_style(Style::new().bg(theme::PICK).fg(theme::TEXT));
+                buf[(x, y)].set_style(theme::picked());
             }
         }
         return;
@@ -1293,7 +1336,7 @@ fn draw_selection(f: &mut Frame, app: &mut App) {
         for x in from..=to.min(area.width.saturating_sub(1)) {
             let cell = &mut buf[(x, y)];
             row.push_str(cell.symbol());
-            cell.set_style(Style::new().bg(theme::PICK).fg(theme::TEXT));
+            cell.set_style(theme::picked());
         }
         text.push_str(row.trim_end());
         if y != y1 {

@@ -119,7 +119,14 @@ const MORE = [
     });
   }],
   ["Redo what was undone", "Take the last undo back: the files and the conversation as they were before it", () => post({ t: "cmd", cmd: "Redo" })],
-  ["Export this conversation", "Save it as a file you can read or send, in Documents > LS Code", () => post({ t: "cmd", cmd: { Export: "" } })],
+  ["Fork conversation", "Branch into a new independent session while keeping this one intact", () => { if (!idle("fork")) return; post({ t: "cmd", cmd: { Fork: { index: null, label: null } } }); }],
+  ["Turn timeline (Ctrl+J)", "Filter and jump directly to any user turn in this conversation", () => { if (window.openTimelineJump) window.openTimelineJump(); }],
+  ["Search all conversations (Ctrl+Shift+F)", "Ranked BM25 full-text search across every past saved session", () => { if (window.openGlobalSearchModal) window.openGlobalSearchModal(""); }],
+  ["Usage analytics dashboard (Ctrl+Shift+U)", "Tokens, cache efficiency, top models, and workspaces across sessions", () => { if (window.openAnalyticsModal) window.openAnalyticsModal(null); }],
+  ["Initialize project instructions (/init)", "Analyze this codebase and generate or refine AGENTS.md", () => { if (!idle("run /init")) return; post({ t: "cmd", cmd: "Init" }); }],
+  ["Inspect loaded instructions (/instructions)", "Show active AGENTS.md / CLAUDE.md / rules files and token costs", () => post({ t: "cmd", cmd: "Instructions" })],
+  ["Export this conversation (Markdown)", "Save it as Markdown you can read or send, in Documents > LS Code", () => post({ t: "cmd", cmd: { Export: "" } })],
+  ["Export as standalone HTML", "Self-contained dark/light secret-redacted HTML transcript", () => post({ t: "cmd", cmd: { Export: "conversation.html" } })],
   ["Show the summary so far", "What LS Code has recorded: files changed, commands run", () => post({ t: "cmd", cmd: "ShowSummary" })],
   ["Saved tasks…", "Run a task you saved, or save one", () => { S.dialog = "runbooks"; post({ t: "q", what: "runbooks" }); }],
   ["Publish a folder…", "Put a folder of static files online at a lessstrict.app address", () => {
@@ -245,6 +252,7 @@ window.onMoreEvent = function (kind, v) {
 // Each part opens on a click and is fetched then, so opening Settings stays instant.
 const PARTS = [
   ["models", "Judge, subagents and limits", null],
+  ["rules", "Permission rules", "rules"],
   ["team", "Team & workspaces", "team"],
   ["subscriptions", "Subscriptions", "subscriptions"],
   ["providers", "Your own models", "providers"],
@@ -279,6 +287,7 @@ window.onData = function (m) {
   if (m.what === "runbooks" && S.dialog === "runbooks") runbookDialog(m.data || []);
   if (m.what === "skill_detail" && S.dialog === "skill_detail") renderSkillDetailModal(m.data);
   if (m.what === "mcp_import_scan" && S.dialog === "mcp_import") renderMcpImportModal(m.data || []);
+  if (m.what === "usage_stats" && window.onUsageStatsData) window.onUsageStatsData(m.data);
   if (m.what === "proxy" && S.boot) S.boot.proxy = !!(m.data && m.data.address);
   const part = document.querySelector(`.part[data-part="${m.what}"] .part-body`);
   if (part) drawPart(m.what, part);
@@ -457,16 +466,18 @@ function providerForm(p, had) {
     return form(had ? `Change key for ${had.name}` : "Add custom provider", [
       { key: "name", label: "Name", placeholder: "Ollama", value: had ? had.name : "" },
       { key: "base", label: "Base URL", placeholder: "http://localhost:11434/v1", value: had ? had.base : "", hint: "Must be OpenAI-compatible. Usually ends in /v1." },
-      { key: "key", label: "API key (optional)", type: "password", hint: had ? "Leave blank to keep the saved key. Stored in your system keychain and on your LessStrict account." : "Stored in your system keychain and on your LessStrict account." },
+      { key: "key", label: "API key (optional)", type: "password", hint: had ? "Leave blank to keep the saved key while the Base URL stays the same. Stored in your system keychain and sent only to this server." : "Stored in your system keychain and sent only to this server." },
       { key: "context", label: "Context window (optional)", placeholder: "128000", hint: "In tokens, if the server doesn't report it." },
     ], had ? "Save" : "Connect", (v) => {
       if (!v.name.trim() || !v.base.trim()) return false;
-      act("provider_add", { preset: "custom", name: v.name, base: v.base, key: v.key, context: v.context });
+      // replace_id: this form changes that saved provider. Without it the provider is a new one,
+      // and LS Code refuses a name a saved provider already has instead of replacing it.
+      act("provider_add", { preset: "custom", name: v.name, base: v.base, key: v.key, context: v.context, replace_id: had ? had.id : "" });
       sending();
     });
   }
   form(had ? `Change key for ${p.name}` : `Connect ${p.name}`, [
-    { key: "key", label: "API key", type: "password", hint: had ? `Leave blank to keep the saved key. Stored in your system keychain and on your LessStrict account.` : `Stored in your system keychain and on your LessStrict account.` },
+    { key: "key", label: "API key", type: "password", hint: had ? `Leave blank to keep the saved key. Stored in your system keychain and sent only to ${p.name}.` : `Stored in your system keychain and sent only to ${p.name}.` },
   ], had ? "Save" : "Connect", (v) => {
     if (!had && !v.key.trim()) return false;
     act("provider_add", { preset: p.id, key: v.key, signed_in: Boolean(had && had.signed_in) });
@@ -510,12 +521,94 @@ let drawPart = function (key, box) {
   } else if (key === "mcp") {
     drawMcpSection(box, d || { servers: [], catalog: [] });
   } else if (key === "memory") {
-    para(box, "Facts LS Code keeps between conversations. The AI adds to them when it learns something lasting; you can add and remove them too.");
-    for (const [scope, title] of [["project", "About this project"], ["personal", "About you, in every project"]]) {
+    para(box, "3-tier persistent memory LS Code keeps between conversations. The AI can read, update, and search these; you can edit them here too.");
+    for (const [scope, title, ph] of [
+      ["project", "About this project (.lscode/memory.md)", "Tests run with cargo test"],
+      ["personal", "Personal memory (global facts & workflows)", "Always explain database migrations first"],
+      ["user", "User profile (USER.md — role, stack & preferences)", "Senior Rust & TypeScript engineer; prefers concise diffs"],
+    ]) {
       box.appendChild(el("div", "sub", title));
       (d[scope] || []).forEach((f, i) => line(box, f, "", button("Forget", () => act("memory_forget", { scope, number: i + 1 }))));
       if (!(d[scope] || []).length) para(box, "Nothing yet.");
-      box.appendChild(button("Add a fact…", () => form("Remember a fact", [{ key: "fact", label: "One sentence", placeholder: scope === "project" ? "Tests run with npm test" : "I prefer short answers" }], "Remember", (v) => { if (!v.fact.trim()) return false; act("memory_add", { scope, fact: v.fact.trim() }); })));
+      box.appendChild(button("Add a fact…", () => form(`Remember (${title.split(" (")[0]})`, [{ key: "fact", label: "One sentence", placeholder: ph }], "Remember", (v) => { if (!v.fact.trim()) return false; act("memory_add", { scope, fact: v.fact.trim() }); })));
+    }
+  } else if (key === "rules") {
+    const uRules = (d && Array.isArray(d.user)) ? d.user : [];
+    const pRules = (d && Array.isArray(d.project)) ? d.project : [];
+    para(box, "Declarative allow / ask / deny glob rules evaluated last-match-wins. An explicit deny ALWAYS blocks — even in Full access mode.");
+    const addForm = () => form("Add permission rule", [
+      { key: "effect", label: "Effect", type: "select", value: "deny", options: [["deny", "Deny (always block, even in Full mode)"], ["ask", "Ask (always confirm with you)"], ["allow", "Allow (auto-approve matching calls)"]] },
+      { key: "tool", label: "Tool", type: "select", value: "shell", options: [["shell", "shell (terminal commands)"], ["read", "read (read_file, grep, glob)"], ["edit", "edit (edit_file, multi_edit)"], ["write", "write (write_file)"], ["webfetch", "webfetch (web requests)"], ["mcp", "mcp (MCP server tools)"], ["browser", "browser (browser automation)"], ["*", "* (any tool)"]] },
+      { key: "pattern", label: "Glob pattern", placeholder: "e.g. git *  or  *.env*  or  *rm -rf*", hint: "Matches command string for shell, path for file tools, URL for webfetch, or tool name for MCP." },
+      { key: "note", label: "Reason / note (optional)", placeholder: "e.g. Keep secret files unreadable" },
+    ], "Add rule", (v) => {
+      if (!v.tool || !v.pattern.trim()) return false;
+      act("rule_add", { effect: v.effect, tool: v.tool, pattern: v.pattern.trim(), note: (v.note || "").trim() });
+    });
+
+    const headActs = el("div", "rule-head-acts");
+    headActs.appendChild(button("Add rule…", addForm, "primary"));
+    if (uRules.length) headActs.appendChild(button("Clear all", () => act("rule_clear")));
+    box.appendChild(headActs);
+
+    box.appendChild(el("div", "sub", "Quick guardrail presets"));
+    const presets = el("div", "rule-presets");
+    for (const [label, eff, tool, pat, note] of [
+      ["Block reading .env files", "deny", "read", "*.env*", "Never read .env files"],
+      ["Allow git status/diff/log", "allow", "shell", "git *", "Safe git commands"],
+      ["Block rm -rf", "deny", "shell", "*rm -rf*", "Block recursive force delete"],
+      ["Ask before force push", "ask", "shell", "*push*--force*", "Confirm before force push"],
+    ]) {
+      const exists = uRules.some((r) => r.effect === eff && r.tool === tool && r.pattern === pat);
+      const b = button(exists ? `✓ ${label}` : `+ ${label}`, () => {
+        if (!exists) act("rule_add", { effect: eff, tool, pattern: pat, note });
+      });
+      if (exists) b.disabled = true;
+      presets.appendChild(b);
+    }
+    box.appendChild(presets);
+
+    box.appendChild(el("div", "sub", `Your rules${d && d.user_path ? ` (${d.user_path})` : ""}`));
+    if (!uRules.length) {
+      para(box, "No user permission rules configured yet.");
+    } else {
+      const list = el("div", "rule-list");
+      uRules.forEach((r, i) => {
+        const card = el("div", "rule-card");
+        const left = el("div", "rule-main");
+        const top = el("div", "rule-top");
+        top.append(
+          el("span", `rule-eff eff-${r.effect}`, String(r.effect || "").toUpperCase()),
+          el("span", "rule-tool mono", r.tool || "*"),
+          el("code", "rule-pat", r.pattern || "*")
+        );
+        left.appendChild(top);
+        if (r.note) left.appendChild(el("div", "rule-note", r.note));
+        card.append(left, button("Remove", () => act("rule_remove", { number: i + 1 })));
+        list.appendChild(card);
+      });
+      box.appendChild(list);
+    }
+
+    if (pRules.length) {
+      box.appendChild(el("div", "sub", `Project safety rules (${d.project_path || ".lscode/permissions.json"} — read-only)`));
+      para(box, "Repository rules can only tighten safety (ask / deny); any allow rule in a repo file is automatically ignored.");
+      const plist = el("div", "rule-list");
+      pRules.forEach((r) => {
+        const card = el("div", "rule-card");
+        const left = el("div", "rule-main");
+        const top = el("div", "rule-top");
+        top.append(
+          el("span", `rule-eff eff-${r.effect}`, String(r.effect || "").toUpperCase()),
+          el("span", "rule-tool mono", r.tool || "*"),
+          el("code", "rule-pat", r.pattern || "*")
+        );
+        left.appendChild(top);
+        if (r.note) left.appendChild(el("div", "rule-note", r.note));
+        card.appendChild(left);
+        plist.appendChild(card);
+      });
+      box.appendChild(plist);
     }
   } else if (key === "team") {
     drawTeamSection(box, d || {
@@ -591,14 +684,66 @@ let drawPart = function (key, box) {
       line(box, a.name, `${a.about || "Custom agent"} (${tags})`, el("span", "muted", ""));
     }
   } else if (key === "hooks") {
-    para(box, "Your own commands, run by LS Code: after it changes a file (a formatter, a linter; what they complain about goes to the AI), and when a task finishes. One command per line.");
+    para(box, `Lifecycle commands from ${d.path || "~/.lscode/hooks.json"} (one command per line, 60s timeout). Pre-tool hooks that exit with code 2 deterministically block the action and report their output to the AI.`);
     if (d.error) box.appendChild(el("p", "error-text", d.error));
-    const a = el("textarea", "field long tall"); a.rows = 3; a.value = (d.after_edit || []).join("\n"); a.placeholder = "After a file change, e.g. npx prettier --write {file}";
-    const f = el("textarea", "field long tall"); f.rows = 3; f.value = (d.on_finish || []).join("\n"); f.placeholder = "When a task finishes";
+    const vars = el("div", "hook-vars");
+    for (const [v, tip] of [
+      ["{path}", "File path in before_edit / after_edit"],
+      ["LSCODE_COMMAND", "Shell command env var in before_shell"],
+      ["LSCODE_STATUS", "done / stopped / failed in on_finish"],
+      ["LSCODE_SUMMARY", "Task or compaction summary env var"],
+      ["exit 2", "Blocks tool call in before_shell / before_edit"],
+    ]) {
+      const chip = el("span", "hook-var mono", v);
+      chip.title = tip;
+      vars.appendChild(chip);
+    }
+    box.appendChild(vars);
+
+    const a = el("textarea", "field long tall"); a.rows = 3; a.value = (d.after_edit || []).join("\n"); a.placeholder = "After a file change, e.g. npx prettier --write {path}";
+    const f = el("textarea", "field long tall"); f.rows = 2; f.value = (d.on_finish || []).join("\n"); f.placeholder = "When a task finishes, e.g. notify-send \"LS Code\" \"$LSCODE_STATUS\"";
+    const bs = el("textarea", "field long tall"); bs.rows = 2; bs.value = (d.before_shell || []).join("\n"); bs.placeholder = "Before a shell command (exit 2 blocks), e.g. guard script reading LSCODE_COMMAND";
+    const be = el("textarea", "field long tall"); be.rows = 2; be.value = (d.before_edit || []).join("\n"); be.placeholder = "Before editing a file (exit 2 blocks), e.g. check-writable {path}";
+    const oc = el("textarea", "field long tall"); oc.rows = 2; oc.value = (d.on_compact || []).join("\n"); oc.placeholder = "After context compaction (LSCODE_SUMMARY, LSCODE_CWD)";
+
+    const appendUnique = (ta, cmd) => {
+      const lines = ta.value.split("\n").map((s) => s.trim()).filter(Boolean);
+      if (!lines.includes(cmd)) { lines.push(cmd); ta.value = lines.join("\n"); }
+    };
+    const presets = el("div", "rule-presets");
+    for (const [label, target, cmd] of [
+      ["+ Prettier (after_edit)", a, "npx prettier --write {path}"],
+      ["+ rustfmt (after_edit)", a, "rustfmt {path}"],
+      ["+ Ruff check --fix", a, "ruff check --fix {path}"],
+      ["+ gofmt (after_edit)", a, "gofmt -w {path}"],
+      ["+ ESLint --fix", a, "npx eslint --fix {path}"],
+    ]) {
+      presets.appendChild(button(label, () => appendUnique(target, cmd)));
+    }
+    box.appendChild(el("div", "sub", "Quick formatter & linter presets"));
+    box.appendChild(presets);
+
     // Each box is named by the heading above it, not by its example text.
-    const aTitle = el("div", "sub", "After a file change"), fTitle = el("div", "sub", "When a task finishes");
+    const aTitle = el("div", "sub", "After a file change (after_edit)"), fTitle = el("div", "sub", "When a task finishes (on_finish)");
+    const bsTitle = el("div", "sub", "Before a shell command (before_shell · exit 2 blocks)");
+    const beTitle = el("div", "sub", "Before a file edit (before_edit · exit 2 blocks)");
+    const ocTitle = el("div", "sub", "After conversation compaction (on_compact)");
     nameRowFields(aTitle, null, a); nameRowFields(fTitle, null, f);
-    box.append(aTitle, a, fTitle, f, button("Save hooks", () => act("hooks_save", { after_edit: a.value.split("\n"), on_finish: f.value.split("\n") }), "primary"));
+    nameRowFields(bsTitle, null, bs); nameRowFields(beTitle, null, be); nameRowFields(ocTitle, null, oc);
+    box.append(
+      aTitle, a,
+      bsTitle, bs,
+      beTitle, be,
+      ocTitle, oc,
+      fTitle, f,
+      button("Save hooks", () => act("hooks_save", {
+        before_shell: bs.value.split("\n"),
+        before_edit: be.value.split("\n"),
+        after_edit: a.value.split("\n"),
+        on_compact: oc.value.split("\n"),
+        on_finish: f.value.split("\n"),
+      }), "primary")
+    );
   } else if (key === "remote") {
     para(box, "Watch and control the sessions on this computer from your LessStrict dashboard.");
     if (!d.available) para(box, "Remote control is not switched on for your account at LessStrict yet.");
@@ -655,21 +800,43 @@ window.onNotice = function (text, node) {
 // ---------- Earlier messages come back with the up arrow, as in the terminal ----------
 S.sent = [];
 S.sentAt = -1;
+S.sentDraft = "";
+$("input").addEventListener("input", () => {
+  if (S.sentAt >= 0) { S.sentAt = -1; S.sentDraft = ""; }
+});
 document.addEventListener("keydown", (e) => {
   const input = $("input");
-  if (e.target !== input) return;
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && input.value.trim()) { if (S.sent[S.sent.length - 1] !== input.value) S.sent.push(input.value); S.sentAt = -1; return; }
-  const single = !input.value.includes("\n");
-  if (e.key === "ArrowUp" && S.sent.length && single && (input.value === "" || S.sentAt >= 0)) {
+  if (e.target !== input || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+  // Never hijack arrows while the /slash or @mention popup is open.
+  const slashEl = $("slash");
+  const mentionEl = $("mention-pop");
+  if ((slashEl && !slashEl.hidden) || (mentionEl && !mentionEl.hidden)) return;
+  const posStart = input.selectionStart ?? 0;
+  const posEnd = input.selectionEnd ?? posStart;
+  if (posStart !== posEnd) return;
+  const val = input.value;
+  const onFirstLine = !val.slice(0, posStart).includes("\n");
+  const onLastLine = !val.slice(posEnd).includes("\n");
+  if (e.key === "ArrowUp" && S.sent.length && onFirstLine && (val === "" || S.sentAt >= 0)) {
     e.preventDefault();
+    if (S.sentAt < 0) S.sentDraft = val;
     S.sentAt = S.sentAt < 0 ? S.sent.length - 1 : Math.max(0, S.sentAt - 1);
     input.value = S.sent[S.sentAt];
     grow();
-  } else if (e.key === "ArrowDown" && S.sentAt >= 0 && single) {
+    input.setSelectionRange(input.value.length, input.value.length);
+  } else if (e.key === "ArrowDown" && S.sentAt >= 0 && onLastLine) {
     e.preventDefault();
     S.sentAt += 1;
-    if (S.sentAt >= S.sent.length) { S.sentAt = -1; input.value = ""; } else input.value = S.sent[S.sentAt];
+    if (S.sentAt >= S.sent.length) {
+      S.sentAt = -1;
+      input.value = S.sentDraft || "";
+      S.sentDraft = "";
+    } else {
+      input.value = S.sent[S.sentAt];
+    }
     grow();
+    input.setSelectionRange(input.value.length, input.value.length);
   }
 }, true);
 
@@ -704,7 +871,8 @@ function newer(a, b) {
 }
 
 // ---------- Keys and tips ----------
-MORE.push(["Keys and tips", "What the keys do, and what you can type", () => {
+MORE.push(["Keys and tips", "Keyboard shortcuts and slash commands (Ctrl+/)", () => {
+  if (window.openShortcutsModal) return window.openShortcutsModal();
   dialog("Keys and tips", (body) => {
     const tb = el("table", "kv keys");
     for (const [k, v] of [
@@ -712,25 +880,9 @@ MORE.push(["Keys and tips", "What the keys do, and what you can type", () => {
       ["Shift+Enter", "A new line in your message"],
       ["Esc, then Esc", "Stop the running task (or pause a goal)"],
       ["Up / Down", "Bring back messages you sent earlier"],
-      ["Y  ·  A  ·  N", "Yes, yes and do not ask again, no: when the AI asks for a yes"],
-      ["1 to 9", "Choose an answer when the AI asks a question"],
-      ["Ctrl+N", "A new conversation"],
-      ["Ctrl+,", "Settings"],
       ["Ctrl+K", "Command palette — jump to any command, project, or conversation"],
-      ["Ctrl+B", "Collapse or expand the sidebar"],
-      ["Ctrl+Shift+D", "Workspace inspector (Changes & Diffs, Files, Checkpoints)"],
-      ["Ctrl+F", "Find in the current conversation"],
-      ["Ctrl+Shift+M", "Cycle permission mode (Ask · Auto-edit · Plan · Full)"],
-      ["Ctrl+Shift+C", "Copy the latest AI response"],
+      ["Ctrl+Shift+D", "Workspace inspector (Changes & Diffs, Files, Code, Checkpoints)"],
       ["Ctrl+/", "Show keyboard shortcuts"],
-      ["Alt+↑ / Alt+↓", "Jump to the previous or next prompt"],
-      ["@file", "Fuzzy-search and mention any project file"],
-      ["Paste or drop", "Attach pictures and files to your message"],
-      ["/goal  /compact  /clear", "A goal with a judge, make room, start afresh"],
-      ["/review  /redo  /export", "A second look at your changes, take the last undo back, save the conversation as a file"],
-      ["/jobs  /timers  /sites  /summary", "As in the terminal; they answer in the conversation"],
-      ["/<your own command>", "A prompt you saved once, sent by its name. Type / to see them all"],
-      ["/<skill name>", "Use one of your skills for the task, for example /debug the login fails"],
     ]) { const tr = el("tr"); tr.append(el("td", "", k), el("td", "", v)); tb.appendChild(tr); }
     body.appendChild(tb);
     body.appendChild(el("p", "d", "Closing the window while a task runs leaves it running in the background; open LS Code again and it is listed on the left. The terminal (lscode) shows the same conversations and settings."));
@@ -934,6 +1086,7 @@ function renderSkillDetailModal(payload) {
 function drawSkillsSection(box, list) {
   const onCount = list.filter((k) => k.on).length;
   const promptToks = list.filter((k) => k.on).reduce((n, k) => n + (k.tokens || 0), 0);
+  const totalUses = list.reduce((n, k) => n + (Number(k.uses) || 0), 0);
 
   const head = el("div", "ms-head");
   const kpi = el("div", "ms-kpi");
@@ -941,6 +1094,7 @@ function drawSkillsSection(box, list) {
     el("span", "ms-stat", `${onCount} of ${list.length} active`),
     el("span", "ms-stat mono", `~${promptToks} prompt tok`),
   );
+  if (totalUses > 0) kpi.append(el("span", "ms-stat", `${totalUses} total run${totalUses === 1 ? "" : "s"}`));
   const headBtns = el("div", "ms-head-acts");
   headBtns.append(
     button("+ New skill", () => openSkillEditor({}), "primary"),
@@ -955,7 +1109,7 @@ function drawSkillsSection(box, list) {
   const bar = el("div", "ms-bar");
   const search = el("input", "field ms-search");
   search.type = "search";
-  search.placeholder = "Filter skills by name or description…";
+  search.placeholder = "Filter skills…";
   search.setAttribute("aria-label", "Filter skills");
   search.value = SK_UI.query || "";
   const listHost = el("div", "ms-list");
@@ -966,10 +1120,12 @@ function drawSkillsSection(box, list) {
     const q = (SK_UI.query || "").trim().toLowerCase();
     const filtered = list.filter((k) => {
       if (SK_UI.scope === "enabled" && !k.on) return false;
-      if (SK_UI.scope !== "all" && SK_UI.scope !== "enabled" && k.origin !== SK_UI.scope) return false;
+      if (SK_UI.scope === "used" && !(Number(k.uses) > 0)) return false;
+      if (SK_UI.scope !== "all" && SK_UI.scope !== "enabled" && SK_UI.scope !== "used" && k.origin !== SK_UI.scope) return false;
       if (q && !(k.name.toLowerCase().includes(q) || (k.about || "").toLowerCase().includes(q) || (k.origin || "").toLowerCase().includes(q))) return false;
       return true;
     });
+    if (SK_UI.scope === "used") filtered.sort((a, b) => (Number(b.uses) || 0) - (Number(a.uses) || 0));
     if (!filtered.length) {
       listHost.append(el("p", "d ms-empty", list.length ? "No skills match this filter." : "No skills found yet. Create one with + New skill."));
       return;
@@ -980,6 +1136,7 @@ function drawSkillsSection(box, list) {
       const top = el("div", "ms-title-row");
       top.append(el("span", "n", k.name), el("code", "sk-slash", `/${k.name}`), el("span", `sk-badge orig-${k.origin || "built-in"}`, k.origin || "built-in"));
       if (k.parts && k.parts.length) top.append(el("span", "sk-badge", `${k.parts.length} part${k.parts.length === 1 ? "" : "s"}`));
+      if (Number(k.uses) > 0) top.append(el("span", "sk-badge sk-uses", `${k.uses}× used`));
       if (k.tokens) top.append(el("span", "sk-tok", `~${k.tokens} tok`));
       info.append(top, el("div", "d", k.about || "No description"));
 
@@ -1009,7 +1166,7 @@ function drawSkillsSection(box, list) {
     SK_UI.query = search.value;
     renderList();
   });
-  for (const [val, label] of [["all", `All (${list.length})`], ["enabled", `Enabled (${onCount})`], ["project", "Project"], ["personal", "Personal"], ["built-in", "Built-in"]]) {
+  for (const [val, label] of [["all", `All (${list.length})`], ["enabled", `Enabled (${onCount})`], ["used", "Most used"], ["project", "Project"], ["personal", "Personal"], ["built-in", "Built-in"]]) {
     const p = el("button", "sk-pill", label);
     p.type = "button";
     p.setAttribute("aria-pressed", String(SK_UI.scope === val));
@@ -3123,16 +3280,31 @@ window.onNotice = function (text, node) {
 // The window's own commands first, then the user's commands and skills, each with what it does.
 // Up and Down move, Enter or Tab writes the name in, Esc puts the list away.
 const SLASH = [
+  ["diff", "Inspect git changes & diffs (or /diff --staged, /diff --session, /diff <file>)", "[--staged | --session | path]", "Work & verify"],
+  ["check", "Auto-detect and run project checks, lint, or tests (/check fix to auto-fix)", "[test | lint | build | fix]", "Work & verify"],
+  ["test", "Run the project's test suite (/test fix to auto-fix failures)", "[fix]", "Work & verify"],
+  ["undo", "Undo the last N file-edit checkpoints (one-step rewind)", "[steps]", "Work & verify"],
   ["goal", "Work on a goal until a judge confirms it is really done", "<what should be true at the end>", "Work & verify"],
   ["repeat", "Re-send a prompt automatically every time AI finishes (/repeat off to stop)", "<prompt or off>", "Work & verify"],
   ["short", "Keep final replies short and easy to scan (/short on or off)", "[on | off]", "Work & verify"],
   ["review", "A second look at your changes that are not committed yet, or at what you name", "[what to review]", "Work & verify"],
+  ["race", "Give one task to two models side-by-side and keep the better result", "<model1> <model2> <task>", "Work & verify"],
   ["sites", "Your published sites", "", "Work & verify"],
+  ["context", "Open context window breakdown & one-click Compact popover", "", "Session"],
+  ["fork", "Branch this conversation into a new independent session", "[label]", "Session"],
+  ["jump", "Jump to any user turn in this conversation's timeline (Ctrl+J)", "", "Session"],
   ["compact", "Shorten a long conversation to make room", "", "Session"],
-  ["export", "Save this conversation as a file you can read or send", "[file name]", "Session"],
+  ["export", "Save this conversation as Markdown or self-contained HTML (/export talk.html)", "[file name]", "Session"],
+  ["search", "BM25 search across all past saved conversations", "<keywords>", "Session"],
+  ["stats", "Usage analytics: tokens, cache hit rate, cost & top models", "[days]", "Session"],
   ["redo", "Take the last undo back", "", "Session"],
   ["summary", "What has been recorded so far: files changed, commands run", "", "Session"],
   ["clear", "Start a new conversation", "", "Session"],
+  ["lsp", "Open Code / LSP inspector (language servers & workspace symbol search)", "", "Workspace"],
+  ["init", "Analyze this repository and generate or refine AGENTS.md", "", "Workspace"],
+  ["instructions", "Show active & pending AGENTS.md / CLAUDE.md / rules files and token cost", "", "Workspace"],
+  ["resume", "Resume a saved conversation by ID or open global search", "[session-id]", "Session"],
+  ["rules", "View or edit allow/ask/deny glob permission rules", "[add|remove|clear ...]", "Workspace"],
   ["unload", "Unload loaded local AI models to free GPU and system memory", "", "Workspace"],
   ["jobs", "Commands the AI left running", "", "Workspace"],
   ["timers", "Timers the AI set to wake itself later", "", "Workspace"],

@@ -60,7 +60,7 @@
         <div class="foot-row" id="foot-row">
           <button id="open-settings" class="foot-btn" title="Settings (Ctrl+,)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.600 1.800h2.800l.400 1.700 1.200.700 1.700-.500 1.400 2.400-1.300 1.200v1.400l1.300 1.200-1.400 2.400-1.700-.500-1.200.700-.400 1.700H6.600l-.400-1.700-1.200-.700-1.700.500-1.400-2.400 1.300-1.200V7.300L1.900 6.100l1.400-2.400 1.700.500 1.200-.700z"/><circle cx="8" cy="8" r="2.100"/></svg><span>Settings</span></button>
         </div>
-        <div id="account" class="account"></div>
+        <div id="account" class="account" tabindex="0" role="button" aria-haspopup="menu" aria-expanded="false" aria-label="Account and workspace"></div>
       </div>
     </aside>
     <div id="side-veil" hidden></div>
@@ -206,6 +206,7 @@
         <div class="ins-tabs" role="tablist">
           <button class="ins-tab on" data-tab="changes" role="tab" aria-selected="true">Changes <span id="ins-changes-n" class="ins-badge"></span></button>
           <button class="ins-tab" data-tab="files" role="tab" aria-selected="false">Files</button>
+          <button class="ins-tab" data-tab="lsp" role="tab" aria-selected="false">Code</button>
           <button class="ins-tab" data-tab="checkpoints" role="tab" aria-selected="false">Checkpoints <span id="ins-cp-n" class="ins-badge"></span></button>
         </div>
         <div class="ins-actions">

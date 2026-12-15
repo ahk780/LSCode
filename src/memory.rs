@@ -1,29 +1,423 @@
-//! Memory: short facts LS Code keeps between sessions.
+//! Memory: persistent curated knowledge LS Code keeps between sessions, backed by
+//! human-editable Markdown files AND a persistent BM25 full-text inverted index.
 //!
-//! Two plain text files, one line per fact: `<project>/.lscode/memory.md` for things about this
-//! project and `~/.lscode/memory.md` for things about the user. Both are added to the model's
-//! instructions at the start of every session. The model adds facts with the `remember` tool; the
-//! user sees and edits them with `/memory`, or by opening the files.
+//! Three plain-text Markdown files, one line per fact:
+//! - `<project>/.lscode/memory.md` — architecture, build/test commands, conventions, and decisions for this project
+//! - `~/.lscode/memory.md` — cross-project facts and global workspace notes
+//! - `~/.lscode/USER.md` — persistent user profile (preferred stack, coding style, communication style, environment)
+//!
+//! Alongside each Markdown file sits an automatically synchronized sidecar index
+//! (`memory.idx.json` / `USER.idx.json`) holding a pre-tokenized BM25 inverted index plus
+//! structured metadata (`tags`, `importance`, `created_at`, `updated_at`, `access_count`,
+//! `last_accessed_at`). Manual edits to the Markdown files are detected via `(mtime, size)`
+//! stamps and reindexed automatically while preserving metadata for unchanged facts.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::settings::home_dir;
 
 const MAX_FACT_CHARS: usize = 300;
 const MAX_FACTS: usize = 200;
-const MAX_PROMPT_CHARS: usize = 6000;
+const MAX_PROMPT_CHARS: usize = 7000;
+const INDEX_VERSION: u32 = 1;
+const BM25_K1: f64 = 1.5;
+const BM25_B: f64 = 0.75;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scope {
     Project,
     Personal,
+    UserProfile,
+}
+
+impl Scope {
+    pub fn from_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" | "profile" | "user_profile" | "user.md" => Scope::UserProfile,
+            "personal" | "global" | "me" => Scope::Personal,
+            _ => Scope::Project,
+        }
+    }
+
+    pub fn parse_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "project" | "repo" | "workspace" => Some(Scope::Project),
+            "personal" | "global" | "me" => Some(Scope::Personal),
+            "user" | "profile" | "user_profile" | "user.md" => Some(Scope::UserProfile),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::Project => "project",
+            Scope::Personal => "personal",
+            Scope::UserProfile => "user profile",
+        }
+    }
+
+    pub fn api_name(self) -> &'static str {
+        match self {
+            Scope::Project => "project",
+            Scope::Personal => "personal",
+            Scope::UserProfile => "user",
+        }
+    }
+}
+
+fn default_importance() -> u8 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedFact {
+    pub number: usize,
+    pub text: String,
+    #[serde(default)]
+    pub doc_len: u32,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_importance")]
+    pub importance: u8,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub access_count: u32,
+    #[serde(default)]
+    pub last_accessed_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ScopeIndex {
+    version: u32,
+    /// `(mtime_secs, mtime_nanos, byte_len)` of the Markdown file when indexed.
+    source_stamp: (u64, u32, u64),
+    avg_doc_len: f64,
+    docs: Vec<IndexedFact>,
+    /// Inverted index: normalized term -> `Vec<(doc_idx, term_freq)>`.
+    inverted: BTreeMap<String, Vec<(usize, u32)>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryHit {
+    pub scope: Scope,
+    pub number: usize,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub importance: u8,
+    pub score: f64,
+    pub access_count: u32,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub project_count: usize,
+    pub personal_count: usize,
+    pub user_count: usize,
+    pub total_facts: usize,
+    pub indexed_terms: usize,
+    pub tagged_facts: usize,
+    pub top_tags: Vec<(String, usize)>,
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 pub fn path(scope: Scope, cwd: &Path) -> PathBuf {
     match scope {
         Scope::Project => cwd.join(".lscode").join("memory.md"),
         Scope::Personal => home_dir().join("memory.md"),
+        Scope::UserProfile => home_dir().join("USER.md"),
     }
+}
+
+pub fn index_path(scope: Scope, cwd: &Path) -> PathBuf {
+    match scope {
+        Scope::Project => cwd.join(".lscode").join("memory.idx.json"),
+        Scope::Personal => home_dir().join("memory.idx.json"),
+        Scope::UserProfile => home_dir().join("USER.idx.json"),
+    }
+}
+
+fn file_stamp(p: &Path) -> (u64, u32, u64) {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return (0, 0, 0);
+    };
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    (secs, nanos, meta.len())
+}
+
+fn write_atomic_str(p: &Path, content: &str) -> Result<(), String> {
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("memory");
+    let tmp = p.with_file_name(format!(".{fname}.{}.{stamp}.tmp", std::process::id()));
+    if std::fs::write(&tmp, content).is_ok() {
+        if std::fs::rename(&tmp, p).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(p, content).map_err(|e| format!("Could not write {}: {e}", p.display()))
+}
+
+fn cache() -> &'static Mutex<HashMap<PathBuf, ScopeIndex>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ScopeIndex>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_tag(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_start_matches('#').to_ascii_lowercase();
+    let cleaned: String = t.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(32).collect();
+    if cleaned.len() >= 2 { Some(cleaned) } else { None }
+}
+
+fn extract_inline_tags(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        if let Some(rest) = word.strip_prefix('#') {
+            let trimmed = rest.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+            if let Some(tag) = normalize_tag(trimmed) {
+                if !out.contains(&tag) {
+                    out.push(tag);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn merge_tags(text: &str, explicit: &[String]) -> Vec<String> {
+    let mut tags = extract_inline_tags(text);
+    for raw in explicit {
+        if let Some(t) = normalize_tag(raw) {
+            if !tags.contains(&t) {
+                tags.push(t);
+            }
+        }
+    }
+    tags.truncate(16);
+    tags
+}
+
+/// Lightweight token normalizer: splits identifiers & punctuation, lowercases, strips trivial English
+/// inflection suffixes on longer stems so `tests`/`testing` and `migrations`/`migration` match naturally.
+fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if cur.is_empty() {
+            return;
+        }
+        let low = cur.to_ascii_lowercase();
+        cur.clear();
+        if low.len() < 2 {
+            return;
+        }
+        out.push(low.clone());
+        // Emit light stem for words >= 5 chars so inflection variants match.
+        if let Some(stem) = light_stem(&low) {
+            if stem != low && stem.len() >= 3 {
+                out.push(stem);
+            }
+        }
+        // Also emit sub-parts of hyphenated/underscored identifiers (e.g. `4-space`, `cargo_test`).
+        if low.contains('-') || low.contains('_') {
+            for part in low.split(['-', '_']) {
+                if part.len() >= 2 && part != low {
+                    out.push(part.to_string());
+                }
+            }
+        }
+    };
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            cur.push(ch);
+        } else {
+            flush(&mut cur, &mut tokens);
+        }
+    }
+    flush(&mut cur, &mut tokens);
+    tokens
+}
+
+fn light_stem(word: &str) -> Option<String> {
+    if word.len() < 5 || !word.is_ascii() {
+        return None;
+    }
+    for suffix in ["ings", "ing", "ies", "ed", "es", "s"] {
+        if let Some(base) = word.strip_suffix(suffix) {
+            if base.len() >= 3 {
+                return Some(if suffix == "ies" { format!("{base}y") } else { base.to_string() });
+            }
+        }
+    }
+    None
+}
+
+fn rebuild_inverted(index: &mut ScopeIndex) {
+    index.version = INDEX_VERSION;
+    index.inverted.clear();
+    let mut total_len = 0usize;
+    for (doc_idx, doc) in index.docs.iter_mut().enumerate() {
+        doc.number = doc_idx + 1;
+        let mut toks = tokenize(&doc.text);
+        for t in &doc.tags {
+            toks.extend(tokenize(t));
+        }
+        doc.doc_len = toks.len() as u32;
+        total_len += toks.len();
+        let mut tf: HashMap<String, u32> = HashMap::new();
+        for tok in toks {
+            *tf.entry(tok).or_insert(0) += 1;
+        }
+        for (term, freq) in tf {
+            index.inverted.entry(term).or_default().push((doc_idx, freq));
+        }
+    }
+    index.avg_doc_len = if index.docs.is_empty() {
+        0.0
+    } else {
+        total_len as f64 / index.docs.len() as f64
+    };
+}
+
+fn load_sidecar(idx_path: &Path) -> Option<ScopeIndex> {
+    let raw = std::fs::read_to_string(idx_path).ok()?;
+    let parsed: ScopeIndex = serde_json::from_str(&raw).ok()?;
+    if parsed.version == INDEX_VERSION { Some(parsed) } else { None }
+}
+
+fn save_sidecar(idx_path: &Path, idx: &ScopeIndex) {
+    if let Ok(json) = serde_json::to_string(idx) {
+        let _ = write_atomic_str(idx_path, &json);
+    }
+}
+
+fn sync_scope_index(scope: Scope, cwd: &Path, force_rebuild: bool) -> ScopeIndex {
+    let md_path = path(scope, cwd);
+    let idx_path = index_path(scope, cwd);
+    let stamp = file_stamp(&md_path);
+
+    if !force_rebuild {
+        if let Ok(guard) = cache().lock() {
+            if let Some(hit) = guard.get(&md_path) {
+                if hit.source_stamp == stamp && hit.version == INDEX_VERSION {
+                    return hit.clone();
+                }
+            }
+        }
+        if let Some(disk) = load_sidecar(&idx_path) {
+            if disk.source_stamp == stamp {
+                if let Ok(mut guard) = cache().lock() {
+                    guard.insert(md_path, disk.clone());
+                }
+                return disk;
+            }
+        }
+    }
+
+    // Reconcile current Markdown facts with any previously persisted metadata.
+    let prior_docs: HashMap<String, IndexedFact> = load_sidecar(&idx_path)
+        .map(|s| s.docs.into_iter().map(|d| (d.text.to_ascii_lowercase(), d)).collect())
+        .unwrap_or_default();
+    let lines = facts(scope, cwd);
+    let now = now_epoch();
+    let mut docs = Vec::with_capacity(lines.len());
+    for (i, text) in lines.into_iter().enumerate() {
+        let key = text.to_ascii_lowercase();
+        let entry = if let Some(prev) = prior_docs.get(&key) {
+            let mut tags = prev.tags.clone();
+            for inline in extract_inline_tags(&text) {
+                if !tags.contains(&inline) {
+                    tags.push(inline);
+                }
+            }
+            IndexedFact {
+                number: i + 1,
+                text,
+                doc_len: 0,
+                tags,
+                importance: prev.importance.clamp(1, 5),
+                created_at: if prev.created_at > 0 { prev.created_at } else { now },
+                updated_at: if prev.updated_at > 0 { prev.updated_at } else { now },
+                access_count: prev.access_count,
+                last_accessed_at: prev.last_accessed_at,
+            }
+        } else {
+            let tags = extract_inline_tags(&text);
+            IndexedFact {
+                number: i + 1,
+                text,
+                doc_len: 0,
+                tags,
+                importance: default_importance(),
+                created_at: now,
+                updated_at: now,
+                access_count: 0,
+                last_accessed_at: 0,
+            }
+        };
+        docs.push(entry);
+    }
+
+    let mut idx = ScopeIndex {
+        version: INDEX_VERSION,
+        source_stamp: stamp,
+        avg_doc_len: 0.0,
+        docs,
+        inverted: BTreeMap::new(),
+    };
+    rebuild_inverted(&mut idx);
+    // Only persist sidecar if the markdown file itself exists (or already had a sidecar).
+    if md_path.exists() || idx_path.exists() {
+        save_sidecar(&idx_path, &idx);
+    }
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(md_path, idx.clone());
+    }
+    idx
+}
+
+fn persist_scope_and_index(scope: Scope, cwd: &Path, mut docs: Vec<IndexedFact>) -> Result<(), String> {
+    let lines: Vec<String> = docs.iter().map(|d| d.text.clone()).collect();
+    save(scope, cwd, &lines)?;
+    let md_path = path(scope, cwd);
+    let idx_path = index_path(scope, cwd);
+    let stamp = file_stamp(&md_path);
+    for (i, d) in docs.iter_mut().enumerate() {
+        d.number = i + 1;
+    }
+    let mut idx = ScopeIndex {
+        version: INDEX_VERSION,
+        source_stamp: stamp,
+        avg_doc_len: 0.0,
+        docs,
+        inverted: BTreeMap::new(),
+    };
+    rebuild_inverted(&mut idx);
+    save_sidecar(&idx_path, &idx);
+    if let Ok(mut guard) = cache().lock() {
+        guard.insert(md_path, idx);
+    }
+    Ok(())
 }
 
 pub fn facts(scope: Scope, cwd: &Path) -> Vec<String> {
@@ -37,44 +431,475 @@ pub fn facts(scope: Scope, cwd: &Path) -> Vec<String> {
 
 fn save(scope: Scope, cwd: &Path, facts: &[String]) -> Result<(), String> {
     let p = path(scope, cwd);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    }
+    let header = match scope {
+        Scope::UserProfile => "# User Profile\n\n",
+        Scope::Personal | Scope::Project => "",
+    };
     let body: String = facts.iter().map(|f| format!("- {f}\n")).collect();
-    std::fs::write(&p, body).map_err(|e| format!("Could not write {}: {e}", p.display()))
+    write_atomic_str(&p, &format!("{header}{body}"))
 }
 
-/// Adds a fact. Returns false when the same fact is already there.
-pub fn add(scope: Scope, cwd: &Path, fact: &str) -> Result<bool, String> {
-    // One line, no list marker of its own, and short enough to stay a fact rather than a document.
-    let fact: String = fact.split_whitespace().collect::<Vec<_>>().join(" ");
+fn clean_fact(raw: &str) -> Result<String, String> {
+    let fact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let fact = fact.trim_start_matches(['-', '*']).trim();
     if fact.is_empty() {
         return Err("There is nothing to remember.".to_string());
     }
-    let fact: String = fact.chars().take(MAX_FACT_CHARS).collect();
-    let mut all = facts(scope, cwd);
-    if all.iter().any(|f| f.eq_ignore_ascii_case(&fact)) {
+    Ok(fact.chars().take(MAX_FACT_CHARS).collect())
+}
+
+/// Adds a fact. Returns false when the same fact is already there.
+pub fn add(scope: Scope, cwd: &Path, fact: &str) -> Result<bool, String> {
+    add_with_meta(scope, cwd, fact, &[], None)
+}
+
+/// Adds a fact with optional structured `tags` and `importance` (`1..=5`, default `3`).
+/// Returns `false` if an identical fact already exists (still updating its tags/importance if given).
+pub fn add_with_meta(scope: Scope, cwd: &Path, fact: &str, tags: &[String], importance: Option<u8>) -> Result<bool, String> {
+    let fact = clean_fact(fact)?;
+    let mut idx = sync_scope_index(scope, cwd, false);
+    let now = now_epoch();
+    let merged = merge_tags(&fact, tags);
+    if let Some(existing) = idx.docs.iter_mut().find(|d| d.text.eq_ignore_ascii_case(&fact)) {
+        let mut changed = false;
+        for t in merged {
+            if !existing.tags.contains(&t) {
+                existing.tags.push(t);
+                changed = true;
+            }
+        }
+        if let Some(imp) = importance.map(|v| v.clamp(1, 5)) {
+            if existing.importance != imp {
+                existing.importance = imp;
+                changed = true;
+            }
+        }
+        if changed {
+            existing.updated_at = now;
+            persist_scope_and_index(scope, cwd, idx.docs)?;
+        }
         return Ok(false);
     }
-    all.push(fact);
-    // The oldest facts make room when the list is full.
-    if all.len() > MAX_FACTS {
-        all.drain(..all.len() - MAX_FACTS);
+    idx.docs.push(IndexedFact {
+        number: idx.docs.len() + 1,
+        text: fact,
+        doc_len: 0,
+        tags: merged,
+        importance: importance.map(|v| v.clamp(1, 5)).unwrap_or_else(default_importance),
+        created_at: now,
+        updated_at: now,
+        access_count: 0,
+        last_accessed_at: 0,
+    });
+    if idx.docs.len() > MAX_FACTS {
+        // Evict oldest lowest-importance entry first when full.
+        while idx.docs.len() > MAX_FACTS {
+            let drop_pos = idx
+                .docs
+                .iter()
+                .enumerate()
+                .min_by_key(|(i, d)| (d.importance, *i))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            idx.docs.remove(drop_pos);
+        }
     }
-    save(scope, cwd, &all)?;
+    persist_scope_and_index(scope, cwd, idx.docs)?;
     Ok(true)
+}
+
+/// Replaces the first fact containing `old_substring` (case-insensitive) with `new_fact`.
+/// If no matching fact exists, appends `new_fact` so updates never silently lose information.
+#[cfg(test)]
+pub fn replace(scope: Scope, cwd: &Path, old_substring: &str, new_fact: &str) -> Result<String, String> {
+    replace_with_meta(scope, cwd, old_substring, new_fact, &[], None)
+}
+
+/// Same as [`replace`], preserving or updating `tags` and `importance`.
+pub fn replace_with_meta(
+    scope: Scope,
+    cwd: &Path,
+    old_substring: &str,
+    new_fact: &str,
+    tags: &[String],
+    importance: Option<u8>,
+) -> Result<String, String> {
+    let needle = old_substring.trim().to_ascii_lowercase();
+    let replacement = clean_fact(new_fact)?;
+    let mut idx = sync_scope_index(scope, cwd, false);
+    let now = now_epoch();
+    if !needle.is_empty() {
+        if let Some(pos) = idx.docs.iter().position(|d| d.text.to_ascii_lowercase().contains(&needle)) {
+            let prev = idx.docs[pos].text.clone();
+            idx.docs[pos].text = replacement.clone();
+            if !tags.is_empty() {
+                idx.docs[pos].tags = merge_tags(&replacement, tags);
+            } else {
+                for inline in extract_inline_tags(&replacement) {
+                    if !idx.docs[pos].tags.contains(&inline) {
+                        idx.docs[pos].tags.push(inline);
+                    }
+                }
+            }
+            if let Some(imp) = importance.map(|v| v.clamp(1, 5)) {
+                idx.docs[pos].importance = imp;
+            }
+            idx.docs[pos].updated_at = now;
+            persist_scope_and_index(scope, cwd, idx.docs)?;
+            return Ok(format!("Updated {} memory: \"{prev}\" → \"{replacement}\"", scope.label()));
+        }
+    }
+    if !idx.docs.iter().any(|d| d.text.eq_ignore_ascii_case(&replacement)) {
+        idx.docs.push(IndexedFact {
+            number: idx.docs.len() + 1,
+            text: replacement.clone(),
+            doc_len: 0,
+            tags: merge_tags(&replacement, tags),
+            importance: importance.map(|v| v.clamp(1, 5)).unwrap_or_else(default_importance),
+            created_at: now,
+            updated_at: now,
+            access_count: 0,
+            last_accessed_at: 0,
+        });
+        if idx.docs.len() > MAX_FACTS {
+            idx.docs.drain(..idx.docs.len() - MAX_FACTS);
+        }
+        persist_scope_and_index(scope, cwd, idx.docs)?;
+    }
+    Ok(format!("Saved to {} memory: \"{replacement}\"", scope.label()))
 }
 
 /// Removes the fact at `number` (starting at 1) and returns it.
 pub fn forget(scope: Scope, cwd: &Path, number: usize) -> Result<String, String> {
-    let mut all = facts(scope, cwd);
-    if number == 0 || number > all.len() {
+    let mut idx = sync_scope_index(scope, cwd, false);
+    if number == 0 || number > idx.docs.len() {
         return Err(format!("There is no fact number {number}."));
     }
-    let gone = all.remove(number - 1);
-    save(scope, cwd, &all)?;
+    let gone = idx.docs.remove(number - 1).text;
+    persist_scope_and_index(scope, cwd, idx.docs)?;
     Ok(gone)
+}
+
+/// Removes the first fact containing `needle` (case-insensitive) and returns it.
+pub fn forget_matching(scope: Scope, cwd: &Path, needle: &str) -> Result<String, String> {
+    let q = needle.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Err("Specify which fact to forget.".to_string());
+    }
+    let mut idx = sync_scope_index(scope, cwd, false);
+    let Some(pos) = idx.docs.iter().position(|d| d.text.to_ascii_lowercase().contains(&q)) else {
+        return Err(format!("No {} memory matched \"{}\".", scope.label(), needle.trim()));
+    };
+    let gone = idx.docs.remove(pos).text;
+    persist_scope_and_index(scope, cwd, idx.docs)?;
+    Ok(gone)
+}
+
+/// Lists all three memory tiers cleanly for inspection by the model or user.
+pub fn format_all(cwd: &Path) -> String {
+    let mut sections = Vec::new();
+    for (title, scope) in [
+        ("Project memory (.lscode/memory.md)", Scope::Project),
+        ("Personal memory (~/.lscode/memory.md)", Scope::Personal),
+        ("User profile (~/.lscode/USER.md)", Scope::UserProfile),
+    ] {
+        let idx = sync_scope_index(scope, cwd, false);
+        if idx.docs.is_empty() {
+            sections.push(format!("{title}: (empty)"));
+        } else {
+            let mut s = format!("{title}:\n");
+            for d in &idx.docs {
+                let mut meta = Vec::new();
+                if d.importance != default_importance() {
+                    meta.push(format!("p{}", d.importance));
+                }
+                if !d.tags.is_empty() {
+                    meta.push(d.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
+                }
+                if meta.is_empty() {
+                    s.push_str(&format!("  {}. {}\n", d.number, d.text));
+                } else {
+                    s.push_str(&format!("  {}. {} [{}]\n", d.number, d.text, meta.join(" · ")));
+                }
+            }
+            sections.push(s.trim_end().to_string());
+        }
+    }
+    sections.join("\n\n")
+}
+
+/// Indexed BM25+ full-text retrieval across all three memory tiers (or a single `scope`),
+/// with optional `tag` filter, exact-phrase boost, tag boost, importance weight, and recency bias.
+pub fn search_ranked(
+    cwd: &Path,
+    query: &str,
+    scope: Option<Scope>,
+    tag: Option<&str>,
+    limit: usize,
+) -> Vec<MemoryHit> {
+    let scopes: Vec<Scope> = match scope {
+        Some(s) => vec![s],
+        None => vec![Scope::Project, Scope::UserProfile, Scope::Personal],
+    };
+    let tag_filter = tag.and_then(normalize_tag);
+    let q_trimmed = query.trim();
+    let q_low = q_trimmed.to_ascii_lowercase();
+    let q_terms_raw: Vec<String> = tokenize(q_trimmed);
+    let mut q_terms: Vec<String> = Vec::new();
+    for t in q_terms_raw {
+        if !q_terms.contains(&t) {
+            q_terms.push(t);
+        }
+    }
+    if q_terms.is_empty() && tag_filter.is_none() {
+        return Vec::new();
+    }
+
+    let mut loaded: Vec<(Scope, ScopeIndex)> = scopes
+        .into_iter()
+        .map(|s| (s, sync_scope_index(s, cwd, false)))
+        .collect();
+
+    // Global corpus statistics for true cross-tier BM25 IDF.
+    let total_docs: usize = loaded.iter().map(|(_, idx)| idx.docs.len()).sum();
+    if total_docs == 0 {
+        return Vec::new();
+    }
+    let total_len: usize = loaded.iter().map(|(_, idx)| idx.docs.iter().map(|d| d.doc_len as usize).sum::<usize>()).sum();
+    let avg_dl = (total_len as f64 / total_docs as f64).max(1.0);
+
+    let mut df_map: HashMap<String, usize> = HashMap::new();
+    for term in &q_terms {
+        let mut df = 0usize;
+        for (_, idx) in &loaded {
+            if let Some(postings) = idx.inverted.get(term) {
+                df += postings.len();
+            } else {
+                // Count prefix hits if exact term absent in inverted map.
+                let mut matched_docs = HashSet::new();
+                for (k, postings) in idx.inverted.range(term.clone()..) {
+                    if !k.starts_with(term.as_str()) {
+                        break;
+                    }
+                    for &(doc_idx, _) in postings {
+                        matched_docs.insert(doc_idx);
+                    }
+                }
+                df += matched_docs.len();
+            }
+        }
+        df_map.insert(term.clone(), df);
+    }
+
+    let now = now_epoch();
+    let mut hits: Vec<(usize, usize, MemoryHit)> = Vec::new();
+    for (scope_pos, (sc, idx)) in loaded.iter().enumerate() {
+        if idx.docs.is_empty() {
+            continue;
+        }
+        // Gather per-doc term frequencies via the inverted index.
+        let mut doc_scores: HashMap<usize, f64> = HashMap::new();
+        if q_terms.is_empty() {
+            for doc_idx in 0..idx.docs.len() {
+                doc_scores.insert(doc_idx, 1.0);
+            }
+        } else {
+            for term in &q_terms {
+                let df = *df_map.get(term).unwrap_or(&0) as f64;
+                let idf = (((total_docs as f64 - df + 0.5) / (df + 0.5)) + 1.0).ln().max(0.05);
+                if let Some(postings) = idx.inverted.get(term) {
+                    for &(doc_idx, tf) in postings {
+                        let dl = (idx.docs[doc_idx].doc_len as f64).max(1.0);
+                        let tf_f = tf as f64;
+                        let bm25 = idf * ((tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl)));
+                        *doc_scores.entry(doc_idx).or_insert(0.0) += bm25;
+                    }
+                } else {
+                    // Prefix match fallback (e.g. searching `migr` finds `migration`).
+                    let mut prefix_tf: HashMap<usize, u32> = HashMap::new();
+                    for (k, postings) in idx.inverted.range(term.clone()..) {
+                        if !k.starts_with(term.as_str()) {
+                            break;
+                        }
+                        for &(doc_idx, tf) in postings {
+                            *prefix_tf.entry(doc_idx).or_insert(0) += tf;
+                        }
+                    }
+                    for (doc_idx, tf) in prefix_tf {
+                        let dl = (idx.docs[doc_idx].doc_len as f64).max(1.0);
+                        let tf_f = tf as f64;
+                        let bm25 = 0.85 * idf * ((tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl)));
+                        *doc_scores.entry(doc_idx).or_insert(0.0) += bm25;
+                    }
+                }
+            }
+            // Substring fallback for punctuation/symbolic queries (e.g. `4-space`, `v0.54`, `C++`).
+            for (doc_idx, doc) in idx.docs.iter().enumerate() {
+                if !doc_scores.contains_key(&doc_idx) && !q_low.is_empty() && doc.text.to_ascii_lowercase().contains(&q_low) {
+                    doc_scores.insert(doc_idx, 1.2);
+                }
+            }
+        }
+
+        for (doc_idx, mut score) in doc_scores {
+            let doc = &idx.docs[doc_idx];
+            if let Some(ref want_tag) = tag_filter {
+                if !doc.tags.iter().any(|t| t == want_tag) {
+                    continue;
+                }
+            }
+            let text_low = doc.text.to_ascii_lowercase();
+            // Exact phrase boost
+            if q_low.len() >= 3 && text_low.contains(&q_low) {
+                score *= 1.6;
+            }
+            // Tag match boost
+            let tag_hits = q_terms.iter().filter(|qt| doc.tags.iter().any(|t| t == *qt)).count();
+            if tag_hits > 0 {
+                score += 2.0 * tag_hits as f64;
+            }
+            // Importance weight (`1..=5`, neutral at 3)
+            let imp_mult = 1.0 + 0.12 * (doc.importance as f64 - 3.0);
+            score *= imp_mult;
+            // Mild recency boost (up to +0.15 for facts touched recently)
+            if doc.updated_at > 0 && now >= doc.updated_at {
+                let age_days = (now - doc.updated_at) as f64 / 86_400.0;
+                score += 0.15 / (1.0 + age_days / 30.0);
+            }
+            // Scope tie-break preference (Project > UserProfile > Personal)
+            let scope_bonus = match sc {
+                Scope::Project => 0.03,
+                Scope::UserProfile => 0.02,
+                Scope::Personal => 0.0,
+            };
+            score += scope_bonus;
+
+            hits.push((
+                scope_pos,
+                doc_idx,
+                MemoryHit {
+                    scope: *sc,
+                    number: doc.number,
+                    text: doc.text.clone(),
+                    tags: doc.tags.clone(),
+                    importance: doc.importance,
+                    score: (score * 1000.0).round() / 1000.0,
+                    access_count: doc.access_count,
+                    updated_at: doc.updated_at,
+                },
+            ));
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.2.score
+            .partial_cmp(&a.2.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.2.number.cmp(&b.2.number))
+    });
+    let cap = if limit == 0 { 20 } else { limit.min(100) };
+    hits.truncate(cap);
+
+    // Record access telemetry on top recalled facts.
+    if !hits.is_empty() {
+        let mut dirty_scopes: HashSet<usize> = HashSet::new();
+        for (scope_pos, doc_idx, hit) in &mut hits {
+            if let Some((_, idx)) = loaded.get_mut(*scope_pos) {
+                if let Some(doc) = idx.docs.get_mut(*doc_idx) {
+                    doc.access_count = doc.access_count.saturating_add(1);
+                    doc.last_accessed_at = now;
+                    hit.access_count = doc.access_count;
+                    dirty_scopes.insert(*scope_pos);
+                }
+            }
+        }
+        for scope_pos in dirty_scopes {
+            let (sc, ref idx) = loaded[scope_pos];
+            let md_p = path(sc, cwd);
+            if md_p.exists() {
+                save_sidecar(&index_path(sc, cwd), idx);
+                if let Ok(mut guard) = cache().lock() {
+                    guard.insert(md_p, idx.clone());
+                }
+            }
+        }
+    }
+
+    hits.into_iter().map(|(_, _, h)| h).collect()
+}
+
+/// Searches across all three memory tiers for matching facts (ranked by BM25+).
+#[cfg(test)]
+pub fn search(cwd: &Path, query: &str) -> Vec<(Scope, usize, String)> {
+    search_ranked(cwd, query, None, None, 25)
+        .into_iter()
+        .map(|h| (h.scope, h.number, h.text))
+        .collect()
+}
+
+/// Rebuilds the BM25 sidecar index across all three tiers and returns fresh statistics.
+pub fn reindex_all(cwd: &Path) -> Result<MemoryStats, String> {
+    let _ = sync_scope_index(Scope::Project, cwd, true);
+    let _ = sync_scope_index(Scope::Personal, cwd, true);
+    let _ = sync_scope_index(Scope::UserProfile, cwd, true);
+    Ok(stats(cwd))
+}
+
+/// Returns index and metadata statistics across all three memory tiers.
+pub fn stats(cwd: &Path) -> MemoryStats {
+    let p = sync_scope_index(Scope::Project, cwd, false);
+    let g = sync_scope_index(Scope::Personal, cwd, false);
+    let u = sync_scope_index(Scope::UserProfile, cwd, false);
+    let mut terms: HashSet<String> = HashSet::new();
+    let mut tag_counts: HashMap<String, usize> = HashMap::new();
+    let mut tagged_facts = 0usize;
+    for idx in [&p, &g, &u] {
+        for k in idx.inverted.keys() {
+            terms.insert(k.clone());
+        }
+        for d in &idx.docs {
+            if !d.tags.is_empty() {
+                tagged_facts += 1;
+                for t in &d.tags {
+                    *tag_counts.entry(t.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut top_tags: Vec<(String, usize)> = tag_counts.into_iter().collect();
+    top_tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_tags.truncate(12);
+    MemoryStats {
+        project_count: p.docs.len(),
+        personal_count: g.docs.len(),
+        user_count: u.docs.len(),
+        total_facts: p.docs.len() + g.docs.len() + u.docs.len(),
+        indexed_terms: terms.len(),
+        tagged_facts,
+        top_tags,
+    }
+}
+
+/// Formats ranked memory hits into a concise Markdown list for model/MCP consumption.
+pub fn format_hits(hits: &[MemoryHit]) -> String {
+    hits.iter()
+        .map(|h| {
+            let mut extras = Vec::new();
+            if h.importance != default_importance() {
+                extras.push(format!("p{}", h.importance));
+            }
+            if !h.tags.is_empty() {
+                extras.push(h.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
+            }
+            let tail = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", extras.join(" · "))
+            };
+            format!("- [{} #{} · score {:.2}] {}{}", h.scope.label(), h.number, h.score, h.text, tail)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The part of the instructions that carries what is remembered, and says when to add to it.
@@ -83,38 +908,45 @@ pub fn prompt_section(cwd: &Path) -> String {
     prompt_section_for(cwd, true)
 }
 
-/// Same as [`prompt_section`], omitting the remember-tool header when the session cannot save memories
-/// (workers, one-shot runs, and crew robots) and returning empty when no facts exist.
+/// Same as [`prompt_section`], omitting the block entirely when no facts exist (the `remember`
+/// tool schema already documents all three memory tiers) to save ~130 tokens on every session.
 pub fn prompt_section_for(cwd: &Path, allow_remember: bool) -> String {
-    let project = facts(Scope::Project, cwd);
-    let personal = facts(Scope::Personal, cwd);
-    if !allow_remember && project.is_empty() && personal.is_empty() {
+    let project = sync_scope_index(Scope::Project, cwd, false).docs;
+    let personal = sync_scope_index(Scope::Personal, cwd, false).docs;
+    let profile = sync_scope_index(Scope::UserProfile, cwd, false).docs;
+    if project.is_empty() && personal.is_empty() && profile.is_empty() {
         return String::new();
     }
     let mut s = if allow_remember {
-        String::from(
-            "\n# Memory\nYou keep a few facts between sessions. When the user states a lasting preference, or you learn something about this project that will matter in later sessions (how it is built or tested, a convention, a decision and its reason), save it with the remember tool in one short sentence. Do not save secrets, things that are obvious from the code, or details that only matter for the current task.\n",
-        )
+        String::from("\n# Memory\nSaved across sessions (BM25-indexed; update/search via `remember`, recall past chats via `session_search`):\n")
     } else {
         String::from("\n# Memory\nFacts remembered from earlier sessions:\n")
     };
     let mut used = 0usize;
-    for (title, list) in [("About this project", &project), ("About the user", &personal)] {
+    for (title, list) in [
+        ("About this project", &project),
+        ("User profile", &profile),
+        ("About the user", &personal),
+    ] {
         if list.is_empty() {
             continue;
         }
         s.push_str(&format!("\n{title}:\n"));
-        // The newest facts are kept when there are too many to fit.
-        let mut kept: Vec<&String> = Vec::new();
-        for f in list.iter().rev() {
+        // Prioritize highest-importance facts first, then newest facts, while displaying in original order.
+        let mut order: Vec<usize> = (0..list.len()).collect();
+        order.sort_by(|&a, &b| list[b].importance.cmp(&list[a].importance).then_with(|| b.cmp(&a)));
+        let mut selected: Vec<usize> = Vec::new();
+        for idx in order {
+            let f = &list[idx].text;
             if used + f.len() > MAX_PROMPT_CHARS {
-                break;
+                continue;
             }
             used += f.len();
-            kept.push(f);
+            selected.push(idx);
         }
-        for f in kept.iter().rev() {
-            s.push_str(&format!("- {f}\n"));
+        selected.sort_unstable();
+        for idx in selected {
+            s.push_str(&format!("- {}\n", list[idx].text));
         }
     }
     s
@@ -124,19 +956,102 @@ pub fn prompt_section_for(cwd: &Path, allow_remember: bool) -> String {
 mod tests {
     use super::*;
 
+    struct HomeGuard;
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
     #[test]
-    fn facts_are_added_once_listed_and_forgotten() {
-        let dir = std::env::temp_dir().join(format!("lscode-memory-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn facts_are_added_once_listed_updated_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("lscode-memory-test-{}", uuid::Uuid::new_v4().simple()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        let _guard = HomeGuard;
+
         assert!(add(Scope::Project, &dir, "  Tests run with\n  `cargo test`  ").unwrap());
         assert!(!add(Scope::Project, &dir, "tests run with `cargo test`").unwrap(), "the same fact is not stored twice");
         assert!(add(Scope::Project, &dir, "- Use tabs").unwrap());
         assert_eq!(facts(Scope::Project, &dir), vec!["Tests run with `cargo test`", "Use tabs"]);
         assert!(prompt_section(&dir).contains("About this project:\n- Tests run with `cargo test`\n- Use tabs"));
+        let msg = replace(Scope::Project, &dir, "use tabs", "Use 4-space indentation").unwrap();
+        assert!(msg.contains("Use 4-space indentation"));
+        assert_eq!(facts(Scope::Project, &dir), vec!["Tests run with `cargo test`", "Use 4-space indentation"]);
+        assert_eq!(search(&dir, "4-space").len(), 1);
+        assert_eq!(forget_matching(Scope::Project, &dir, "4-space").unwrap(), "Use 4-space indentation");
         assert_eq!(forget(Scope::Project, &dir, 1).unwrap(), "Tests run with `cargo test`");
         assert!(forget(Scope::Project, &dir, 5).is_err());
-        assert_eq!(facts(Scope::Project, &dir), vec!["Use tabs"]);
         assert!(add(Scope::Project, &dir, "   ").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bm25_sidecar_ranks_tags_importance_phrases_and_auto_reindexes_external_edits() {
+        let dir = std::env::temp_dir().join(format!("lscode-memory-bm25-{}", uuid::Uuid::new_v4().simple()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        let _guard = HomeGuard;
+
+        add_with_meta(
+            Scope::Project,
+            &dir,
+            "Database migrations run via sqlx migrate run against postgres",
+            &["database".into(), "ops".into()],
+            Some(5),
+        )
+        .unwrap();
+        add_with_meta(
+            Scope::Project,
+            &dir,
+            "UI tests use playwright against local preview server #testing",
+            &[],
+            Some(2),
+        )
+        .unwrap();
+        add_with_meta(
+            Scope::UserProfile,
+            &dir,
+            "Prefers concise TypeScript and Rust code with zero unwrap calls",
+            &["style".into()],
+            Some(4),
+        )
+        .unwrap();
+
+        // Sidecar index exists on disk and contains inverted terms.
+        assert!(index_path(Scope::Project, &dir).exists());
+        let st = stats(&dir);
+        assert_eq!(st.project_count, 2);
+        assert_eq!(st.user_count, 1);
+        assert!(st.indexed_terms >= 10, "expected indexed terms, got {}", st.indexed_terms);
+
+        // Stemmed BM25 query (`migration` matches `migrations`) + high importance + tag boost puts DB fact #1.
+        let hits = search_ranked(&dir, "database migration", None, None, 5);
+        assert!(!hits.is_empty());
+        assert!(hits[0].text.contains("sqlx migrate"), "top hit: {:?}", hits[0]);
+        assert_eq!(hits[0].importance, 5);
+        assert_eq!(hits[0].access_count, 1);
+
+        // Tag-filtered query isolates `#testing` fact extracted from inline hashtag.
+        let tagged = search_ranked(&dir, "", Some(Scope::Project), Some("testing"), 5);
+        assert_eq!(tagged.len(), 1);
+        assert!(tagged[0].text.contains("playwright"));
+
+        // External manual edit to memory.md is automatically detected and reindexed while preserving metadata!
+        let md_path = path(Scope::Project, &dir);
+        let mut raw = std::fs::read_to_string(&md_path).unwrap();
+        raw.push_str("- Cache invalidation uses redis pubsub channel #infra\n");
+        std::fs::write(&md_path, raw).unwrap();
+
+        let redis_hits = search_ranked(&dir, "redis pubsub", Some(Scope::Project), None, 5);
+        assert_eq!(redis_hits.len(), 1, "external edit must auto-reindex");
+        assert!(redis_hits[0].tags.contains(&"infra".to_string()));
+        // Metadata for untouched fact #1 survived the external reindex!
+        let db_again = search_ranked(&dir, "sqlx", Some(Scope::Project), None, 5);
+        assert_eq!(db_again[0].importance, 5);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

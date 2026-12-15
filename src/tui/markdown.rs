@@ -487,7 +487,7 @@ pub(super) enum DiffLine {
 /// character alone decides, so a removed "-- note" (written "--- note"), a removed "---" fence or an added
 /// "++i;" is a change like any other. A hunk ends once the lines counted in its "@@" heading have come, or
 /// at the next "@@" or "diff" line. The desktop app reads diffs the same way (`readDiff` in app.js).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DiffReader {
     /// The old and new lines still to come in this hunk (`u64::MAX` when its heading gives no counts);
     /// `None` outside a hunk.
@@ -653,18 +653,24 @@ fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
     out
 }
 
-pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
-    render_from(text, width, false)
+/// Preserved code-fence & diff parser state across incremental streaming render boundaries
+/// so syntax highlighting and `diff` hunk coloring stay intact after line 1.
+#[derive(Clone, Default)]
+pub(super) struct CodeFenceState {
+    pub in_code: bool,
+    pub code_lang: String,
+    pub(super) diff: Option<DiffReader>,
 }
 
-/// Renders Markdown starting from a known code-fence state (`in_code_start`) so streaming
-/// responses can incrementally render only newly appended lines after the last stable boundary.
-pub fn render_from(text: &str, width: usize, in_code_start: bool) -> Vec<Line<'static>> {
+pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut st = CodeFenceState::default();
+    render_from_state(text, width, &mut st)
+}
+
+/// Renders Markdown starting from a known `CodeFenceState` (mutating `state` in place) so
+/// streaming responses incrementally render only new lines while keeping `code_lang` and `DiffReader` state!
+pub(super) fn render_from_state(text: &str, width: usize, state: &mut CodeFenceState) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    let mut in_code = in_code_start;
-    let mut code_lang = String::new();
-    // A fenced diff is read with its hunks, so each line is coloured by what it is (and all of a wrapped line alike).
-    let mut diff: Option<DiffReader> = None;
     let plain = Style::default();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
@@ -673,27 +679,27 @@ pub fn render_from(text: &str, width: usize, in_code_start: bool) -> Vec<Line<'s
         i += 1;
         let trimmed = raw.trim_start();
         if trimmed.starts_with("```") {
-            in_code = !in_code;
-            if in_code {
+            state.in_code = !state.in_code;
+            if state.in_code {
                 let lang = trimmed.trim_start_matches('`').trim();
-                code_lang = lang.to_string();
-                diff = matches!(lang.to_ascii_lowercase().as_str(), "diff" | "patch").then(DiffReader::default);
+                state.code_lang = lang.to_string();
+                state.diff = matches!(lang.to_ascii_lowercase().as_str(), "diff" | "patch").then(DiffReader::default);
                 if !lang.is_empty() {
                     out.push(Line::from(Span::styled(format!("  {lang}"), theme::dim())));
                 }
             } else {
-                code_lang.clear();
-                diff = None;
+                state.code_lang.clear();
+                state.diff = None;
             }
             continue;
         }
-        if in_code {
-            let kind = diff.as_mut().map(|d| d.read(raw));
+        if state.in_code {
+            let kind = state.diff.as_mut().map(|d| d.read(raw));
             for piece in hard_wrap(raw, width.saturating_sub(4)) {
                 let mut spans = vec![Span::styled("  │ ", theme::faint())];
                 match kind {
                     Some(kind) => spans.push(Span::styled(piece, diff_line_style(kind))),
-                    None => spans.extend(highlight_code_line(&piece, &code_lang)),
+                    None => spans.extend(highlight_code_line(&piece, &state.code_lang)),
                 }
                 out.push(Line::from(spans));
             }

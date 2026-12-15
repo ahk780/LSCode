@@ -27,19 +27,25 @@ mod hooks;
 mod images;
 mod local;
 mod lock;
+mod lsp;
 mod marketplace;
 mod mcp;
 mod mcp_auth;
+mod mcp_serve;
 mod memory;
+mod mentions;
 mod peer;
+mod plugins;
 mod prompt;
 mod providers;
 mod qr;
 mod remote;
+mod rules;
 mod runbooks;
 mod schedule;
 mod crew;
 mod secrets;
+mod serve;
 mod servers;
 mod settings;
 mod sites;
@@ -51,6 +57,7 @@ mod tools;
 mod tui;
 mod update;
 mod wake;
+mod workflows;
 mod worktree;
 
 use std::io::Write;
@@ -119,6 +126,10 @@ struct Cli {
     /// Choose an earlier session in this folder to carry on with.
     #[arg(long, conflicts_with = "print")]
     resume: bool,
+
+    /// With --continue: branch off into a fresh forked session instead of modifying the original.
+    #[arg(long, requires = "carry_on")]
+    fork: bool,
 }
 
 #[derive(Subcommand)]
@@ -209,6 +220,62 @@ enum Sub {
         #[command(subcommand)]
         action: Option<MarketplaceAction>,
     },
+    /// Show token usage, cache efficiency, top models, and estimated spend across saved sessions.
+    Stats {
+        /// Limit to the last N days (omit for all saved sessions).
+        #[arg(long)]
+        days: Option<u64>,
+    },
+    /// Show detected & active Language Servers (LSP) for this workspace.
+    Lsp,
+    /// Show every discovered AGENTS.md / CLAUDE.md / LSCODE.md / Cursor / Copilot instruction file and its token cost.
+    Instructions {
+        /// Output structured JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage declarative per-tool permission rules (`lscode rules`, `lscode rules add <allow|ask|deny> <tool> <pattern>`).
+    Rules {
+        /// Optional action: list (default), add, remove, clear
+        action: Option<String>,
+        /// Remaining rule arguments
+        args: Vec<String>,
+    },
+    /// Start the embeddable HTTP/SSE + JSON-RPC 2.0 + Webhook API server for SDKs and automations.
+    Serve {
+        /// Bind host address (default: 127.0.0.1).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port to listen on (default: 4096).
+        #[arg(long, default_value_t = 4096)]
+        port: u16,
+        /// Optional Bearer API token (defaults to ~/.lscode/serve-token or LSCODE_SERVE_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+        /// Disable Bearer auth on localhost (loopback only).
+        #[arg(long)]
+        no_auth: bool,
+        /// Default workspace folder for API calls (defaults to current folder).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+    },
+    /// Manage HMAC-verified webhook-triggered automated workflows (`lscode workflows add|list|remove|toggle|secret|test`).
+    Workflows {
+        #[command(subcommand)]
+        action: Option<WorkflowsAction>,
+    },
+    /// Manage LS Code plugins (hooks, custom tools, custom slash commands, and project trust).
+    Plugins {
+        #[command(subcommand)]
+        action: Option<PluginsAction>,
+    },
+    /// Expose LS Code's memory, cross-session search, skills, and code outlines as an MCP stdio server.
+    #[command(name = "mcp-serve")]
+    McpServe {
+        /// Workspace folder to serve project memory, skills, and code outlines for (defaults to current folder).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+    },
     /// Internal board bridge invoked by CLI subscription crew robots in full-access mode.
     #[command(name = "_crew-board", hide = true)]
     CrewBoard {
@@ -219,6 +286,92 @@ enum Sub {
         #[arg(long)]
         json: String,
     },
+}
+
+#[derive(Subcommand)]
+enum WorkflowsAction {
+    /// List configured webhook workflows and their recent runs.
+    List,
+    /// Add a webhook-triggered workflow (prints the generated HMAC signing secret once).
+    Add {
+        /// URL slug (`/v1/webhooks/<slug>`)
+        slug: String,
+        /// Prompt template supporting `{{event}}`, `{{delivery_id}}`, `{{payload.field}}`, `{{payload_json}}`.
+        prompt: String,
+        /// Optional display name
+        #[arg(long, default_value = "")]
+        name: String,
+        /// Webhook provider signature format: github, stripe, sentry, or custom
+        #[arg(long, default_value = "custom")]
+        source: String,
+        /// Event filter (repeatable, e.g. `--event push --event pull_request.opened`; empty = all events)
+        #[arg(short = 'e', long = "event")]
+        events: Vec<String>,
+        /// Permission mode when the workflow runs: plan, ask, auto-edit, or full
+        #[arg(long, default_value = "auto-edit")]
+        mode: String,
+        /// Minimum seconds between runs for this workflow
+        #[arg(long, default_value_t = 0)]
+        cooldown: u64,
+        /// Project folder (defaults to current folder)
+        #[arg(long)]
+        folder: Option<std::path::PathBuf>,
+        /// Optional custom signing secret (auto-generated if omitted)
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    /// Enable a workflow by slug or ID.
+    Enable { target: String },
+    /// Disable a workflow by slug or ID.
+    Disable { target: String },
+    /// Rotate and print a new signing secret for a workflow.
+    RotateSecret {
+        target: String,
+        #[arg(long)]
+        secret: Option<String>,
+    },
+    /// Remove a workflow and delete its signing secret.
+    Remove { target: String },
+    /// Dry-run a workflow's template & event filter locally against a JSON payload.
+    Test {
+        slug: String,
+        #[arg(long, default_value = "webhook")]
+        event: String,
+        #[arg(long, default_value = "{}")]
+        payload: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginsAction {
+    /// List installed personal and project plugins with trust and active status.
+    List,
+    /// Inspect one plugin's manifest, hooks, tools, and slash commands.
+    Inspect {
+        /// Plugin ID
+        id: String,
+    },
+    /// Create a ready-to-run starter plugin (`lscode-plugin.json` + `handler.mjs`).
+    Create {
+        /// Plugin slug (lowercase letters, digits, hyphens, underscores)
+        id: String,
+        /// Create inside the current project (`.lscode/plugins/`) instead of personal home (`~/.lscode/plugins/`).
+        #[arg(long)]
+        project: bool,
+        /// Optional short description
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Enable a previously disabled plugin.
+    Enable { id: String },
+    /// Disable a plugin without deleting its files.
+    Disable { id: String },
+    /// Trust a project-scoped plugin (`.lscode/plugins/<id>`) so its hooks and tools may run.
+    Trust { id: String },
+    /// Revoke trust for a project-scoped plugin.
+    Untrust { id: String },
+    /// Delete a plugin directory permanently.
+    Remove { id: String },
 }
 
 #[derive(Subcommand)]
@@ -505,19 +658,21 @@ enum ProviderAction {
     /// Connect a provider with an API key.
     ///
     /// One of: openai, anthropic, google, xai, deepseek, mistral, groq, openrouter, or "other" for
-    /// any OpenAI-compatible server (with --name and --address). The key is asked for without being
-    /// shown, or read from the LSCODE_PROVIDER_KEY variable. It is never given as an argument.
+    /// any OpenAI-compatible server (with --name and --address). To change a custom provider you
+    /// added, give its id instead of "other"; a saved key is kept only while its address stays the
+    /// same. The key is asked for without being shown, or read from the LSCODE_PROVIDER_KEY
+    /// variable. It is never given as an argument.
     Add {
-        /// openai, anthropic, google, xai, deepseek, mistral, groq, openrouter or other.
+        /// openai, anthropic, google, xai, deepseek, mistral, groq, openrouter, other, or a custom provider's id.
         #[arg(value_name = "PROVIDER")]
         which: String,
-        /// For "other": its name, e.g. Ollama.
+        /// For "other" (or a custom provider's id): its name, e.g. Ollama.
         #[arg(long)]
         name: Option<String>,
-        /// For "other": its base URL, e.g. http://localhost:11434/v1.
+        /// For "other" (or a custom provider's id): its base URL, e.g. http://localhost:11434/v1.
         #[arg(long, value_name = "URL")]
         address: Option<String>,
-        /// For "other": its models' context window, if the server does not report it.
+        /// For "other" (or a custom provider's id): its models' context window, if the server does not report it.
         #[arg(long, value_name = "TOKENS")]
         context: Option<u64>,
     },
@@ -930,8 +1085,281 @@ async fn run() -> Result<()> {
         Some(Sub::Sound { name, save }) => run_sound(name, save).await,
         Some(Sub::Whoami) => run_whoami().await,
         Some(Sub::Team { action, target }) => run_team(action, target).await,
+        Some(Sub::Stats { days }) => {
+            println!("{}", history::compute_stats(days).format_report(days));
+            Ok(())
+        }
+        Some(Sub::Lsp) => {
+            let mgr = lsp::LspManager::new();
+            println!("{}", mgr.status_report().await);
+            Ok(())
+        }
+        Some(Sub::Instructions { json }) => {
+            let cwd = std::env::current_dir()?;
+            let bundle = prompt::discover_instructions(&cwd);
+            if json {
+                let pending = prompt::find_pending_nested_files(&cwd, &bundle.loaded_paths, 40);
+                let out = serde_json::json!({
+                    "cwd": cwd.display().to_string(),
+                    "total_tokens": bundle.total_tokens(),
+                    "active": bundle.sources.iter().map(|s| serde_json::json!({
+                        "scope": s.scope,
+                        "label": s.label,
+                        "path": s.path.display().to_string(),
+                        "chars": s.chars,
+                        "tokens": s.tokens,
+                        "truncated": s.truncated,
+                    })).collect::<Vec<_>>(),
+                    "pending_nested": pending,
+                    "pending_scoped": bundle.scoped_rules.iter().map(|r| serde_json::json!({
+                        "label": r.label,
+                        "globs": r.globs,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}", prompt::format_instructions_report(&cwd, &bundle, &[]));
+            }
+            Ok(())
+        }
+        Some(Sub::Rules { action, args }) => {
+            let cwd = std::env::current_dir()?;
+            match action.as_deref().unwrap_or("list").to_ascii_lowercase().as_str() {
+                "list" | "status" => println!("{}", rules::RuleSet::load(&cwd).format_summary(&cwd)),
+                "add" => {
+                    if args.len() < 2 {
+                        bail!("Usage: lscode rules add <allow|ask|deny> <tool> [pattern]");
+                    }
+                    let eff = rules::parse_effect(&args[0]).ok_or_else(|| anyhow!("Effect must be allow, ask, or deny."))?;
+                    let tool = &args[1];
+                    let pattern = if args.len() >= 3 { args[2..].join(" ") } else { "*".to_string() };
+                    let r = rules::add_user_rule(eff, tool, &pattern, None).map_err(|e| anyhow!(e))?;
+                    println!("Added rule: {:?} {} ({})", r.effect, r.tool, r.pattern);
+                }
+                "remove" | "rm" | "delete" => {
+                    let n: usize = args.first().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("Usage: lscode rules remove <number>"))?;
+                    let r = rules::remove_user_rule(n).map_err(|e| anyhow!(e))?;
+                    println!("Removed rule: {:?} {} ({})", r.effect, r.tool, r.pattern);
+                }
+                "clear" => {
+                    let n = rules::clear_user_rules().map_err(|e| anyhow!(e))?;
+                    println!("Cleared {n} user permission rule{}.", if n == 1 { "" } else { "s" });
+                }
+                other => bail!("Unknown rules action \"{other}\". Use: list, add, remove, clear."),
+            }
+            Ok(())
+        }
+        Some(Sub::Serve { host, port, token, no_auth, cwd }) => run_serve(host, port, token, no_auth, cwd).await,
+        Some(Sub::Workflows { action }) => run_workflows(action).await,
+        Some(Sub::Plugins { action }) => run_plugins(action).await,
+        Some(Sub::McpServe { cwd }) => {
+            let raw = match cwd {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let abs = if raw.is_absolute() { raw } else { std::env::current_dir()?.join(raw) };
+            let root = std::fs::canonicalize(&abs).map(tools::strip_verbatim).unwrap_or_else(|_| tools::resolve(&abs, "."));
+            mcp_serve::run(&root)
+        }
         None => run_session_entry(cli).await,
     }
+}
+
+#[inline(never)]
+fn run_serve(host: String, port: u16, token: Option<String>, no_auth: bool, cwd: Option<std::path::PathBuf>) -> BoxFut {
+    Box::pin(async move {
+        let raw = match cwd {
+            Some(p) => p,
+            None => std::env::current_dir()?,
+        };
+        let abs = if raw.is_absolute() { raw } else { std::env::current_dir()?.join(raw) };
+        let root = std::fs::canonicalize(&abs).map(tools::strip_verbatim).unwrap_or(abs);
+        serve::run_cli(serve::ServeConfig { host, port, cwd: root, token, no_auth }).await
+    })
+}
+
+#[inline(never)]
+fn run_workflows(action: Option<WorkflowsAction>) -> BoxFut {
+    Box::pin(async move {
+        match action.unwrap_or(WorkflowsAction::List) {
+            WorkflowsAction::List => {
+                let list = workflows::load();
+                if list.is_empty() {
+                    println!("No webhook workflows configured.");
+                    println!("Add one with: lscode workflows add pr-review \"Review PR #{{{{payload.number}}}}\" --source github --event pull_request.opened");
+                    return Ok(());
+                }
+                for w in list {
+                    let evs = if w.events.is_empty() { "*".to_string() } else { w.events.join(", ") };
+                    println!(
+                        "{} ({}) [{} · {} · {}] — /v1/webhooks/{} · events: {} · runs: {}",
+                        w.slug,
+                        w.id,
+                        w.source.label(),
+                        if w.enabled { "on" } else { "off" },
+                        w.mode.label(),
+                        w.slug,
+                        evs,
+                        w.run_count
+                    );
+                    if let (Some(st), Some(res)) = (&w.last_status, &w.last_result) {
+                        println!("  last ({st}): {}", tools::clip(res, 110));
+                    }
+                }
+            }
+            WorkflowsAction::Add { slug, prompt, name, source, events, mode, cooldown, folder, secret } => {
+                let dir = match folder {
+                    Some(p) => p,
+                    None => std::env::current_dir()?,
+                };
+                let perm = PermissionMode::from_arg(&mode).ok_or_else(|| anyhow!("Mode must be ask, auto-edit, full, or plan."))?;
+                let (wf, sec) = workflows::add(workflows::NewWorkflow {
+                    slug,
+                    name,
+                    source: workflows::WebhookSource::parse(&source),
+                    events,
+                    folder: dir,
+                    prompt_template: prompt,
+                    mode: perm,
+                    cooldown_secs: cooldown,
+                    notify: true,
+                    secret,
+                })
+                .map_err(|e| anyhow!(e))?;
+                println!("Created workflow \"{}\" ({}) -> POST /v1/webhooks/{}", wf.name, wf.id, wf.slug);
+                println!("Signing secret (save now — stored securely in keychain): {sec}");
+                println!("Start the server with: lscode serve");
+            }
+            WorkflowsAction::Enable { target } => {
+                let wf = workflows::set_enabled(&target, true).map_err(|e| anyhow!(e))?;
+                println!("Enabled workflow \"{}\".", wf.slug);
+            }
+            WorkflowsAction::Disable { target } => {
+                let wf = workflows::set_enabled(&target, false).map_err(|e| anyhow!(e))?;
+                println!("Disabled workflow \"{}\".", wf.slug);
+            }
+            WorkflowsAction::RotateSecret { target, secret } => {
+                let (wf, next) = workflows::rotate_secret(&target, secret.as_deref()).map_err(|e| anyhow!(e))?;
+                println!("Rotated signing secret for \"{}\": {next}", wf.slug);
+            }
+            WorkflowsAction::Remove { target } => {
+                let wf = workflows::remove(&target).map_err(|e| anyhow!(e))?;
+                println!("Removed workflow \"{}\".", wf.slug);
+            }
+            WorkflowsAction::Test { slug, event, payload } => {
+                let Some(wf) = workflows::find_by_slug(&slug) else {
+                    bail!("No workflow with slug \"{slug}\".");
+                };
+                let parsed: serde_json::Value = serde_json::from_str(&payload).map_err(|e| anyhow!("Invalid JSON payload: {e}"))?;
+                let rendered = workflows::render_template(&wf.prompt_template, &wf.name, wf.source, &event, "dry-run", &parsed);
+                println!("Workflow: {} ({} · {})", wf.name, wf.source.label(), wf.mode.label());
+                println!("Rendered prompt:\n{rendered}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_plugins(action: Option<PluginsAction>) -> BoxFut {
+    Box::pin(async move {
+        let cwd = std::env::current_dir()?;
+        match action.unwrap_or(PluginsAction::List) {
+            PluginsAction::List => {
+                let all = plugins::discover_all(&cwd);
+                if all.is_empty() {
+                    println!(
+                        "No plugins installed.\nCreate one with: lscode plugins create my-plugin\nPersonal folder: {}\nProject folder:  {}",
+                        plugins::personal_plugins_dir().display(),
+                        plugins::project_plugins_dir(&cwd).display()
+                    );
+                    return Ok(());
+                }
+                for p in all {
+                    let status = if p.active {
+                        "active"
+                    } else if !p.trusted {
+                        "untrusted (run `lscode plugins trust <id>`)"
+                    } else {
+                        "disabled"
+                    };
+                    println!(
+                        "{} v{} [{} · {}] — {} hooks, {} tools, {} commands",
+                        p.manifest.id,
+                        p.manifest.version,
+                        p.origin,
+                        status,
+                        p.manifest.hooks.len(),
+                        p.manifest.tools.len(),
+                        p.manifest.commands.len()
+                    );
+                    if !p.manifest.description.is_empty() {
+                        println!("  {}", p.manifest.description);
+                    }
+                }
+            }
+            PluginsAction::Inspect { id } => {
+                let all = plugins::discover_all(&cwd);
+                let Some(p) = all.iter().find(|x| x.manifest.id.eq_ignore_ascii_case(id.trim())) else {
+                    bail!("No plugin named \"{id}\" was found.");
+                };
+                println!("{} ({}) v{}", p.manifest.name, p.manifest.id, p.manifest.version);
+                println!("Origin: {} · Enabled: {} · Trusted: {} · Active: {}", p.origin, p.enabled, p.trusted, p.active);
+                println!("Folder: {}", p.dir.display());
+                if !p.manifest.description.is_empty() {
+                    println!("About:  {}", p.manifest.description);
+                }
+                if !p.manifest.hooks.is_empty() {
+                    println!("\nHooks:");
+                    for h in &p.manifest.hooks {
+                        let scope = if h.tools.is_empty() { "all".to_string() } else { h.tools.join(", ") };
+                        println!("  - {} (tools: {}) -> {} {}", h.event, scope, h.command, h.args.join(" "));
+                    }
+                }
+                if !p.manifest.tools.is_empty() {
+                    println!("\nTools:");
+                    for t in &p.manifest.tools {
+                        println!("  - plugin__{}__{} [{}]: {}", p.manifest.id, t.name, if t.read_only { "read-only" } else { "mutating" }, t.description);
+                    }
+                }
+                if !p.manifest.commands.is_empty() {
+                    println!("\nSlash commands:");
+                    for c in &p.manifest.commands {
+                        println!("  - /{} — {}", c.name, c.description);
+                    }
+                }
+            }
+            PluginsAction::Create { id, project, description } => {
+                let scope = if project { "project" } else { "personal" };
+                let path = plugins::create_scaffold(&cwd, scope, &id, &description).map_err(|e| anyhow!(e))?;
+                println!("Created plugin manifest at {}", path.display());
+                if project {
+                    println!("Project plugins are untrusted by default. Run `lscode plugins trust {id}` to activate it.");
+                }
+            }
+            PluginsAction::Enable { id } => {
+                plugins::set_enabled(&id, true).map_err(|e| anyhow!(e))?;
+                println!("Enabled plugin \"{id}\".");
+            }
+            PluginsAction::Disable { id } => {
+                plugins::set_enabled(&id, false).map_err(|e| anyhow!(e))?;
+                println!("Disabled plugin \"{id}\".");
+            }
+            PluginsAction::Trust { id } => {
+                let msg = plugins::trust_project_plugin(&cwd, &id, true).map_err(|e| anyhow!(e))?;
+                println!("{msg}");
+            }
+            PluginsAction::Untrust { id } => {
+                let msg = plugins::trust_project_plugin(&cwd, &id, false).map_err(|e| anyhow!(e))?;
+                println!("{msg}");
+            }
+            PluginsAction::Remove { id } => {
+                let removed = plugins::remove_plugin(&cwd, &id).map_err(|e| anyhow!(e))?;
+                println!("Removed plugin \"{removed}\".");
+            }
+        }
+        Ok(())
+    })
 }
 
 #[inline(never)]
@@ -970,18 +1398,31 @@ fn run_providers(action: Option<ProviderAction>) -> BoxFut {
             let said = match action {
                 ProviderAction::Add { which, name, address, context } => {
                     let other = matches!(which.as_str(), "other" | "custom");
-                    if !other && providers::preset(&which).is_none() {
-                        bail!("Unknown provider \"{which}\". Use one of: {}, or \"other\" for a custom OpenAI-compatible server.", providers::PRESETS.iter().map(|p| p.id).collect::<Vec<_>>().join(", "));
+                    let saved = providers::load();
+                    // The id of a custom provider added before: its key, address or name is changed.
+                    let editing = if other || providers::preset(&which).is_some() { None } else { saved.providers.iter().find(|p| p.id == which && p.preset == providers::CUSTOM).cloned() };
+                    if !other && providers::preset(&which).is_none() && editing.is_none() {
+                        bail!("Unknown provider \"{which}\". Use one of: {}, \"other\" for a custom OpenAI-compatible server, or the id of a custom provider you added to change it.", providers::PRESETS.iter().map(|p| p.id).collect::<Vec<_>>().join(", "));
                     }
                     if other && (name.is_none() || address.is_none()) {
                         bail!("A custom provider needs a name and a base URL: lscode providers add other --name Ollama --address http://localhost:11434/v1");
                     }
+                    // Said before the key is asked for: a new provider never takes the place of a saved one.
+                    if other {
+                        if let Some(t) = providers::name_taken(&saved, name.as_deref().unwrap_or(""), None) {
+                            bail!("You already have a provider called \"{}\" ({}). To change its key or address: lscode providers add {}. To keep both, give this one another name.", t.name, t.id, t.id);
+                        }
+                    }
                     let key = match std::env::var("LSCODE_PROVIDER_KEY") {
                         Ok(k) if !k.trim().is_empty() => k,
-                        _ => read_secret(if other { "API key (hidden; press enter for none): " } else { "API key (hidden): " })?,
+                        _ => read_secret(if editing.is_some() { "API key (hidden; press enter to keep the saved one): " } else if other { "API key (hidden; press enter for none): " } else { "API key (hidden): " })?,
                     };
                     println!("Connecting...");
-                    providers::add(providers::Adding { preset: if other { providers::CUSTOM.to_string() } else { which }, name: name.unwrap_or_default(), base: address.unwrap_or_default(), key, context, signed_in: false }).await.map(|p| {
+                    let adding = match &editing {
+                        Some(e) => providers::Adding { preset: providers::CUSTOM.to_string(), name: name.unwrap_or_else(|| e.name.clone()), base: address.unwrap_or_else(|| e.base.clone()), key, context: context.or(e.context), signed_in: false, replace_id: Some(e.id.clone()) },
+                        None => providers::Adding { preset: if other { providers::CUSTOM.to_string() } else { which }, name: name.unwrap_or_default(), base: address.unwrap_or_default(), key, context, signed_in: false, replace_id: None },
+                    };
+                    providers::add(adding).await.map(|p| {
                         let next = if p.chosen.is_some() { format!("Add one with: lscode providers model {} <id>", p.id) } else { "Pick one with /model in LS Code.".to_string() };
                         format!("{} {next}", providers::added_note(&p))
                     })
@@ -1373,6 +1814,47 @@ fn run_channels(action: Option<ChannelAction>) -> BoxFut {
                             let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
                             println!("Connected Signal ({p}).");
                         }
+                        "teams" => {
+                            let bot_name = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "LSCode".to_string());
+                            let hmac = args.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
+                            let url = args.get(2).map(|s| s.trim().to_string()).unwrap_or_default();
+                            let hmac = if hmac.is_empty() && url.is_empty() { read_secret("Teams Outgoing Webhook HMAC secret (optional, Enter to skip): ")? } else { hmac };
+                            let name = channels::teams::connect(&bot_name, &hmac, &url, &cwd).map_err(|e| anyhow!("{e}"))?;
+                            println!("Connected Microsoft Teams (@{name}). Point Teams Outgoing Webhook to POST /v1/channels/teams/events on `lscode serve`.");
+                        }
+                        "gchat" | "google-chat" => {
+                            let space = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Google Chat".to_string());
+                            let tok = args.get(1).map(|s| s.trim().to_string()).unwrap_or_default();
+                            let url = args.get(2).map(|s| s.trim().to_string()).unwrap_or_default();
+                            let tok = if tok.is_empty() && url.is_empty() { read_secret("Google Chat verification token (optional, Enter to skip): ")? } else { tok };
+                            let name = channels::gchat::connect(&space, &tok, &url, &cwd).map_err(|e| anyhow!("{e}"))?;
+                            println!("Connected Google Chat ({name}). Point Google Chat App Webhook to POST /v1/channels/gchat/events on `lscode serve`.");
+                        }
+                        "irc" => {
+                            let server = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect irc <server> <nick> [#chan1,#chan2] [port]"))?;
+                            let nick = args.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect irc <server> <nick> [#chan1,#chan2] [port]"))?;
+                            let chans: Vec<String> = args.get(2).map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+                            let port: u16 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(6697);
+                            let use_tls = port != 6667;
+                            let who = channels::irc::connect(&server, port, use_tls, &nick, chans, "", &cwd).map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected IRC ({who}, {}).", if use_tls { "TLS" } else { "plain TCP" });
+                        }
+                        "zulip" => {
+                            let site = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect zulip <https://org.zulipchat.com> <bot-email> [api-key]"))?;
+                            let email = args.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                .ok_or_else(|| anyhow!("Usage: lscode channels connect zulip <https://org.zulipchat.com> <bot-email> [api-key]"))?;
+                            let key = match args.get(2) {
+                                Some(k) if !k.trim().is_empty() => k.trim().to_string(),
+                                _ => read_secret("Zulip bot API key (hidden): ")?,
+                            };
+                            let name = channels::zulip::connect(&site, &email, &key, &cwd).await.map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), true).await;
+                            println!("Connected Zulip as {name} ({email}).");
+                        }
                         "whatsapp-cloud" | "whatsapp_cloud" | "wacloud" => {
                             let phone_id = args.first().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
                                 .ok_or_else(|| anyhow!("Usage: lscode channels connect whatsapp-cloud <phone-number-id> [permanent-token]"))?;
@@ -1385,7 +1867,7 @@ fn run_channels(action: Option<ChannelAction>) -> BoxFut {
                             println!("Saved WhatsApp Business Cloud API (Phone ID {phone_id}).");
                         }
                         "whatsapp" => bail!("Use `lscode channels whatsapp pair [--phone +15551234567]` to link WhatsApp QR, or `lscode channels connect whatsapp-cloud <phone-id>` for Cloud API."),
-                        other => bail!("Unknown platform \"{other}\". Use: telegram, discord, slack, matrix, mattermost, signal, or whatsapp-cloud."),
+                        other => bail!("Unknown platform \"{other}\". Use: telegram, discord, slack, matrix, mattermost, signal, teams, gchat, irc, zulip, or whatsapp-cloud."),
                     }
                 }
                 ChannelAction::Disconnect { platform } => {
@@ -1427,7 +1909,25 @@ fn run_channels(action: Option<ChannelAction>) -> BoxFut {
                             let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
                             println!("{}", if removed { "Signal disconnected." } else { "Signal was not connected." });
                         }
-                        other => bail!("Unknown platform \"{other}\". Use: whatsapp, telegram, discord, slack, matrix, mattermost, or signal."),
+                        "teams" => {
+                            let removed = channels::teams::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            println!("{}", if removed { "Microsoft Teams disconnected." } else { "Microsoft Teams was not connected." });
+                        }
+                        "gchat" | "google-chat" => {
+                            let removed = channels::gchat::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            println!("{}", if removed { "Google Chat disconnected." } else { "Google Chat was not connected." });
+                        }
+                        "irc" => {
+                            let removed = channels::irc::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "IRC disconnected." } else { "IRC was not connected." });
+                        }
+                        "zulip" => {
+                            let removed = channels::zulip::disconnect().map_err(|e| anyhow!("{e}"))?;
+                            let _ = daemon::channel_rpc("reload", serde_json::json!({}), false).await;
+                            println!("{}", if removed { "Zulip disconnected and API key removed." } else { "Zulip was not connected." });
+                        }
+                        other => bail!("Unknown platform \"{other}\". Use: whatsapp, telegram, discord, slack, matrix, mattermost, signal, teams, gchat, irc, or zulip."),
                     }
                 }
                 ChannelAction::Pairs { op, id, outbound } => match op.to_ascii_lowercase().as_str() {
@@ -2333,7 +2833,15 @@ fn run_session_entry(cli: Cli) -> BoxFut {
         }
         None => {
             let (settings, cwd) = session_settings()?;
-            let open = if cli.carry_on { tui::Open::Latest } else if cli.resume { tui::Open::Pick } else { tui::Open::Fresh };
+            let open = if cli.carry_on && cli.fork {
+                tui::Open::LatestFork
+            } else if cli.carry_on {
+                tui::Open::Latest
+            } else if cli.resume {
+                tui::Open::Pick
+            } else {
+                tui::Open::Fresh
+            };
             let res = Box::pin(tui::run(settings, cwd, None, open, asked_model)).await;
             local::stop_managed_server();
             res

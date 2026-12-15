@@ -15,7 +15,7 @@ mod manage;
 mod workspace;
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -974,21 +974,42 @@ impl Projects {
 }
 
 /// The settings a page may change directly. Everything else has its own message, or is not for a page to set.
-const PAGE_SETTINGS: [&str; 22] = [
-    "browser_own", "browser_sensitive_off", "browser_pointer_off", "browser_windows", "sounds_off", "auto_update_off", "guard_off", "secrets_hidden", "auto_route", "short_replies", "compact_off", "temperature", "proxy_mode", "model_judge", "model_subagent", "effort_judge", "effort_subagent", "judge_max_steps", "judge_questions", "goal_max_rounds", "subagent_max_steps",
+const PAGE_SETTINGS: [&str; 23] = [
+    "browser_own", "browser_sensitive_off", "browser_pointer_off", "browser_windows", "sounds_off", "auto_update_off", "guard_off", "secrets_hidden", "auto_route", "short_replies", "compact_off", "verify_on_finish_off", "temperature", "proxy_mode", "model_judge", "model_subagent", "effort_judge", "effort_subagent", "judge_max_steps", "judge_questions", "goal_max_rounds", "subagent_max_steps",
     "compact_at",
 ];
 
-/// The files the user chose or dropped, as the page lists them: each with its path and its name.
-fn files_for_page(paths: Vec<PathBuf>) -> Value {
+/// The files and folders the user chose or dropped, as the page lists them: each with its path and its name.
+fn files_for_page(paths: Vec<PathBuf>, cwd: &Path) -> Value {
+    let files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).take(50).cloned().collect();
     {
         let mut attached = ATTACHED.lock().unwrap();
-        attached.extend(paths.iter().filter_map(|p| p.canonicalize().ok()));
+        attached.extend(files.iter().filter_map(|p| p.canonicalize().ok()));
         // Only the latest are kept; an older one that is still on screen simply shows its name.
         let extra = attached.len().saturating_sub(200);
         attached.drain(..extra);
     }
-    json!({ "t": "files", "list": paths.into_iter().filter(|p| p.is_file()).take(50).map(|p| json!({ "path": p.display().to_string(), "name": p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() })).collect::<Vec<_>>() })
+    let root = std::fs::canonicalize(cwd).ok();
+    let dirs: Vec<Value> = paths
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .take(20)
+        .map(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let rel = root.as_ref().and_then(|r| {
+                let canon = std::fs::canonicalize(&p).ok()?;
+                let strip = canon.strip_prefix(r).ok()?;
+                let s = strip.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { None } else { Some(s) }
+            });
+            json!({ "path": p.display().to_string(), "name": name, "rel": rel })
+        })
+        .collect();
+    json!({
+        "t": "files",
+        "list": files.into_iter().map(|p| json!({ "path": p.display().to_string(), "name": p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default() })).collect::<Vec<_>>(),
+        "dirs": dirs,
+    })
 }
 
 /// Carries messages between the pages and the session, for as long as the window is open.
@@ -1389,8 +1410,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 return;
                             }
                             "cmd" => match serde_json::from_value::<Command>(msg["cmd"].clone()) {
-                                // The page may give work, answer, and tidy the conversation. Nothing else comes from a page.
-                                Ok(c @ (Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::GoalDrop | Command::RepeatSet { .. } | Command::RepeatStop | Command::Clear | Command::Compact | Command::CompactWith(_) | Command::ShowSummary | Command::UnloadLocal | Command::Rename(_) | Command::Rewind(_) | Command::Redo | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Export(_) | Command::Jobs(_) | Command::Timers(_) | Command::Deploy { .. } | Command::Sites(_) | Command::Race { .. } | Command::Update | Command::Refresh)) => live.handle.send(c),
+                                // The page may give work, answer, inspect workspace state, and tidy the conversation.
+                                Ok(c) if desktop_cmd_allowed(&c) => live.handle.send(c),
                                 Ok(c @ (Command::Permission { .. } | Command::Answer { .. })) => {
                                     waiting = None;
                                     live.handle.send(c);
@@ -1511,7 +1532,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let my_seq = seq_slot.fetch_add(1, Ordering::Relaxed) + 1;
                                 tokio::spawn(async move {
                                     let disk = tokio::task::spawn_blocking(|| {
-                                        let list: Vec<Value> = crate::history::conversations().into_iter().take(160).map(|s| json!({ "id": s.id, "cwd": s.cwd, "title": s.title, "updated": s.updated, "tasks": s.tasks })).collect();
+                                        let list: Vec<Value> = crate::history::conversations().into_iter().take(160).map(|s| json!({ "id": s.id, "cwd": s.cwd, "title": s.title, "updated": s.updated, "tasks": s.tasks, "parent_session": s.parent_session, "pinned": s.pinned })).collect();
                                         let projects = Projects::load();
                                         (list, projects)
                                     });
@@ -1597,6 +1618,24 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     let f = folder.to_string();
                                     *last_sessions.lock().unwrap() = None;
                                     tokio::task::spawn_blocking(move || Projects::hide(&f));
+                                }
+                            }
+                            "pin_session" => {
+                                if let Some(id) = msg["id"].as_str().filter(|s| !s.is_empty()) {
+                                    let pinned = msg["pinned"].as_bool().unwrap_or(true);
+                                    let id_owned = id.to_string();
+                                    let page_c = page.clone();
+                                    let cache = last_sessions.clone();
+                                    tokio::spawn(async move {
+                                        let id_task = id_owned.clone();
+                                        match tokio::task::spawn_blocking(move || crate::history::set_pinned(&id_task, pinned)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                                            Ok(now_pinned) => {
+                                                *cache.lock().unwrap() = None;
+                                                page_c.send(json!({ "t": "session_pinned", "id": id_owned, "pinned": now_pinned }));
+                                            }
+                                            Err(e) => page_c.toast(e),
+                                        }
+                                    });
                                 }
                             }
                             "delete_session" => {
@@ -1736,10 +1775,109 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             "git_diff" => {
                                 let cwd_c = cwd.clone();
                                 let path = msg["path"].as_str().map(str::to_string);
+                                let scope = msg["scope"].as_str().map(str::to_string);
                                 let page_c = page.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::git_diff(&cwd_c, path.as_deref())).await {
+                                    if let Ok(data) = tokio::task::spawn_blocking(move || workspace::git_diff(&cwd_c, path.as_deref(), scope.as_deref())).await {
                                         page_c.send(json!({ "t": "git_diff", "data": data }));
+                                    }
+                                });
+                            }
+                            "git_stage" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().map(str::to_string);
+                                let page_c = page.clone();
+                                let cache = last_git_info.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let out = workspace::git_stage(&cwd_c, path.as_deref());
+                                        let info = workspace::git_info(&cwd_c);
+                                        (out, info)
+                                    })
+                                    .await;
+                                    if let Ok((out, info)) = res {
+                                        match out {
+                                            Ok(m) => page_c.send(json!({ "t": "toast", "text": m, "ms": 3500 })),
+                                            Err(e) => page_c.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
+                                        }
+                                        let serialized = json!({ "t": "git_info", "data": info }).to_string();
+                                        *cache.lock().unwrap() = Some(serialized.clone());
+                                        page_c.send_json(serialized);
+                                    }
+                                });
+                            }
+                            "git_unstage" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().map(str::to_string);
+                                let page_c = page.clone();
+                                let cache = last_git_info.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let out = workspace::git_unstage(&cwd_c, path.as_deref());
+                                        let info = workspace::git_info(&cwd_c);
+                                        (out, info)
+                                    })
+                                    .await;
+                                    if let Ok((out, info)) = res {
+                                        match out {
+                                            Ok(m) => page_c.send(json!({ "t": "toast", "text": m, "ms": 3500 })),
+                                            Err(e) => page_c.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
+                                        }
+                                        let serialized = json!({ "t": "git_info", "data": info }).to_string();
+                                        *cache.lock().unwrap() = Some(serialized.clone());
+                                        page_c.send_json(serialized);
+                                    }
+                                });
+                            }
+                            "git_discard_untracked" => {
+                                let cwd_c = cwd.clone();
+                                let path = msg["path"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                let cache = last_git_info.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let out = workspace::git_discard_untracked(&cwd_c, &path);
+                                        let info = workspace::git_info(&cwd_c);
+                                        (out, info)
+                                    })
+                                    .await;
+                                    if let Ok((out, info)) = res {
+                                        match out {
+                                            Ok(m) => page_c.send(json!({ "t": "toast", "text": m, "ms": 4500 })),
+                                            Err(e) => page_c.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true })),
+                                        }
+                                        let serialized = json!({ "t": "git_info", "data": info }).to_string();
+                                        *cache.lock().unwrap() = Some(serialized.clone());
+                                        page_c.send_json(serialized);
+                                    }
+                                });
+                            }
+                            "git_commit" => {
+                                let cwd_c = cwd.clone();
+                                let message = msg["message"].as_str().unwrap_or("").to_string();
+                                let page_c = page.clone();
+                                let cache = last_git_info.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let out = workspace::git_commit(&cwd_c, &message);
+                                        let info = workspace::git_info(&cwd_c);
+                                        (out, info)
+                                    })
+                                    .await;
+                                    if let Ok((out, info)) = res {
+                                        match out {
+                                            Ok(m) => {
+                                                page_c.send(json!({ "t": "git_committed", "summary": m }));
+                                                page_c.send(json!({ "t": "toast", "text": m, "ms": 5000 }));
+                                            }
+                                            Err(e) => {
+                                                page_c.send(json!({ "t": "git_committed", "error": e }));
+                                                page_c.send(json!({ "t": "toast", "text": e, "ms": 7000, "bad": true }));
+                                            }
+                                        }
+                                        let serialized = json!({ "t": "git_info", "data": info }).to_string();
+                                        *cache.lock().unwrap() = Some(serialized.clone());
+                                        page_c.send_json(serialized);
                                     }
                                 });
                             }
@@ -1784,7 +1922,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let line = msg["line"].as_u64();
                                 let page_c = page.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(mut data) = tokio::task::spawn_blocking(move || workspace::file_read(&cwd_c, &path)).await {
+                                    if let Ok(mut data) = tokio::task::spawn_blocking(move || workspace::file_read_at(&cwd_c, &path, line.map(|l| l as usize))).await {
                                         if let Some(l) = line {
                                             data["line"] = json!(l);
                                         }
@@ -1817,6 +1955,67 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     }
                                 });
                             }
+                            "search_bm25" => {
+                                let q = msg["q"].as_str().unwrap_or("").to_string();
+                                let seq = msg["seq"].as_u64().unwrap_or(0);
+                                let project_only = msg["project_only"].as_bool().unwrap_or(false);
+                                let days = msg["days"].as_u64().filter(|&d| d > 0);
+                                let cwd_filter = project_only.then_some(cwd.clone());
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let hits = tokio::task::spawn_blocking(move || crate::history::search_bm25(&q, cwd_filter.as_deref(), 20, days))
+                                        .await
+                                        .unwrap_or_default();
+                                    page_c.send(json!({ "t": "search_bm25", "seq": seq, "hits": hits }));
+                                });
+                            }
+                            "session_excerpt" => {
+                                let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let id_c = id.clone();
+                                    let res = tokio::task::spawn_blocking(move || crate::history::read_session_excerpt(&id_c, 6_000))
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("Could not read session: {e}")));
+                                    match res {
+                                        Ok(text) => page_c.send(json!({ "t": "session_excerpt", "id": id, "ok": true, "text": text })),
+                                        Err(err) => page_c.send(json!({ "t": "session_excerpt", "id": id, "ok": false, "error": err })),
+                                    }
+                                });
+                            }
+                            "lsp_snapshot" => {
+                                let query = msg["q"].as_str().unwrap_or("").to_string();
+                                let cwd_c = cwd.clone();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let data = tokio::task::spawn_blocking(move || {
+                                        let servers = crate::lsp::LspManager::detected_servers_json();
+                                        let symbols = crate::lsp::search_workspace_symbols_structured(&cwd_c, &query, 60);
+                                        json!({ "servers": servers, "symbols": symbols, "query": query })
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| json!({ "servers": [], "symbols": [], "query": "" }));
+                                    page_c.send(json!({ "t": "lsp_snapshot", "data": data }));
+                                });
+                            }
+                            "file_outline" => {
+                                let rel = msg["path"].as_str().unwrap_or("").trim().to_string();
+                                let cwd_c = cwd.clone();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let rel_c = rel.clone();
+                                    let syms = tokio::task::spawn_blocking(move || {
+                                        let full = crate::tools::resolve(&cwd_c, &rel_c);
+                                        if !crate::tools::inside(&cwd_c, &full) {
+                                            return Vec::new();
+                                        }
+                                        crate::lsp::extract_structural_symbols(&full).unwrap_or_default()
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    page_c.send(json!({ "t": "file_outline", "path": rel, "symbols": syms }));
+                                });
+                            }
                             "image" => {
                                 let raw = msg["data"].as_str().unwrap_or("").to_string();
                                 let page_c = page.clone();
@@ -1829,17 +2028,18 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             }
                             "pick_files" => {
                                 let start = cwd.clone();
+                                let cwd_c = cwd.clone();
                                 let page_c = page.clone();
                                 tokio::spawn(async move {
                                     let picked = tokio::task::spawn_blocking(move || rfd::FileDialog::new().set_title("Attach files").set_directory(start).pick_files()).await.ok().flatten().unwrap_or_default();
                                     if !picked.is_empty() {
-                                        page_c.send(files_for_page(picked));
+                                        page_c.send(files_for_page(picked, &cwd_c));
                                     }
                                 });
                             }
                             "dropped" => {
                                 let paths: Vec<PathBuf> = msg["paths"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect()).unwrap_or_default();
-                                page.send(files_for_page(paths));
+                                page.send(files_for_page(paths, &cwd));
                             }
                             "q" => {
                                 let what = msg["what"].as_str().unwrap_or("").to_string();
@@ -1987,6 +2187,10 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                                 manage::local(local_ok, &local_reason)
                                             } else if what == "subscriptions" {
                                                 manage::subscriptions()
+                                            } else if what == "usage_stats" {
+                                                let days = msg_c["days"].as_u64().filter(|&d| d > 0);
+                                                let st = crate::history::compute_stats(days);
+                                                json!({ "days": days, "stats": st })
                                             } else if what == "skill_detail" {
                                                 let sname = msg_c["name"].as_str().unwrap_or("");
                                                 let part = msg_c["part"].as_str().filter(|p| !p.trim().is_empty());
@@ -3093,6 +3297,12 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 if matches!(what.as_str(), "provider_remove" | "provider_model_add" | "provider_model_remove" | "provider_pick") && said.is_ok() {
                                     live.handle.send(Command::ReloadProviders);
                                 }
+                                if what.starts_with("rule_") && said.is_ok() {
+                                    live.handle.send(Command::ReloadRules);
+                                }
+                                if what.starts_with("memory_") && said.is_ok() {
+                                    live.handle.send(Command::ReloadMemory);
+                                }
                                 if what.starts_with("proxy_") && said.is_ok() {
                                     // The address is the computer's; this session takes it up at once.
                                     settings.proxy = Settings::load().proxy;
@@ -3263,6 +3473,51 @@ fn save_picture(data_url: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Commands that the Desktop WebView page is permitted to send directly via `{ t: "cmd", cmd: ... }`.
+/// Internal / privileged commands (`Settings`, `Wake`, `Unproven`, `Reload*`, `McpLogin/Logout`) are
+/// handled only through dedicated validated IPC messages.
+fn desktop_cmd_allowed(c: &Command) -> bool {
+    matches!(
+        c,
+        Command::Submit(_)
+            | Command::Goal(_)
+            | Command::GoalStart { .. }
+            | Command::GoalResume
+            | Command::GoalDrop
+            | Command::RepeatSet { .. }
+            | Command::RepeatStop
+            | Command::Clear
+            | Command::Compact
+            | Command::CompactWith(_)
+            | Command::ShowSummary
+            | Command::UnloadLocal
+            | Command::Rename(_)
+            | Command::Rewind(_)
+            | Command::Redo
+            | Command::DeleteMessage { .. }
+            | Command::EditMessage { .. }
+            | Command::Export(_)
+            | Command::Fork { .. }
+            | Command::RunShellInline(_)
+            | Command::LspStatus
+            | Command::Rules(_)
+            | Command::SearchSessions(_)
+            | Command::Stats(_)
+            | Command::Init
+            | Command::Instructions
+            | Command::Diff(_)
+            | Command::Undo(_)
+            | Command::Check(_)
+            | Command::Jobs(_)
+            | Command::Timers(_)
+            | Command::Deploy { .. }
+            | Command::Sites(_)
+            | Command::Race { .. }
+            | Command::Update
+            | Command::Refresh
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3351,6 +3606,30 @@ mod tests {
     }
 
     #[test]
+    fn a_working_conversation_row_keeps_its_height_when_the_list_scrolls() {
+        // CSS Grid 1 §6.6: the list of conversations is a scrolling grid, and a row that is a scroll container
+        // (overflow: hidden, to hold the running light) has an automatic minimum height of 0, so once the list scrolled
+        // every Working and Needs you row was squashed to 2px and its button cut away. `overflow: clip` holds the light
+        // in without making the row a scroll container.
+        let rule = |selector: &str| {
+            SIDE_STYLE
+                .lines()
+                .find(|l| l.starts_with(&format!("{selector} {{")))
+                .unwrap_or_else(|| panic!("side.css has a {selector} rule"))
+        };
+        let live = rule("#sessions .session.row.live");
+        assert!(live.contains("overflow: clip;") && !live.contains("hidden"), "a live row clips without becoming a scroll container");
+        // WCAG 2.4.7: while the keyboard ring is on the row's button the clip gives way, so the whole ring shows.
+        assert!(rule("#sessions .session.row.live:has(> .open:focus-visible)").contains("overflow-clip-margin: 4px;"));
+        // A live row being deleted still folds away to nothing: projects.js animates its height down to 0.
+        assert!(rule("#sessions .session.row.live.going").contains("overflow: hidden;"));
+        assert!(rule("#sessions .session.row.going").contains("overflow: hidden;") && PROJECTS.contains("n.classList.add(\"going\");"));
+        // The running light is still there, and the list is still the one that scrolls.
+        assert!(SIDE_STYLE.contains("#sessions .session.row.live::after {") && SIDE_STYLE.contains("@keyframes side-run"));
+        assert!(STYLE.lines().any(|l| l.starts_with(".sessions {") && l.contains("display: grid;") && l.contains("overflow-y: auto;")));
+    }
+
+    #[test]
     fn the_crew_board_keeps_focus_when_its_items_are_drawn_again() {
         // WCAG 2.1 SC 2.4.3 and 3.2.2, WAI-ARIA APG Disclosure: opening an item, or any robot's update to the board,
         // emptied the list (`items.textContent = ""`) and made every item again, so the button under the user's focus
@@ -3414,6 +3693,25 @@ mod tests {
         // Fields outside a row: the two hook boxes by the headings above them, the recommended-model filter by what it does.
         assert!(MORE.contains("nameRowFields(aTitle, null, a); nameRowFields(fTitle, null, f);"));
         assert!(MORE.contains("find.setAttribute(\"aria-label\", \"Filter recommended models\");"));
+    }
+
+    #[test]
+    fn the_own_provider_key_forms_say_where_the_key_really_goes() {
+        // NN/g heuristics #2 and #4: providers::add() saves a key in the system keychain only (save_key) and sends
+        // it to that provider's address. The forms said "and on your LessStrict account", shown to guests too, which
+        // the intro of the same page, the TUI forms and the Share with Team consent dialog all contradict.
+        let form = MORE
+            .split("function providerForm(p, had) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfunction ").next())
+            .expect("more.js builds the provider key forms in providerForm()");
+        assert!(!MORE.contains("on your LessStrict account"), "no key form claims the key is kept on the account");
+        assert!(form.contains("\"Leave blank to keep the saved key while the Base URL stays the same. Stored in your system keychain and sent only to this server.\""), "changing a custom provider's key");
+        assert!(form.contains("\"Stored in your system keychain and sent only to this server.\""), "adding a custom provider");
+        assert!(form.contains("`Leave blank to keep the saved key. Stored in your system keychain and sent only to ${p.name}.`"), "changing a known provider's key");
+        assert!(form.contains("`Stored in your system keychain and sent only to ${p.name}.`"), "connecting a known provider");
+        // The consent dialog stays the one place that says a key goes to LessStrict, and only once the user shares it.
+        assert!(MORE.contains("function openTeamShareConsentDialog("), "the Share with Team consent dialog is kept");
     }
 
     #[test]
@@ -3645,6 +3943,97 @@ mod tests {
     }
 
     #[test]
+    fn a_mistyped_daily_limit_never_saves_a_crew_without_a_limit() {
+        // HTML Living Standard, <input type="number">: "5-", "1e" and "--5" are reported as "" (badInput), and Chromium
+        // drops the comma of "2,5" (giving 25). The Daily limit dialog sent Math.max(0, Number(value) || 0) and the crew
+        // form Number(v) || 0, so a typo, "-5" or an emptied field was saved as 0, which is no limit at all. Both fields
+        // are text with the decimal keypad now and parseDailyLimit refuses what is not an amount (WCAG 2.1 SC 3.3.1,
+        // 3.3.3, 3.3.4): only 0, typed or from the Unlimited preset, takes the limit off.
+        let pattern = CREW
+            .split("const DAILY_LIMIT_FORMAT = /")
+            .nth(1)
+            .and_then(|rest| rest.split("/;\n").next())
+            .expect("crew.js checks a daily limit with one pattern");
+        let format = regex::Regex::new(pattern).expect("the pattern reads the same in JS and in Rust");
+        let parse = CREW
+            .split("function parseDailyLimit(raw) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("crew.js reads a daily limit in parseDailyLimit");
+        let steps = [
+            "const s = String(raw == null ? \"\" : raw).trim();",
+            "if (!s) return { ok: false,",
+            "if (s.includes(\",\")) return { ok: false,",
+            "if (s.startsWith(\"-\")) return { ok: false,",
+            "if (!DAILY_LIMIT_FORMAT.test(s)) return { ok: false,",
+            "const v = Number(s);",
+            "if (v > DAILY_LIMIT_MAX) return { ok: false,",
+            "return { ok: true, value: v };",
+        ];
+        let at: Vec<usize> = steps.iter().map(|s| parse.find(s).unwrap_or_else(|| panic!("parseDailyLimit: {s}"))).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "parseDailyLimit takes its steps in this order");
+        assert!(CREW.contains("const DAILY_LIMIT_MAX = 10000;"), "the most the backend keeps (crew.rs: d.min(10_000.0))");
+        // parseDailyLimit step by step (Number() of such a string is its decimal value).
+        let window = |raw: &str| -> Result<f64, ()> {
+            let s = raw.trim();
+            if s.is_empty() || s.contains(',') || s.starts_with('-') || !format.is_match(s) {
+                return Err(());
+            }
+            let v: f64 = s.parse().map_err(|_| ())?;
+            if v.is_finite() && (0.0..=10_000.0).contains(&v) { Ok(v) } else { Err(()) }
+        };
+        for (raw, usd) in [("25", 25.0), ("2.50", 2.5), ("2.5", 2.5), ("25.5", 25.5), (" 10 ", 10.0), (".5", 0.5), ("0", 0.0), ("0.00", 0.0), ("007", 7.0), ("10000", 10_000.0)] {
+            assert_eq!(window(raw), Ok(usd), "{raw:?}");
+            // What is accepted is kept by the backend exactly as it is: finite, not negative, not over its top.
+            assert!(usd.is_finite() && (0.0..=10_000.0).contains(&usd));
+        }
+        for typo in [
+            "", "   ", "5-", "1e", "--5", "-5", "-0", "-0.5", "2,5", "1,000", "10001", "10000.01", "$25", "abc", "1.234", "1e2", "+5", "5.", "0x10", "1_000",
+            "Infinity", "NaN", "\u{663}", "\u{ff15}", "99999999999999999999",
+        ] {
+            assert_eq!(window(typo), Err(()), "{typo:?} is an error, never no limit");
+        }
+        // The Daily limit dialog: a text field with the decimal keypad; a wrong amount keeps it open, says what is wrong
+        // and sends nothing. The six presets stay.
+        let editor = CREW
+            .split("function openBudgetEditor(c) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("crew.js builds the Daily limit dialog in openBudgetEditor");
+        assert!(editor.contains("input.type = \"text\";") && editor.contains("input.inputMode = \"decimal\";") && !editor.contains("input.type = \"number\""));
+        assert!(!CREW.contains("Math.max(0, Number(input.value) || 0)") && !CREW.contains("(sp.daily_limit = Number(v) || 0)"), "nothing reads a wrong amount as 0");
+        assert!(editor.contains("err.setAttribute(\"role\", \"alert\");") && editor.contains("flagCrewField(input, err, got.error, p.id);"));
+        assert!(editor.contains("if (got.ok) sendDo(\"crew_pace\", { crew: c.id, daily_limit: got.value });"));
+        assert!(editor.contains("\"primary\",\n      check,\n"), "Save limit is checked before the dialog closes");
+        assert!(editor.contains("for (const v of [0, 5, 10, 25, 50, 100]) {") && editor.contains("v === 0 ? \"Unlimited\" : `$${v}/day`"));
+        let actions = CREW
+            .split("function renderModalActions(actions) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("crew.js draws a dialog's buttons in renderModalActions");
+        let kept_open = actions.find("if (check && check() === false) return;").expect("a check can keep the dialog open");
+        assert!(kept_open < actions.find("hideCrewModal();").unwrap(), "the check runs before the dialog is hidden");
+        // WCAG 2.1 SC 3.3.1, 4.1.3: the error is marked on the field and read with it.
+        let flag = CREW.split("function flagCrewField(field, err, text, hint) {").nth(1).and_then(|r| r.split("\n}\n").next()).expect("flagCrewField");
+        assert!(flag.contains("field.setAttribute(\"aria-invalid\", \"true\");") && flag.contains("field.setAttribute(\"aria-describedby\", hint ? `${err.id} ${hint}` : err.id);"));
+        // The crew form: the same field and the same check, before anything is sent.
+        let form = CREW
+            .split("function drawForm(box) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("crew.js draws the crew form in drawForm");
+        assert!(form.contains("limitInput.type = \"text\";") && form.contains("limitInput.inputMode = \"decimal\";") && form.contains("limitLab.htmlFor = \"crew-limit-input\";"));
+        assert!(form.contains("limitErr.setAttribute(\"role\", \"alert\");") && form.contains("\"0 = no limit\""));
+        let refused = form.find("if (!limit.ok) {").expect("a wrong limit stops the form");
+        let sent = form.find("sendDo(f.id ? \"crew_change\" : \"crew_create\", { crew: f.id, spec });").expect("the form sends the crew");
+        assert!(form.find("const limit = parseDailyLimit(f.limitText);").unwrap() < refused && refused < sent, "it is refused before anything is sent");
+        assert!(form.contains("sp.daily_limit = limit.value;"));
+        // A crew without a limit says so on the floor, and the wrong field looks wrong in both themes.
+        assert!(CREW.contains("const spendWords = c.daily_usd ? \"used today\" : \"used today · no limit\";"));
+        assert!(CREW_STYLE.contains(".budget-err { color: var(--bad); }") && CREW_STYLE.contains(".budget-edit .field[aria-invalid=\"true\"], .crew-form .field[aria-invalid=\"true\"] { border-color: var(--bad); }"));
+    }
+
+    #[test]
     fn every_view_of_a_change_reads_the_diff_by_its_hunks() {
         // GNU diffutils, "Detailed Description of Unified Format": "--- name" and "+++ name" head a file only before its
         // first "@@" hunk, and inside a hunk the first character alone says what a line is. The views of a change left
@@ -3855,5 +4244,46 @@ mod tests {
     #[test]
     fn the_window_has_an_icon() {
         assert!(icon().is_some());
+    }
+
+    #[test]
+    fn desktop_cmd_allowlist_covers_every_ui_slash_command_and_blocks_internal() {
+        let allowed = [
+            Command::Submit("hi".into()),
+            Command::Fork { index: Some(0), label: Some("branch".into()) },
+            Command::RunShellInline("echo hi".into()),
+            Command::LspStatus,
+            Command::Rules("list".into()),
+            Command::SearchSessions("query".into()),
+            Command::Stats(Some(7)),
+            Command::Init,
+            Command::Instructions,
+            Command::Diff("--staged".into()),
+            Command::Undo(Some(1)),
+            Command::Check("test".into()),
+            Command::ShowSummary,
+            Command::Export("chat.html".into()),
+            Command::EditMessage { index: 0, text: "x".into(), resend: true },
+            Command::DeleteMessage { index: 0, and_after: false },
+            Command::RepeatSet { prompt: "go".into(), max_runs: Some(2), start_now: true },
+            Command::RepeatStop,
+        ];
+        for c in &allowed {
+            assert!(desktop_cmd_allowed(c), "Desktop UI command must be allowed: {c:?}");
+        }
+        let blocked = [
+            Command::ReloadMcp,
+            Command::ReloadSkills,
+            Command::ReloadRules,
+            Command::ReloadMemory,
+            Command::McpLogin("s".into()),
+            Command::McpLogout("s".into()),
+            Command::Settings { rev: 1, settings: Box::new(Settings::default()) },
+            Command::Wake { message: "x".into(), shown: "x".into() },
+            Command::Unproven(Box::new(Command::Submit("x".into()))),
+        ];
+        for c in &blocked {
+            assert!(!desktop_cmd_allowed(c), "Internal/privileged command must NOT be allowed via raw cmd IPC: {c:?}");
+        }
     }
 }

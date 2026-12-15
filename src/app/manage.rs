@@ -17,16 +17,20 @@ fn text<'a>(msg: &'a Value, key: &str) -> &'a str {
 /// One part of the settings, as the page shows it.
 pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool, in_service: bool) -> Value {
     match what {
-        "skills" => json!(crate::skills::discover_all(cwd).iter().map(|k| json!({
-            "name": k.name,
-            "about": k.description,
-            "origin": k.origin,
-            "on": crate::skills::is_on(k, settings),
-            "builtin": k.builtin.is_some(),
-            "path": if k.dir.as_os_str().is_empty() { String::new() } else { k.dir.join("SKILL.md").display().to_string() },
-            "parts": crate::skills::parts_of(k),
-            "tokens": crate::skills::approx_prompt_tokens(k),
-        })).collect::<Vec<_>>()),
+        "skills" => {
+            let counts = crate::skills::usage_counts();
+            json!(crate::skills::discover_all(cwd).iter().map(|k| json!({
+                "name": k.name,
+                "about": k.description,
+                "origin": k.origin,
+                "on": crate::skills::is_on(k, settings),
+                "builtin": k.builtin.is_some(),
+                "path": if k.dir.as_os_str().is_empty() { String::new() } else { k.dir.join("SKILL.md").display().to_string() },
+                "parts": crate::skills::parts_of(k),
+                "tokens": crate::skills::approx_prompt_tokens(k),
+                "uses": counts.get(&k.name.to_ascii_lowercase()).copied().unwrap_or(0),
+            })).collect::<Vec<_>>())
+        }
         "mcp" => {
             let (saved, error) = match crate::mcp::McpConfig::read() {
                 Ok(cfg) => (cfg, None),
@@ -65,6 +69,8 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
         "servers" => json!(crate::servers::Vault::load().servers.iter().map(|(name, s)| json!({ "name": name, "where": format!("{}@{}{}", s.user, s.host, if s.port == 22 { String::new() } else { format!(":{}", s.port) }), "key": s.key_file.is_some(), "trusted": s.policy == crate::servers::Policy::Trusted, "note": s.note })).collect::<Vec<_>>()),
         "dbs" => json!(crate::dbs::Vault::load().dbs.iter().map(|(name, d)| json!({ "name": name, "kind": d.kind.label(), "read_only": d.read_only, "note": d.note })).collect::<Vec<_>>()),
         "channels" => crate::channels::view(cwd),
+        "plugins" => crate::plugins::view(cwd),
+        "workflows" => crate::workflows::view(cwd),
         "marketplace" => crate::marketplace::view_summary(cwd),
         "crews" => crate::crew::data(),
         "browser" => {
@@ -76,10 +82,39 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
         }
         "schedules" => json!(crate::schedule::load().iter().enumerate().map(|(i, j)| json!({ "n": i + 1, "when": crate::schedule::describe_when(&j.when), "folder": j.folder, "task": j.task, "mode": j.mode.label(), "last": j.last_result, "ran": j.last_run, "running": j.running, "run": crate::schedule::saved_run(j) })).collect::<Vec<_>>()),
         "hooks" => match crate::hooks::Hooks::load() {
-            Ok(h) => json!({ "after_edit": h.after_edit, "on_finish": h.on_finish }),
-            Err(e) => json!({ "after_edit": [], "on_finish": [], "error": e }),
+            Ok(h) => json!({
+                "path": crate::hooks::Hooks::path().display().to_string(),
+                "before_shell": h.before_shell,
+                "before_edit": h.before_edit,
+                "after_edit": h.after_edit,
+                "on_compact": h.on_compact,
+                "on_finish": h.on_finish,
+            }),
+            Err(e) => json!({
+                "path": crate::hooks::Hooks::path().display().to_string(),
+                "before_shell": [],
+                "before_edit": [],
+                "after_edit": [],
+                "on_compact": [],
+                "on_finish": [],
+                "error": e,
+            }),
         },
-        "memory" => json!({ "project": crate::memory::facts(crate::memory::Scope::Project, cwd), "personal": crate::memory::facts(crate::memory::Scope::Personal, cwd) }),
+        "memory" => json!({
+            "project": crate::memory::facts(crate::memory::Scope::Project, cwd),
+            "personal": crate::memory::facts(crate::memory::Scope::Personal, cwd),
+            "user": crate::memory::facts(crate::memory::Scope::UserProfile, cwd),
+        }),
+        "rules" => {
+            let set = crate::rules::RuleSet::load(cwd);
+            json!({
+                "empty": set.is_empty(),
+                "user_path": crate::rules::user_path().display().to_string(),
+                "project_path": crate::rules::project_path(cwd).display().to_string(),
+                "user": set.user_rules(),
+                "project": set.project_rules(),
+            })
+        }
         "runbooks" => json!(crate::runbooks::list(cwd).iter().map(|r| json!({ "name": r.name, "about": r.about, "personal": r.personal })).collect::<Vec<_>>()),
         "remote" => json!({ "available": remote_available, "enabled": Settings::load().remote_enabled, "locked": crate::lock::load().is_some(), "service": in_service }),
         "proxy" => json!({ "address": crate::settings::proxy_address().map(|p| crate::settings::mask_proxy(&p)), "mode": settings.proxy_mode }),
@@ -103,11 +138,12 @@ pub fn part_of(action: &str) -> &'static str {
     match action.split('_').next().unwrap_or("") {
         "server" => "servers",
         "db" => "dbs",
-        "telegram" | "notify" | "wa" | "channel" | "channels" | "discord" | "slack" | "matrix" | "mattermost" | "signal" => "channels",
+        "telegram" | "notify" | "wa" | "channel" | "channels" | "discord" | "slack" | "matrix" | "mattermost" | "signal" | "teams" | "gchat" | "irc" | "zulip" => "channels",
         "schedule" => "schedules",
         "crew" => "crews",
         "hooks" => "hooks",
         "memory" => "memory",
+        "rule" => "rules",
         "runbook" => "runbooks",
         "lock" | "remote" => "remote",
         "proxy" => "proxy",
@@ -118,6 +154,8 @@ pub fn part_of(action: &str) -> &'static str {
         "sub" => "subscriptions",
         "team" => "team",
         "mkt" => "marketplace",
+        "plugin" => "plugins",
+        "workflow" => "workflows",
         _ => "",
     }
 }
@@ -149,6 +187,8 @@ pub async fn provider_add(msg: &Value) -> Result<String, String> {
         key: text(msg, "key").to_string(),
         context: text(msg, "context").trim().replace([',', ' ', '_'], "").parse::<u64>().ok(),
         signed_in: msg["signed_in"].as_bool().unwrap_or(false),
+        // Sent by a custom provider's Change key form only: a new one never takes a saved one's place.
+        replace_id: Some(text(msg, "replace_id").to_string()).filter(|id| !id.is_empty()),
     })
     .await?;
     Ok(crate::providers::added_note(&p))
@@ -222,6 +262,24 @@ pub async fn act(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate:
             let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
             return if had { Ok("Signal disconnected.".to_string()) } else { Err("Signal was not connected.".to_string()) };
         }
+        "teams_off" => {
+            let had = crate::channels::teams::disconnect()?;
+            return if had { Ok("Microsoft Teams disconnected.".to_string()) } else { Err("Microsoft Teams was not connected.".to_string()) };
+        }
+        "gchat_off" => {
+            let had = crate::channels::gchat::disconnect()?;
+            return if had { Ok("Google Chat disconnected.".to_string()) } else { Err("Google Chat was not connected.".to_string()) };
+        }
+        "irc_off" => {
+            let had = crate::channels::irc::disconnect()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had { Ok("IRC disconnected.".to_string()) } else { Err("IRC was not connected.".to_string()) };
+        }
+        "zulip_off" => {
+            let had = crate::channels::zulip::disconnect()?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
+            return if had { Ok("Zulip disconnected and API key removed.".to_string()) } else { Err("Zulip was not connected.".to_string()) };
+        }
         "wa_cloud_save" => {
             crate::channels::whatsapp::save_cloud_api(text(msg, "phone_id"), msg.get("token").and_then(Value::as_str).unwrap_or(""), cwd)?;
             let _ = crate::daemon::channel_rpc("reload", json!({}), false).await;
@@ -270,6 +328,39 @@ pub async fn act(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate:
             let p = crate::channels::signal::connect(url, phone, cwd).await?;
             let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
             return Ok(format!("Connected Signal ({p})."));
+        }
+        "teams_connect" => {
+            let bot = text(msg, "bot_name");
+            let hmac = msg.get("hmac_secret").and_then(Value::as_str).unwrap_or("").trim();
+            let url = msg.get("webhook_url").and_then(Value::as_str).unwrap_or("").trim();
+            let name = crate::channels::teams::connect(bot, hmac, url, cwd)?;
+            return Ok(format!("Connected Microsoft Teams (@{name}). Point Outgoing Webhook to /v1/channels/teams/events."));
+        }
+        "gchat_connect" => {
+            let space = text(msg, "space_name");
+            let tok = msg.get("verify_token").and_then(Value::as_str).unwrap_or("").trim();
+            let url = msg.get("webhook_url").and_then(Value::as_str).unwrap_or("").trim();
+            let name = crate::channels::gchat::connect(space, tok, url, cwd)?;
+            return Ok(format!("Connected Google Chat ({name}). Point App Webhook to /v1/channels/gchat/events."));
+        }
+        "irc_connect" => {
+            let server = text(msg, "server");
+            let port = msg.get("port").and_then(Value::as_u64).unwrap_or(6697) as u16;
+            let use_tls = msg.get("use_tls").and_then(Value::as_bool).unwrap_or(true);
+            let nick = text(msg, "nick");
+            let chans: Vec<String> = text(msg, "channels").split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            let pw = msg.get("password").and_then(Value::as_str).unwrap_or("").trim();
+            let who = crate::channels::irc::connect(server, port, use_tls, nick, chans, pw, cwd)?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected IRC ({who})."));
+        }
+        "zulip_connect" => {
+            let site = text(msg, "site_url");
+            let email = text(msg, "bot_email");
+            let key = msg.get("api_key").and_then(Value::as_str).unwrap_or("").trim();
+            let name = crate::channels::zulip::connect(site, email, key, cwd).await?;
+            let _ = crate::daemon::channel_rpc("reload", json!({}), true).await;
+            return Ok(format!("Connected Zulip as {name}."));
         }
         "channel_test_send" => {
             let channel = text(msg, "channel").to_lowercase();
@@ -482,21 +573,46 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
         "schedule_run" => crate::schedule::run_now(msg["n"].as_u64().unwrap_or(0) as usize).map(|j| format!("Starting now, in the background: {}", crate::tools::clip(&j.task, 80))),
         "hooks_save" => {
             let list = |key: &str| -> Vec<String> { msg[key].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).take(20).collect()).unwrap_or_default() };
-            let body = serde_json::to_string_pretty(&json!({ "after_edit": list("after_edit"), "on_finish": list("on_finish") })).map_err(|e| e.to_string())?;
+            let body = serde_json::to_string_pretty(&json!({
+                "before_shell": list("before_shell"),
+                "before_edit": list("before_edit"),
+                "after_edit": list("after_edit"),
+                "on_compact": list("on_compact"),
+                "on_finish": list("on_finish"),
+            })).map_err(|e| e.to_string())?;
             crate::settings::ensure_home().map_err(|e| e.to_string())?;
             std::fs::write(crate::hooks::Hooks::path(), body).map_err(|e| format!("The hooks could not be saved: {e}"))?;
-            Ok("Hooks saved. They run from the next file change and the next finished task.".to_string())
+            Ok("Hooks saved. They apply from the next tool call, file change, compaction, and finished task.".to_string())
         }
         "memory_add" => {
-            let scope = if text(msg, "scope") == "personal" { crate::memory::Scope::Personal } else { crate::memory::Scope::Project };
+            let scope = crate::memory::Scope::from_str(text(msg, "scope"));
             match crate::memory::add(scope, cwd, text(msg, "fact"))? {
                 true => Ok("Remembered. New conversations start knowing it.".to_string()),
                 false => Ok("That was already remembered.".to_string()),
             }
         }
         "memory_forget" => {
-            let scope = if text(msg, "scope") == "personal" { crate::memory::Scope::Personal } else { crate::memory::Scope::Project };
+            let scope = crate::memory::Scope::from_str(text(msg, "scope"));
             crate::memory::forget(scope, cwd, msg["number"].as_u64().unwrap_or(0) as usize).map(|f| format!("Forgotten: {}", crate::tools::clip(&f, 80)))
+        }
+        "rule_add" => {
+            let Some(effect) = crate::rules::parse_effect(text(msg, "effect")) else {
+                return Err("Choose allow, ask, or deny.".to_string());
+            };
+            let tool = text(msg, "tool");
+            let pattern = text(msg, "pattern");
+            let note = msg.get("note").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let r = crate::rules::add_user_rule(effect, tool, pattern, note)?;
+            Ok(format!("Rule added: {:?} {} ({}).", r.effect, r.tool, r.pattern))
+        }
+        "rule_remove" => {
+            let n = msg["number"].as_u64().unwrap_or(0) as usize;
+            let r = crate::rules::remove_user_rule(n)?;
+            Ok(format!("Rule removed: {:?} {} ({}).", r.effect, r.tool, r.pattern))
+        }
+        "rule_clear" => {
+            let n = crate::rules::clear_user_rules()?;
+            Ok(format!("Cleared {n} permission rule{}.", if n == 1 { "" } else { "s" }))
         }
         "runbook_save" => {
             let name = crate::runbooks::check_name(name)?;
@@ -522,6 +638,66 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             Settings::update_file(|f| f.proxy = None).map_err(|e| e.to_string())?;
             Ok("The proxy address is removed from this computer.".to_string())
         }
+        "plugin_toggle" => {
+            let id = text(msg, "id");
+            let enabled = msg["enabled"].as_bool().unwrap_or(true);
+            crate::plugins::set_enabled(id, enabled)?;
+            Ok(format!("Plugin \"{id}\" {}.", if enabled { "enabled" } else { "disabled" }))
+        }
+        "plugin_trust" => {
+            let id = text(msg, "id");
+            let trusted = msg["trusted"].as_bool().unwrap_or(true);
+            crate::plugins::trust_project_plugin(cwd, id, trusted)
+        }
+        "plugin_create" => {
+            let id = text(msg, "id");
+            let scope = if msg["project"].as_bool().unwrap_or(false) { "project" } else { "personal" };
+            let desc = text(msg, "description");
+            let p = crate::plugins::create_scaffold(cwd, scope, id, desc)?;
+            Ok(format!("Created plugin \"{id}\" at {}.", p.display()))
+        }
+        "plugin_remove" => {
+            let id = text(msg, "id");
+            let removed = crate::plugins::remove_plugin(cwd, id)?;
+            Ok(format!("Removed plugin \"{removed}\"."))
+        }
+        "workflow_add" => {
+            let slug = text(msg, "slug").to_string();
+            let name = text(msg, "name").to_string();
+            let source = crate::workflows::WebhookSource::parse(text(msg, "source"));
+            let events: Vec<String> = msg
+                .get("events")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let prompt_template = text(msg, "prompt_template").to_string();
+            let cooldown_secs = msg.get("cooldown_secs").and_then(Value::as_u64).unwrap_or(0);
+            let notify = msg.get("notify").and_then(Value::as_bool).unwrap_or(true);
+            let (wf, secret) = crate::workflows::add(crate::workflows::NewWorkflow {
+                slug,
+                name,
+                source,
+                events,
+                folder: cwd.to_path_buf(),
+                prompt_template,
+                mode,
+                cooldown_secs,
+                notify,
+                secret: None,
+            })?;
+            Ok(format!("Created workflow \"{}\" -> /v1/webhooks/{}. Signing secret: {secret}", wf.name, wf.slug))
+        }
+        "workflow_toggle" => {
+            let target = text(msg, "target");
+            let enabled = msg["enabled"].as_bool().unwrap_or(true);
+            let wf = crate::workflows::set_enabled(target, enabled)?;
+            Ok(format!("Workflow \"{}\" {}.", wf.slug, if enabled { "enabled" } else { "disabled" }))
+        }
+        "workflow_remove" => {
+            let target = text(msg, "target");
+            let wf = crate::workflows::remove(target)?;
+            Ok(format!("Removed workflow \"{}\".", wf.slug))
+        }
         other => Err(format!("LS Code's window does not know how to do \"{other}\".")),
     }
 }
@@ -543,13 +719,25 @@ mod tests {
         let settings = Settings::default();
         let see = |what: &str| data(what, &cwd, &settings, true, false);
 
-        // Memory, per project and for the user.
+        // Memory, per project, personal, and USER.md user profile.
         assert!(go(json!({ "what": "memory_add", "scope": "project", "fact": "Tests run with cargo test" })).is_ok());
         assert!(go(json!({ "what": "memory_add", "scope": "personal", "fact": "Prefers short answers" })).is_ok());
+        assert!(go(json!({ "what": "memory_add", "scope": "user", "fact": "Senior Rust engineer" })).is_ok());
         assert_eq!(see("memory")["project"][0], "Tests run with cargo test");
         assert_eq!(see("memory")["personal"][0], "Prefers short answers");
+        assert_eq!(see("memory")["user"][0], "Senior Rust engineer");
         assert!(go(json!({ "what": "memory_forget", "scope": "project", "number": 1 })).is_ok());
         assert_eq!(see("memory")["project"].as_array().unwrap().len(), 0);
+
+        // Declarative permission rules: add, inspect, remove, clear.
+        assert_eq!(see("rules")["empty"], json!(true));
+        assert!(go(json!({ "what": "rule_add", "effect": "deny", "tool": "read", "pattern": "*.env*", "note": "Keep secrets out" })).is_ok());
+        assert_eq!(see("rules")["empty"], json!(false));
+        assert_eq!(see("rules")["user"][0]["tool"], "read");
+        assert_eq!(see("rules")["user"][0]["effect"], "deny");
+        assert!(go(json!({ "what": "rule_remove", "number": 1 })).is_ok());
+        assert_eq!(see("rules")["user"].as_array().unwrap().len(), 0);
+        assert_eq!(part_of("rule_add"), "rules");
 
         // Hooks: empty lines are dropped, and the file reads back.
         assert!(go(json!({ "what": "hooks_save", "after_edit": ["cargo fmt", "  "], "on_finish": [] })).is_ok());

@@ -3413,8 +3413,8 @@ async fn ollama_chat(
         };
         return Err(ApiError::Server { status: 400, code: code.into(), message: format!("Ollama: {err}") });
     }
-    if !state.done && state.out.text.is_empty() && state.out.tool_calls.is_empty() {
-        return Err(ApiError::Network("Ollama closed the connection before answering.".into()));
+    if !state.done {
+        return Err(ApiError::Network("Ollama closed the connection before finishing the answer.".into()));
     }
     Ok(state.finish(events))
 }

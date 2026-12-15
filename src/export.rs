@@ -141,9 +141,82 @@ fn slug(title: &str) -> String {
     if s.is_empty() { "conversation".to_string() } else { s }
 }
 
-/// The endings an export may have. It is Markdown whatever it is called, so anything else would
-/// be a file that does not open as what its name says.
-const ENDINGS: [&str; 3] = ["md", "markdown", "txt"];
+/// The endings an export may have. `.html` / `.htm` produce a self-contained themed HTML page;
+/// `.md` / `.markdown` / `.txt` produce Markdown.
+const ENDINGS: [&str; 5] = ["md", "markdown", "txt", "html", "htm"];
+
+pub fn is_html_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
+/// Renders either Markdown or a self-contained, secret-redacted HTML document depending on `path`.
+pub fn render_for_path(path: &Path, title: &str, folder: &Path, model: &str, when: &str, events: &[Event]) -> String {
+    if is_html_path(path) {
+        html(title, folder, model, when, events)
+    } else {
+        markdown(title, folder, model, when, events)
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Self-contained, dark/light responsive, secret-redacted HTML export ready to open or share in any browser.
+pub fn html(title: &str, folder: &Path, model: &str, when: &str, events: &[Event]) -> String {
+    let md = markdown(title, folder, model, when, events);
+    let safe_title = escape_html(if title.trim().is_empty() { "A conversation with LS Code" } else { title.trim() });
+    let mut body = String::new();
+    let mut in_code = false;
+    let mut code_buf = String::new();
+    for line in md.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_code {
+                body.push_str(&format!("<pre><code>{}</code></pre>\n", escape_html(&code_buf)));
+                code_buf.clear();
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_buf.push_str(line);
+            code_buf.push('\n');
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("## ") {
+            let cls = if h == "You" { "role user" } else { "role assistant" };
+            body.push_str(&format!("<h2 class=\"{cls}\">{}</h2>\n", escape_html(h)));
+        } else if let Some(h) = line.strip_prefix("# ") {
+            body.push_str(&format!("<h1>{}</h1>\n", escape_html(h)));
+        } else if let Some(q) = line.strip_prefix("> ") {
+            body.push_str(&format!("<blockquote>{}</blockquote>\n", escape_html(q)));
+        } else if let Some(li) = line.strip_prefix("- ") {
+            body.push_str(&format!("<div class=\"li\">• {}</div>\n", escape_html(li)));
+        } else if line.trim() == "**Steps**" {
+            body.push_str("<div class=\"steps-head\">Steps</div>\n");
+        } else if !line.trim().is_empty() {
+            body.push_str(&format!("<p>{}</p>\n", escape_html(line)));
+        }
+    }
+    if in_code && !code_buf.is_empty() {
+        body.push_str(&format!("<pre><code>{}</code></pre>\n", escape_html(&code_buf)));
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{safe_title} — LS Code</title>\n<style>\n:root{{color-scheme:dark light;--bg:#0f1117;--fg:#e5e7eb;--muted:#9ca3af;--card:#171a24;--border:#262b3d;--accent:#7c6ef6}}\n@media(prefers-color-scheme:light){{:root{{--bg:#ffffff;--fg:#111827;--muted:#6b7280;--card:#f8fafc;--border:#e5e7eb;--accent:#5b4ce6}}}}\nbody{{margin:0;padding:32px 20px;background:var(--bg);color:var(--fg);font:15px/1.65 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}\nmain{{max-width:860px;margin:0 auto}}\nh1{{font-size:24px;margin:0 0 12px}}\nh2.role{{font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:28px 0 8px;padding-top:16px;border-top:1px solid var(--border);color:var(--muted)}}\nh2.user{{color:var(--accent)}}\npre{{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}}\nblockquote{{margin:12px 0;padding:10px 14px;border-left:3px solid var(--accent);background:var(--card);border-radius:0 8px 8px 0;color:var(--muted)}}\n.steps-head{{font-size:12px;font-weight:600;color:var(--muted);margin-top:14px;text-transform:uppercase;letter-spacing:.05em}}\n.li{{padding-left:10px;color:var(--fg)}}\np{{margin:8px 0}}\n</style>\n</head>\n<body><main>\n{body}</main></body>\n</html>\n"
+    )
+}
 
 fn has_known_ending(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ENDINGS.iter().any(|k| e.eq_ignore_ascii_case(k)))
@@ -361,6 +434,28 @@ mod tests {
         // A session so long that its start fell away begins with an answer, not a question.
         let cut = vec![Event::Notice("n".into()), Event::Text("...and that is why.".into()), Event::UserMessage("Thanks".into())];
         assert!(markdown("t", &dir, "", "now", &cut).contains("- The earliest part of this conversation is no longer kept, so this file starts partway through.\n"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn html_export_renders_themed_redacted_document() {
+        let dir = std::env::temp_dir().join(format!("lscode-export-html-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = place(&dir, "report.html", "t", "s");
+        assert_eq!(target, dir.join("report.html"));
+        assert!(is_html_path(&target));
+        assert!(ending_note("report.html", &target).is_none());
+
+        let events = vec![
+            Event::UserMessage("Check <script>alert(1)</script> with key sk-proj-abcdefghijklmnopqrstuvwx1234".into()),
+            Event::Text("All safe:\n```rust\nfn ok() {}\n```".into()),
+        ];
+        let out = render_for_path(&target, "Security <Audit>", &dir, "ls-coder", "now", &events);
+        assert!(out.starts_with("<!doctype html>"));
+        assert!(out.contains("prefers-color-scheme:light"));
+        assert!(out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "HTML must be escaped");
+        assert!(!out.contains("sk-proj-"), "secrets must be redacted");
+        assert!(out.contains("<pre><code>fn ok() {}"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

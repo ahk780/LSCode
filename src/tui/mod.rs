@@ -52,19 +52,32 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "goal", about: "Work until a judge confirms it is done; pause and resume any time", group: "Work & verify", in_root: true },
     SlashCommand { name: "repeat", about: "Automatically re-send a prompt every time the AI finishes (/repeat off to stop)", group: "Work & verify", in_root: true },
     SlashCommand { name: "review", about: "Review your uncommitted changes, a pull request (/review 12) or anything you name", group: "Work & verify", in_root: true },
-    SlashCommand { name: "race", about: "Give one task to two models and keep the better result", group: "Work & verify", in_root: true },
+    SlashCommand { name: "diff", about: "Inspect uncommitted git or session checkpoint diffs (/diff [path|--staged|--session])", group: "Work & verify", in_root: true },
+    SlashCommand { name: "check", about: "Auto-detect & run project check/test/lint (/check [test|lint|build|fix])", group: "Work & verify", in_root: true },
+    SlashCommand { name: "test", about: "Run auto-detected project test suite (/test [fix])", group: "Work & verify", in_root: false },
+    SlashCommand { name: "race", about: "Give one task to two models and keep the better result", group: "Work & verify", in_root: false },
     SlashCommand { name: "run", about: "Run a saved task (a runbook), or save one", group: "Work & verify", in_root: true },
-    SlashCommand { name: "deploy", about: "Put a folder of static files online at a lessstrict.app address", group: "Work & verify", in_root: true },
+    SlashCommand { name: "deploy", about: "Put a folder of static files online at a lessstrict.app address", group: "Work & verify", in_root: false },
 
     SlashCommand { name: "resume", about: "Go back to an earlier session in this folder", group: "Session", in_root: true },
-    SlashCommand { name: "rewind", about: "Undo file changes back to before an earlier task", group: "Session", in_root: true },
-    SlashCommand { name: "redo", about: "Take the last rewind back", group: "Session", in_root: true },
+    SlashCommand { name: "fork", about: "Branch this conversation into a new independent session (/fork [name])", group: "Session", in_root: true },
+    SlashCommand { name: "undo", about: "Instant undo of the latest task's file changes (/undo [n]; /redo restores)", group: "Session", in_root: true },
+    SlashCommand { name: "rewind", about: "Undo file changes back to before an earlier task", group: "Session", in_root: false },
+    SlashCommand { name: "redo", about: "Take the last rewind back", group: "Session", in_root: false },
     SlashCommand { name: "compact", about: "Summarize the older conversation to free up room", group: "Session", in_root: true },
-    SlashCommand { name: "export", about: "Save this conversation as a file you can read or send", group: "Session", in_root: true },
-    SlashCommand { name: "cost", about: "Show what this session has cost", group: "Session", in_root: true },
+    SlashCommand { name: "context", about: "Show stacked context bar & per-category token breakdown", group: "Session", in_root: true },
+    SlashCommand { name: "export", about: "Save this conversation as Markdown or HTML (/export talk.html)", group: "Session", in_root: false },
+    SlashCommand { name: "search", about: "BM25 search across all past saved conversations (/search <query>)", group: "Session", in_root: false },
+    SlashCommand { name: "jump", about: "Jump directly to any user turn in this conversation (Ctrl+G)", group: "Session", in_root: false },
+    SlashCommand { name: "stats", about: "Usage analytics: tokens, cache hit rate, cost & top models (/stats [days])", group: "Session", in_root: false },
+    SlashCommand { name: "cost", about: "Show what this session has cost", group: "Session", in_root: false },
     SlashCommand { name: "clear", about: "Start a new conversation", group: "Session", in_root: true },
 
     SlashCommand { name: "settings", about: "Providers, subscriptions, local models, MCP, skills, limits & all options", group: "Workspace", in_root: true },
+    SlashCommand { name: "lsp", about: "Show active & detected Language Servers (diagnostics, definitions, symbols)", group: "Workspace", in_root: false },
+    SlashCommand { name: "rules", about: "Declarative allow/ask/deny permission rules per tool & glob pattern", group: "Workspace", in_root: false },
+    SlashCommand { name: "init", about: "Analyze this codebase and generate or refine AGENTS.md / LSCODE.md", group: "Workspace", in_root: false },
+    SlashCommand { name: "instructions", about: "Show loaded & pending AGENTS.md / CLAUDE.md / rules files and token cost", group: "Workspace", in_root: false },
     SlashCommand { name: "jobs", about: "Commands left running in the background (dev servers, watchers)", group: "Workspace", in_root: true },
     SlashCommand { name: "help", about: "Show all commands and keyboard shortcuts", group: "Workspace", in_root: true },
     SlashCommand { name: "quit", about: "Leave LS Code (or /detach to keep running in background)", group: "Workspace", in_root: true },
@@ -87,6 +100,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "proxy", about: "Send LS Code's traffic through a proxy", group: "Settings & setup", in_root: false },
     SlashCommand { name: "browser", about: "Let the AI work in your Chrome, or in a browser window of its own", group: "Settings & setup", in_root: false },
     SlashCommand { name: "sound", about: "Sounds when the AI asks, needs a yes, or finishes: /sound on, off or test", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "theme", about: "Colours for a dark or a light terminal: /theme dark, light or auto (remembered)", group: "Settings & setup", in_root: false },
     SlashCommand { name: "route", about: "Let a faster, cheaper model take the simple tasks", group: "Settings & setup", in_root: false },
     SlashCommand { name: "short", about: "Keep final replies short and easy to scan (/short on or off; remembered)", group: "Settings & setup", in_root: false },
     SlashCommand { name: "budget", about: "Set a dollar limit for each task", group: "Settings & setup", in_root: false },
@@ -144,10 +158,10 @@ pub enum Kind {
 }
 
 /// Incremental Markdown render state for an actively streaming `Kind::Assistant` item.
-pub struct StreamCache {
+pub(super) struct StreamCache {
     pub width: u16,
     pub stable_bytes: usize,
-    pub stable_in_code: bool,
+    pub(in crate::tui) stable_fence: markdown::CodeFenceState,
     pub stable_lines: Vec<Line<'static>>,
 }
 
@@ -156,7 +170,7 @@ pub struct Item {
     /// Wrapped lines for a given width, rebuilt only when the item or the width changes.
     pub cache: Option<(u16, Vec<Line<'static>>)>,
     /// Finalized prefix lines while an Assistant answer is streaming.
-    pub stream: Option<StreamCache>,
+    pub(super) stream: Option<StreamCache>,
 }
 
 impl Item {
@@ -195,6 +209,7 @@ pub const FORM_GOAL: &str = "New goal";
 pub const FORM_REPEAT: &str = "Repeat prompt";
 pub const FORM_PROVIDER: &str = "Connect a provider";
 pub const FORM_PROVIDER_OTHER: &str = "Add custom provider";
+pub const FORM_PROVIDER_EDIT: &str = "Change custom provider";
 pub const FORM_PROVIDER_MODEL: &str = "Add a model";
 
 /// The second line of a model in a list to choose from: whose it is, what it costs, what it holds.
@@ -274,6 +289,12 @@ pub enum PickKind {
     Goal,
     /// What to do with an active repeat prompt: edit or turn off.
     Repeat,
+    /// Quick searchable command palette (`Ctrl+K` / `Ctrl+P`).
+    Palette,
+    /// Inline `@mention` file & context picker.
+    Mention,
+    /// Turn-timeline jump picker (`Ctrl+G` / `/jump`).
+    Jump,
 }
 
 /// What `lscode` opens with.
@@ -283,6 +304,8 @@ pub enum Open {
     Fresh,
     /// The most recent session saved for this folder (`--continue`).
     Latest,
+    /// The most recent session saved for this folder, branched into a fresh fork (`--continue --fork`).
+    LatestFork,
     /// A list of this folder's sessions to choose from (`--resume`).
     Pick,
 }
@@ -339,6 +362,8 @@ pub struct App {
     pub thinking: bool,
     /// Show the model's thinking in full (ctrl+o) instead of one line saying how long it took.
     pub show_thinking: bool,
+    /// Expand full tool diffs & command outputs (ctrl+t) instead of compact 14/5-line previews.
+    pub expand_tools: bool,
     /// Which page of the settings screen is open.
     pub settings_page: String,
     /// Pictures pasted from the clipboard, in order: "[Image #1]" in a message stands for the first.
@@ -381,7 +406,7 @@ pub struct App {
     own_allowed: bool,
     /// The account may run local models on this device (the site's switch is on).
     local_allowed: bool,
-    /// What the provider form on screen is for: "add <which>" or "model <provider>".
+    /// What the provider form on screen is for: "add <which>", "edit <custom id>" or "model <provider>".
     provider_form: String,
     /// Answers from the background service to /remote, shown when they arrive.
     notes: tokio::sync::mpsc::UnboundedSender<Kind>,
@@ -722,6 +747,54 @@ impl App {
         }
     }
 
+    /// `/theme`, `/theme dark`, `/theme light`, `/theme auto`.
+    fn run_theme(&mut self, arg: &str) {
+        let env = std::env::var("LSCODE_THEME").ok().filter(|v| theme::Mode::parse(v).is_some());
+        let word = arg.trim().to_ascii_lowercase();
+        let saved = match word.as_str() {
+            "dark" | "light" => Some(word.clone()),
+            "auto" => None,
+            _ => {
+                let (now, why) = (theme::mode(), self.theme_why());
+                return self.push(Kind::Notice(format!(
+                    "Colours: {} ({why}).\n\n  /theme dark    for a terminal with a dark background\n  /theme light   for a terminal with a light background\n  /theme auto    dark, unless the terminal says its background is light\n\nLS Code draws on your terminal's own background, so its colours have to match it. The choice is remembered for new sessions. LSCODE_THEME=dark or light sets it for one terminal.",
+                    now.label()
+                )));
+            }
+        };
+        self.settings.tui_theme = saved.clone();
+        self.save_settings();
+        // What was asked is what is shown now; "auto" leaves it to this terminal again.
+        let (now, why) = match saved.as_deref().and_then(theme::Mode::parse) {
+            Some(m) => (m, theme::Why::Saved),
+            None => theme::choose(|k| std::env::var(k).ok(), None),
+        };
+        self.apply_theme(now);
+        let mut note = format!("Colours: {} ({}), here and in new sessions.", now.label(), why_words(why, now));
+        if let (Some(e), false) = (env, why == theme::Why::Env) {
+            note.push_str(&format!(" This terminal has LSCODE_THEME={e}, which decides again when LS Code starts here."));
+        }
+        self.push(Kind::Notice(note));
+    }
+
+    /// Why the colours in use were chosen, in words.
+    fn theme_why(&self) -> String {
+        let (chosen, why) = theme::choose(|k| std::env::var(k).ok(), self.settings.tui_theme.as_deref());
+        if chosen == theme::mode() { why_words(why, chosen) } else { "chosen in this session".to_string() }
+    }
+
+    /// Draws everything again in the colours for a dark or a light terminal.
+    fn apply_theme(&mut self, mode: theme::Mode) {
+        if theme::mode() != mode {
+            theme::set_mode(mode);
+            for item in self.items.iter_mut() {
+                item.cache = None;
+                item.stream = None;
+            }
+        }
+        self.dirty = true;
+    }
+
     fn flash(&mut self, text: impl Into<String>) {
         self.hint = Some((text.into(), Instant::now()));
     }
@@ -798,6 +871,14 @@ impl App {
                     _ => {
                         self.items.push(Item::new(Kind::Thinking { text: t, started: Instant::now(), secs: None }));
                         self.streaming = false;
+                // Invalidate trailing Assistant stream cache so completed replies always re-render
+                // with full multi-line markdown, table, code-language, and diff context.
+                if let Some(last) = self.items.last_mut() {
+                    if matches!(last.kind, Kind::Assistant(_)) {
+                        last.cache = None;
+                        last.stream = None;
+                    }
+                }
                     }
                 }
             }
@@ -893,6 +974,14 @@ impl App {
                     self.overlay = None;
                 }
                 self.streaming = false;
+                // Invalidate trailing Assistant stream cache so completed replies always re-render
+                // with full multi-line markdown, table, code-language, and diff context.
+                if let Some(last) = self.items.last_mut() {
+                    if matches!(last.kind, Kind::Assistant(_)) {
+                        last.cache = None;
+                        last.stream = None;
+                    }
+                }
                 if matches!(self.overlay, Some(Overlay::Permission { .. })) {
                     self.overlay = None;
                 }
@@ -1055,6 +1144,21 @@ impl App {
             };
             let name = raw_name.to_lowercase();
             self.run_slash(&name, raw_arg);
+            return;
+        }
+        // Inline `!command` shell execution: runs immediately through Guard/Rules with zero LLM tokens
+        // and injects the redacted output into conversation context.
+        if let Some(cmd) = text.strip_prefix('!') {
+            let cmd = cmd.trim();
+            if cmd.is_empty() {
+                self.push(Kind::Notice("Type a command after `!`, e.g. `!git status` or `!cargo test`.".to_string()));
+                return;
+            }
+            if self.busy {
+                self.flash("Wait for the current task to finish before running an inline !command");
+                return;
+            }
+            self.handle.send(Command::RunShellInline(cmd.to_string()));
             return;
         }
         // While the AI waits on a question, what is typed is the answer to it.
@@ -1324,10 +1428,47 @@ impl App {
             "cost" => {
                 let t = &self.totals;
                 let cached = if t.input_tokens > 0 { t.cached_tokens as f64 / t.input_tokens as f64 * 100.0 } else { 0.0 };
-                self.push(Kind::Notice(format!(
+                let mut msg = format!(
                     "This session: ${:.4} across {} requests ({} tokens in, {} out, {:.0}% of input read from cache). Charged to your wallet: ${:.4}; the rest counted against your plan.",
                     t.value_usd, t.requests, t.input_tokens, t.output_tokens, cached, t.wallet_usd
-                )));
+                );
+                if let Some(bd) = &t.breakdown {
+                    msg.push_str(&format!(
+                        "\nContext breakdown (est.): system {} · instructions {} · skills {} · tools {} · mcp {} · conversation {}",
+                        crate::tools::thousands(bd.system),
+                        crate::tools::thousands(bd.instructions),
+                        crate::tools::thousands(bd.skills),
+                        crate::tools::thousands(bd.builtin_tools),
+                        crate::tools::thousands(bd.mcp_tools),
+                        crate::tools::thousands(bd.conversation),
+                    ));
+                }
+                self.push(Kind::Notice(msg));
+            }
+            "context" => {
+                let t = &self.totals;
+                let cached = if t.input_tokens > 0 { t.cached_tokens as f64 / t.input_tokens as f64 * 100.0 } else { 0.0 };
+                let pct = if t.context_window > 0 { (t.context_tokens * 100 / t.context_window).min(100) } else { 0 };
+                let filled = ((pct as usize) * 24 / 100).min(24);
+                let bar = format!("[{}{}] {}%", "█".repeat(filled), "░".repeat(24 - filled), pct);
+                let mut lines = vec![format!(
+                    "Context window  {bar}  ({} / {} tokens · compacts at {}% · cache {:.0}%)",
+                    crate::tools::thousands(t.context_tokens),
+                    crate::tools::thousands(t.context_window),
+                    self.settings.limit("compact"),
+                    cached,
+                )];
+                if let Some(bd) = &t.breakdown {
+                    lines.push(format!("  System & memory          ~{}", crate::tools::thousands(bd.system)));
+                    lines.push(format!("  Project instructions     ~{}   (/instructions)", crate::tools::thousands(bd.instructions)));
+                    lines.push(format!("  Skills index             ~{}", crate::tools::thousands(bd.skills)));
+                    lines.push(format!("  Built-in tools           ~{}", crate::tools::thousands(bd.builtin_tools)));
+                    lines.push(format!("  MCP tools & guidance     ~{}", crate::tools::thousands(bd.mcp_tools)));
+                    lines.push(format!("  Conversation & outputs   ~{}", crate::tools::thousands(bd.conversation)));
+                } else {
+                    lines.push("  Run a turn (or /summary) to populate per-category breakdown.".to_string());
+                }
+                self.push(Kind::Notice(lines.join("\n")));
             }
             "memory" => self.run_memory(arg),
             "hooks" => {
@@ -1370,6 +1511,7 @@ impl App {
             "subscription" | "subscriptions" | "subs" => self.run_subscriptions(arg),
             "proxy" => self.run_proxy(arg),
             "sound" | "sounds" => self.run_sound(arg),
+            "theme" | "colours" | "colors" => self.run_theme(arg),
             "browser" => self.run_browser(arg),
             "provider" | "providers" => self.run_provider(arg),
             "server" => self.run_server(arg),
@@ -1381,9 +1523,12 @@ impl App {
                         "No skills yet. A skill is a folder with a SKILL.md file that starts with a name and a description; the model loads it when a task matches.\n  This project:   .lscode/skills/<name>/SKILL.md\n  All projects:   ~/.lscode/skills/<name>/SKILL.md\nSkills in .claude/skills are picked up too. Restart lscode after adding one.".to_string(),
                     ));
                 }
+                let counts = crate::skills::usage_counts();
                 let mut s = String::from("Skills (the AI loads one when a task matches; you can also run one yourself with /<name>)\n");
                 for (name, about, origin) in &self.skills {
-                    s.push_str(&format!("  /{name:<20} {origin:<9} {}\n", crate::tools::clip(about, 90)));
+                    let used = counts.get(&name.to_ascii_lowercase()).copied().unwrap_or(0);
+                    let u = if used > 0 { format!("  ·  {used}×") } else { String::new() };
+                    s.push_str(&format!("  /{name:<20} {origin:<9} {}{u}\n", crate::tools::clip(about, 82)));
                 }
                 s.push_str("\nMake your own: .lscode/skills/<name>/SKILL.md for this project, ~/.lscode/skills/<name>/SKILL.md for every project (try /skill-creator). One with a built-in skill's name replaces it.");
                 self.push(Kind::Notice(s));
@@ -1403,17 +1548,29 @@ impl App {
                 if self.busy {
                     return self.flash("Stop the current task first (esc), then resume another session");
                 }
+                let direct = arg.trim();
+                if !direct.is_empty() {
+                    return self.handle.send(Command::Resume(direct.to_string()));
+                }
                 // This folder's sessions come first, then the ones from other folders, each newest first.
-                let (here, elsewhere): (Vec<_>, Vec<_>) = crate::history::conversations().into_iter().partition(|s| crate::history::same_folder(&s.cwd, &self.cwd));
+                let all = crate::history::conversations();
+                let titles: std::collections::HashMap<String, String> = all.iter().map(|s| (s.id.clone(), s.title.clone())).collect();
+                let (here, elsewhere): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| crate::history::same_folder(&s.cwd, &self.cwd));
                 if here.is_empty() && elsewhere.is_empty() {
                     return self.push(Kind::Notice("No earlier sessions are saved yet. Every session is saved as you work, so next time they will be listed here.".to_string()));
                 }
-                let row = |s: &crate::history::SavedInfo, other: bool| PickItem {
-                    label: if s.title.is_empty() { "(no title)".to_string() } else { s.title.clone() },
-                    hint: format!("{}{} · {} task{}{}", if s.named { "named · " } else { "" }, crate::history::ago(s.updated), s.tasks, if s.tasks == 1 { "" } else { "s" }, if other { format!(" · in {}", crate::history::short_folder(&s.cwd, 40)) } else { String::new() }),
-                    value: s.id.clone(),
-                    current: false,
-                    section: "",
+                let row = |s: &crate::history::SavedInfo, other: bool| {
+                    let fork_note = s.parent_session.as_deref().map(|pid| {
+                        let pname = titles.get(pid).map(|t| crate::tools::clip(t, 28)).unwrap_or_else(|| pid.to_string());
+                        format!("⎇ fork of {pname} · ")
+                    }).unwrap_or_default();
+                    PickItem {
+                        label: if s.title.is_empty() { "(no title)".to_string() } else { s.title.clone() },
+                        hint: format!("{fork_note}{}{} · {} task{}{}", if s.named { "named · " } else { "" }, crate::history::ago(s.updated), s.tasks, if s.tasks == 1 { "" } else { "s" }, if other { format!(" · in {}", crate::history::short_folder(&s.cwd, 40)) } else { String::new() }),
+                        value: s.id.clone(),
+                        current: false,
+                        section: if other { "Other folders" } else { "This folder" },
+                    }
                 };
                 let items: Vec<PickItem> = here.iter().take(60).map(|s| row(s, false)).chain(elsewhere.iter().take(60).map(|s| row(s, true))).collect();
                 let title = if here.is_empty() { "No session is saved for this folder. These are from other folders (opening one moves LS Code there)" } else { "Resume a session (type to search; this folder's come first; /rename names the one you are in)" };
@@ -1435,6 +1592,81 @@ impl App {
                 self.handle.send(Command::Redo);
             }
             "export" => self.handle.send(Command::Export(arg.trim().to_string())),
+            "fork" => {
+                if self.busy {
+                    return self.flash("Stop the current task first (esc), then fork");
+                }
+                let label = arg.trim();
+                self.handle.send(Command::Fork {
+                    index: None,
+                    label: (!label.is_empty()).then(|| label.to_string()),
+                });
+            }
+            "lsp" => self.handle.send(Command::LspStatus),
+            "rules" => self.handle.send(Command::Rules(arg.trim().to_string())),
+            "init" => {
+                if self.busy {
+                    return self.flash("Wait for the current task to finish before running /init");
+                }
+                self.handle.send(Command::Init);
+            }
+            "instructions" => self.handle.send(Command::Instructions),
+            "diff" => self.handle.send(Command::Diff(arg.trim().to_string())),
+            "undo" => {
+                if self.busy {
+                    return self.flash("Stop the current task first (esc), then undo");
+                }
+                let n = arg.trim().parse::<usize>().ok().filter(|&v| v > 0);
+                self.handle.send(Command::Undo(n));
+            }
+            "check" => {
+                if self.busy {
+                    return self.flash("Wait for the current task to finish before running /check");
+                }
+                self.handle.send(Command::Check(arg.trim().to_string()));
+            }
+            "test" => {
+                if self.busy {
+                    return self.flash("Wait for the current task to finish before running /test");
+                }
+                let full = if arg.trim().is_empty() { "test".to_string() } else { format!("test {}", arg.trim()) };
+                self.handle.send(Command::Check(full));
+            }
+            "search" => {
+                let q = arg.trim();
+                if q.is_empty() {
+                    return self.push(Kind::Notice("Use `/search <keywords>` to search all past saved conversations (BM25 ranked).".to_string()));
+                }
+                let hits = crate::history::search_bm25(q, None, 20, None);
+                if hits.is_empty() {
+                    return self.push(Kind::Notice(format!("No past sessions matched \"{q}\".")));
+                }
+                let items: Vec<PickItem> = hits
+                    .into_iter()
+                    .map(|h| {
+                        let snippet = h.snippets.first().map(|s| format!(" · {}", crate::tools::clip(s, 72))).unwrap_or_default();
+                        PickItem {
+                            label: if h.title.is_empty() { h.id.clone() } else { h.title },
+                            hint: format!("{} · {}{}", crate::history::ago(h.updated), crate::history::short_folder(&h.cwd, 28), snippet),
+                            value: h.id,
+                            current: false,
+                            section: "Matching conversations (Enter to resume)",
+                        }
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::Picker {
+                    title: format!("Search results for \"{q}\" (Enter to resume · Esc to close)"),
+                    kind: PickKind::Resume,
+                    items,
+                    selected: 0,
+                    filter: String::new(),
+                });
+            }
+            "jump" | "timeline" => self.open_jump_picker(),
+            "stats" => {
+                let days = arg.trim().parse::<u64>().ok().filter(|&d| d > 0);
+                self.handle.send(Command::Stats(days));
+            }
             "rewind" => {
                 if self.busy {
                     return self.flash("Stop the current task first (esc), then rewind");
@@ -2879,19 +3111,21 @@ impl App {
         }
     }
 
-    /// `/memory`, `/memory add <fact>`, `/memory me <fact>`, `/memory forget <n>`, `/memory forget me <n>`.
+    /// `/memory`, `/memory add <fact>`, `/memory me <fact>`, `/memory user <fact>`, `/memory forget [me|user] <n>`.
     fn run_memory(&mut self, arg: &str) {
         use crate::memory::{self, Scope};
         let arg = arg.trim();
         let (verb, rest) = arg.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
         match verb {
             "" => {
-                let (project, personal) = (memory::facts(Scope::Project, &self.cwd), memory::facts(Scope::Personal, &self.cwd));
+                let project = memory::facts(Scope::Project, &self.cwd);
+                let personal = memory::facts(Scope::Personal, &self.cwd);
+                let profile = memory::facts(Scope::UserProfile, &self.cwd);
                 let mut s = String::new();
-                if project.is_empty() && personal.is_empty() {
-                    s.push_str("Nothing remembered yet. LS Code saves short facts as it learns them (how this project is tested, what you prefer) and reads them at the start of every session.\n");
+                if project.is_empty() && personal.is_empty() && profile.is_empty() {
+                    s.push_str("Nothing remembered yet. LS Code saves short facts across 3 tiers (project, personal, and USER.md user profile) and loads them automatically.\n");
                 }
-                for (title, list) in [("About this project", &project), ("About you (all projects)", &personal)] {
+                for (title, list) in [("About this project", &project), ("Personal memory (all projects)", &personal), ("User profile (USER.md)", &profile)] {
                     if !list.is_empty() {
                         s.push_str(&format!("{title}\n"));
                         for (i, f) in list.iter().enumerate() {
@@ -2899,24 +3133,37 @@ impl App {
                         }
                     }
                 }
-                s.push_str("\n  /memory add <fact>         remember something about this project\n  /memory me <fact>          remember something about you, for every project\n  /memory forget <number>    forget a project fact   ·   /memory forget me <number>\nNew facts are used from the next session on.");
+                s.push_str("\n  /memory add <fact>          remember something about this project\n  /memory me <fact>           remember a personal fact (all projects)\n  /memory user <fact>         add to your USER.md profile (role, stack, style)\n  /memory forget [me|user] <n> forget a fact by number");
                 self.push(Kind::Notice(s));
             }
-            "add" | "me" => {
-                let scope = if verb == "me" { Scope::Personal } else { Scope::Project };
+            "add" | "me" | "user" | "profile" => {
+                let scope = match verb {
+                    "me" => Scope::Personal,
+                    "user" | "profile" => Scope::UserProfile,
+                    _ => Scope::Project,
+                };
                 match memory::add(scope, &self.cwd, rest) {
-                    Ok(true) => self.push(Kind::Notice("Remembered. It is used from the next session on.".to_string())),
+                    Ok(true) => {
+                        self.handle.send(Command::ReloadMemory);
+                        self.push(Kind::Notice(format!("Remembered in {} memory. Active immediately.", scope.label())));
+                    }
                     Ok(false) => self.push(Kind::Notice("That is already remembered.".to_string())),
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
             "forget" => {
-                let (scope, number) = match rest.strip_prefix("me") {
-                    Some(n) => (Scope::Personal, n.trim()),
-                    None => (Scope::Project, rest),
+                let (scope, number) = if let Some(n) = rest.strip_prefix("user").or_else(|| rest.strip_prefix("profile")) {
+                    (Scope::UserProfile, n.trim())
+                } else if let Some(n) = rest.strip_prefix("me").or_else(|| rest.strip_prefix("personal")) {
+                    (Scope::Personal, n.trim())
+                } else {
+                    (Scope::Project, rest)
                 };
                 match number.parse::<usize>().map_err(|_| "Give the number of the fact, as /memory lists it.".to_string()).and_then(|n| memory::forget(scope, &self.cwd, n)) {
-                    Ok(gone) => self.push(Kind::Notice(format!("Forgot: {gone}"))),
+                    Ok(gone) => {
+                        self.handle.send(Command::ReloadMemory);
+                        self.push(Kind::Notice(format!("Forgot: {gone}")));
+                    }
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
@@ -3215,16 +3462,22 @@ impl App {
                         self.provider_form = format!("add {}", pre.id);
                         self.overlay = Some(Overlay::Form { title: FORM_PROVIDER.to_string(), fields: vec![field("API key", &format!("From {}. Stored in your system keychain and sent only to {}.", pre.keys_at.trim_start_matches("https://"), pre.name), true, String::new())], index: 0 });
                     }
-                    // Another server, or the key of one that was added that way before.
+                    // Another server, or the key of one that was added that way before. A new one
+                    // ("add other") never takes the place of a saved one; "edit <id>" changes that one.
                     (None, which) if matches!(which, "other" | "custom") || saved.is_some() => {
-                        self.provider_form = "add other".to_string();
+                        let editing = saved.filter(|_| !matches!(which, "other" | "custom"));
+                        self.provider_form = match &editing {
+                            Some(p) => format!("edit {}", p.id),
+                            None => "add other".to_string(),
+                        };
+                        let key_hint = if editing.is_some() { "Leave blank to keep the saved key while the Base URL stays the same. Stored in your system keychain." } else { "Optional. Stored in your system keychain." };
                         self.overlay = Some(Overlay::Form {
-                            title: FORM_PROVIDER_OTHER.to_string(),
+                            title: if editing.is_some() { FORM_PROVIDER_EDIT } else { FORM_PROVIDER_OTHER }.to_string(),
                             fields: vec![
-                                field("Name", "For example Ollama.", false, saved.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
-                                field("Base URL", "For example http://localhost:11434/v1. Must be OpenAI-compatible.", false, saved.as_ref().map(|p| p.base.clone()).unwrap_or_default()),
-                                field("API key", "Optional. Stored in your system keychain.", true, String::new()),
-                                field("Context window", "Optional, in tokens. Blank = 128000.", false, saved.as_ref().and_then(|p| p.context).map(|c| c.to_string()).unwrap_or_default()),
+                                field("Name", "For example Ollama.", false, editing.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
+                                field("Base URL", "For example http://localhost:11434/v1. Must be OpenAI-compatible.", false, editing.as_ref().map(|p| p.base.clone()).unwrap_or_default()),
+                                field("API key", key_hint, true, String::new()),
+                                field("Context window", "Optional, in tokens. Blank = 128000.", false, editing.as_ref().and_then(|p| p.context).map(|c| c.to_string()).unwrap_or_default()),
                             ],
                             index: 0,
                         });
@@ -3309,9 +3562,11 @@ impl App {
             let id = next();
             return self.run_provider(&format!("model {which} {}", id.trim()));
         }
-        let adding = if which == "other" {
+        let adding = if which == "other" || verb == "edit" {
             let (name, base, key, context) = (next(), next(), next(), next());
-            crate::providers::Adding { preset: crate::providers::CUSTOM.to_string(), name, base, key, context: context.trim().replace([',', ' ', '_'], "").parse().ok(), signed_in: false }
+            // "edit <id>": that saved custom provider is changed. "add other": a new one.
+            let replace_id = (verb == "edit").then(|| which.to_string());
+            crate::providers::Adding { preset: crate::providers::CUSTOM.to_string(), name, base, key, context: context.trim().replace([',', ' ', '_'], "").parse().ok(), signed_in: false, replace_id }
         } else {
             crate::providers::Adding { preset: which.to_string(), key: next(), ..Default::default() }
         };
@@ -4096,9 +4351,12 @@ impl App {
                 "Settings · Proxy"
             }
             "skills" => {
+                let counts = crate::skills::usage_counts();
                 for s in crate::skills::discover_all(&self.cwd) {
                     let on = crate::skills::is_on(&s, &self.settings);
-                    items.push(row(&s.name, format!("{}  ·  {}", if on { "on" } else { "off" }, crate::tools::clip(&s.description, 90)), &format!("skill:{}", s.name), on));
+                    let used = counts.get(&s.name.to_ascii_lowercase()).copied().unwrap_or(0);
+                    let u = if used > 0 { format!("  ·  {used}×") } else { String::new() };
+                    items.push(row(&s.name, format!("{}{u}  ·  {}", if on { "on" } else { "off" }, crate::tools::clip(&s.description, 84)), &format!("skill:{}", s.name), on));
                 }
                 "Settings · Skills (choose one to switch it on or off for this session)"
             }
@@ -4200,7 +4458,10 @@ impl App {
                 items.push(row("Remote control", format!("{}{}  ·  shared by every session", onoff(s.remote_enabled), if crate::lock::load().is_some() { "  ·  locked with a passphrase" } else { "" }), "page:remote", s.remote_enabled));
 
                 // Group 3: Safety & browser
+                let rset = crate::rules::RuleSet::load(&self.cwd);
+                let rule_cnt = rset.user_rules().len() + rset.project_rules().len();
                 items.push(sec("Safety & browser", "Permission mode", self.state.mode.label().to_string(), "run:mode", false));
+                items.push(row("Permission rules", format!("{rule_cnt} rule{}  ·  declarative allow/ask/deny globs (/rules)", if rule_cnt == 1 { "" } else { "s" }), "run:rules", rule_cnt > 0));
                 items.push(row("Task budget", self.state.budget_usd.map(|b| format!("${b:.2} per task")).unwrap_or_else(|| "no limit".to_string()), "run:budget", false));
                 items.push(row("Limits", format!("judge {} steps, {} questions  ·  goal {} rounds  ·  research {} steps  ·  make room at {}%", s.limit("judge"), s.limit("questions"), s.limit("rounds"), s.limit("research"), s.limit("compact")), "page:limits", false));
                 items.push(row("Guard", format!("{}  ·  in ask and auto-edit, asks before anything that can do real damage (deleting outside the project, dropping data, rewriting git history). Full access asks nothing", onoff(!s.guard_off)), "toggle:guard", !s.guard_off));
@@ -4208,7 +4469,7 @@ impl App {
                 items.push(row("Browser", format!("{}  ·  where the AI does browser work", if s.browser_own { "LS Code's own window" } else { "your own Chrome" }), "toggle:browser", false));
                 items.push(row("Browser pointer", format!("{}  ·  shows where the AI clicks and scrolls, {POINTER_WHERE}", onoff(!s.browser_pointer_off)), "toggle:pointer", !s.browser_pointer_off));
                 items.push(row("Browser windows", format!("{}  ·  a window for each AI, to watch several side by side", if s.browser_windows { "one for each AI" } else { "one, shared" }), "toggle:windows", s.browser_windows));
-                items.push(row("Sensitive browser steps", format!("{}  ·  passwords, one-time codes, card details and buttons that pay or close an account. Full access asks nothing", if s.browser_sensitive_off { "run without asking" } else { "held for your yes" }), "toggle:sensitive", !s.browser_sensitive_off));
+                items.push(row("Sensitive browser steps", format!("{}  ·  passwords, one-time codes, card details, buttons that pay or close an account, files from outside the project given to a site. Full access asks nothing", if s.browser_sensitive_off { "run without asking" } else { "held for your yes" }), "toggle:sensitive", !s.browser_sensitive_off));
 
                 // Group 4: Workspace & automation
                 items.push(sec("Workspace & automation", "Scheduled tasks", "work that starts by itself".to_string(), "run:schedule", false));
@@ -4239,8 +4500,14 @@ impl App {
                 );
                 items.push(row("Channels", ch_hint, "page:channels", ch_connected > 0 || ch_pending > 0));
                 items.push(row("Sounds", format!("{}  ·  when the AI asks, needs a yes, or finishes", onoff(!s.sounds_off)), "toggle:sounds", !s.sounds_off));
+                let colours = match s.tui_theme.as_deref().and_then(theme::Mode::parse) {
+                    Some(m) => m.label().to_string(),
+                    None => format!("auto ({})", theme::mode().label()),
+                };
+                items.push(row("Colours", format!("{colours}  ·  match your terminal's background: auto, light or dark"), "toggle:theme", false));
                 items.push(row("Short replies", format!("{}  ·  keep final replies as short and easy to scan as possible", onoff(s.short_replies)), "toggle:short", s.short_replies));
                 items.push(row("Make room by itself", format!("{}  ·  at {}% of the model's limit: clears old output, then summarizes if needed", onoff(!s.compact_off), s.limit("compact")), "toggle:compact", !s.compact_off));
+                items.push(row("Verify edits automatically", format!("{}  ·  runs LSP & project build/test checks before accepting code edits as done", onoff(!s.verify_on_finish_off)), "toggle:verify", !s.verify_on_finish_off));
                 if !crate::store::packaged() {
                     items.push(row("Update automatically", format!("{}  ·  a newer LS Code is fetched when you start it, and used from the next start", onoff(!s.auto_update_off)), "toggle:autoupdate", !s.auto_update_off));
                 }
@@ -4441,7 +4708,7 @@ impl App {
                 self.push(Kind::Notice(if self.settings.browser_sensitive_off {
                     "Sensitive browser steps now run without asking: the AI signs in, solves CAPTCHAs and checks out by itself.".to_string()
                 } else {
-                    "Sensitive browser steps are held for your yes again: passwords, one-time codes, card details, and buttons that pay, order or close an account. With full access they are not held.".to_string()
+                    "Sensitive browser steps are held for your yes again: passwords, one-time codes, card details, buttons that pay, order or close an account, and files from outside the project or with secrets in them given to a site. With full access they are not held.".to_string()
                 }));
             }
             ("toggle", "autoupdate") => {
@@ -4458,6 +4725,18 @@ impl App {
             ("toggle", "compact") => {
                 self.settings.compact_off = !self.settings.compact_off;
                 self.save_settings();
+            }
+            ("toggle", "verify") => {
+                self.settings.verify_on_finish_off = !self.settings.verify_on_finish_off;
+                self.save_settings();
+            }
+            ("toggle", "theme") => {
+                let next = match self.settings.tui_theme.as_deref().and_then(theme::Mode::parse) {
+                    None => "light",
+                    Some(theme::Mode::Light) => "dark",
+                    Some(theme::Mode::Dark) => "auto",
+                };
+                self.run_theme(next);
             }
             ("proxy", "set") => {
                 self.overlay = Some(Overlay::Prompt {
@@ -4550,6 +4829,39 @@ impl App {
                 "edit" => self.open_repeat_form(),
                 _ => {}
             },
+            PickKind::Palette => {
+                if let Some(cmd) = value.strip_prefix("slash:") {
+                    self.run_slash(cmd, "");
+                } else if let Some(prefill) = value.strip_prefix("prefill:") {
+                    self.input = prefill.to_string();
+                    self.cursor = self.input.len();
+                } else if value == "mention" {
+                    self.open_mention_picker("");
+                } else if value == "jump" {
+                    self.open_jump_picker();
+                }
+            }
+            PickKind::Jump => {
+                if let Ok(idx) = value.parse::<usize>() {
+                    let (total, height) = self.view;
+                    if let Some(&line) = self.marks.get(idx) {
+                        self.scroll = total.saturating_sub(height).saturating_sub(line);
+                    }
+                }
+            }
+            PickKind::Mention => {
+                // Omit trailing space on prefix tokens like `symbol:` so `@symbol:Name` stays one token.
+                let token = if value.ends_with(':') { format!("@{value}") } else { format!("@{value} ") };
+                if let Some((start, end)) = self.active_at_mention_span() {
+                    self.input.replace_range(start..end, &token);
+                    self.cursor = start + token.len();
+                } else {
+                    if !self.input[..self.cursor].is_empty() && !self.input[..self.cursor].ends_with(char::is_whitespace) {
+                        self.insert(" ");
+                    }
+                    self.insert(&token);
+                }
+            }
             PickKind::Settings => self.settings_action(value),
             PickKind::Answer => {
                 if value == OWN_ANSWER {
@@ -4814,6 +5126,21 @@ impl App {
             return;
         }
 
+        if ctrl && key.code == KeyCode::Char('t') && self.overlay.is_none() {
+            self.expand_tools = !self.expand_tools;
+            for item in self.items.iter_mut() {
+                if matches!(item.kind, Kind::Tool(_)) {
+                    item.cache = None;
+                }
+            }
+            self.flash(if self.expand_tools {
+                "Expanded full tool diffs & outputs (ctrl+t folds again)"
+            } else {
+                "Compact tool diffs & outputs (ctrl+t expands)"
+            });
+            return;
+        }
+
         // alt+v (and ctrl+v, where the terminal passes it on) pastes a picture from the clipboard: it is
         // saved as a file and its path goes into the message, which attaches it when sent.
         if (alt || ctrl) && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) && self.overlay.is_none() {
@@ -4854,6 +5181,9 @@ impl App {
                 if let Some(name) = menu_pick {
                     self.input = format!("/{name} ");
                     self.cursor = self.input.len();
+                } else if menu_len == 0 && self.active_at_mention_span().is_some() {
+                    let query = self.active_at_mention_span().map(|(s, e)| self.input[s + 1..e].to_string()).unwrap_or_default();
+                    self.open_mention_picker(&query);
                 }
             }
             KeyCode::BackTab => {
@@ -4893,11 +5223,12 @@ impl App {
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(self.page()),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page()),
             KeyCode::Up => {
-                // In a multi-line draft the arrows move the cursor; otherwise they walk the history.
-                // A message being edited is never swapped for an earlier one.
-                if self.input.contains('\n') || self.editing.is_some() {
+                // Move cursor vertically inside multi-line drafts, but at the first line (or empty)
+                // seamlessly walk prompt history — never trapping multi-line prompts!
+                let on_first_line = !self.input[..self.cursor.min(self.input.len())].contains('\n');
+                if self.editing.is_some() || (!on_first_line) {
                     self.move_vertical(-1);
-                } else if !self.history.is_empty() {
+                } else if (self.input.is_empty() || self.history_pos.is_some()) && !self.history.is_empty() {
                     let pos = match self.history_pos {
                         Some(p) => p.saturating_sub(1),
                         None => self.history.len() - 1,
@@ -4905,10 +5236,13 @@ impl App {
                     self.history_pos = Some(pos);
                     self.input = self.history[pos].clone();
                     self.cursor = self.input.len();
+                } else {
+                    self.move_vertical(-1);
                 }
             }
             KeyCode::Down => {
-                if self.input.contains('\n') || self.editing.is_some() {
+                let on_last_line = !self.input[self.cursor.min(self.input.len())..].contains('\n');
+                if self.editing.is_some() || !on_last_line {
                     self.move_vertical(1);
                 } else if let Some(p) = self.history_pos {
                     if p + 1 < self.history.len() {
@@ -4919,6 +5253,8 @@ impl App {
                         self.input.clear();
                     }
                     self.cursor = self.input.len();
+                } else {
+                    self.move_vertical(1);
                 }
             }
             KeyCode::Left if ctrl => self.cursor = self.word_left(),
@@ -4929,6 +5265,12 @@ impl App {
             KeyCode::End => self.cursor = self.input[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.input.len()),
             KeyCode::Char('a') if ctrl => self.cursor = 0,
             KeyCode::Char('e') if ctrl => self.cursor = self.input.len(),
+            KeyCode::Char('k') | KeyCode::Char('p') if ctrl => {
+                self.open_command_palette();
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.open_jump_picker();
+            }
             KeyCode::Char('u') if ctrl => {
                 self.input.drain(..self.cursor);
                 self.cursor = 0;
@@ -4969,6 +5311,138 @@ impl App {
         let s = &self.input[..self.cursor];
         let trimmed = s.trim_end_matches(|c: char| !c.is_alphanumeric());
         trimmed.char_indices().rev().find(|(_, c)| !c.is_alphanumeric()).map(|(i, c)| i + c.len_utf8()).unwrap_or(0)
+    }
+
+    /// Returns `(byte_start, byte_end)` of an active `@mention` token right before the cursor.
+    fn active_at_mention_span(&self) -> Option<(usize, usize)> {
+        let before = &self.input[..self.cursor];
+        let at = before.rfind('@')?;
+        let valid_boundary = at == 0 || before[..at].ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | '"' | '\''));
+        if !valid_boundary {
+            return None;
+        }
+        let tail = &before[at + 1..];
+        if tail.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some((at, self.cursor))
+    }
+
+    /// Opens the searchable `Ctrl+K` / `Ctrl+P` TUI Command Palette over all commands, modes & skills.
+    fn open_command_palette(&mut self) {
+        let mut items: Vec<PickItem> = Vec::new();
+        items.push(PickItem { label: "@ Mention file / git / diagnostics".into(), hint: "Insert @file, @git, @diagnostics, or @symbol context".into(), value: "mention".into(), current: false, section: "Quick actions" });
+        items.push(PickItem { label: "! Run inline shell command".into(), hint: "Runs directly without burning LLM tokens (e.g. !git status)".into(), value: "prefill:!".into(), current: false, section: "Quick actions" });
+        items.push(PickItem { label: "Jump to turn in timeline (Ctrl+G)".into(), hint: "Search & jump straight to any prompt in this session".into(), value: "jump".into(), current: false, section: "Quick actions" });
+        for c in COMMANDS {
+            let needs_arg = matches!(c.name, "search" | "rename" | "race" | "deploy" | "rules");
+            let val = if needs_arg { format!("prefill:/{} ", c.name) } else { format!("slash:{}", c.name) };
+            items.push(PickItem {
+                label: format!("/{}", c.name),
+                hint: c.about.to_string(),
+                value: val,
+                current: false,
+                section: c.group,
+            });
+        }
+        for s in &self.skills {
+            items.push(PickItem {
+                label: format!("/{}", s.0),
+                hint: s.1.clone(),
+                value: format!("prefill:/{} ", s.0),
+                current: false,
+                section: "Skills & commands",
+            });
+        }
+        self.overlay = Some(Overlay::Picker {
+            title: "Command palette (type to filter · Enter to run · Esc to close)".to_string(),
+            kind: PickKind::Palette,
+            items,
+            selected: 0,
+            filter: String::new(),
+        });
+    }
+
+    /// Opens a searchable turn-timeline picker (`Ctrl+G` / `/jump`) over every user turn in the conversation.
+    fn open_jump_picker(&mut self) {
+        let mut items: Vec<PickItem> = Vec::new();
+        let mut turn = 0usize;
+        for item in &self.items {
+            if let Kind::User(text) = &item.kind {
+                let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("(message)");
+                items.push(PickItem {
+                    label: format!("#{}  {}", turn + 1, crate::tools::clip(first, 72)),
+                    hint: format!("{} chars", text.chars().count()),
+                    value: turn.to_string(),
+                    current: false,
+                    section: "Conversation turns",
+                });
+                turn += 1;
+            }
+        }
+        if items.is_empty() {
+            return self.flash("No user turns in this conversation yet");
+        }
+        let last = items.len().saturating_sub(1);
+        self.overlay = Some(Overlay::Picker {
+            title: "Jump to turn (type to filter · Enter to jump · Esc to close)".to_string(),
+            kind: PickKind::Jump,
+            items,
+            selected: last,
+            filter: String::new(),
+        });
+    }
+
+    /// Opens a fast `.gitignore`-aware `@mention` picker for context injection (`@git`, `@diagnostics`, files & folders).
+    fn open_mention_picker(&mut self, initial_query: &str) {
+        let mut items: Vec<PickItem> = vec![
+            PickItem { label: "@git".into(), hint: "Inject current git status + diff".into(), value: "git".into(), current: false, section: "Live context" },
+            PickItem { label: "@diff".into(), hint: "Inject unstaged git diff".into(), value: "diff".into(), current: false, section: "Live context" },
+            PickItem { label: "@staged".into(), hint: "Inject staged git diff".into(), value: "staged".into(), current: false, section: "Live context" },
+            PickItem { label: "@diagnostics".into(), hint: "Inject active LSP compiler/type diagnostics".into(), value: "diagnostics".into(), current: false, section: "Live context" },
+            PickItem { label: "@symbol:".into(), hint: "Search and inject code symbol definitions".into(), value: "symbol:".into(), current: false, section: "Live context" },
+        ];
+        for ag in crate::custom::agents(&self.cwd) {
+            items.push(PickItem {
+                label: format!("@{}", ag.name),
+                hint: if ag.description.is_empty() { "Invoke custom specialist agent".into() } else { crate::tools::clip(&ag.description, 72) },
+                value: ag.name,
+                current: false,
+                section: "Custom agents",
+            });
+        }
+        let walker = ignore::WalkBuilder::new(&self.cwd).hidden(true).max_depth(Some(6)).build();
+        let mut paths: Vec<(String, bool)> = Vec::new();
+        for entry in walker.flatten().skip(1) {
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            let rel = crate::tools::display_path(&self.cwd, entry.path());
+            if rel.is_empty() || rel == "." || rel.starts_with(".git") {
+                continue;
+            }
+            paths.push((if is_dir { format!("{rel}/") } else { rel }, is_dir));
+            if paths.len() >= 1500 {
+                break;
+            }
+        }
+        paths.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (rel, is_dir) in paths {
+            items.push(PickItem {
+                label: format!("@{rel}"),
+                hint: if is_dir { "folder tree".into() } else { "file content".into() },
+                value: rel,
+                current: false,
+                section: "Workspace files",
+            });
+        }
+        let filter = initial_query.to_string();
+        let selected = items.iter().position(|i| matches_filter(i, &filter)).unwrap_or(0);
+        self.overlay = Some(Overlay::Picker {
+            title: "Attach @context (type to filter · Enter to insert · Esc to close)".to_string(),
+            kind: PickKind::Mention,
+            items,
+            selected,
+            filter,
+        });
     }
 
     fn word_right(&self) -> usize {
@@ -5116,7 +5590,7 @@ impl App {
                         let values = fields.iter().map(|f| f.value.clone()).collect();
                         match title.as_str() {
                             "Save a database" => Act::SaveDb(values),
-                            FORM_PROVIDER | FORM_PROVIDER_OTHER | FORM_PROVIDER_MODEL => Act::SaveProvider(values),
+                            FORM_PROVIDER | FORM_PROVIDER_OTHER | FORM_PROVIDER_EDIT | FORM_PROVIDER_MODEL => Act::SaveProvider(values),
                             FORM_GOAL => Act::StartGoal(values),
                             FORM_REPEAT => Act::StartRepeat(values),
                             FORM_DEPLOY => Act::Slash("deploy", values),
@@ -5417,7 +5891,7 @@ fn help_text() -> String {
         }
     }
     s.push_str(
-        "\nKeys\n  enter            send\n  shift+enter      new line (or end a line with \\ and press enter)\n  esc esc          stop the current task, or pause a goal (one esc alone does nothing; ctrl+c also stops it)\n  shift+tab        switch mode (ask, auto-edit, full access, plan)\n  mouse wheel      scroll the conversation; spin it faster to move faster\n  drag the mouse   select text; letting go copies it (ctrl+c copies too). Hold it at the top or bottom edge,\n                   or turn the wheel while holding, to select more than one screen\n  page up / down   one screen up or down (shift+up / down: one line)\n  end              straight back to the newest line (ctrl+end while typing)\n  home             straight to the start (ctrl+home while typing)\n  alt+up / down    jump to your previous or next message (also ctrl+up / down)\n  ctrl+o           show or hide the AI's thinking\n  alt+v            paste a picture from the clipboard (or name an image file in your message)\n  up / down        earlier messages you sent\n  ctrl+c twice     quit",
+        "\nKeys & shortcuts\n  enter            send\n  shift+enter      new line (or end a line with \\ and press enter)\n  ctrl+k / ctrl+p  open searchable command palette\n  ctrl+g           jump directly to any user turn in this conversation\n  @ + tab          insert @file, @git, @diagnostics, @symbol:, or @agent context\n  !command         run an inline shell command directly (zero LLM tokens; injects output)\n  esc esc          stop the current task, or pause a goal (one esc alone does nothing; ctrl+c also stops it)\n  shift+tab        switch mode (ask, auto-edit, full access, plan)\n  mouse wheel      scroll the conversation; spin it faster to move faster\n  drag the mouse   select text; letting go copies it (ctrl+c copies too). Hold it at the top or bottom edge,\n                   or turn the wheel while holding, to select more than one screen\n  page up / down   one screen up or down (shift+up / down: one line)\n  end              straight back to the newest line (ctrl+end while typing)\n  home             straight to the start (ctrl+home while typing)\n  alt+up / down    jump to your previous or next message (also ctrl+up / down)\n  ctrl+o           show or hide the AI's thinking\n  alt+v            paste a picture from the clipboard (or name an image file in your message)\n  up / down        earlier messages you sent\n  ctrl+c twice     quit",
     );
     s
 }
@@ -5498,6 +5972,7 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         busy: false,
         thinking: false,
         show_thinking: false,
+        expand_tools: false,
         settings_page: String::new(),
         pasted: Vec::new(),
         question: None,
@@ -5547,6 +6022,13 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
             Some(s) => app.resume(s.id.clone()),
             None => app.push(Kind::Notice("There is no earlier session in this folder to continue, so this is a new one.".to_string())),
         },
+        Open::LatestFork => match crate::history::list(&app.cwd).first() {
+            Some(s) => {
+                app.resume(s.id.clone());
+                app.handle.send(Command::Fork { index: None, label: None });
+            }
+            None => app.push(Kind::Notice("There is no earlier session in this folder to fork, so this is a new one.".to_string())),
+        },
     }
     if let Some(latest) = remote.latest_version.as_deref() {
         // With automatic updates on, the engine fetches it and says how that went.
@@ -5562,6 +6044,8 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         }
     }
 
+    // Colours that fit the terminal's own background (LSCODE_THEME, the saved choice, COLORFGBG, else dark).
+    theme::set_mode(theme::choose(|k| std::env::var(k).ok(), settings.tui_theme.as_deref()).0);
     let mut stopped_under_us = false;
     let mut terminal = ratatui::init();
     let guard = TerminalGuard;
@@ -5762,6 +6246,16 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         println!("LS Code session: ${:.4} across {} requests.", totals.value_usd, totals.requests);
     }
     Ok(())
+}
+
+/// Why the colours for a dark or a light terminal were chosen, in words.
+fn why_words(why: theme::Why, mode: theme::Mode) -> String {
+    match why {
+        theme::Why::Env => "set by LSCODE_THEME in this terminal".to_string(),
+        theme::Why::Saved => "your choice".to_string(),
+        theme::Why::Terminal => format!("your terminal says its background is {}", mode.label()),
+        theme::Why::Usual => "the usual; your terminal does not say what its background is".to_string(),
+    }
 }
 
 /// True when version `a` is higher than `b` ("0.3.1" style).

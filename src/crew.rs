@@ -1050,7 +1050,9 @@ pub fn build(spec: &Spec, folder: &Path, old: Option<&Crew>) -> Result<Crew, Str
             return Err(format!("\"{}\" needs your OK, but no robot takes items from it, so there would be nothing to approve them for. Put the OK on the stage a robot takes from.", s.name));
         }
     }
+    // A negative limit is a mistake, not "no limit" (pace refuses it the same way): only 0 takes the limit off.
     let daily_usd = match spec.daily_limit {
+        Some(v) if !v.is_finite() || v < 0.0 => return Err("The daily limit is an amount in USD, or 0 for no limit.".to_string()),
         Some(v) if v <= 0.0 => None,
         Some(v) => Some(v.min(10_000.0)),
         None => old.map(|o| o.daily_usd).unwrap_or(Some(DEFAULT_DAILY_USD)),
@@ -2262,33 +2264,33 @@ fn sanitize_board_json(s: &str) -> String {
 pub fn crew_tool() -> ToolDef {
     ToolDef {
         name: "crew".into(),
-        description: "Set up and manage crews: autonomous robots with separate jobs passing items across board stages (one finds, one checks, one acts). Use for ongoing split workflows, not one-off tasks. Each robot turn starts fresh with only the mission, its job, the board, and its notebook—write complete jobs with sources, required output, and boundaries. Stages with needs_ok pause for user approval. Set per-robot models by id or name; action model updates them mid-turn. Action pace sets nonstop (true = no rest/hourly limit; false = usual rest & 20 turns/hr cap) and daily_limit (USD; 0 = unlimited), even while running. Action tell adds standing instructions picked up at the next step. New crews start off; user-stopped crews stay off until the user starts them. Mutating actions ask for approval unless full access is on.".into(),
+        description: "Manage autonomous robot crews that pass items across board stages (for ongoing split workflows, not one-off tasks). Each robot turn starts fresh with only mission, job, board, and notebook. New/user-stopped crews stay off until the user starts them. Actions pace, tell, and model apply live; mutating actions require approval unless full access is on.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "show", "create", "change", "pace", "tell", "model", "start", "stop", "remove"], "description": "Default list. pace updates nonstop/daily_limit; tell adds a standing instruction; model changes robot model(s) live." },
-                "robot": { "type": "string", "description": "tell, model: robot name, or omit for all robots." },
-                "model": { "type": "string", "description": "model: model id/name, or \"default\" for the user's usual model." },
-                "text": { "type": "string", "description": "tell: short standing instruction for the robot." },
-                "crew": { "type": "string", "description": "show, change, pace, start, stop, remove: crew name." },
-                "nonstop": { "type": "boolean", "description": "create, change, pace: true = non-stop (no rest/hourly cap), false = usual pace." },
-                "name": { "type": "string", "description": "create, change: crew name." },
-                "mission": { "type": "string", "description": "Crew mission read by every robot each turn." },
-                "daily_limit": { "type": "number", "description": "create, change, pace: daily USD cap (0 = unlimited; default 10 for new)." },
-                "rules": { "type": "string", "description": "create, change: ground rules (one per line); omit for defaults." },
-                "stages": { "type": "array", "description": "Ordered board stages.", "items": { "type": "object", "properties": { "name": { "type": "string" }, "about": { "type": "string" }, "needs_ok": { "type": "boolean" } }, "required": ["name"] } },
+                "action": { "type": "string", "enum": ["list", "show", "create", "change", "pace", "tell", "model", "start", "stop", "remove"], "description": "Default list." },
+                "crew": { "type": "string", "description": "Target crew name." },
+                "name": { "type": "string", "description": "Crew name (create/change)." },
+                "mission": { "type": "string", "description": "Mission read by every robot." },
+                "robot": { "type": "string", "description": "Robot name for tell/model (omit = all)." },
+                "model": { "type": "string", "description": "Model id/name, or \"default\"." },
+                "text": { "type": "string", "description": "Standing instruction (tell)." },
+                "nonstop": { "type": "boolean", "description": "true = no rest/hourly cap; false = usual pace." },
+                "daily_limit": { "type": "number", "description": "Daily USD cap (0 = unlimited; default 10)." },
+                "rules": { "type": "string", "description": "Ground rules, one per line." },
+                "stages": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "about": { "type": "string" }, "needs_ok": { "type": "boolean" } }, "required": ["name"] } },
                 "robots": { "type": "array", "items": { "type": "object", "properties": {
                     "name": { "type": "string" },
                     "look": { "type": "string", "enum": ["bot", "alien", "rover", "drone", "blob", "mecha", "orb", "cybercat", "arachnid", "sentinel"] },
-                    "job": { "type": "string", "description": "Full instructions written directly to the robot." },
-                    "never": { "type": "string", "description": "Hard boundaries." },
-                    "takes": { "type": "string", "description": "Source stage; omit for a scout that creates items." },
-                    "gives": { "type": "array", "items": { "type": "string" }, "description": "Destination stage(s)." },
-                    "every": { "type": "string", "description": "Scout rest interval, e.g. \"30m\", \"2h\" (min 5m; ignored when nonstop)." },
-                    "mode": { "type": "string", "enum": ["look", "edit", "full"], "description": "look: read/web; edit: +file edits; full: +shell/browser/MCP." },
-                    "writes": { "type": "boolean", "description": "Serializes folder file edits (default true for edit/full)." },
-                    "batch": { "type": "integer", "description": "Items per turn (default 5)." },
-                    "model": { "type": "string", "description": "Model id/name, \"default\" for usual, or omit to keep current." }
+                    "job": { "type": "string" },
+                    "never": { "type": "string" },
+                    "takes": { "type": "string" },
+                    "gives": { "type": "array", "items": { "type": "string" } },
+                    "every": { "type": "string", "description": "e.g. 30m, 2h (min 5m)." },
+                    "mode": { "type": "string", "enum": ["look", "edit", "full"] },
+                    "writes": { "type": "boolean" },
+                    "batch": { "type": "integer" },
+                    "model": { "type": "string" }
                 }, "required": ["name", "job", "gives"] } }
             }
         }),
@@ -3539,6 +3541,66 @@ mod tests {
         assert!(broken(|v| v["stages"][1]["needs_ok"] = json!(true)).contains("no robot takes"));
         assert!(broken(|v| { v["robots"][0]["takes"] = json!("a"); }).contains("gives to it too"));
         assert!(broken(|v| v["mission"] = json!(" ")).contains("mission"));
+    }
+
+    #[test]
+    fn a_negative_daily_limit_is_refused_and_never_means_no_limit() {
+        // Only 0 takes the limit off. A negative limit used to be read as "no limit" by build() (crew create/change,
+        // from the Crew page and from the AI), while pace refused it; now both refuse it, and nothing is changed.
+        let base = |limit: Value| {
+            let mut v = json!({
+                "name": "Leads",
+                "mission": "Find small web agencies and offer them our API.",
+                "stages": [{ "name": "found" }, { "name": "verified", "needs_ok": true }, { "name": "rejected" }, { "name": "contacted" }],
+                "robots": [
+                    { "name": "Scout", "job": "Search the web for small web agencies and add each one.", "gives": ["found"], "every": "30m" },
+                    { "name": "Checker", "job": "Open each site and check it is a real agency with a contact page.", "takes": "found", "gives": ["verified", "rejected"] },
+                    { "name": "Writer", "job": "Fill the contact form of each approved agency with the offer.", "takes": "Verified", "gives": ["contacted"], "mode": "full", "writes": false }
+                ]
+            });
+            if !limit.is_null() {
+                v["daily_limit"] = limit;
+            }
+            v
+        };
+        let with = |limit: Value, old: Option<&Crew>| build(&serde_json::from_value(base(limit)).unwrap(), Path::new("."), old);
+        for bad in [json!(-5), json!(-0.01), json!(-10_000)] {
+            assert_eq!(with(bad.clone(), None).unwrap_err(), "The daily limit is an amount in USD, or 0 for no limit.", "{bad}");
+        }
+        // What is allowed stays: 0 is no limit, cents are kept, the top is 10000, left out is the usual (or the old) one.
+        assert_eq!(with(json!(0), None).unwrap().daily_usd, None);
+        assert_eq!(with(json!(0.0), None).unwrap().daily_usd, None);
+        assert_eq!(with(json!(25.5), None).unwrap().daily_usd, Some(25.5));
+        assert_eq!(with(json!(2.5), None).unwrap().daily_usd, Some(2.5));
+        assert_eq!(with(json!(20_000), None).unwrap().daily_usd, Some(10_000.0));
+        assert_eq!(with(Value::Null, None).unwrap().daily_usd, Some(DEFAULT_DAILY_USD));
+        let old = with(json!(42), None).unwrap();
+        assert_eq!(with(Value::Null, Some(&old)).unwrap().daily_usd, Some(42.0), "left out, a changed crew keeps its limit");
+        assert!(with(json!(-1), Some(&old)).is_err(), "a change with a negative limit is refused, not saved as no limit");
+        // The AI's create and change go through build() too, so they are refused before the user is asked anything.
+        let m = models();
+        let cwd = home("negative-limit");
+        let mut ask = base(json!(-3));
+        ask["action"] = json!("create");
+        assert!(crew_ask(&ask, &cwd, &m).unwrap_err().contains("0 for no limit"));
+        // The Crew page's own create and change are refused the same way: no crew is made, and a crew keeps its limit.
+        let err = act(&json!({ "what": "crew_create", "spec": base(json!(-5)) }), &cwd, &m).unwrap_err();
+        assert!(err.contains("0 for no limit"), "{err}");
+        assert!(all().is_empty(), "no crew was made");
+        let crew = create(&spec(), &cwd).unwrap().crew;
+        assert_eq!(crew.daily_usd, Some(DEFAULT_DAILY_USD));
+        let mut change = base(json!(-5));
+        change["action"] = json!("change");
+        change["crew"] = json!("Leads");
+        assert!(crew_ask(&change, &cwd, &m).unwrap_err().contains("0 for no limit"));
+        let err = act(&json!({ "what": "crew_change", "crew": crew.id, "spec": base(json!(-5)) }), &cwd, &m).unwrap_err();
+        assert!(err.contains("0 for no limit"), "{err}");
+        assert_eq!(find("Leads").unwrap().crew.daily_usd, Some(DEFAULT_DAILY_USD), "the limit it had stays");
+        // 0 from the page is still the way to take it off, and an amount with cents is kept as it is.
+        act(&json!({ "what": "crew_change", "crew": crew.id, "spec": base(json!(0)) }), &cwd, &m).unwrap();
+        assert_eq!(find("Leads").unwrap().crew.daily_usd, None);
+        act(&json!({ "what": "crew_change", "crew": crew.id, "spec": base(json!(2.5)) }), &cwd, &m).unwrap();
+        assert_eq!(find("Leads").unwrap().crew.daily_usd, Some(2.5));
     }
 
     #[test]

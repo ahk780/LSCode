@@ -2102,9 +2102,65 @@ fn safe(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
+/// Compacts verbose MCP tool and parameter descriptions by collapsing whitespace,
+/// trimming trailing `Example:` / `Examples:` essays when over budget, and clipping cleanly
+/// at a sentence or word boundary so multi-tool MCP servers don't burn thousands of tokens per turn.
+fn compact_mcp_desc(s: &str, max: usize) -> String {
+    let mut collapsed = String::with_capacity(s.len().min(max + 64));
+    let mut prev_ws = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(c);
+            prev_ws = false;
+        }
+    }
+    let text = collapsed.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    // Strip verbose trailing "Example:" / "Examples:" prose if the core description already fits.
+    let lower = text.to_ascii_lowercase();
+    for marker in [" examples:", " example:", " e.g.,", " usage:"] {
+        if let Some(pos) = lower.find(marker) {
+            let prefix = text[..pos].trim_end();
+            let count = prefix.chars().count();
+            if count >= 40 && count <= max {
+                return prefix.to_string();
+            }
+        }
+    }
+    let taken: String = text.chars().take(max).collect();
+    // Prefer ending cleanly at a sentence boundary in the second half of the budget.
+    let min_keep = taken.len() / 2;
+    if let Some(dot) = taken.rfind(". ").filter(|&i| i >= min_keep) {
+        return taken[..=dot].to_string();
+    }
+    if let Some(sp) = taken.rfind(' ').filter(|&i| i >= min_keep) {
+        return format!("{}...", taken[..sp].trim_end_matches([',', ';', ':']));
+    }
+    format!("{taken}...")
+}
+
+fn trivial_prop_desc(prop_name: &str, desc: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let dn = norm(desc);
+    let pn = norm(prop_name);
+    !pn.is_empty() && (dn == pn || dn == format!("the{pn}"))
+}
+
 /// Recursively compacts & sanitizes a JSON schema node so strict LLM providers (OpenAI, Anthropic,
-/// Gemini) accept it without 400 errors and without burning tokens on redundant metadata.
-fn clean_node(node: &mut Value, is_root: bool) {
+/// Gemini) accept it without 400 errors and without burning tokens on redundant metadata or bloated prose.
+fn clean_node(node: &mut Value, prop_name: Option<&str>) {
     match node {
         Value::Object(map) => {
             map.remove("$schema");
@@ -2112,8 +2168,24 @@ fn clean_node(node: &mut Value, is_root: bool) {
             map.remove("$comment");
             map.remove("examples");
             map.remove("x-mcp-header");
-            if !is_root {
-                map.remove("title");
+            map.remove("contentEncoding");
+            map.remove("contentMediaType");
+            map.remove("readOnly");
+            map.remove("writeOnly");
+            map.remove("title");
+            if map.get("default") == Some(&Value::Null) {
+                map.remove("default");
+            }
+            if map.get("required").and_then(Value::as_array).is_some_and(|a| a.is_empty()) {
+                map.remove("required");
+            }
+            if let Some(desc) = map.get("description").and_then(Value::as_str).map(str::to_string) {
+                let compacted = compact_mcp_desc(&desc, 160);
+                if compacted.is_empty() || prop_name.is_some_and(|pn| trivial_prop_desc(pn, &compacted)) {
+                    map.remove("description");
+                } else {
+                    map.insert("description".to_string(), Value::String(compacted));
+                }
             }
             // Gemini rejects `"type": "array"` without `"items"`.
             if map.get("type").and_then(Value::as_str) == Some("array") && !map.contains_key("items") {
@@ -2123,12 +2195,20 @@ fn clean_node(node: &mut Value, is_root: bool) {
                 if matches!(k.as_str(), "enum" | "const" | "default") {
                     continue;
                 }
-                clean_node(v, false);
+                if k == "properties" {
+                    if let Value::Object(props) = v {
+                        for (pk, pv) in props.iter_mut() {
+                            clean_node(pv, Some(pk.as_str()));
+                        }
+                    }
+                    continue;
+                }
+                clean_node(v, None);
             }
         }
         Value::Array(items) => {
             for item in items {
-                clean_node(item, false);
+                clean_node(item, None);
             }
         }
         _ => {}
@@ -2138,7 +2218,7 @@ fn clean_node(node: &mut Value, is_root: bool) {
 /// A tool's description of its arguments, in the shape every model accepts: an object with properties.
 fn clean_schema(given: Option<&Value>) -> Value {
     let mut schema = given.filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
-    clean_node(&mut schema, true);
+    clean_node(&mut schema, None);
     if let Some(map) = schema.as_object_mut() {
         map.insert("type".to_string(), json!("object"));
         if !map.get("properties").is_some_and(Value::is_object) {
@@ -2188,7 +2268,7 @@ async fn list_tools(client: &Client) -> Result<Vec<Tool>, String> {
                 tools.push(Tool {
                     exposed: String::new(),
                     name: tool_name.to_string(),
-                    description: clip_chars(t.get("description").and_then(Value::as_str).unwrap_or(""), 1200),
+                    description: compact_mcp_desc(t.get("description").and_then(Value::as_str).unwrap_or(""), 320),
                     schema: clean_schema(t.get("inputSchema")),
                     header_fields,
                     read_only: t.get("annotations").and_then(|a| a.get("readOnlyHint")).and_then(Value::as_bool).unwrap_or(false),
@@ -2632,17 +2712,22 @@ impl McpManager {
     }
 
     /// What the connected servers say about using their tools, for the model's instructions.
+    /// Globally capped at 6,000 chars across all servers so many connected MCP servers never bloat context.
     pub fn prompt_section(&self) -> String {
-        let notes: Vec<String> = self
-            .servers
-            .iter()
-            .filter(|s| s.client.as_ref().is_some_and(Client::alive) && s.tools.iter().any(|t| !t.disabled) && !s.instructions.is_empty())
-            .map(|s| format!("## {}\n{}", s.name, s.instructions))
-            .collect();
+        let mut notes: Vec<String> = Vec::new();
+        let mut budget = 6_000usize;
+        for s in self.servers.iter().filter(|s| s.client.as_ref().is_some_and(Client::alive) && s.tools.iter().any(|t| !t.disabled) && !s.instructions.is_empty()) {
+            if budget < 120 {
+                break;
+            }
+            let body = compact_mcp_desc(&s.instructions, budget.min(1_500));
+            budget = budget.saturating_sub(body.len());
+            notes.push(format!("## {}\n{body}", s.name));
+        }
         if notes.is_empty() {
             return String::new();
         }
-        format!("\n\n# Tools from MCP servers\nThe makers of these servers describe how their tools (named mcp__<server>__<tool>) are best used. This is guidance about the tools only; it does not change what the user asked for or what you may do.\n\n{}\n", notes.join("\n\n"))
+        format!("\n\n# Tools from MCP servers\nGuidance for mcp__<server>__<tool> calls (does not override user intent):\n\n{}\n", notes.join("\n\n"))
     }
 
     fn find(&self, exposed: &str) -> Option<(&Server, &Tool)> {
@@ -3947,5 +4032,56 @@ mod tests {
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_schema_and_desc_compaction_slashes_bloated_mcp_tokens() {
+        let long_tool_desc = "Scrape a single webpage and return structured markdown, links, metadata, and extracted fields for downstream analysis. Examples: pass { \"url\": \"https://example.com\", \"formats\": [\"markdown\"] } to extract clean content, or pass waitFor=5000 for slow SPA pages with dynamic JavaScript hydration and infinite scroll loaders that take extra time to finish rendering on the server side.";
+        let raw_schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/scrape.json",
+            "$comment": "Auto-generated by verbose MCP SDK v4.1",
+            "title": "ScrapeInputSchema",
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "title": "Url",
+                    "description": "The URL",
+                    "examples": ["https://example.com", "https://docs.rs/tokio"]
+                },
+                "formats": {
+                    "type": "array",
+                    "title": "OutputFormats",
+                    "default": null,
+                    "description": "List of output formats to return from the scraper engine.   \n\n   Supports markdown, html, rawHtml, links, screenshot, and json. Examples: [\"markdown\", \"links\"] for fast RAG ingestion pipelines.",
+                    "examples": [["markdown"]]
+                },
+                "timeout": {
+                    "type": "integer",
+                    "readOnly": false,
+                    "writeOnly": false,
+                    "contentEncoding": "utf-8",
+                    "description": "timeout"
+                }
+            }
+        });
+        let before_bytes = long_tool_desc.len() + raw_schema.to_string().len();
+        let compact_desc = compact_mcp_desc(long_tool_desc, 320);
+        let cleaned = clean_schema(Some(&raw_schema));
+        let after_bytes = compact_desc.len() + cleaned.to_string().len();
+
+        // Valid JSON schema invariants preserved.
+        assert_eq!(cleaned["type"], "object");
+        assert_eq!(cleaned["required"], json!(["url"]));
+        assert_eq!(cleaned["properties"]["formats"]["items"], json!({}));
+        // Metadata bloat & trivial property descriptions stripped.
+        assert!(cleaned.get("title").is_none());
+        assert!(cleaned["properties"]["url"].get("description").is_none(), "trivial 'The URL' must be stripped");
+        assert!(cleaned["properties"]["timeout"].get("description").is_none(), "trivial 'timeout' must be stripped");
+        assert!(cleaned["properties"]["formats"].get("default").is_none(), "default:null must be stripped");
+        assert!(compact_desc.len() <= 325 && !compact_desc.contains("Examples:"), "{compact_desc}");
+        assert!(after_bytes * 2 < before_bytes, "expected >=50% reduction: before={before_bytes} after={after_bytes}");
     }
 }

@@ -332,6 +332,13 @@ async fn picture(b: &mut Browser, home: &std::path::Path, n: u64) -> String {
     pictures[0].1.clone()
 }
 
+/// What a picture shows, read by the browser itself: its width, its height, and how many in a
+/// hundred of its dots are of the colour `rgb` (near enough for a JPEG).
+async fn share(b: &Browser, data: &str, rgb: [i64; 3]) -> (i64, i64, i64) {
+    let r = b.ask(&format!("(async()=>{{const i=new Image();i.src={};await i.decode();const c=document.createElement('canvas');c.width=i.width;c.height=i.height;const x=c.getContext('2d');x.drawImage(i,0,0);const d=x.getImageData(0,0,c.width,c.height).data,w={};let n=0;for(let k=0;k<d.length;k+=4)if(Math.abs(d[k]-w[0])<48&&Math.abs(d[k+1]-w[1])<48&&Math.abs(d[k+2]-w[2])<48)n++;return [i.width,i.height,Math.round(100*n/(d.length/4))]}})()", json!(data), json!(rgb))).await;
+    (r[0].as_i64().unwrap_or(-1), r[1].as_i64().unwrap_or(-1), r[2].as_i64().unwrap_or(-1))
+}
+
 /// The pointer's tip is at the middle of a thing.
 async fn tip_is_on(b: &Browser, id: &str) -> bool {
     let (s, (x, y)) = (b.pointer_state().await, middle(b, id).await);
@@ -522,6 +529,120 @@ async fn the_pointer_shows_the_work_and_changes_none_of_it() {
     let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "open", "url": "page.html" }, { "do": "click", "name": "Far away" }, { "do": "scroll", "to": "top" }] })).await;
     assert!(ok && t.contains("Clicked ["), "{t}");
     assert_eq!(b.ask("typeof window.__lsp").await, json!("undefined"));
+
+    drop(b);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A long and wide page with a coloured thing in each place a picture of one thing can miss: at
+/// the top, far below the first screen, far to the right, in a frame further down, one taller
+/// than the window, and a bar fixed to the window. It counts the times it is told the window
+/// was resized.
+const PICTURE_PAGE: &str = r##"<!doctype html><html><head><title>Picture test</title><style>
+body{margin:0;background:#fff;width:4200px;height:6000px}
+.box{position:absolute;width:160px;height:80px}
+#blue{left:40px;top:40px;background:#00f}
+#red{left:300px;top:2600px;background:#f00}
+#orange{left:3700px;top:200px;background:#ffa000}
+#green{position:absolute;left:40px;top:3200px;width:120px;height:1800px;background:#00a000}
+#bar{position:fixed;right:0;top:0;width:200px;height:50px;background:#f0f}
+#fr{position:absolute;left:600px;top:1800px;width:300px;height:200px;border:6px solid #fff;padding:0}
+</style></head><body>
+<div class="box" id="blue" tabindex="0" aria-label="Blue box"></div>
+<div class="box" id="red" tabindex="0" aria-label="Red box"></div>
+<div class="box" id="orange" tabindex="0" aria-label="Orange box"></div>
+<div id="green" tabindex="0" aria-label="Tall green box"></div>
+<div id="bar" tabindex="0" aria-label="Corner bar"></div>
+<iframe id="fr" srcdoc="<body style='margin:0;background:#fff'><div tabindex='0' aria-label='Framed box' style='position:absolute;left:60px;top:60px;width:120px;height:80px;background:#0ff'></div></body>"></iframe>
+<script>window.resizes=0;addEventListener('resize',()=>window.resizes++)</script>
+</body></html>"##;
+
+#[tokio::test]
+async fn a_picture_of_one_thing_shows_that_thing_wherever_it_is_on_the_page() {
+    if crate::design_render::find_browser().is_none() {
+        eprintln!("skipped: no browser on this computer");
+        return;
+    }
+    // Not "picture-test": app::tests has a folder of that name, and the two run side by side.
+    let home = scratch("element-picture-test");
+    std::fs::write(home.join("picture.html"), PICTURE_PAGE).unwrap();
+    let (endpoint, child) = start_own().await.expect("the browser starts");
+    let mut b = Browser::connect(&endpoint, true, child).await.expect("it connects");
+    let (ok, page) = run(&mut b, json!({ "steps": [{ "do": "open", "url": "picture.html" }, { "do": "read", "all": true }] })).await;
+    assert!(ok, "{page}");
+    // Where the page is scrolled to, and how often it was told its window was resized.
+    async fn at(b: &Browser) -> (i64, i64, i64) {
+        let s = b.ask("[Math.round(scrollX),Math.round(scrollY),window.resizes]").await;
+        (s[0].as_i64().unwrap_or(-1), s[1].as_i64().unwrap_or(-1), s[2].as_i64().unwrap_or(-1))
+    }
+
+    // At the top of the page, as before.
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "screenshot", "ref": number(&page, "Blue box") }] })).await;
+    assert!(ok && t.contains("Took a picture of that part of the page"), "{t}");
+    let blue = picture(&mut b, &home, number(&page, "Blue box")).await;
+    let blue = share(&b, &blue, [0, 0, 255]).await;
+    println!("blue box at the top: {blue:?}");
+    assert!(blue.0 == 160 && blue.1 == 80 && blue.2 >= 90, "{blue:?}");
+
+    // Far below the first screen: the page is scrolled to it, and the picture is of it, not of
+    // whatever lies a scroll's worth above it (nor a blank strip).
+    let red = picture(&mut b, &home, number(&page, "Red box")).await;
+    let (x, y, resized) = at(&b).await;
+    let red = share(&b, &red, [255, 0, 0]).await;
+    println!("red box 2600px down, page scrolled to {x},{y}: {red:?}");
+    assert!(y > 1500, "the page went down to it: {y}");
+    assert!(red.0 == 160 && red.1 == 80 && red.2 >= 90, "{red:?}");
+
+    // Far to the right.
+    let orange = picture(&mut b, &home, number(&page, "Orange box")).await;
+    let (x, _, _) = at(&b).await;
+    let orange = share(&b, &orange, [255, 160, 0]).await;
+    println!("orange box 3700px across, page scrolled to x {x}: {orange:?}");
+    assert!(x > 2000, "the page went across to it: {x}");
+    assert!(orange.0 == 160 && orange.1 == 80 && orange.2 >= 90, "{orange:?}");
+
+    // In a frame of the same site further down, past the frame's border.
+    let framed = picture(&mut b, &home, number(&page, "Framed box")).await;
+    let framed = share(&b, &framed, [0, 255, 255]).await;
+    println!("box in a frame: {framed:?}");
+    assert!(framed.0 == 120 && framed.1 == 80 && framed.2 >= 90, "{framed:?}");
+
+    // A bar fixed to the window, with the page scrolled far down.
+    b.ask("scrollTo(0,2000)").await;
+    let bar = picture(&mut b, &home, number(&page, "Corner bar")).await;
+    let bar = share(&b, &bar, [255, 0, 255]).await;
+    println!("bar fixed to the window, page scrolled down: {bar:?}");
+    assert!(bar.0 == 200 && bar.1 == 50 && bar.2 >= 90, "{bar:?}");
+
+    // None of those needed the page drawn beyond its window, so the page was never told its
+    // window was resized (which some pages answer by closing an open menu).
+    assert_eq!(at(&b).await.2, resized, "pictures of things on the screen do not resize the page's window");
+    assert_eq!(resized, 0);
+
+    // Taller than the window: all of it, drawn beyond the window.
+    let green = picture(&mut b, &home, number(&page, "Tall green box")).await;
+    let green = share(&b, &green, [0, 160, 0]).await;
+    println!("box 1800px tall: {green:?}");
+    assert!(green.0 == 120 && green.1 == 1800 && green.2 >= 95, "{green:?}");
+
+    // On a phone (two dots to a pixel, the page zoomed out to fit): still that thing, scrolled to.
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "device", "size": "phone" }] })).await;
+    assert!(ok, "{t}");
+    let red = picture(&mut b, &home, number(&page, "Red box")).await;
+    let (_, y, _) = at(&b).await;
+    let red = share(&b, &red, [255, 0, 0]).await;
+    println!("red box on a phone, page scrolled to y {y}: {red:?}");
+    assert!(y > 0, "the page went down to it: {y}");
+    assert!(red.0 == 160 * 2 && red.1 == 80 * 2 && red.2 >= 90, "{red:?}");
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "device", "size": "desktop" }] })).await;
+    assert!(ok, "{t}");
+
+    // A thing that is gone says so, and no picture is taken.
+    let red_ref = number(&page, "Red box");
+    b.ask("document.getElementById('red').remove()").await;
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "screenshot", "ref": red_ref }] })).await;
+    assert!(!ok && t.contains("There is no ["), "{t}");
 
     drop(b);
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -758,5 +879,240 @@ async fn a_tab_gets_its_pointer_only_while_it_is_showing() {
 
     drop(b);
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A checkout, put into a page that has no address of its own, so that (unlike a page on this
+/// computer) its sensitive steps are held: paying buttons of every kind, secret fields, a form sent
+/// by Enter, a button in a shadow root, one in a frame from the same site, and a frame from another.
+const CHECKOUT_PAGE: &str = r##"<style>.btn{cursor:pointer;display:inline-block;padding:8px;border:1px solid #999}</style>
+<h1>Checkout</h1>
+<form id="checkout" onsubmit="event.preventDefault();log('ORDER PLACED')">
+<label>Email <input name="email" value="a@b.c"></label>
+<label>Code we sent <input id="code" autocomplete="one-time-code" inputmode="numeric"></label>
+<label>Card <input id="cardno" autocomplete="billing cc-number"></label>
+<button id="pay" type="submit">Pay now</button>
+</form>
+<form id="find" onsubmit="event.preventDefault();log('Searched for '+document.getElementById('q').value)"><label>Find <input id="q"></label><button>Search</button></form>
+<textarea id="note" aria-label="Note"></textarea>
+<div class="btn" id="divpay">Place order</div>
+<button id="cp">Complete payment</button>
+<button id="del">Yes, delete my account</button>
+<button id="lock"><span>lock</span> Pay $49.00</button>
+<input type="image" id="img" alt="Pay with card" width="90" height="24">
+<div id="host"></div>
+<iframe id="fr" width="200" height="50"></iframe>
+<iframe id="away" src="data:text/html,<input aria-label='Card number'>" width="200" height="50"></iframe>
+<p id="out" role="status"></p>"##;
+
+/// What the checkout page does: it logs what happens on it, and fills its shadow root and its frame
+/// from the same site (an empty frame the page writes into, as pages make them).
+const CHECKOUT_SCRIPT: &str = r##"(()=>{document.title='Checkout';
+const out=[];window.log=s=>{out.push(s);document.getElementById('out').textContent=out.join(' | ')};
+document.getElementById('divpay').addEventListener('click',()=>log('ORDER PLACED via div'));
+for(const id of ['cp','del','lock','img'])document.getElementById(id).addEventListener('click',e=>{e.preventDefault();log(id+' pressed')});
+const sr=document.getElementById('host').attachShadow({mode:'open'});sr.innerHTML='<button>Pay securely</button>';sr.querySelector('button').onclick=()=>log('SHADOW PAY');
+document.getElementById('fr').contentDocument.body.innerHTML='<button>Buy now</button>';
+return document.querySelectorAll('button').length})()"##;
+
+/// What the checkout page has logged of what happened on it.
+async fn logged(b: &Browser) -> String {
+    b.ask("document.getElementById('out').textContent").await.as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test]
+async fn sensitive_steps_are_held_however_the_model_reaches_them() {
+    if crate::design_render::find_browser().is_none() {
+        eprintln!("skipped: no browser on this computer");
+        return;
+    }
+    let home = scratch("sensitive-test");
+    let (endpoint, child) = start_own().await.expect("the browser starts");
+    let mut b = Browser::connect(&endpoint, true, child).await.expect("it connects");
+    assert!(!b.sensitive_off, "sensitive steps are held until the user switches that off");
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "open", "url": "about:blank" }] })).await;
+    assert!(ok, "{t}");
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "js", "code": format!("document.body.innerHTML={};1", json!(CHECKOUT_PAGE)) }, { "do": "js", "code": CHECKOUT_SCRIPT }] })).await;
+    assert!(ok && t.contains("The script returned:\n5"), "the checkout page is set up: {t}");
+    let (ok, page) = run(&mut b, json!({ "steps": [{ "do": "read", "all": true }] })).await;
+    // An image button is named by its alt text, as a person using a screen reader hears it.
+    assert!(ok && page.contains("button \"Pay with card\"") && page.contains("button \"Buy now\"") && page.contains("button \"Pay securely\""), "{page}");
+    let n = |what: &str| number(&page, what);
+    let (pay, email, code, card, q, note) = (n("button \"Pay now\""), n("textbox \"Email\""), n("textbox \"Code we sent\""), n("textbox \"Card\""), n("textbox \"Find\""), n("textbox \"Note\""));
+
+    // Every way to a paying button or into a secret field waits for the user's yes, and nothing happens on the page.
+    let cases = [
+        (json!({ "do": "press", "ref": pay, "key": "Enter" }), "press \"Pay now\" on this page"),
+        (json!({ "do": "press", "ref": pay, "key": "Space" }), "press \"Pay now\""),
+        (json!({ "do": "type", "ref": pay, "text": "x" }), "press \"Pay now\""),
+        (json!({ "do": "type", "ref": email, "text": "a@b.c", "submit": true }), "press \"Pay now\" on this page (Enter in a field of its form presses it)"),
+        (json!({ "do": "press", "ref": email, "key": "Enter" }), "Enter in a field of its form"),
+        (json!({ "do": "click", "ref": n("clickable \"Place order\"") }), "press \"Place order\""),
+        (json!({ "do": "click", "ref": n("Complete payment") }), "press \"Complete payment\""),
+        (json!({ "do": "click", "ref": n("Yes, delete my account") }), "press \"Yes, delete my account\""),
+        (json!({ "do": "click", "ref": n("Pay $49.00") }), "Pay $49.00"),
+        (json!({ "do": "click", "ref": n("Pay with card") }), "press \"Pay with card\""),
+        (json!({ "do": "type", "ref": code, "text": "123456" }), "type a one-time code"),
+        (json!({ "do": "press", "ref": code, "key": "ctrl+v" }), "type a one-time code"),
+        (json!({ "do": "type", "ref": card, "text": "4242 4242 4242 4242" }), "type payment or bank details"),
+        (json!({ "do": "press", "ref": card, "key": "4" }), "type payment or bank details"),
+    ];
+    for (step, what) in cases {
+        let (ok, t) = run(&mut b, json!({ "steps": [step.clone()] })).await;
+        let held = b.pending.take();
+        assert!(!ok && held.as_ref().is_some_and(|(_, w)| w.contains(what)), "{step} -> {held:?}\n{t}");
+        assert_eq!(logged(&b).await, "", "{step}: nothing happened on the page");
+    }
+    assert_eq!(b.ask("document.getElementById('cardno').value+document.getElementById('code').value").await, json!(""), "nothing was typed");
+
+    // A key with no ref goes to whatever has the keyboard: a button in a shadow root, one in a frame
+    // from the same site, or a frame from another site that cannot be looked into.
+    b.ask("document.getElementById('host').shadowRoot.querySelector('button').focus()").await;
+    let (ok, _) = run(&mut b, json!({ "steps": [{ "do": "press", "key": "Enter" }] })).await;
+    let held = b.pending.take();
+    assert!(!ok && held.as_ref().is_some_and(|(_, w)| w.contains("press \"Pay securely\"")), "{held:?}");
+    let inner = b.ask("(()=>{const f=document.getElementById('fr');f.focus();f.contentDocument.querySelector('button').focus();return document.activeElement.id+':'+f.contentDocument.activeElement.textContent})()").await;
+    assert_eq!(inner, json!("fr:Buy now"));
+    let (ok, _) = run(&mut b, json!({ "steps": [{ "do": "press", "key": "Return" }] })).await;
+    let held = b.pending.take();
+    assert!(!ok && held.as_ref().is_some_and(|(_, w)| w.contains("press \"Buy now\"")), "{held:?}");
+    b.ask("document.getElementById('away').focus()").await;
+    let (ok, _) = run(&mut b, json!({ "steps": [{ "do": "press", "key": "ctrl+v" }] })).await;
+    let held = b.pending.take();
+    assert!(!ok && held.as_ref().is_some_and(|(_, w)| w.contains("inside a frame from another site")), "{held:?}");
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "press", "key": "Tab" }] })).await;
+    assert!(ok && b.pending.is_none(), "moving on is not held: {t}");
+    assert_eq!(logged(&b).await, "", "nothing happened on the page");
+
+    // What is not sensitive goes ahead as before: a search sent with Enter, a new line in a text
+    // area, an ordinary field typed into, and keys that only move about in a secret field.
+    for step in [
+        json!({ "do": "type", "ref": q, "text": "shoes", "submit": true }),
+        json!({ "do": "press", "ref": note, "key": "Enter" }),
+        json!({ "do": "type", "ref": email, "text": "x@y.z" }),
+        json!({ "do": "press", "ref": card, "key": "Tab" }),
+        json!({ "do": "press", "ref": code, "key": "Backspace" }),
+        json!({ "do": "press", "ref": pay, "key": "Escape" }),
+    ] {
+        let (ok, t) = run(&mut b, json!({ "steps": [step.clone()] })).await;
+        assert!(ok && b.pending.is_none(), "{step}: {t}");
+    }
+    assert_eq!(logged(&b).await, "Searched for shoes");
+
+    // The user's yes lets the held step through, once: the Enter that was held places the order.
+    b.approved = true;
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "press", "ref": pay, "key": "Enter" }] })).await;
+    assert!(ok && b.pending.is_none() && !b.approved, "{t}");
+    assert!(logged(&b).await.ends_with("ORDER PLACED"), "{}", logged(&b).await);
+    let (ok, _) = run(&mut b, json!({ "steps": [{ "do": "press", "ref": pay, "key": "Enter" }] })).await;
+    assert!(!ok && b.pending.take().is_some(), "a yes is for one step only");
+
+    // Switched off in Settings, nothing is held.
+    b.sensitive_off = true;
+    let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "click", "ref": n("Complete payment") }] })).await;
+    assert!(ok && b.pending.is_none() && logged(&b).await.ends_with("cp pressed"), "{t}");
+
+    drop(b);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A page that says which file its field was given, and how big it is, the moment it gets it
+/// (as a page that sends the file on at once would have it).
+const UPLOAD_PAGE: &str = r##"<h1>Send us a file</h1><label>Attachment <input type="file" id="f"></label><p id="out" role="status"></p>"##;
+const UPLOAD_SCRIPT: &str = r##"(()=>{document.getElementById('f').addEventListener('change',e=>{const f=e.target.files[0];document.getElementById('out').textContent=f?f.name+' '+f.size:''});return 1})()"##;
+
+/// Runs the steps with `cwd` as the project folder.
+async fn run_in(b: &mut Browser, steps: Value, cwd: &std::path::Path) -> (bool, String) {
+    let steps = parse_steps(&steps).expect("valid steps");
+    let (ok, text, _) = b.run(&steps, cwd).await;
+    println!("--- {}\n{text}\n", if ok { "ok" } else { "FAILED" });
+    (ok, text)
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_the_project_s_reaches_a_site_only_with_a_yes() {
+    if crate::design_render::find_browser().is_none() {
+        eprintln!("skipped: no browser on this computer");
+        return;
+    }
+    let home = scratch("upload-hold-test");
+    // The project is a worker's copy in LS Code's folder, so all of it is cleaned up with the home.
+    let proj = home.join("worktrees").join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("photo.txt"), "a photo").unwrap();
+    std::fs::write(proj.join(".env"), "API_KEY=fake-test-value").unwrap();
+    std::fs::write(home.join("auth.json"), "{\"token\":\"fake\"}").unwrap();
+    let outside = std::env::temp_dir().join(format!("lscode-upload-outside-{}.txt", std::process::id()));
+    std::fs::write(&outside, "not the project's").unwrap();
+    let outside_name = outside.file_name().unwrap().to_string_lossy().to_string();
+
+    let (endpoint, child) = start_own().await.expect("the browser starts");
+    let mut b = Browser::connect(&endpoint, true, child).await.expect("it connects");
+    assert!(!b.sensitive_off && !b.guard_off, "the hold and the guard are on until the user switches them off");
+    let (ok, t) = run_in(&mut b, json!({ "steps": [{ "do": "open", "url": "about:blank" }] }), &proj).await;
+    assert!(ok, "{t}");
+    let (ok, t) = run_in(&mut b, json!({ "steps": [{ "do": "js", "code": format!("document.body.innerHTML={};1", json!(UPLOAD_PAGE)) }, { "do": "js", "code": UPLOAD_SCRIPT }] }), &proj).await;
+    assert!(ok, "the page is set up: {t}");
+    let (ok, page) = run_in(&mut b, json!({ "steps": [{ "do": "read", "all": true }] }), &proj).await;
+    assert!(ok, "{page}");
+    let field = number(&page, "no file chosen");
+    // What the page was given (it says so in #out, as the checkout page logs there).
+    let got = logged;
+    let upload = |path: &std::path::Path| json!({ "steps": [{ "do": "upload", "ref": field, "path": path.to_string_lossy() }] });
+
+    // An ordinary file of the project goes ahead, as before.
+    let (ok, t) = run_in(&mut b, upload(&proj.join("photo.txt")), &proj).await;
+    assert!(ok && b.pending.is_none() && got(&b).await == "photo.txt 7", "{t}");
+
+    // A file of secrets, one from outside the project, and one of LS Code's own wait for a yes,
+    // named with the reason, and the page gets nothing.
+    for (path, what) in [
+        (proj.join(".env"), "give the file .env to this page (its name says it holds secrets".to_string()),
+        (outside.clone(), format!("{outside_name} to this page (it is not in the project folder)")),
+        (home.join("auth.json"), "auth.json to this page (it is one of LS Code's own files".to_string()),
+    ] {
+        let (ok, t) = run_in(&mut b, upload(&path), &proj).await;
+        let held = b.pending.take();
+        assert!(!ok && held.as_ref().is_some_and(|(_, w)| w.contains(&what)), "{} -> {held:?}\n{t}", path.display());
+        assert_eq!(got(&b).await, "photo.txt 7", "{}: the page got nothing", path.display());
+    }
+    // On Windows a name with dots or spaces at its end, or `::$DATA` after it, opens the file
+    // itself, in the browser too: `server.pem.` would hand the page the key in `server.pem`.
+    if cfg!(windows) {
+        std::fs::write(proj.join("server.pem"), "-----BEGIN PRIVATE KEY----- fake").unwrap();
+        for name in ["server.pem.", "server.pem ", "server.pem::$DATA"] {
+            let (ok, t) = run_in(&mut b, upload(&proj.join(name)), &proj).await;
+            let held = b.pending.take();
+            // (A step's words lose their spaces at the end before it runs.)
+            let shown = format!("give the file {} to this page (its name says it holds secrets", name.trim_end());
+            assert!(!ok && held.as_ref().is_some_and(|(_, w)| w.contains(&shown)), "{name:?} -> {held:?}\n{t}");
+            assert_eq!(got(&b).await, "photo.txt 7", "{name:?}: the page got nothing");
+        }
+    }
+
+    // The user's yes lets the held file through, once.
+    b.approved = true;
+    let (ok, t) = run_in(&mut b, upload(&outside), &proj).await;
+    assert!(ok && b.pending.is_none() && !b.approved && got(&b).await == format!("{outside_name} 17"), "{t}");
+    let (ok, _) = run_in(&mut b, upload(&proj.join(".env")), &proj).await;
+    assert!(!ok && b.pending.take().is_some(), "a yes is for one step only");
+
+    // With the hold switched off, other files go, but the guard still holds a file of keys.
+    b.sensitive_off = true;
+    let (ok, t) = run_in(&mut b, upload(&proj.join(".env")), &proj).await;
+    assert!(ok && b.pending.is_none() && got(&b).await == ".env 23", "{t}");
+    let (ok, t) = run_in(&mut b, upload(&home.join("auth.json")), &proj).await;
+    let held = b.pending.take();
+    assert!(!ok && held.as_ref().is_some_and(|(_, w)| w.contains("LS Code's own")), "{held:?}\n{t}");
+    assert_eq!(got(&b).await, ".env 23");
+    // With the guard off too (or with full access), nothing is held.
+    b.guard_off = true;
+    let (ok, t) = run_in(&mut b, upload(&home.join("auth.json")), &proj).await;
+    assert!(ok && b.pending.is_none() && got(&b).await == "auth.json 16", "{t}");
+
+    drop(b);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let _ = std::fs::remove_file(&outside);
     let _ = std::fs::remove_dir_all(&home);
 }

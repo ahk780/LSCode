@@ -14,15 +14,19 @@
 //!   daily rate limits (`0 = unlimited`), quiet hours, and a rolling audit log.
 
 pub mod discord;
+pub mod gchat;
+pub mod irc;
 pub mod matrix;
 pub mod mattermost;
 pub mod media;
 pub mod session_bridge;
 pub mod signal;
 pub mod slack;
+pub mod teams;
 pub mod telegram;
 pub mod webhooks;
 pub mod whatsapp;
+pub mod zulip;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -311,6 +315,60 @@ pub struct SignalConfig {
     pub policy: ChannelPolicy,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub bot_name: String,
+    #[serde(default)]
+    pub has_hmac: bool,
+    #[serde(default)]
+    pub has_webhook: bool,
+    #[serde(default)]
+    pub policy: ChannelPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GChatConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub space_name: String,
+    #[serde(default)]
+    pub has_token: bool,
+    #[serde(default)]
+    pub has_webhook: bool,
+    #[serde(default)]
+    pub policy: ChannelPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IrcConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub server: String,
+    pub port: u16,
+    #[serde(default = "default_true")]
+    pub use_tls: bool,
+    pub nick: String,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub policy: ChannelPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZulipConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub site_url: String,
+    pub bot_email: String,
+    pub bot_name: String,
+    #[serde(default)]
+    pub user_id: i64,
+    #[serde(default)]
+    pub policy: ChannelPolicy,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotifyKind {
@@ -351,6 +409,14 @@ pub struct Config {
     #[serde(default)]
     pub signal: Option<SignalConfig>,
     #[serde(default)]
+    pub teams: Option<TeamsConfig>,
+    #[serde(default)]
+    pub gchat: Option<GChatConfig>,
+    #[serde(default)]
+    pub irc: Option<IrcConfig>,
+    #[serde(default)]
+    pub zulip: Option<ZulipConfig>,
+    #[serde(default)]
     pub notify: Vec<Notify>,
 }
 
@@ -389,6 +455,8 @@ impl Config {
             || self.matrix.as_ref().is_some_and(|m| m.enabled)
             || self.mattermost.as_ref().is_some_and(|m| m.enabled)
             || self.signal.as_ref().is_some_and(|s| s.enabled)
+            || self.irc.as_ref().is_some_and(|i| i.enabled)
+            || self.zulip.as_ref().is_some_and(|z| z.enabled)
     }
 
     pub fn policy_mut(&mut self, channel: &str) -> Option<&mut ChannelPolicy> {
@@ -400,6 +468,10 @@ impl Config {
             "matrix" => self.matrix.as_mut().map(|c| &mut c.policy),
             "mattermost" => self.mattermost.as_mut().map(|c| &mut c.policy),
             "signal" => self.signal.as_mut().map(|c| &mut c.policy),
+            "teams" => self.teams.as_mut().map(|c| &mut c.policy),
+            "gchat" => self.gchat.as_mut().map(|c| &mut c.policy),
+            "irc" => self.irc.as_mut().map(|c| &mut c.policy),
+            "zulip" => self.zulip.as_mut().map(|c| &mut c.policy),
             _ => None,
         }
     }
@@ -443,16 +515,47 @@ fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
 
 // ---------- Keychain secrets ----------
 
+#[cfg(test)]
+static TEST_SECRET_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[cfg(test)]
+fn test_secrets_file() -> Option<PathBuf> {
+    crate::settings::TEST_HOME.with(|h| h.borrow().as_ref().map(|d| d.join(".channel-secrets.json")))
+}
+
 fn secret_entry(name: &str) -> Option<keyring::Entry> {
     let home = std::env::var("LSCODE_HOME").map(|h| format!("@{h}")).unwrap_or_default();
     keyring::Entry::new(KEYRING_SERVICE, &format!("channel:{name}{home}")).ok()
 }
 
 pub(crate) fn load_secret(name: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(p) = test_secrets_file() {
+        let _g = TEST_SECRET_LOCK.lock().unwrap();
+        let map: HashMap<String, String> = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        return map.get(name).cloned().filter(|s| !s.is_empty());
+    }
     secret_entry(name)?.get_password().ok().filter(|s| !s.is_empty())
 }
 
 pub(crate) fn save_secret(name: &str, value: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(p) = test_secrets_file() {
+        let _g = TEST_SECRET_LOCK.lock().unwrap();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut map: HashMap<String, String> = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        map.insert(name.to_string(), value.to_string());
+        let body = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+        return std::fs::write(&p, body).map_err(|e| format!("could not save test secret: {e}"));
+    }
     secret_entry(name)
         .ok_or("the system keychain is not available")?
         .set_password(value)
@@ -460,6 +563,18 @@ pub(crate) fn save_secret(name: &str, value: &str) -> Result<(), String> {
 }
 
 pub(crate) fn delete_secret(name: &str) {
+    #[cfg(test)]
+    if let Some(p) = test_secrets_file() {
+        let _g = TEST_SECRET_LOCK.lock().unwrap();
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(mut map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                if map.remove(name).is_some() {
+                    let _ = std::fs::write(&p, serde_json::to_string_pretty(&map).unwrap_or_default());
+                }
+            }
+        }
+        return;
+    }
     if let Some(e) = secret_entry(name) {
         let _ = e.delete_credential();
     }
@@ -1005,7 +1120,23 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
             Some(s) if s.enabled => (&s.policy, Some(s.phone_number.clone())),
             _ => return OutboundDecision::Denied("Signal is not connected.".to_string()),
         },
-        _ => return OutboundDecision::Denied(format!("Unknown channel \"{channel}\". Use whatsapp, telegram, discord, slack, matrix, mattermost, signal, or webhook.")),
+        "teams" => match &cfg.teams {
+            Some(t) if t.enabled => (&t.policy, t.has_webhook.then(|| "default".to_string())),
+            _ => return OutboundDecision::Denied("Microsoft Teams is not connected.".to_string()),
+        },
+        "gchat" => match &cfg.gchat {
+            Some(g) if g.enabled => (&g.policy, g.has_webhook.then(|| "default".to_string())),
+            _ => return OutboundDecision::Denied("Google Chat is not connected.".to_string()),
+        },
+        "irc" => match &cfg.irc {
+            Some(i) if i.enabled => (&i.policy, i.channels.first().cloned()),
+            _ => return OutboundDecision::Denied("IRC is not connected.".to_string()),
+        },
+        "zulip" => match &cfg.zulip {
+            Some(z) if z.enabled => (&z.policy, None),
+            _ => return OutboundDecision::Denied("Zulip is not connected.".to_string()),
+        },
+        _ => return OutboundDecision::Denied(format!("Unknown channel \"{channel}\". Use whatsapp, telegram, discord, slack, matrix, mattermost, signal, teams, gchat, irc, zulip, or webhook.")),
     };
 
     if policy.outbound_policy == OutboundPolicy::Disabled {
@@ -1074,6 +1205,10 @@ pub fn has_ai_outbound_configured() -> bool {
         || cfg.matrix.as_ref().is_some_and(|m| check_pol(m.enabled, &m.policy, false))
         || cfg.mattermost.as_ref().is_some_and(|m| check_pol(m.enabled, &m.policy, false))
         || cfg.signal.as_ref().is_some_and(|s| check_pol(s.enabled, &s.policy, true))
+        || cfg.teams.as_ref().is_some_and(|t| check_pol(t.enabled, &t.policy, t.has_webhook))
+        || cfg.gchat.as_ref().is_some_and(|g| check_pol(g.enabled, &g.policy, g.has_webhook))
+        || cfg.irc.as_ref().is_some_and(|i| check_pol(i.enabled, &i.policy, !i.channels.is_empty()))
+        || cfg.zulip.as_ref().is_some_and(|z| check_pol(z.enabled, &z.policy, false))
         || cfg.notify.iter().any(|n| n.allow_ai_send)
 }
 
@@ -1131,6 +1266,18 @@ pub fn describe_outbound_contacts_for_ai() -> String {
     }
     if let Some(s) = &cfg.signal {
         push_ch("signal", s.enabled, &s.policy, Some(&s.phone_number));
+    }
+    if let Some(t) = &cfg.teams {
+        push_ch("teams", t.enabled, &t.policy, t.has_webhook.then_some("default"));
+    }
+    if let Some(g) = &cfg.gchat {
+        push_ch("gchat", g.enabled, &g.policy, g.has_webhook.then_some("default"));
+    }
+    if let Some(i) = &cfg.irc {
+        push_ch("irc", i.enabled, &i.policy, i.channels.first().map(String::as_str));
+    }
+    if let Some(z) = &cfg.zulip {
+        push_ch("zulip", z.enabled, &z.policy, None);
     }
     let ai_hooks: Vec<String> = cfg
         .notify
@@ -1481,7 +1628,9 @@ pub async fn run_all(sessions: Sessions) {
         tokio::spawn(slack::run(sessions.clone(), h.wake.clone())),
         tokio::spawn(matrix::run(sessions.clone(), h.wake.clone())),
         tokio::spawn(mattermost::run(sessions.clone(), h.wake.clone())),
-        tokio::spawn(signal::run(sessions, h.wake.clone())),
+        tokio::spawn(signal::run(sessions.clone(), h.wake.clone())),
+        tokio::spawn(irc::run(sessions.clone(), h.wake.clone())),
+        tokio::spawn(zulip::run(sessions, h.wake.clone())),
     ];
     *h.tasks.lock().unwrap() = spawned;
 
@@ -1795,6 +1944,10 @@ pub async fn deliver_raw(channel: &str, target: &str, message: &str) -> Result<(
         "matrix" => matrix::send_to(target, message).await,
         "mattermost" => mattermost::send_to(target, message).await,
         "signal" => signal::send_to(target, message).await,
+        "teams" => teams::send_to(target, message).await,
+        "gchat" => gchat::send_to(target, message).await,
+        "irc" => irc::send_to(target, message).await,
+        "zulip" => zulip::send_to(target, message).await,
         "webhook" | "notify" => webhooks::send_named(target, "message", "", message).await.map(|_| ()),
         _ => Err(format!("Unsupported channel \"{channel}\".")),
     }
@@ -1909,6 +2062,30 @@ pub async fn tell_kind(event_kind: &str, text: &str) {
             }
         }
     }
+    if let Some(t) = &cfg.teams {
+        if t.enabled && t.has_webhook && t.policy.send_alerts && !in_quiet_hours(&t.policy.quiet_start, &t.policy.quiet_end) {
+            let _ = teams::send_to("default", text).await;
+        }
+    }
+    if let Some(g) = &cfg.gchat {
+        if g.enabled && g.has_webhook && g.policy.send_alerts && !in_quiet_hours(&g.policy.quiet_start, &g.policy.quiet_end) {
+            let _ = gchat::send_to("default", text).await;
+        }
+    }
+    if let Some(i) = &cfg.irc {
+        if i.enabled && i.policy.send_alerts && !in_quiet_hours(&i.policy.quiet_start, &i.policy.quiet_end) {
+            if let Some(target) = resolve_alert_target("irc", &i.policy, i.channels.first().map(String::as_str)) {
+                let _ = irc::send_to(&target, text).await;
+            }
+        }
+    }
+    if let Some(z) = &cfg.zulip {
+        if z.enabled && z.policy.send_alerts && !in_quiet_hours(&z.policy.quiet_start, &z.policy.quiet_end) {
+            if let Some(target) = resolve_alert_target("zulip", &z.policy, None) {
+                let _ = zulip::send_to(&target, text).await;
+            }
+        }
+    }
     if cfg.notify.iter().any(|n| webhooks::matches_event(n, event_kind)) {
         let _ = webhooks::notify_all(event_kind, "", text).await;
     }
@@ -1974,8 +2151,24 @@ pub fn view(cwd: &Path) -> Value {
     let mx_rt = rt.get("matrix").cloned().unwrap_or_else(ChannelRuntime::off);
     let mm_rt = rt.get("mattermost").cloned().unwrap_or_else(ChannelRuntime::off);
     let sg_rt = rt.get("signal").cloned().unwrap_or_else(ChannelRuntime::off);
+    let tm_rt = rt.get("teams").cloned().unwrap_or_else(|| {
+        if cfg.teams.as_ref().is_some_and(|t| t.enabled) {
+            ChannelRuntime { state: "connected".into(), detail: "Webhook ready (/v1/channels/teams/events)".into(), ..Default::default() }
+        } else {
+            ChannelRuntime::off()
+        }
+    });
+    let gc_rt = rt.get("gchat").cloned().unwrap_or_else(|| {
+        if cfg.gchat.as_ref().is_some_and(|g| g.enabled) {
+            ChannelRuntime { state: "connected".into(), detail: "Webhook ready (/v1/channels/gchat/events)".into(), ..Default::default() }
+        } else {
+            ChannelRuntime::off()
+        }
+    });
+    let ir_rt = rt.get("irc").cloned().unwrap_or_else(ChannelRuntime::off);
+    let zl_rt = rt.get("zulip").cloned().unwrap_or_else(ChannelRuntime::off);
 
-    let live_count = [&wa_rt, &tg_rt, &dc_rt, &sl_rt, &mx_rt, &mm_rt, &sg_rt]
+    let live_count = [&wa_rt, &tg_rt, &dc_rt, &sl_rt, &mx_rt, &mm_rt, &sg_rt, &tm_rt, &gc_rt, &ir_rt, &zl_rt]
         .iter()
         .filter(|r| r.state == "connected")
         .count();
@@ -2111,6 +2304,40 @@ pub fn view(cwd: &Path) -> Value {
             "policy": policy_json("signal", &s.policy),
             "runtime": sg_rt,
         })),
+        "teams": cfg.teams.as_ref().map(|t| json!({
+            "enabled": t.enabled,
+            "bot_name": t.bot_name,
+            "has_hmac": t.has_hmac,
+            "has_webhook": t.has_webhook,
+            "policy": policy_json("teams", &t.policy),
+            "runtime": tm_rt,
+        })),
+        "gchat": cfg.gchat.as_ref().map(|g| json!({
+            "enabled": g.enabled,
+            "space_name": g.space_name,
+            "has_token": g.has_token,
+            "has_webhook": g.has_webhook,
+            "policy": policy_json("gchat", &g.policy),
+            "runtime": gc_rt,
+        })),
+        "irc": cfg.irc.as_ref().map(|i| json!({
+            "enabled": i.enabled,
+            "server": i.server,
+            "port": i.port,
+            "use_tls": i.use_tls,
+            "nick": i.nick,
+            "channels": i.channels,
+            "policy": policy_json("irc", &i.policy),
+            "runtime": ir_rt,
+        })),
+        "zulip": cfg.zulip.as_ref().map(|z| json!({
+            "enabled": z.enabled,
+            "site_url": z.site_url,
+            "bot_email": z.bot_email,
+            "bot_name": z.bot_name,
+            "policy": policy_json("zulip", &z.policy),
+            "runtime": zl_rt,
+        })),
         "notify": cfg.notify.iter().map(|n| json!({
             "name": n.name,
             "kind": format!("{:?}", n.kind),
@@ -2178,6 +2405,22 @@ pub fn describe() -> String {
     match &cfg.signal {
         Some(sg) if sg.enabled => s.push_str(&format!("  Signal          {} ({})\n", sg.phone_number, sg.api_url)),
         _ => s.push_str("  Signal          not set up\n"),
+    }
+    match &cfg.teams {
+        Some(tm) if tm.enabled => s.push_str(&format!("  MS Teams        @{} (/v1/channels/teams/events)\n", tm.bot_name)),
+        _ => s.push_str("  MS Teams        not set up\n"),
+    }
+    match &cfg.gchat {
+        Some(gc) if gc.enabled => s.push_str(&format!("  Google Chat     {} (/v1/channels/gchat/events)\n", gc.space_name)),
+        _ => s.push_str("  Google Chat     not set up\n"),
+    }
+    match &cfg.irc {
+        Some(ir) if ir.enabled => s.push_str(&format!("  IRC             {}@{}:{} ({})\n", ir.nick, ir.server, ir.port, ir.channels.join(", "))),
+        _ => s.push_str("  IRC             not set up\n"),
+    }
+    match &cfg.zulip {
+        Some(zl) if zl.enabled => s.push_str(&format!("  Zulip           {} ({})\n", zl.bot_email, zl.site_url)),
+        _ => s.push_str("  Zulip           not set up\n"),
     }
     if cfg.notify.is_empty() {
         s.push_str("  Webhooks        none\n");
@@ -2311,6 +2554,18 @@ pub fn doctor() -> String {
     }
     if let Some(s) = &cfg.signal {
         check_ch(&mut lines, "signal", s.enabled, &[], &s.policy, Some(&s.phone_number));
+    }
+    if let Some(t) = &cfg.teams {
+        check_ch(&mut lines, "teams", t.enabled, &[], &t.policy, t.has_webhook.then_some("default"));
+    }
+    if let Some(g) = &cfg.gchat {
+        check_ch(&mut lines, "gchat", g.enabled, &[], &g.policy, g.has_webhook.then_some("default"));
+    }
+    if let Some(i) = &cfg.irc {
+        check_ch(&mut lines, "irc", i.enabled, &[], &i.policy, i.channels.first().map(String::as_str));
+    }
+    if let Some(z) = &cfg.zulip {
+        check_ch(&mut lines, "zulip", z.enabled, &["zulip:api_key"], &z.policy, None);
     }
 
     let pending = pending_pairs().len();

@@ -1,0 +1,853 @@
+//! Webhook-Triggered Automated Workflows for LS Code.
+//!
+//! Workflows live in `~/.lscode/workflows.json` and store their HMAC signing secrets securely in
+//! the OS keychain (with isolated test-home fallback during tests).
+//!
+//! External services (GitHub, Stripe, Sentry, CI/CD, or custom apps) POST JSON payloads to
+//! `POST /v1/webhooks/<slug>` on `lscode serve`. LS Code verifies the cryptographic HMAC-SHA256
+//! signature in constant time using `ring::hmac`, deduplicates retried delivery IDs, enforces
+//! per-workflow cooldowns, renders `{{payload.*}}` prompt templates with secret redaction, and
+//! executes an autonomous LS Code session in the configured project folder.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+use ring::hmac;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::daemon::Sessions;
+use crate::settings::{PermissionMode, home_dir};
+
+const MAX_WORKFLOWS: usize = 50;
+const MAX_RUN_HISTORY: usize = 20;
+const MAX_SEEN_DELIVERIES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookSource {
+    Github,
+    Stripe,
+    Sentry,
+    Custom,
+}
+
+impl WebhookSource {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "github" | "gh" => Self::Github,
+            "stripe" => Self::Stripe,
+            "sentry" => Self::Sentry,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Stripe => "stripe",
+            Self::Sentry => "sentry",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowRunRecord {
+    pub at: u64,
+    pub event: String,
+    pub delivery_id: String,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workflow {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub source: WebhookSource,
+    /// Allowed event names (e.g. `["push", "pull_request.opened"]`). Empty means all events.
+    #[serde(default)]
+    pub events: Vec<String>,
+    pub folder: String,
+    pub prompt_template: String,
+    pub mode: PermissionMode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_true")]
+    pub notify: bool,
+    pub created: u64,
+    #[serde(default)]
+    pub run_count: u64,
+    #[serde(default)]
+    pub last_run: Option<u64>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub last_result: Option<String>,
+    #[serde(default)]
+    pub recent_runs: Vec<WorkflowRunRecord>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+static WORKFLOW_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static SEEN_DELIVERIES: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn path() -> PathBuf {
+    home_dir().join("workflows.json")
+}
+
+fn fallback_secrets_path() -> PathBuf {
+    home_dir().join(".workflow-secrets.json")
+}
+
+pub fn load() -> Vec<Workflow> {
+    std::fs::read_to_string(path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn any_enabled() -> bool {
+    load().iter().any(|w| w.enabled)
+}
+
+fn save(list: &[Workflow]) -> Result<(), String> {
+    let dir = home_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare home dir: {e}"))?;
+    let body = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    let dest = path();
+    let tmp = dest.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, &body).map_err(|e| format!("Could not write workflows: {e}"))?;
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&dest, &body).map_err(|e| format!("Could not save workflows: {e}"))?;
+    }
+    Ok(())
+}
+
+fn valid_slug(raw: &str) -> Result<String, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.len() < 2 || s.len() > 64 || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')) {
+        return Err("Workflow slug must be 2-64 characters of lowercase letters, digits, hyphens, or underscores.".to_string());
+    }
+    Ok(s)
+}
+
+fn keyring_entry(id: &str) -> Option<keyring::Entry> {
+    #[cfg(test)]
+    let home = format!("@test:{}", home_dir().display());
+    #[cfg(not(test))]
+    let home = std::env::var("LSCODE_HOME").map(|h| format!("@{h}")).unwrap_or_default();
+    keyring::Entry::new("lscode", &format!("workflow:{id}{home}")).ok()
+}
+
+fn use_file_secret_store() -> bool {
+    #[cfg(test)]
+    {
+        crate::settings::TEST_HOME.with(|h| h.borrow().is_some())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+pub fn save_secret(id: &str, secret: &str) -> Result<(), String> {
+    if !use_file_secret_store() {
+        if let Some(entry) = keyring_entry(id) {
+            if entry.set_password(secret).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    let p = fallback_secrets_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut map: HashMap<String, String> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    map.insert(id.to_string(), secret.to_string());
+    let body = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&p, body).map_err(|e| format!("Could not store workflow secret: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn load_secret(id: &str, slug: &str) -> Option<String> {
+    let env_key = format!("LSCODE_WORKFLOW_SECRET_{}", slug.to_ascii_uppercase().replace('-', "_"));
+    if let Ok(v) = std::env::var(&env_key) {
+        if !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    if !use_file_secret_store() {
+        if let Some(entry) = keyring_entry(id) {
+            if let Ok(pw) = entry.get_password() {
+                if !pw.is_empty() {
+                    return Some(pw);
+                }
+            }
+        }
+    }
+    let map: HashMap<String, String> = std::fs::read_to_string(fallback_secrets_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    map.get(id).cloned().filter(|s| !s.is_empty())
+}
+
+fn delete_secret(id: &str) {
+    if !use_file_secret_store() {
+        if let Some(entry) = keyring_entry(id) {
+            let _ = entry.delete_credential();
+        }
+    }
+    let p = fallback_secrets_path();
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        if let Ok(mut map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+            if map.remove(id).is_some() {
+                let _ = std::fs::write(&p, serde_json::to_string_pretty(&map).unwrap_or_default());
+            }
+        }
+    }
+}
+
+pub fn generate_secret() -> String {
+    format!("whsec_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+pub struct NewWorkflow {
+    pub slug: String,
+    pub name: String,
+    pub source: WebhookSource,
+    pub events: Vec<String>,
+    pub folder: PathBuf,
+    pub prompt_template: String,
+    pub mode: PermissionMode,
+    pub cooldown_secs: u64,
+    pub notify: bool,
+    pub secret: Option<String>,
+}
+
+/// Adds a new webhook workflow and persists its signing secret securely.
+/// Returns `(workflow, signing_secret)` so the caller can show the secret once on creation.
+pub fn add(input: NewWorkflow) -> Result<(Workflow, String), String> {
+    let slug = valid_slug(&input.slug)?;
+    let prompt_template = input.prompt_template.trim().to_string();
+    if prompt_template.is_empty() {
+        return Err("Prompt template must not be empty.".to_string());
+    }
+    let name = if input.name.trim().is_empty() { slug.clone() } else { input.name.trim().to_string() };
+    let secret = input
+        .secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(generate_secret);
+
+    let _guard = WORKFLOW_LOCK.lock().unwrap();
+    let mut list = load();
+    if list.len() >= MAX_WORKFLOWS {
+        return Err(format!("Maximum of {MAX_WORKFLOWS} workflows reached. Remove an unused one first."));
+    }
+    if list.iter().any(|w| w.slug.eq_ignore_ascii_case(&slug)) {
+        return Err(format!("A workflow with slug \"{slug}\" already exists."));
+    }
+    let wf = Workflow {
+        id: format!("wf_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        slug,
+        name,
+        source: input.source,
+        events: input.events.into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect(),
+        folder: input.folder.display().to_string(),
+        prompt_template,
+        mode: input.mode,
+        enabled: true,
+        cooldown_secs: input.cooldown_secs,
+        notify: input.notify,
+        created: crate::history::now(),
+        run_count: 0,
+        last_run: None,
+        last_status: None,
+        last_result: None,
+        recent_runs: Vec::new(),
+    };
+    save_secret(&wf.id, &secret)?;
+    list.push(wf.clone());
+    save(&list)?;
+    Ok((wf, secret))
+}
+
+pub fn remove(id_or_slug: &str) -> Result<Workflow, String> {
+    let q = id_or_slug.trim();
+    let _guard = WORKFLOW_LOCK.lock().unwrap();
+    let mut list = load();
+    let Some(pos) = list.iter().position(|w| w.id == q || w.slug.eq_ignore_ascii_case(q)) else {
+        return Err(format!("No workflow matching \"{q}\" was found."));
+    };
+    let removed = list.remove(pos);
+    save(&list)?;
+    delete_secret(&removed.id);
+    Ok(removed)
+}
+
+pub fn set_enabled(id_or_slug: &str, enabled: bool) -> Result<Workflow, String> {
+    let q = id_or_slug.trim();
+    let _guard = WORKFLOW_LOCK.lock().unwrap();
+    let mut list = load();
+    let Some(wf) = list.iter_mut().find(|w| w.id == q || w.slug.eq_ignore_ascii_case(q)) else {
+        return Err(format!("No workflow matching \"{q}\" was found."));
+    };
+    wf.enabled = enabled;
+    let out = wf.clone();
+    save(&list)?;
+    Ok(out)
+}
+
+pub fn rotate_secret(id_or_slug: &str, custom: Option<&str>) -> Result<(Workflow, String), String> {
+    let q = id_or_slug.trim();
+    let list = load();
+    let Some(wf) = list.into_iter().find(|w| w.id == q || w.slug.eq_ignore_ascii_case(q)) else {
+        return Err(format!("No workflow matching \"{q}\" was found."));
+    };
+    let next = custom.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(generate_secret);
+    save_secret(&wf.id, &next)?;
+    Ok((wf, next))
+}
+
+fn record_run(id: &str, rec: WorkflowRunRecord) {
+    let _guard = WORKFLOW_LOCK.lock().unwrap();
+    let mut list = load();
+    if let Some(wf) = list.iter_mut().find(|w| w.id == id) {
+        wf.run_count = wf.run_count.saturating_add(1);
+        wf.last_run = Some(rec.at);
+        wf.last_status = Some(rec.status.clone());
+        wf.last_result = Some(rec.summary.clone());
+        wf.recent_runs.insert(0, rec);
+        wf.recent_runs.truncate(MAX_RUN_HISTORY);
+        let _ = save(&list);
+    }
+}
+
+pub fn find_by_slug(slug: &str) -> Option<Workflow> {
+    let s = slug.trim();
+    load().into_iter().find(|w| w.slug.eq_ignore_ascii_case(s))
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    let h = hex.trim();
+    if h.len() % 2 != 0 || h.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(h.len() / 2);
+    for pair in h.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+pub fn sign_hmac_sha256_hex(secret: &str, body: &[u8]) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, body);
+    let mut hex = String::with_capacity(tag.as_ref().len() * 2);
+    for b in tag.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn verify_hmac_hex(secret: &str, payload: &[u8], expected_hex: &str) -> bool {
+    let Some(sig_bytes) = decode_hex(expected_hex) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    hmac::verify(&key, payload, &sig_bytes).is_ok()
+}
+
+/// Cryptographically verifies an inbound webhook request for `source` using `ring::hmac::HMAC_SHA256`
+/// (constant-time signature verification). `headers` keys must be lowercased.
+pub fn verify_signature(source: WebhookSource, secret: &str, headers: &HashMap<String, String>, body: &[u8]) -> Result<(), String> {
+    if secret.is_empty() {
+        return Err("Workflow signing secret is missing.".to_string());
+    }
+    match source {
+        WebhookSource::Github => {
+            let sig = headers
+                .get("x-hub-signature-256")
+                .ok_or_else(|| "Missing X-Hub-Signature-256 header.".to_string())?;
+            let hex = sig.strip_prefix("sha256=").unwrap_or(sig);
+            if verify_hmac_hex(secret, body, hex) {
+                Ok(())
+            } else {
+                Err("Invalid GitHub HMAC-SHA256 signature.".to_string())
+            }
+        }
+        WebhookSource::Stripe => {
+            let hdr = headers
+                .get("stripe-signature")
+                .ok_or_else(|| "Missing Stripe-Signature header.".to_string())?;
+            let mut ts: Option<&str> = None;
+            let mut v1s: Vec<&str> = Vec::new();
+            for part in hdr.split(',') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    match k.trim() {
+                        "t" => ts = Some(v.trim()),
+                        "v1" => v1s.push(v.trim()),
+                        _ => {}
+                    }
+                }
+            }
+            let Some(t) = ts else {
+                return Err("Stripe-Signature header missing timestamp `t`.".to_string());
+            };
+            if let Ok(t_num) = t.parse::<u64>() {
+                let now = crate::history::now();
+                if now.abs_diff(t_num) > 300 {
+                    return Err("Stripe webhook timestamp is outside the 5-minute replay window.".to_string());
+                }
+            }
+            let mut signed_payload = Vec::with_capacity(t.len() + 1 + body.len());
+            signed_payload.extend_from_slice(t.as_bytes());
+            signed_payload.push(b'.');
+            signed_payload.extend_from_slice(body);
+            if v1s.iter().any(|sig| verify_hmac_hex(secret, &signed_payload, sig)) {
+                Ok(())
+            } else {
+                Err("Invalid Stripe-Signature v1 digest.".to_string())
+            }
+        }
+        WebhookSource::Sentry => {
+            let sig = headers
+                .get("sentry-hook-signature")
+                .ok_or_else(|| "Missing Sentry-Hook-Signature header.".to_string())?;
+            if verify_hmac_hex(secret, body, sig.trim()) {
+                Ok(())
+            } else {
+                Err("Invalid Sentry-Hook-Signature digest.".to_string())
+            }
+        }
+        WebhookSource::Custom => {
+            if let Some(sig) = headers.get("x-lscode-signature-256").or_else(|| headers.get("x-hub-signature-256")) {
+                let hex = sig.strip_prefix("sha256=").unwrap_or(sig);
+                if verify_hmac_hex(secret, body, hex) {
+                    return Ok(());
+                }
+                return Err("Invalid X-LSCode-Signature-256 signature.".to_string());
+            }
+            if let Some(raw) = headers.get("x-webhook-secret") {
+                let a = raw.trim().as_bytes();
+                let b = secret.as_bytes();
+                if a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 {
+                    return Ok(());
+                }
+                return Err("Invalid X-Webhook-Secret value.".to_string());
+            }
+            Err("Missing X-LSCode-Signature-256 or X-Webhook-Secret header.".to_string())
+        }
+    }
+}
+
+pub fn extract_event_name(source: WebhookSource, headers: &HashMap<String, String>, payload: &Value) -> String {
+    match source {
+        WebhookSource::Github => {
+            let base = headers.get("x-github-event").map(String::as_str).unwrap_or("event");
+            if let Some(act) = payload.get("action").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                format!("{base}.{act}")
+            } else {
+                base.to_string()
+            }
+        }
+        WebhookSource::Stripe => payload
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("event")
+            .to_string(),
+        WebhookSource::Sentry => {
+            let base = headers.get("sentry-hook-resource").map(String::as_str).unwrap_or("event");
+            if let Some(act) = payload.get("action").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                format!("{base}.{act}")
+            } else {
+                base.to_string()
+            }
+        }
+        WebhookSource::Custom => headers
+            .get("x-lscode-event")
+            .or_else(|| headers.get("x-event"))
+            .cloned()
+            .or_else(|| payload.get("event").or_else(|| payload.get("type")).and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| "webhook".to_string()),
+    }
+}
+
+pub fn extract_delivery_id(headers: &HashMap<String, String>) -> Option<String> {
+    for k in ["x-github-delivery", "x-lscode-delivery", "x-delivery-id", "request-id", "idempotency-key"] {
+        if let Some(v) = headers.get(k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn event_matches(filters: &[String], event: &str) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let ev = event.to_ascii_lowercase();
+    filters.iter().any(|f| {
+        let pat = f.trim().to_ascii_lowercase();
+        if pat == "*" || pat == ev {
+            return true;
+        }
+        if let Some(prefix) = pat.strip_suffix(".*") {
+            return ev == prefix || ev.starts_with(&format!("{prefix}."));
+        }
+        // Also match base event (e.g. filter `"pull_request"` matches `"pull_request.opened"`).
+        ev.starts_with(&format!("{pat}."))
+    })
+}
+
+fn check_and_record_delivery(slug: &str, delivery_id: &str) -> bool {
+    let key = format!("{slug}:{delivery_id}");
+    let mut seen = SEEN_DELIVERIES.lock().unwrap();
+    if seen.iter().any(|k| k == &key) {
+        return false; // duplicate!
+    }
+    seen.push_back(key);
+    while seen.len() > MAX_SEEN_DELIVERIES {
+        seen.pop_front();
+    }
+    true
+}
+
+fn json_path_value<'a>(root: &'a Value, dot_path: &str) -> Option<String> {
+    let mut cur = root;
+    for seg in dot_path.split('.') {
+        if seg.is_empty() {
+            continue;
+        }
+        if let Ok(idx) = seg.parse::<usize>() {
+            cur = cur.get(idx)?;
+        } else {
+            cur = cur.get(seg)?;
+        }
+    }
+    Some(match cur {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+/// Renders `{{event}}`, `{{source}}`, `{{delivery_id}}`, `{{workflow}}`, `{{payload_json}}`, and
+/// arbitrary `{{payload.a.b.c}}` placeholders safely (redacting any accidental secrets in payload).
+pub fn render_template(template: &str, workflow_name: &str, source: WebhookSource, event: &str, delivery_id: &str, payload: &Value) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let token = after[..close].trim();
+        let replacement = match token {
+            "event" => event.to_string(),
+            "source" => source.label().to_string(),
+            "delivery_id" => delivery_id.to_string(),
+            "workflow" => workflow_name.to_string(),
+            "payload_json" => {
+                let raw = serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".to_string());
+                crate::tools::clip(&raw, 6_000)
+            }
+            p if p.starts_with("payload.") => json_path_value(payload, &p["payload.".len()..]).unwrap_or_default(),
+            _ => format!("{{{{{token}}}}}"),
+        };
+        out.push_str(&crate::secrets::redact(&replacement).0);
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DispatchOutcome {
+    pub accepted: bool,
+    pub status_code: u16,
+    pub message: String,
+    pub event: String,
+    pub delivery_id: String,
+    pub prompt_preview: String,
+}
+
+/// Verifies and dispatches an inbound webhook delivery for `slug`.
+/// When `sessions` is `Some`, spawns an asynchronous headless LS Code workflow run immediately.
+/// When `dry_run` is true (or `sessions` is `None`), validates auth/filter/template without launching a session.
+pub fn handle_webhook_delivery(
+    slug: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+    sessions: Option<Sessions>,
+    dry_run: bool,
+) -> DispatchOutcome {
+    let Some(wf) = find_by_slug(slug) else {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 404,
+            message: format!("Unknown workflow \"{slug}\"."),
+            event: String::new(),
+            delivery_id: String::new(),
+            prompt_preview: String::new(),
+        };
+    };
+    if !wf.enabled {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 403,
+            message: format!("Workflow \"{}\" is disabled.", wf.slug),
+            event: String::new(),
+            delivery_id: String::new(),
+            prompt_preview: String::new(),
+        };
+    }
+    let Some(secret) = load_secret(&wf.id, &wf.slug) else {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 500,
+            message: "Workflow signing secret is not configured.".to_string(),
+            event: String::new(),
+            delivery_id: String::new(),
+            prompt_preview: String::new(),
+        };
+    };
+    if let Err(why) = verify_signature(wf.source, &secret, headers, body) {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 401,
+            message: why,
+            event: String::new(),
+            delivery_id: String::new(),
+            prompt_preview: String::new(),
+        };
+    }
+    let payload: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(body) }));
+    let event = extract_event_name(wf.source, headers, &payload);
+    let delivery_id = extract_delivery_id(headers).unwrap_or_else(|| format!("dlv_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+
+    if !event_matches(&wf.events, &event) {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 202,
+            message: format!("Ignored event \"{event}\" (not in workflow event filter)."),
+            event,
+            delivery_id,
+            prompt_preview: String::new(),
+        };
+    }
+    if !dry_run && !check_and_record_delivery(&wf.slug, &delivery_id) {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 202,
+            message: format!("Duplicate delivery \"{delivery_id}\" ignored."),
+            event,
+            delivery_id,
+            prompt_preview: String::new(),
+        };
+    }
+    let now = crate::history::now();
+    if !dry_run && wf.cooldown_secs > 0 {
+        if let Some(last) = wf.last_run {
+            if now.saturating_sub(last) < wf.cooldown_secs {
+                let left = wf.cooldown_secs - now.saturating_sub(last);
+                return DispatchOutcome {
+                    accepted: false,
+                    status_code: 202,
+                    message: format!("Skipped due to cooldown ({left}s remaining)."),
+                    event,
+                    delivery_id,
+                    prompt_preview: String::new(),
+                };
+            }
+        }
+    }
+
+    let prompt = render_template(&wf.prompt_template, &wf.name, wf.source, &event, &delivery_id, &payload);
+    let preview = crate::tools::clip(&prompt, 300);
+    if !dry_run {
+        if let Some(sess) = sessions {
+            let wf_clone = wf.clone();
+            let ev_clone = event.clone();
+            let dlv_clone = delivery_id.clone();
+            let prompt_clone = prompt.clone();
+            tokio::spawn(async move {
+                let folder = PathBuf::from(&wf_clone.folder);
+                let slot = format!("wf_{}", wf_clone.id);
+                let result = crate::schedule::run_headless_task(&sess, &folder, wf_clone.mode, &slot, &prompt_clone).await;
+                let ok = !result.starts_with("Not run:") && !result.starts_with("Did not finish") && !result.starts_with("Stopped");
+                record_run(
+                    &wf_clone.id,
+                    WorkflowRunRecord {
+                        at: crate::history::now(),
+                        event: ev_clone.clone(),
+                        delivery_id: dlv_clone,
+                        status: if ok { "ok".to_string() } else { "error".to_string() },
+                        summary: crate::tools::clip(&result, 400),
+                    },
+                );
+                if wf_clone.notify {
+                    crate::channels::tell(&format!(
+                        "Workflow \"{}\" ({} · {}):\n{}",
+                        wf_clone.name,
+                        wf_clone.source.label(),
+                        ev_clone,
+                        crate::tools::clip(&result, 800)
+                    ))
+                    .await;
+                }
+            });
+        } else {
+            record_run(
+                &wf.id,
+                WorkflowRunRecord {
+                    at: now,
+                    event: event.clone(),
+                    delivery_id: delivery_id.clone(),
+                    status: "queued".to_string(),
+                    summary: preview.clone(),
+                },
+            );
+        }
+    }
+    DispatchOutcome {
+        accepted: true,
+        status_code: 202,
+        message: format!("Workflow \"{}\" triggered for event \"{event}\".", wf.name),
+        event,
+        delivery_id,
+        prompt_preview: preview,
+    }
+}
+
+pub fn view(_cwd: &Path) -> Value {
+    let list = load();
+    json!({
+        "workflows": list.iter().map(|w| json!({
+            "id": w.id,
+            "slug": w.slug,
+            "name": w.name,
+            "source": w.source.label(),
+            "events": w.events,
+            "folder": w.folder,
+            "prompt_template": w.prompt_template,
+            "mode": w.mode.label(),
+            "enabled": w.enabled,
+            "cooldown_secs": w.cooldown_secs,
+            "notify": w.notify,
+            "run_count": w.run_count,
+            "last_run": w.last_run,
+            "last_status": w.last_status,
+            "last_result": w.last_result,
+            "recent_runs": w.recent_runs,
+            "endpoint": format!("/v1/webhooks/{}", w.slug),
+        })).collect::<Vec<_>>()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct HomeGuard;
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn webhook_hmac_verification_dedup_event_filter_and_template_rendering() {
+        let root = std::env::temp_dir().join(format!("lscode-wf-test-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        let _guard = HomeGuard;
+
+        let (wf, secret) = add(NewWorkflow {
+            slug: "pr-review".into(),
+            name: "PR Auto Reviewer".into(),
+            source: WebhookSource::Github,
+            events: vec!["pull_request.opened".into()],
+            folder: proj.clone(),
+            prompt_template: "Review PR #{{payload.number}} ({{payload.pull_request.title}}) on {{event}} [{{delivery_id}}]".into(),
+            mode: PermissionMode::Plan,
+            cooldown_secs: 0,
+            notify: false,
+            secret: None,
+        })
+        .unwrap();
+        assert_eq!(wf.slug, "pr-review");
+
+        let body = br#"{"action":"opened","number":42,"pull_request":{"title":"Fix race condition"}}"#;
+        let good_sig = format!("sha256={}", sign_hmac_sha256_hex(&secret, body));
+
+        // 1. Tampered signature is rejected with 401.
+        let mut bad_hdrs = HashMap::new();
+        bad_hdrs.insert("x-hub-signature-256".into(), "sha256=deadbeef".into());
+        bad_hdrs.insert("x-github-event".into(), "pull_request".into());
+        let r_bad = handle_webhook_delivery("pr-review", &bad_hdrs, body, None, false);
+        assert_eq!(r_bad.status_code, 401);
+        assert!(!r_bad.accepted);
+
+        // 2. Valid signature + matching event triggers and renders template cleanly.
+        let mut ok_hdrs = HashMap::new();
+        ok_hdrs.insert("x-hub-signature-256".into(), good_sig.clone());
+        ok_hdrs.insert("x-github-event".into(), "pull_request".into());
+        ok_hdrs.insert("x-github-delivery".into(), "deliv-100".into());
+        let r_ok = handle_webhook_delivery("pr-review", &ok_hdrs, body, None, false);
+        assert_eq!(r_ok.status_code, 202);
+        assert!(r_ok.accepted);
+        assert!(r_ok.prompt_preview.contains("Review PR #42 (Fix race condition) on pull_request.opened [deliv-100]"), "{}", r_ok.prompt_preview);
+
+        // 3. Duplicate delivery ID is ignored cleanly.
+        let r_dup = handle_webhook_delivery("pr-review", &ok_hdrs, body, None, false);
+        assert!(!r_dup.accepted && r_dup.message.contains("Duplicate"), "{:?}", r_dup);
+
+        // 4. Unmatched event is ignored cleanly.
+        let mut other_hdrs = HashMap::new();
+        other_hdrs.insert("x-hub-signature-256".into(), good_sig);
+        other_hdrs.insert("x-github-event".into(), "issues".into());
+        other_hdrs.insert("x-github-delivery".into(), "deliv-101".into());
+        let r_ign = handle_webhook_delivery("pr-review", &other_hdrs, body, None, false);
+        assert!(!r_ign.accepted && r_ign.message.contains("Ignored event"), "{:?}", r_ign);
+
+        // 5. Stripe timestamped HMAC verification works cleanly too.
+        let now = crate::history::now();
+        let stripe_body = br#"{"type":"invoice.payment_failed","id":"evt_1"}"#;
+        let signed_payload = format!("{now}.{}", std::str::from_utf8(stripe_body).unwrap());
+        let stripe_sig = sign_hmac_sha256_hex("whsec_stripe_demo", signed_payload.as_bytes());
+        let mut sh = HashMap::new();
+        sh.insert("stripe-signature".into(), format!("t={now},v1={stripe_sig}"));
+        assert!(verify_signature(WebhookSource::Stripe, "whsec_stripe_demo", &sh, stripe_body).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

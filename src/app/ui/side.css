@@ -50,7 +50,21 @@
 #sessions .session.row.current::before { opacity: 1; transform: none; }
 #sessions .session.row.current .m { color: var(--ink-2); }
 
-/* The cross at the end of the title. It shows under the pointer and for the keyboard, and asks once more before it deletes. */
+/* The pin and delete buttons at the end of the first line (siblings of .open, never nested). */
+#sessions .session.row .pin {
+  position: absolute; top: 5px; right: 30px; width: 22px; min-width: 22px; height: 24px; margin: 0; padding: 0;
+  display: grid; place-items: center;
+  border-radius: var(--r-1); color: var(--ink-3); opacity: 0;
+  transition: opacity 0.12s linear, background-color 0.12s linear, color 0.12s linear;
+}
+#sessions .session.row .pin svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+#sessions .session.row .pin.on { opacity: 0.92; color: var(--accent); }
+#sessions .session.row .pin.on svg { fill: currentColor; }
+#sessions .session.row:not(.live):has(> .del[hidden]) .pin { right: 5px; }
+#sessions .session.row:hover .pin, #sessions .session.row .pin:focus-visible { opacity: 1; }
+#sessions .session.row .pin:hover { background-color: var(--bg-4); color: var(--ink); }
+#sessions .session.row .pin.on:hover { color: var(--accent); }
+#sessions .session.row.pinned .t, #sessions .session.row:hover .t { padding-right: 48px; }
 #sessions .session.row .del {
   position: absolute; top: 5px; right: 5px; width: 24px; min-width: 24px; height: 24px; margin: 0; padding: 0;
   border-radius: var(--r-1); color: var(--ink-3); opacity: 0;
@@ -73,7 +87,13 @@
   animation: spin 1s linear infinite;
 }
 #sessions .session.row.live .when { color: var(--live); font-weight: 600; }
-#sessions .session.row.live { overflow: hidden; }
+/* The running light is clipped to the row, but the row is not made a scroll container: in the
+   scrolling grid of #sessions an `overflow: hidden` row has a minimum height of 0 (CSS Grid 1
+   section 6.6) and was squashed to 2px once the list scrolled. `clip` keeps its full height. While
+   the keyboard ring is on the row's button the clip gives way by 4px so the whole ring shows (WCAG
+   2.4.7); only then, so the running light does not run past the row's corners the rest of the time. */
+#sessions .session.row.live { overflow: clip; }
+#sessions .session.row.live:has(> .open:focus-visible) { overflow-clip-margin: 4px; }
 #sessions .session.row.live::after {
   content: ""; position: absolute; left: 14px; bottom: 2px; width: 42%; height: 1.5px; border-radius: 2px; pointer-events: none;
   background: linear-gradient(90deg, transparent, var(--live), transparent);
@@ -81,6 +101,8 @@
   animation: side-run 1.7s cubic-bezier(0.45, 0, 0.3, 1) infinite;
 }
 @keyframes side-run { from { transform: translateX(-110%); } to { transform: translateX(260%); } }
+/* A live row being deleted folds to nothing, so it clips the way every leaving row does. */
+#sessions .session.row.live.going { overflow: hidden; }
 /* It has stopped to ask something: no running light, a steady call instead. */
 #sessions .session.row.waiting .sign {
   top: 13px; right: 13px; width: 8px; height: 8px; background: var(--accent); -webkit-mask: none; mask: none;
@@ -113,3 +135,14 @@
 
 :root[data-theme="light"] #sessions .session.row.current { background-image: linear-gradient(100deg, transparent 38%, hsl(var(--h, 40) 70% 45% / 0.13)); }
 :root[data-theme="light"] #sessions .session.row .del:hover { background-color: rgba(40, 30, 60, 0.09); }
+#sessions .session.row .fork-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: 700 10.5px/1 var(--mono);
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex: none;
+}

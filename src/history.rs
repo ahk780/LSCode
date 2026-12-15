@@ -4,7 +4,7 @@
 //! conversation the model sees, and the transcript the screen shows. Sessions are listed per folder,
 //! newest first. Old ones are pruned so the folder does not grow without end.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -149,6 +149,8 @@ struct SavedHeader {
     messages: bool,
     #[serde(default, deserialize_with = "deserialize_user_task_count")]
     transcript: usize,
+    #[serde(default)]
+    parent_session: Option<String>,
 }
 
 fn deserialize_non_empty_seq<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -249,6 +251,9 @@ pub struct Saved {
     /// conversations resume seamlessly across turns and saved sessions.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub external_sessions: HashMap<String, String>,
+    /// When this conversation was forked with `/fork`, the ID of the parent session it branched from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +267,67 @@ pub struct SavedInfo {
     pub updated: u64,
     /// How many tasks the user gave in it.
     pub tasks: usize,
+    /// Parent session ID when this conversation was branched with `/fork`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
+    /// True when the user pinned this conversation to the top of the sidebar (also exempts it from pruning).
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+fn pinned_path(d: &Path) -> PathBuf {
+    // Dot-prefixed so older LSCode versions and session scanners ignore it.
+    d.join(".pinned.json")
+}
+
+/// Returns the set of pinned session IDs in `d`.
+pub fn load_pinned_in(d: &Path) -> HashSet<String> {
+    let Ok(bytes) = std::fs::read(pinned_path(d)) else { return HashSet::new() };
+    serde_json::from_slice::<HashSet<String>>(&bytes).unwrap_or_default()
+}
+
+pub fn is_pinned_in(d: &Path, id: &str) -> bool {
+    load_pinned_in(d).contains(id)
+}
+
+/// Pins or unpins a session without touching its JSON file or `updated` timestamp (so open windows
+/// never see a false conflict stamp and conversation ordering stays truthful).
+pub fn set_pinned(id: &str, pinned: bool) -> Result<bool, String> {
+    set_pinned_in(&dir(), id, pinned)
+}
+
+pub fn set_pinned_in(d: &Path, id: &str, pinned: bool) -> Result<bool, String> {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    if safe.is_empty() {
+        return Err("Invalid conversation ID.".to_string());
+    }
+    let mut set = load_pinned_in(d);
+    let changed = if pinned { set.insert(safe) } else { set.remove(&safe) };
+    if !changed {
+        return Ok(pinned);
+    }
+    std::fs::create_dir_all(d).map_err(|e| format!("could not create {}: {e}", d.display()))?;
+    let path = pinned_path(d);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = d.join(format!(".pinned.{}.{}.tmp", std::process::id(), seq));
+    let mut sorted: Vec<&str> = set.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let written = (|| -> std::io::Result<()> {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::new(f);
+        serde_json::to_writer(&mut w, &sorted).map_err(std::io::Error::other)?;
+        use std::io::Write;
+        w.flush()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not save pinned sessions: {e}"));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not save pinned sessions: {e}")
+    })?;
+    Ok(pinned)
 }
 
 pub fn sessions_dir() -> PathBuf {
@@ -341,6 +407,8 @@ pub fn save_in(d: &Path, s: &Saved) -> Result<(), String> {
                     title: s.title.clone(),
                     named: s.named,
                     updated: s.updated,
+                    parent_session: s.parent_session.clone(),
+                    pinned: false,
                 })
             };
             sync_index_from_disk(d);
@@ -418,9 +486,12 @@ pub fn info(id: &str) -> Option<SavedInfo> {
     let d = dir();
     sync_index_from_disk(&d);
     let path = file(id);
-    let (info, parsed) = read_info(&path);
+    let (mut info, parsed) = read_info(&path);
     if parsed {
         persist_index(&d);
+    }
+    if let Some(ref mut i) = info {
+        i.pinned = is_pinned_in(&d, &i.id);
     }
     info
 }
@@ -570,6 +641,9 @@ pub fn delete(id: &str) -> Result<bool, String> {
         if let Ok(mut cache) = META_CACHE.lock() {
             cache.remove(&path);
         }
+        if is_pinned_in(&d, id) {
+            let _ = set_pinned_in(&d, id, false);
+        }
         persist_index(&d);
     }
     res
@@ -591,7 +665,7 @@ fn read_info(path: &Path) -> (Option<SavedInfo>, bool) {
         if !s.messages {
             return None;
         }
-        Some(SavedInfo { tasks: s.transcript, id: s.id, cwd: s.cwd, title: s.title, named: s.named, updated: s.updated })
+        Some(SavedInfo { tasks: s.transcript, id: s.id, cwd: s.cwd, title: s.title, named: s.named, updated: s.updated, parent_session: s.parent_session, pinned: false })
     });
     if let Ok(mut cache) = META_CACHE.lock() {
         cache.insert(path.to_path_buf(), (stamp, info.clone()));
@@ -602,9 +676,12 @@ fn read_info(path: &Path) -> (Option<SavedInfo>, bool) {
 /// Every saved session, whichever folder it worked in, newest first: the user's conversations and
 /// the saved runs of scheduled tasks alike. A list a person reads uses [`conversations`].
 pub fn list_all() -> Vec<SavedInfo> {
-    let d = dir();
-    sync_index_from_disk(&d);
-    let Ok(entries) = std::fs::read_dir(&d) else { return Vec::new() };
+    list_all_in(&dir())
+}
+
+pub fn list_all_in(d: &Path) -> Vec<SavedInfo> {
+    sync_index_from_disk(d);
+    let Ok(entries) = std::fs::read_dir(d) else { return Vec::new() };
     let paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
@@ -613,6 +690,7 @@ pub fn list_all() -> Vec<SavedInfo> {
                 && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
         })
         .collect();
+    let pinned_set = load_pinned_in(d);
     let mut parsed_any = false;
     let mut out: Vec<SavedInfo> = Vec::with_capacity(paths.len());
     for p in &paths {
@@ -620,7 +698,8 @@ pub fn list_all() -> Vec<SavedInfo> {
         if parsed {
             parsed_any = true;
         }
-        if let Some(i) = info {
+        if let Some(mut i) = info {
+            i.pinned = pinned_set.contains(&i.id);
             out.push(i);
         }
     }
@@ -629,12 +708,12 @@ pub fn list_all() -> Vec<SavedInfo> {
         if cache.len() > paths.len().saturating_add(64) {
             let live: std::collections::HashSet<&PathBuf> = paths.iter().collect();
             let before = cache.len();
-            cache.retain(|k, _| k.parent() != Some(d.as_path()) || live.contains(k));
+            cache.retain(|k, _| k.parent() != Some(d) || live.contains(k));
             pruned_cache = cache.len() != before;
         }
     }
     if parsed_any || pruned_cache {
-        persist_index(&d);
+        persist_index(d);
     }
     out.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     out
@@ -700,10 +779,27 @@ fn maybe_prune_in(d: &Path) {
     }
 }
 
-/// Deletes the oldest files beyond the limit.
+/// Deletes the oldest unpinned session files beyond the limit (pinned sessions are always preserved).
 fn prune_in(d: &Path) {
     let Ok(entries) = std::fs::read_dir(d) else { return };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries.flatten().filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false)).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+    let pinned = load_pinned_in(d);
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            if p.extension().map(|x| x == "json").unwrap_or(false) {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with('.') {
+                    return false;
+                }
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                !pinned.contains(stem)
+            } else {
+                false
+            }
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
     if files.len() <= KEEP {
         return;
     }
@@ -741,6 +837,398 @@ pub fn ago(then: u64) -> String {
         _ => (secs / 86_400, "day"),
     };
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+// ---- Cross-Session BM25 Episodic Search (`session_search`) & Usage Analytics (`stats`) ----
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSearchHit {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub updated: u64,
+    pub score: f64,
+    pub snippets: Vec<String>,
+}
+
+fn tokenize_bm25(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+/// Pure-Rust BM25 + exact-phrase + recency ranked full-text search across saved conversations.
+/// Powers the `session_search` LLM tool and `/search <query>`, with automatic secret redaction.
+pub fn search_bm25(query: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> Vec<SessionSearchHit> {
+    search_bm25_in(&dir(), query, cwd_filter, limit, max_age_days)
+}
+
+pub fn search_bm25_in(sessions_root: &Path, query: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> Vec<SessionSearchHit> {
+    let q_trimmed = query.trim();
+    let q_terms = tokenize_bm25(q_trimmed);
+    if q_terms.is_empty() {
+        return Vec::new();
+    }
+    let q_low = q_trimmed.to_lowercase();
+    let cutoff = max_age_days.map(|d| now().saturating_sub(d.saturating_mul(86_400)));
+    let limit = limit.clamp(1, 25);
+
+    #[derive(Deserialize)]
+    struct LightDoc {
+        id: String,
+        cwd: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        updated: u64,
+        #[serde(default)]
+        messages: Vec<Msg>,
+    }
+
+    let Ok(rd) = std::fs::read_dir(sessions_root) else {
+        return Vec::new();
+    };
+    let mut docs: Vec<(LightDoc, HashMap<String, usize>, usize, Vec<String>)> = Vec::new();
+    let mut df: HashMap<String, usize> = HashMap::new();
+    let mut total_docs = 0usize;
+    let mut total_len = 0usize;
+
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else { continue };
+        let Ok(doc) = serde_json::from_str::<LightDoc>(&raw) else { continue };
+        if is_scheduled(&doc.id) {
+            continue;
+        }
+        if let Some(c) = cutoff {
+            if doc.updated < c {
+                continue;
+            }
+        }
+        if let Some(folder) = cwd_filter {
+            if !same_folder(&doc.cwd, folder) {
+                continue;
+            }
+        }
+
+        let mut tf: HashMap<String, usize> = HashMap::new();
+        let mut doc_len = 0usize;
+        let mut texts: Vec<String> = Vec::new();
+        // Title weighs 3x so matching session titles rank cleanly at the top.
+        for tok in tokenize_bm25(&doc.title) {
+            *tf.entry(tok).or_insert(0) += 3;
+            doc_len += 3;
+        }
+        for msg in &doc.messages {
+            let body = match msg {
+                Msg::User { content } | Msg::Images { content, .. } => format!("User: {content}"),
+                Msg::Assistant { content, .. } if !content.trim().is_empty() => format!("Assistant: {content}"),
+                _ => continue,
+            };
+            for tok in tokenize_bm25(&body) {
+                *tf.entry(tok).or_insert(0) += 1;
+                doc_len += 1;
+            }
+            texts.push(body);
+        }
+        if doc_len == 0 {
+            continue;
+        }
+        // Count ALL valid corpus documents for true BM25 IDF & avg_dl (even non-matching docs!).
+        total_docs += 1;
+        total_len += doc_len;
+        if !q_terms.iter().any(|t| tf.contains_key(t)) {
+            continue;
+        }
+        for term in &q_terms {
+            if tf.contains_key(term) {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+        docs.push((doc, tf, doc_len, texts));
+    }
+
+    if docs.is_empty() {
+        return Vec::new();
+    }
+    let n_docs = total_docs.max(docs.len()) as f64;
+    let avg_dl = (total_len as f64 / n_docs).max(1.0);
+    let k1 = 1.5;
+    let b = 0.75;
+    let now_ts = now();
+
+    let mut scored: Vec<SessionSearchHit> = docs
+        .into_iter()
+        .map(|(doc, tf, dl, texts)| {
+            let mut score = 0.0f64;
+            for term in &q_terms {
+                let f = *tf.get(term).unwrap_or(&0) as f64;
+                if f <= 0.0 {
+                    continue;
+                }
+                let doc_freq = *df.get(term).unwrap_or(&0) as f64;
+                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+                score += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl as f64 / avg_dl))));
+            }
+            // Exact phrase boost (Unicode-aware)
+            if q_low.len() >= 3 && (doc.title.to_lowercase().contains(&q_low) || texts.iter().any(|t| t.to_lowercase().contains(&q_low))) {
+                score *= 1.45;
+            }
+            // Mild recency preference (up to +15% for sessions in the last 7 days)
+            let age_days = now_ts.saturating_sub(doc.updated) as f64 / 86_400.0;
+            score *= 1.0 + 0.15 / (1.0 + age_days / 7.0);
+
+            let mut snippets = Vec::new();
+            for t in &texts {
+                if let Some(sn) = extract_snippet(t, &q_low).or_else(|| q_terms.iter().find_map(|qt| extract_snippet(t, qt))) {
+                    let (redacted, _) = crate::secrets::redact(&sn);
+                    if !snippets.contains(&redacted) {
+                        snippets.push(redacted);
+                        if snippets.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            SessionSearchHit { id: doc.id, title: doc.title, cwd: doc.cwd, updated: doc.updated, score, snippets }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.updated.cmp(&a.updated)));
+    scored.truncate(limit);
+    scored
+}
+
+/// Reads a compact, secret-redacted excerpt from a specific past session by ID (for `session_search` drill-down).
+#[allow(dead_code)]
+pub fn read_session_excerpt(id: &str, max_chars: usize) -> Result<String, String> {
+    read_session_excerpt_in(&dir(), id, max_chars)
+}
+
+/// Reads a compact, secret-redacted excerpt from `sessions_root/<id>.json` (safe on blocking pool threads).
+pub fn read_session_excerpt_in(sessions_root: &Path, id: &str, max_chars: usize) -> Result<String, String> {
+    if id.is_empty() || id.contains(['/', '\\', '.']) {
+        return Err(format!("Invalid session id \"{id}\"."));
+    }
+    let path = sessions_root.join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("No saved session found with id \"{id}\": {e}"))?;
+    let saved: Saved = serde_json::from_str(&text).map_err(|e| format!("Could not read session \"{id}\": {e}"))?;
+    let mut out = format!("Session {} ({}, updated {})\nFolder: {}\nModel: {}\n\n", saved.id, saved.title, ago(saved.updated), saved.cwd, saved.model);
+    for msg in &saved.messages {
+        match msg {
+            Msg::User { content } | Msg::Images { content, .. } => {
+                out.push_str(&format!("User: {}\n\n", crate::tools::clip(content.trim(), 600)));
+            }
+            Msg::Assistant { content, .. } if !content.trim().is_empty() => {
+                out.push_str(&format!("Assistant: {}\n\n", crate::tools::clip(content.trim(), 900)));
+            }
+            _ => {}
+        }
+        if out.len() >= max_chars {
+            break;
+        }
+    }
+    let (clean, _) = crate::secrets::redact(&crate::tools::clip(&out, max_chars));
+    Ok(clean)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct UsageStats {
+    pub sessions: usize,
+    pub total_turns: usize,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub models: Vec<(String, usize, f64)>,
+    pub projects: Vec<(String, usize)>,
+}
+
+/// Aggregates usage, token, cache hit rate, cost, and top models across saved sessions (`lscode stats` / `/stats`).
+pub fn compute_stats(days: Option<u64>) -> UsageStats {
+    compute_stats_in(&dir(), days)
+}
+
+pub fn compute_stats_in(sessions_root: &Path, days: Option<u64>) -> UsageStats {
+    // Zero-allocation streaming turn counter: skips multi-MB base64 images & tool outputs cleanly.
+    fn count_user_messages<'de, D>(de: D) -> Result<usize, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MsgItem(bool);
+        impl<'de> Deserialize<'de> for MsgItem {
+            fn deserialize<D2: serde::Deserializer<'de>>(d2: D2) -> Result<Self, D2::Error> {
+                struct MV;
+                impl<'de> serde::de::Visitor<'de> for MV {
+                    type Value = MsgItem;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a message")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<MsgItem, A::Error> {
+                        let mut is_user = false;
+                        while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            if k == "role" {
+                                if let Ok(v) = map.next_value::<std::borrow::Cow<'de, str>>() {
+                                    if v == "user" || v == "images" {
+                                        is_user = true;
+                                    }
+                                }
+                            } else {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                        Ok(MsgItem(is_user))
+                    }
+                }
+                d2.deserialize_any(MV)
+            }
+        }
+        struct SeqV;
+        impl<'de> serde::de::Visitor<'de> for SeqV {
+            type Value = usize;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a message list")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+                let mut n = 0usize;
+                while let Some(MsgItem(u)) = seq.next_element()? {
+                    if u {
+                        n += 1;
+                    }
+                }
+                Ok(n)
+            }
+        }
+        de.deserialize_seq(SeqV)
+    }
+
+    #[derive(Deserialize)]
+    struct StatDoc {
+        id: String,
+        #[serde(default)]
+        cwd: String,
+        #[serde(default)]
+        updated: u64,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        totals: Totals,
+        #[serde(default, deserialize_with = "count_user_messages")]
+        messages: usize,
+    }
+
+    let cutoff = days.map(|d| now().saturating_sub(d.saturating_mul(86_400)));
+    let Ok(rd) = std::fs::read_dir(sessions_root) else {
+        return UsageStats::default();
+    };
+    let mut stats = UsageStats::default();
+    let mut by_model: HashMap<String, (usize, f64)> = HashMap::new();
+    let mut by_project: HashMap<String, (String, usize)> = HashMap::new();
+
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&p) else { continue };
+        let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let Ok(doc) = serde_json::from_reader::<_, StatDoc>(reader) else { continue };
+        if is_scheduled(&doc.id) {
+            continue;
+        }
+        if let Some(c) = cutoff {
+            if doc.updated < c {
+                continue;
+            }
+        }
+        stats.sessions += 1;
+        stats.total_turns += doc.messages;
+        stats.input_tokens += doc.totals.input_tokens;
+        stats.cached_tokens += doc.totals.cached_tokens;
+        stats.output_tokens += doc.totals.output_tokens;
+        stats.cost_usd += doc.totals.value_usd;
+        if !doc.model.trim().is_empty() {
+            let e = by_model.entry(doc.model.clone()).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += doc.totals.value_usd;
+        }
+        if !doc.cwd.trim().is_empty() {
+            let norm = doc.cwd.trim().trim_end_matches(['/', '\\']).replace('\\', "/");
+            let key = if cfg!(windows) { norm.to_ascii_lowercase() } else { norm.clone() };
+            let e = by_project.entry(key).or_insert_with(|| (doc.cwd.clone(), 0));
+            e.1 += 1;
+        }
+    }
+
+    stats.models = by_model.into_iter().map(|(m, (c, usd))| (m, c, usd)).collect();
+    stats.models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)));
+    stats.projects = by_project.into_values().collect();
+    stats.projects.sort_by(|a, b| b.1.cmp(&a.1));
+    stats
+}
+
+impl UsageStats {
+    pub fn format_report(&self, days: Option<u64>) -> String {
+        let span = match days {
+            Some(d) => format!("last {d} day{}", if d == 1 { "" } else { "s" }),
+            None => "all saved sessions".to_string(),
+        };
+        let cache_pct = if self.input_tokens > 0 {
+            (self.cached_tokens as f64 / self.input_tokens as f64) * 100.0
+        } else {
+            0.0
+        };
+        let fmt_tok = |n: u64| -> String {
+            if n >= 1_000_000 {
+                format!("{:.2}M", n as f64 / 1_000_000.0)
+            } else if n >= 1_000 {
+                format!("{:.1}k", n as f64 / 1_000.0)
+            } else {
+                n.to_string()
+            }
+        };
+        let mut out = format!(
+            "LS Code Usage Analytics ({span})\n  Sessions: {}   ·   User turns: {}\n  Tokens:   {} input ({:.0}% cached)   ·   {} output\n  Cost:     ${:.4}",
+            self.sessions,
+            self.total_turns,
+            fmt_tok(self.input_tokens),
+            cache_pct,
+            fmt_tok(self.output_tokens),
+            self.cost_usd
+        );
+        if !self.models.is_empty() {
+            out.push_str("\n\nTop models:");
+            for (m, count, usd) in self.models.iter().take(8) {
+                out.push_str(&format!("\n  - {m:<34} {count:>3} session{}   (${usd:.4})", if *count == 1 { " " } else { "s" }));
+            }
+        }
+        if !self.projects.is_empty() {
+            out.push_str("\n\nTop workspaces:");
+            for (proj, count) in self.projects.iter().take(5) {
+                out.push_str(&format!("\n  - {:<42} {count:>3} session{}", short_folder(proj, 40), if *count == 1 { "" } else { "s" }));
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -815,5 +1303,99 @@ mod tests {
         let hit = extract_snippet(uni, "needle").unwrap();
         assert!(hit.contains("needle"));
         assert!(extract_snippet("nothing matches", "xyz").is_none());
+    }
+
+    #[test]
+    fn bm25_session_search_ranks_relevant_sessions_and_computes_stats() {
+        let root = std::env::temp_dir().join(format!("lscode-bm25-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let make = |id: &str, title: &str, user_msg: &str, model: &str, inp: u64, out: u64, cost: f64| {
+            let s = Saved {
+                id: id.into(),
+                cwd: root.display().to_string(),
+                title: title.into(),
+                named: false,
+                updated: now(),
+                model: model.into(),
+                messages: vec![Msg::User { content: user_msg.into() }, Msg::Assistant { content: "Done.".into(), tool_calls: Vec::new(), reasoning_details: Vec::new() }],
+                transcript: Vec::new(),
+                totals: Totals { input_tokens: inp, output_tokens: out, cached_tokens: inp / 2, value_usd: cost, ..Totals::default() },
+                goal: None,
+                settings: None,
+                summary: None,
+                ledger: Default::default(),
+                timers: Default::default(),
+                external_sessions: HashMap::new(),
+                parent_session: None,
+            };
+            std::fs::write(root.join(format!("{id}.json")), serde_json::to_string(&s).unwrap()).unwrap();
+        };
+        make("s_1", "Fix PostgreSQL migration lock", "Investigate deadlock in postgres migration script", "sub:codex/gpt-6.3-astra", 10_000, 500, 0.0);
+        make("s_2", "CSS navbar alignment", "Center the navbar button on mobile", "sub:agy/gemini-4-neon", 4_000, 300, 0.02);
+
+        let hits = search_bm25_in(&root, "postgres migration deadlock", None, 5, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "s_1");
+        assert!(!hits[0].snippets.is_empty());
+
+        let st = compute_stats_in(&root, None);
+        assert_eq!(st.sessions, 2);
+        assert_eq!(st.total_turns, 2);
+        assert_eq!(st.input_tokens, 14_000);
+        assert_eq!(st.output_tokens, 800);
+        assert!(st.format_report(None).contains("50% cached"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave4_session_pinning_preserves_updated_and_exempts_from_pruning() {
+        let root = std::env::temp_dir().join(format!("lscode-pin-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let total = KEEP + 6;
+        for i in 0..total {
+            let id = format!("s_{i:04}");
+            let s = Saved {
+                id: id.clone(),
+                cwd: root.display().to_string(),
+                title: format!("Session {i}"),
+                named: false,
+                updated: 1_700_000_000 + (i as u64),
+                model: "m".into(),
+                messages: vec![Msg::User { content: "hi".into() }],
+                transcript: vec![Event::UserMessage("hi".into())],
+                totals: Totals::default(),
+                goal: None,
+                settings: None,
+                summary: None,
+                ledger: Default::default(),
+                timers: Default::default(),
+                external_sessions: HashMap::new(),
+                parent_session: None,
+            };
+            std::fs::write(root.join(format!("{id}.json")), serde_json::to_string(&s).unwrap()).unwrap();
+        }
+        // Pin the very first session (`s_0000`) and verify its JSON mtime & `updated` are untouched.
+        let p0 = root.join("s_0000.json");
+        let mtime_before = std::fs::metadata(&p0).unwrap().modified().unwrap();
+        assert_eq!(set_pinned_in(&root, "s_0000", true).unwrap(), true);
+        let mtime_after = std::fs::metadata(&p0).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after, "pinning must not mutate session JSON file mtime");
+
+        // Verify list_all_in marks s_0000 as pinned and leaves s_0001 unpinned.
+        let before = list_all_in(&root);
+        let info0 = before.iter().find(|s| s.id == "s_0000").unwrap();
+        assert!(info0.pinned && info0.updated == 1_700_000_000);
+        assert!(!before.iter().find(|s| s.id == "s_0001").unwrap().pinned);
+
+        // Run prune_in: s_0000 MUST survive even when older than KEEP unpinned files.
+        prune_in(&root);
+        assert!(p0.is_file(), "pinned session must be exempt from pruning");
+        let remaining_unpinned = list_all_in(&root).into_iter().filter(|s| !s.pinned).count();
+        assert_eq!(remaining_unpinned, KEEP, "unpinned count should be pruned to KEEP");
+
+        // Unpin works cleanly too.
+        assert_eq!(set_pinned_in(&root, "s_0000", false).unwrap(), false);
+        assert!(!is_pinned_in(&root, "s_0000"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

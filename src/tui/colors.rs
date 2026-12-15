@@ -110,30 +110,49 @@ pub fn to_16(r: u8, g: u8, b: u8) -> Color {
     BASIC.iter().min_by_key(|(_, c)| distance((r, g, b), *c)).map(|(c, _)| *c).unwrap_or(Color::Gray)
 }
 
-/// Whether a background is one of the theme's highlights (the chosen row, text picked with the mouse).
+/// Whether a background is one of the theme's highlights (the chosen row, text picked with the mouse),
+/// in either palette.
 fn is_highlight(c: Color) -> bool {
-    c == theme::SELECT || c == theme::PICK
+    [theme::DARK.select, theme::DARK.pick, theme::LIGHT.select, theme::LIGHT.pick].contains(&c)
 }
 
 /// Fast-path lookup for the fixed RGB theme constants so `adapt` never runs Euclidean
-/// nearest-colour searches across thousands of terminal cells every frame.
+/// nearest-colour searches across thousands of terminal cells every frame. Both palettes are here,
+/// each with the nearest of the 256 that keeps its text readable where it is drawn.
 #[inline]
 fn fast_256(c: Color) -> Color {
+    use theme::{dark, light};
     match c {
-        theme::AMBER => Color::Indexed(215),
-        theme::PLUM => Color::Indexed(141),
-        theme::GREEN => Color::Indexed(114),
-        theme::RED => Color::Indexed(203),
-        theme::BLUE => Color::Indexed(111),
-        theme::TEXT => Color::Indexed(254),
-        theme::DIM => Color::Indexed(103),
-        theme::FAINT => Color::Indexed(60),
-        theme::SELECT => Color::Indexed(60),
-        theme::PICK => Color::Indexed(61),
-        theme::BAND => Color::Indexed(235),
-        theme::DIFF_ADD_BG => Color::Indexed(22),
-        theme::DIFF_DEL_BG => Color::Indexed(52),
-        Color::Rgb(205, 214, 244) => Color::Indexed(189),
+        dark::AMBER => Color::Indexed(215),
+        dark::PLUM => Color::Indexed(141),
+        dark::GREEN => Color::Indexed(114),
+        dark::RED => Color::Indexed(203),
+        dark::BLUE => Color::Indexed(111),
+        dark::TEXT => Color::Indexed(254),
+        dark::DIM => Color::Indexed(103),
+        // #878787: 5.45:1 on #0C0C0C (the 60 it had was 3.24:1).
+        dark::FAINT => Color::Indexed(102),
+        dark::CODE => Color::Indexed(189),
+        dark::SELECT => Color::Indexed(60),
+        dark::PICK => Color::Indexed(61),
+        dark::BAND => Color::Indexed(235),
+        dark::DIFF_ADD_BG => Color::Indexed(22),
+        dark::DIFF_DEL_BG => Color::Indexed(52),
+        // Light: dark inks that keep their hue (the nearest by distance would turn the green grey).
+        light::AMBER => Color::Indexed(94),
+        light::PLUM => Color::Indexed(55),
+        light::GREEN => Color::Indexed(22),
+        light::RED => Color::Indexed(88),
+        light::BLUE => Color::Indexed(24),
+        light::TEXT => Color::Indexed(234),
+        light::DIM => Color::Indexed(239),
+        light::FAINT => Color::Indexed(240),
+        light::CODE => Color::Indexed(238),
+        light::SELECT => Color::Indexed(254),
+        light::PICK => Color::Indexed(189),
+        light::BAND => Color::Indexed(255),
+        light::DIFF_ADD_BG => Color::Indexed(194),
+        light::DIFF_DEL_BG => Color::Indexed(224),
         Color::Rgb(r, g, b) => Color::Indexed(to_256(r, g, b)),
         other => other,
     }
@@ -141,15 +160,24 @@ fn fast_256(c: Color) -> Color {
 
 #[inline]
 fn fast_16(c: Color) -> Color {
+    use theme::{dark, light};
     match c {
-        theme::AMBER => Color::LightYellow,
-        theme::PLUM => Color::LightMagenta,
-        theme::GREEN => Color::LightGreen,
-        theme::RED => Color::LightRed,
-        theme::BLUE => Color::LightBlue,
-        theme::TEXT | Color::Rgb(205, 214, 244) => Color::White,
-        theme::DIM => Color::Gray,
-        theme::FAINT => Color::DarkGray,
+        dark::AMBER => Color::LightYellow,
+        dark::PLUM => Color::LightMagenta,
+        dark::GREEN => Color::LightGreen,
+        dark::RED => Color::LightRed,
+        dark::BLUE => Color::LightBlue,
+        dark::TEXT | dark::CODE => Color::White,
+        dark::DIM => Color::Gray,
+        dark::FAINT => Color::DarkGray,
+        // On a light terminal the bright basic colours are washed out and yellow cannot be read, so
+        // text takes the terminal's own colour and the rest the dark basic colours.
+        light::TEXT | light::CODE => Color::Reset,
+        light::DIM | light::FAINT => Color::Black,
+        light::AMBER => Color::Magenta,
+        light::PLUM | light::BLUE => Color::Blue,
+        light::GREEN => Color::Green,
+        light::RED => Color::Red,
         Color::Rgb(r, g, b) => to_16(r, g, b),
         other => other,
     }
@@ -180,9 +208,10 @@ pub fn adapt(buf: &mut Buffer, depth: Depth) {
                 }
                 if let Color::Rgb(..) = cell.bg {
                     // Only eight backgrounds are safe everywhere. A highlight becomes blue with bright
-                    // text on it; any other tint is left out.
+                    // text on it (white unless it is one of the bright colours, whichever palette
+                    // it came from); any other tint is left out.
                     cell.bg = if highlight { Color::Blue } else { Color::Reset };
-                    if highlight && matches!(cell.fg, Color::Black | Color::DarkGray | Color::Blue | Color::Gray) {
+                    if highlight && !matches!(cell.fg, Color::White | Color::LightYellow | Color::LightGreen | Color::LightRed | Color::LightMagenta | Color::LightCyan) {
                         cell.fg = Color::White;
                     }
                 }
@@ -243,14 +272,14 @@ mod tests {
     fn the_highlighted_row_can_be_seen_at_every_depth() {
         let draw = |depth| {
             let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
-            buf.set_string(0, 0, "ab", Style::new().fg(theme::AMBER).bg(theme::SELECT));
-            buf.set_string(2, 0, "cd", Style::new().fg(theme::DIM));
+            buf.set_string(0, 0, "ab", Style::new().fg(theme::dark::AMBER).bg(theme::dark::SELECT));
+            buf.set_string(2, 0, "cd", Style::new().fg(theme::dark::DIM));
             adapt(&mut buf, depth);
             (buf[(0, 0)].clone(), buf[(2, 0)].clone())
         };
         // Full colour: untouched.
         let (sel, plain) = draw(Depth::True);
-        assert!(sel.bg == theme::SELECT && plain.fg == theme::DIM);
+        assert!(sel.bg == theme::dark::SELECT && plain.fg == theme::dark::DIM);
         // 256 colours: a background that is one of the 256 and is not near-black.
         let (sel, plain) = draw(Depth::C256);
         assert!(sel.bg == Color::Indexed(60) && matches!(sel.fg, Color::Indexed(_)) && matches!(plain.fg, Color::Indexed(_)) && plain.bg == Color::Reset);
@@ -260,5 +289,63 @@ mod tests {
         // No colour: the highlight is reversed text.
         let (sel, plain) = draw(Depth::None);
         assert!(sel.modifier.contains(Modifier::REVERSED) && sel.fg == Color::Reset && !plain.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn both_palettes_stay_readable_in_256_colours() {
+        use theme::measure::of;
+        let to = fast_256;
+        let inks = |p: &theme::Palette| [p.text, p.dim, p.faint, p.amber, p.plum, p.green, p.red, p.blue, p.code];
+        let mut bad = Vec::new();
+        let mut need = |what: String, fg: Color, bg: Color| {
+            assert!(matches!(fg, Color::Indexed(_)), "{what}: every theme colour has its own index");
+            let r = of(fg, bg);
+            if r < 4.5 {
+                bad.push(format!("{what}: {fg:?} on {bg:?} is {r:.2}:1"));
+            }
+        };
+        // The page is the terminal's own background, whatever the depth.
+        for page in [Color::Rgb(12, 12, 12), Color::Rgb(0, 0, 0), Color::Rgb(30, 30, 30)] {
+            for ink in inks(&theme::DARK) {
+                need(format!("dark {ink:?}"), to(ink), page);
+            }
+        }
+        let l = theme::LIGHT;
+        for page in [Color::Rgb(255, 255, 255), Color::Rgb(250, 250, 250), Color::Rgb(253, 246, 227)] {
+            for ink in inks(&l) {
+                need(format!("light {ink:?}"), to(ink), page);
+            }
+        }
+        // The light bars, as the 256-colour terminal shows them.
+        for ink in [l.text, l.amber, l.green, l.red] {
+            need(format!("light {ink:?} on the chosen row"), to(ink), to(l.select));
+        }
+        need("light typed text".into(), to(l.text), to(l.band));
+        need("light › of typed text".into(), to(l.amber), to(l.band));
+        need("light picked text".into(), to(l.text), to(l.pick));
+        need("light added line".into(), to(l.green), to(l.diff_add_bg));
+        need("light removed line".into(), to(l.red), to(l.diff_del_bg));
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn the_light_palette_on_a_16_colour_terminal() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+        buf.set_string(0, 0, "ab", Style::new().fg(theme::light::TEXT));
+        buf.set_string(2, 0, "cd", Style::new().fg(theme::light::AMBER).bg(theme::light::SELECT));
+        buf.set_string(4, 0, "ef", Style::new().fg(theme::light::TEXT).bg(theme::light::BAND));
+        buf.set_string(6, 0, "gh", Style::new().fg(theme::light::FAINT));
+        adapt(&mut buf, Depth::C16);
+        // Text takes the terminal's own colour: it is made to be read on that terminal's background.
+        assert_eq!(buf[(0, 0)].fg, Color::Reset);
+        // The chosen row is the blue bar with white text, as on a dark terminal.
+        assert_eq!((buf[(2, 0)].bg, buf[(2, 0)].fg), (Color::Blue, Color::White));
+        // Any other tint is left out, and no 24-bit colour, no washed-out bright colour, is left.
+        assert_eq!((buf[(4, 0)].bg, buf[(4, 0)].fg), (Color::Reset, Color::Reset));
+        assert_eq!(buf[(6, 0)].fg, Color::Black);
+        for cell in buf.content.iter() {
+            assert!(!matches!(cell.fg, Color::Rgb(..) | Color::Yellow | Color::LightYellow | Color::White) || cell.bg == Color::Blue, "{cell:?}");
+            assert!(!matches!(cell.bg, Color::Rgb(..)));
+        }
     }
 }

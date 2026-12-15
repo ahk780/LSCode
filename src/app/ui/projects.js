@@ -102,12 +102,15 @@ function listItems() {
     if (known.has(r.saved) || (r.saved && r.saved === current) || !fits(r.title, r.cwd)) continue;
     items.push({ key: `run:${r.id}`, title: r.title, cwd: r.cwd, live: r, state: r.waiting ? "waiting" : "working" });
   }
-  for (const s of newestFirst(S.sessions)) {
+  const ordered = newestFirst(S.sessions);
+  const pinnedList = ordered.filter((s) => s.pinned);
+  const regularList = ordered.filter((s) => !s.pinned);
+  for (const s of [...pinnedList, ...regularList]) {
     if (!fits(s.title, s.cwd)) continue;
     const isCurrent = s.id === current;
     const live = isCurrent ? null : liveOf(s.id);
     const state = isCurrent ? (S.busy ? (S.question || S.permission ? "waiting" : "working") : "idle") : live ? (live.waiting ? "waiting" : "working") : "idle";
-    items.push({ key: s.id, saved: s, title: s.title, cwd: s.cwd, current: isCurrent, live, state, when: ago(s.updated), canDelete: !isCurrent && !live });
+    items.push({ key: s.id, saved: s, pinned: !!s.pinned, title: s.title, cwd: s.cwd, current: isCurrent, live, state, when: ago(s.updated), canDelete: !isCurrent && !live });
   }
   // The row the user has just chosen is the open one from the click on, before the program answers.
   if (S.opening && S.opening.key) for (const it of items) { it.current = it.key === S.opening.key; if (it.current) it.canDelete = false; }
@@ -138,15 +141,32 @@ function makeRow(key) {
   const t = el("span", "t");
   const m = el("span", "m");
   const when = el("span", "when");
+  const fork = el("span", "fork-tag", "⎇");
+  fork.hidden = true;
   const proj = el("span", "proj");
   proj.append(el("i", "pbadge"), el("span", "pname"));
-  m.append(when, proj);
+  m.append(when, fork, proj);
   open.append(t, m);
   open.addEventListener("click", () => { if (row.item) openItem(row.item); });
-  // At the end of the first line: the sign that it is working, or the cross that deletes it.
+  // At the end of the first line: the sign that it is working, the pin toggle, and the cross that deletes it.
+  // Both pin and del are siblings of .open (never nested inside <button class="open">).
   const sign = el("i", "sign");
   sign.setAttribute("aria-hidden", "true");
+  const pin = el("button", "pin");
+  pin.type = "button";
+  pin.title = "Pin conversation to top";
+  pin.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 2.5h5l-.8 4.2 2.1 2.1v1.2H8.6v3.5L8 14.5l-.6-1V10H4.2V8.8l2.1-2.1z"/></svg>';
+  pin.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const it = row.item;
+    if (!it || !it.saved) return;
+    const next = !it.saved.pinned;
+    it.saved.pinned = next;
+    post({ t: "pin_session", id: it.saved.id, pinned: next });
+    drawSessions();
+  });
   const del = el("button", "del", "×");
+  del.type = "button";
   del.title = "Delete this conversation";
   del.addEventListener("click", () => {
     const it = row.item;
@@ -163,8 +183,8 @@ function makeRow(key) {
     S.sessions = S.sessions.filter((x) => x.id !== it.saved.id);
     drawSessions();
   });
-  row.append(open, sign, del);
-  row.parts = { open, t, when, proj, badge: proj.firstChild, pname: proj.lastChild, del };
+  row.append(open, sign, pin, del);
+  row.parts = { open, t, when, fork, proj, badge: proj.firstChild, pname: proj.lastChild, pin, del };
   return row;
 }
 // Writes only what changed, so nothing that is in motion starts again.
@@ -175,6 +195,12 @@ function fillRow(row, it) {
   const title = it.title || "(no title)";
   setText(p.t, title);
   setText(p.when, WHEN[it.state] || it.when || "");
+  const parentId = it.saved && it.saved.parent_session ? String(it.saved.parent_session) : "";
+  p.fork.hidden = !parentId;
+  if (parentId) {
+    const parent = (S.sessions || []).find((s) => s.id === parentId);
+    p.fork.title = parent && parent.title ? `Forked from "${parent.title}"` : `Forked from ${parentId}`;
+  }
   const project = nameOf(it.cwd) || "";
   setText(p.pname, project);
   const letter = project.slice(0, 1).toUpperCase();
@@ -185,12 +211,21 @@ function fillRow(row, it) {
   row.classList.toggle("current", !!it.current);
   row.classList.toggle("live", it.state !== "idle");
   row.classList.toggle("waiting", it.state === "waiting");
+  row.classList.toggle("pinned", !!it.pinned);
   row.dataset.id = it.saved ? it.saved.id : "";
+  row.dataset.cwd = it.cwd || "";
   const about = `${title}\n${it.cwd}`;
   if (p.open.title !== about) p.open.title = about;
   p.open.setAttribute("aria-current", it.current ? "true" : "false");
   const said = it.state === "working" ? `${title}, working, in ${project}` : it.state === "waiting" ? `${title}, waiting for you, in ${project}` : `${title}, ${it.when || ""}, in ${project}`;
   if (p.open.getAttribute("aria-label") !== said) p.open.setAttribute("aria-label", said);
+  p.pin.hidden = !it.saved;
+  if (it.saved) {
+    p.pin.classList.toggle("on", !!it.pinned);
+    p.pin.setAttribute("aria-pressed", String(!!it.pinned));
+    p.pin.title = it.pinned ? "Unpin conversation" : "Pin conversation to top";
+    p.pin.setAttribute("aria-label", `${it.pinned ? "Unpin" : "Pin"} ${title}`);
+  }
   p.del.hidden = !it.canDelete;
   if (it.canDelete) p.del.setAttribute("aria-label", `Delete the conversation ${title}`);
 }

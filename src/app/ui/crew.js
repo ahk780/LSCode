@@ -358,6 +358,43 @@ const sendDo = (what, more) => post({ t: "do", what, ...more });
 const current = () => Crew.crews.find((c) => c.id === Crew.sel) || Crew.crews[0] || null;
 const needsCount = (c) => (c && c.needs ? (c.needs.ok || 0) + (c.needs.questions || 0) + (c.needs.stuck || 0) : 0);
 
+// ---- The daily spending limit, as the user types it ----
+// Its fields are text with the decimal keypad, not type="number": that one reports "5-", "1e" or "--5" as "" (HTML
+// Living Standard, <input type="number">, badInput) and Chromium drops the comma of "2,5" (giving 25), and an empty
+// or negative value used to be saved as 0, which is no limit at all. Only 0 (or the Unlimited preset) means no limit;
+// anything else that is not an amount in USD with at most 2 decimals, up to the backend's 10000, is an error
+// (WCAG 2.1 SC 3.3.1, 3.3.3, 3.3.4).
+const DAILY_LIMIT_FORMAT = /^(?:[0-9]+(?:\.[0-9]{1,2})?|\.[0-9]{1,2})$/;
+const DAILY_LIMIT_MAX = 10000;
+function parseDailyLimit(raw) {
+  const s = String(raw == null ? "" : raw).trim();
+  if (!s) return { ok: false, error: "Enter a daily limit in USD (for example 10 or 2.50), or 0 for no limit." };
+  if (s.includes(",")) return { ok: false, error: "Use a dot for decimals and no commas (for example 2.50 or 1000)." };
+  if (s.startsWith("-")) return { ok: false, error: "Daily limit cannot be negative. Enter 0 for no limit, or a positive amount." };
+  if (!DAILY_LIMIT_FORMAT.test(s)) return { ok: false, error: "Enter the amount in digits, with at most 2 decimals (for example 10 or 2.50)." };
+  const v = Number(s);
+  if (!Number.isFinite(v) || v < 0) return { ok: false, error: "Enter the amount in digits, with at most 2 decimals (for example 10 or 2.50)." };
+  if (v > DAILY_LIMIT_MAX) return { ok: false, error: "The daily limit can be at most 10000 USD. Enter a smaller amount, or 0 for no limit." };
+  return { ok: true, value: v };
+}
+// A limit as it is written into its field: in dollars and cents, without trailing zeros (25.5, not 25.50000001).
+const dailyLimitText = (usd) => String(Math.round((Number(usd) || 0) * 100) / 100);
+// What is wrong with a field is written under it, announced (role="alert"), marked on it and read with it; typing in
+// the field again takes it away (WCAG 2.1 SC 3.3.1, 4.1.3, as the Repeat prompt dialog does).
+function flagCrewField(field, err, text, hint) {
+  err.textContent = text;
+  err.hidden = false;
+  field.setAttribute("aria-invalid", "true");
+  field.setAttribute("aria-describedby", hint ? `${err.id} ${hint}` : err.id);
+}
+function unflagCrewField(field, err, hint) {
+  err.textContent = "";
+  err.hidden = true;
+  field.removeAttribute("aria-invalid");
+  if (hint) field.setAttribute("aria-describedby", hint);
+  else field.removeAttribute("aria-describedby");
+}
+
 // ---- Models: each robot can work with one of its own ----
 // Reads live S.models (kept fresh across subscription discovery, local model scans, BYOK & team reloads)
 // and shares the exact same pinned favorites (`lscode:pinned_models`) and visual design as the chat selector.
@@ -1055,35 +1092,73 @@ function syncTabs(tabs) {
 // ---- Inline quick budget editor ----
 function openBudgetEditor(c) {
   const box = el("div", "budget-edit");
-  const cur = c.daily_usd || 0;
+  const hadLimit = !!c.daily_usd;
   const p = el("p", "muted", "Set the crew's daily spending limit in USD (0 = no limit). Takes effect immediately without stopping the crew.");
+  p.id = "crew-budget-hint";
   const input = el("input", "field");
-  input.type = "number";
-  input.min = "0";
-  input.max = "10000";
-  input.step = "1";
-  input.value = String(cur);
+  input.id = "crew-budget-input";
+  input.type = "text";
+  input.inputMode = "decimal";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.value = dailyLimitText(c.daily_usd);
   input.setAttribute("aria-label", "Daily spending limit in USD");
+  input.setAttribute("aria-describedby", p.id);
+  const err = el("p", "error-text budget-err");
+  err.id = "crew-budget-err";
+  err.setAttribute("role", "alert");
+  err.hidden = true;
+  // Taking the limit off is allowed, but said plainly before it is saved (WCAG 2.1 SC 3.3.4, NN/g heuristic #5).
+  const warn = el("p", "budget-warn", "0 takes the limit off: nothing stops this crew's spending but you.");
+  warn.id = "crew-budget-warn";
+  warn.setAttribute("role", "status");
+  const sync = () => {
+    const got = parseDailyLimit(input.value);
+    warn.hidden = !(hadLimit && got.ok && got.value === 0);
+  };
+  const clear = () => {
+    if (input.hasAttribute("aria-invalid")) unflagCrewField(input, err, p.id);
+    sync();
+  };
+  input.addEventListener("input", clear);
+  // One field: Enter saves, as the Save limit button does (and is refused the same way).
+  input.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    $("modal-actions")?.querySelector(".btn.primary")?.click();
+  });
   const presets = el("div", "budget-presets");
   for (const v of [0, 5, 10, 25, 50, 100]) {
     const b = el("button", "btn small ghost", v === 0 ? "Unlimited" : `$${v}/day`);
     b.type = "button";
     b.addEventListener("click", () => {
       input.value = String(v);
+      clear();
       input.focus();
     });
     presets.append(b);
   }
-  box.append(p, input, presets);
+  sync();
+  box.append(p, input, err, warn, presets);
+  // A wrong amount keeps the dialog open with the error under the field; nothing is sent.
+  const check = () => {
+    const got = parseDailyLimit(input.value);
+    if (got.ok) return true;
+    flagCrewField(input, err, got.error, p.id);
+    input.focus();
+    input.select();
+    return false;
+  };
   modalBox(`Daily limit · ${c.name}`, box, [
     ["Cancel", null],
     [
       "Save limit",
       () => {
-        const val = Math.max(0, Number(input.value) || 0);
-        sendDo("crew_pace", { crew: c.id, daily_limit: val });
+        const got = parseDailyLimit(input.value);
+        if (got.ok) sendDo("crew_pace", { crew: c.id, daily_limit: got.value });
       },
       "primary",
+      check,
     ],
   ]);
   requestAnimationFrame(() => {
@@ -1292,7 +1367,7 @@ function drawFloor() {
 
     const statEls = new Map();
     for (const st of inn.querySelectorAll(".stat[data-k]")) {
-      statEls.set(st.dataset.k, { box: st, v: st.querySelector(".v") });
+      statEls.set(st.dataset.k, { box: st, v: st.querySelector(".v"), l: st.querySelector(".l") });
     }
 
     // Build standing orders console once; patch only its pill list on poll to preserve input focus.
@@ -1399,6 +1474,10 @@ function drawFloor() {
   tell("you", String(waitingForYou));
   E.stats.get("you").box.classList.toggle("warn", waitingForYou > 0);
   tell("spend", c.daily_usd ? `${money(c.spent_today)} of ${money(c.daily_usd)}` : money(c.spent_today));
+  // A crew with no limit says so where its spending is shown (NN/g heuristic #1), not only by a missing bar.
+  const spendLabel = E.stats.get("spend").l;
+  const spendWords = c.daily_usd ? "used today" : "used today · no limit";
+  if (spendLabel && spendLabel.textContent !== spendWords) spendLabel.textContent = spendWords;
   E.stats.get("spend").box.title = "Click to adjust daily spending limit";
   const bar = E.spendBar;
   bar.hidden = !c.daily_usd;
@@ -2246,13 +2325,17 @@ function hideCrewModal() {
   else $("modal").hidden = true;
 }
 
+// An action is [label, fn, cls, check]. The optional check runs before the dialog closes: when it returns false the
+// dialog stays open (it has said what is wrong) and fn is not run. fn runs after the dialog is hidden, so it may open
+// the next one.
 function renderModalActions(actions) {
   const a = $("modal-actions");
   a.textContent = "";
-  for (const [label, fn, cls] of actions) {
+  for (const [label, fn, cls, check] of actions) {
     const x = el("button", `btn ${cls || ""}`, label);
     x.type = "button";
     x.addEventListener("click", () => {
+      if (check && check() === false) return;
       hideCrewModal();
       if (fn) fn();
     });
@@ -2663,6 +2746,34 @@ function drawForm(box) {
     return t;
   };
 
+  // The daily limit is read as it was typed (parseDailyLimit) when the form is saved. What was typed, and what was
+  // wrong with it, survive the form being drawn again (adding a stage or a robot redraws it).
+  if (f.limitText == null) f.limitText = dailyLimitText(sp.daily_limit);
+  const limitRow = el("div", "field-row");
+  const limitLab = el("label", "lab", "Limit a day, $");
+  limitLab.htmlFor = "crew-limit-input";
+  const limitInput = el("input", "field");
+  limitInput.id = "crew-limit-input";
+  limitInput.type = "text";
+  limitInput.inputMode = "decimal";
+  limitInput.autocomplete = "off";
+  limitInput.spellcheck = false;
+  limitInput.value = f.limitText;
+  const limitHint = el("span", "muted", "0 = no limit");
+  limitHint.id = "crew-limit-hint";
+  limitInput.setAttribute("aria-describedby", limitHint.id);
+  const limitErr = el("span", "error-text budget-err");
+  limitErr.id = "crew-limit-err";
+  limitErr.setAttribute("role", "alert");
+  limitErr.hidden = true;
+  limitInput.addEventListener("input", () => {
+    f.limitText = limitInput.value;
+    f.limitErr = "";
+    if (limitInput.hasAttribute("aria-invalid")) unflagCrewField(limitInput, limitErr, limitHint.id);
+  });
+  if (f.limitErr) flagCrewField(limitInput, limitErr, f.limitErr, limitHint.id);
+  limitRow.append(limitLab, limitInput, limitErr, limitHint);
+
   const basics = el("section");
   const two = el("div", "two");
   two.append(
@@ -2678,17 +2789,7 @@ function drawForm(box) {
         "Leads"
       )
     ),
-    labelled(
-      "Limit a day, $",
-      (() => {
-        const i = input(sp.daily_limit, (v) => (sp.daily_limit = Number(v) || 0));
-        i.type = "number";
-        i.min = "0";
-        i.step = "1";
-        return i;
-      })(),
-      "0 = no limit"
-    )
+    limitRow
   );
   const nonstop = el("label", "switch-lab pace-row");
   const nonstopTick = el("input", "sw");
@@ -2922,6 +3023,17 @@ function drawForm(box) {
   save.disabled = Crew.saving;
   save.addEventListener("click", () => {
     if (Crew.saving) return;
+    // A wrong daily limit is said under its field and nothing is sent; it is never saved as 0 (no limit).
+    const limit = parseDailyLimit(f.limitText);
+    if (!limit.ok) {
+      f.limitErr = limit.error;
+      flagCrewField(limitInput, limitErr, limit.error, limitHint.id);
+      limitInput.scrollIntoView({ block: "center" });
+      limitInput.focus({ preventScroll: true });
+      limitInput.select();
+      return;
+    }
+    sp.daily_limit = limit.value;
     const spec = {
       ...sp,
       robots: sp.robots.map((r) => ({

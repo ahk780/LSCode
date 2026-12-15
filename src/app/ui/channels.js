@@ -15,6 +15,10 @@
     mx: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5H2.5v11H4M12 2.5h1.5v11H12M5.5 10.5V5.5l2.5 3 2.5-3v5"/></svg>',
     mm: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M10.2 3.2L8 8.3l1.7 1.7"/></svg>',
     sg: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5" stroke-dasharray="2.5 2"/><path d="M5.5 8a2.5 2.5 0 1 1 2.5 2.5H5.5V8z"/></svg>',
+    tm: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="4.2" width="7.2" height="7.6" rx="1.4"/><path d="M4.2 6.4h3.2M5.8 6.4v3.4"/><circle cx="11.8" cy="5.5" r="1.5"/><path d="M10.4 11.8h2.6a1.1 1.1 0 0 0 1.1-1.1V9.3a1.5 1.5 0 0 0-1.5-1.5h-1.8"/></svg>',
+    gc: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.2h8.2a1.3 1.3 0 0 1 1.3 1.3v4.8a1.3 1.3 0 0 1-1.3 1.3H6.4L3.5 13v-2.4H3a1.3 1.3 0 0 1-1.3-1.3V4.5A1.3 1.3 0 0 1 3 3.2z"/><path d="M6.2 6.8h4.2M6.2 8.7h2.7"/></svg>',
+    ir: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 2.8L4.6 13.2M11.4 2.8L9.8 13.2M2.8 6h10.4M2.2 10h10.4"/></svg>',
+    zl: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.6h9l-9 8.8h9"/></svg>',
     wh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5a3 3 0 0 1 2.8 4L8 12.5M4.5 11.5a2.5 2.5 0 1 1 2.5-2.5M11.5 11.5a2.5 2.5 0 1 0-2.5-2.5"/></svg>',
     act: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h2.5l1.8-4.2 3.4 8.4L11.5 8H14"/></svg>',
     qr: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2"/></svg>',
@@ -28,6 +32,10 @@
     { id: "matrix", name: "Matrix", icon: "mx", cls: "c-mx", tagline: "Open-protocol chat for Element, Synapse, and self-hosted homeservers" },
     { id: "mattermost", name: "Mattermost", icon: "mm", cls: "c-mm", tagline: "Self-hosted team chat with WebSocket listener & threaded replies" },
     { id: "signal", name: "Signal", icon: "sg", cls: "c-sg", tagline: "Private encrypted messaging via local signal-cli-rest-api" },
+    { id: "teams", name: "MS Teams", icon: "tm", cls: "c-dc", tagline: "Two-way Microsoft Teams Outgoing Webhook (HMAC) & Adaptive Cards" },
+    { id: "gchat", name: "Google Chat", icon: "gc", cls: "c-wa", tagline: "Two-way Google Chat App & Space webhooks for Workspace teams" },
+    { id: "irc", name: "IRC", icon: "ir", cls: "c-mx", tagline: "Native TLS/TCP IRCv3 client for Libera.Chat, OFTC, and private servers" },
+    { id: "zulip", name: "Zulip", icon: "zl", cls: "c-tg", tagline: "Real-time Zulip event-queue bot with stream/topic threads & DMs" },
   ];
 
   const Ch = {
@@ -364,6 +372,10 @@
       mx: d.matrix,
       mm: d.mattermost,
       sg: d.signal,
+      tm: d.teams,
+      gc: d.gchat,
+      ir: d.irc,
+      zl: d.zulip,
       wh: d.notify,
       logLen: (d.log || []).length,
       logTop: topLog ? [topLog.at, topLog.direction, topLog.peer_id, (topLog.text || "").slice(0, 24)] : null,
@@ -608,6 +620,10 @@
       else if (Ch.tab === "matrix") buildMatrixView(stageIn);
       else if (Ch.tab === "mattermost") buildMattermostView(stageIn);
       else if (Ch.tab === "signal") buildSignalView(stageIn);
+      else if (Ch.tab === "teams") buildTeamsView(stageIn);
+      else if (Ch.tab === "gchat") buildGChatView(stageIn);
+      else if (Ch.tab === "irc") buildIrcView(stageIn);
+      else if (Ch.tab === "zulip") buildZulipView(stageIn);
       else if (Ch.tab === "webhooks") buildWebhooksView(stageIn);
       else if (Ch.tab === "activity") buildActivityView(stageIn);
     }
@@ -1739,6 +1755,185 @@
     }
   }
 
+  // ---- 8. MICROSOFT TEAMS VIEW ----
+  function buildTeamsView(into) {
+    const p = PLATFORMS.find((x) => x.id === "teams");
+    const t = Ch.data.teams;
+    const rt = runtimeOf("teams");
+    const btns = [];
+    if (t) {
+      if (t.has_webhook) {
+        const testBtn = el("button", "btn small", "Send Test…");
+        testBtn.type = "button";
+        testBtn.addEventListener("click", () => openSendTestDialog("teams", "Microsoft Teams", t.policy, { placeholder: "default (Teams Incoming Webhook)" }));
+        btns.push(testBtn);
+      }
+      btns.push(confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("teams_off")));
+    }
+    const hero = makeHero(p, t ? rt.state || "connected" : "off", t ? `@${t.bot_name}` : "Not connected", btns);
+    if (!t) {
+      const guide = el("div", "ch-guide");
+      guide.append(el("strong", "", "Connect Microsoft Teams (Two-Way HMAC + Adaptive Cards)"));
+      guide.append(el("p", "ch-card-desc", "Point a Teams Outgoing Webhook to POST /v1/channels/teams/events on `lscode serve` using the HMAC Security Token below, and optionally add an Incoming/Workflow Webhook URL for proactive replies."));
+      hero.append(guide);
+      const form = el("form", "ch-form");
+      const f0 = el("div", "ch-field"); const idT0 = nextId("tm-bot"); const l0 = el("label", "", "Bot Name"); l0.htmlFor = idT0; const bName = el("input", "ch-in"); bName.id = idT0; bName.placeholder = "LSCode"; bindDraft(bName, "teams_connect", "bot_name", "LSCode"); f0.append(l0, bName);
+      const f1 = el("div", "ch-field"); const idT1 = nextId("tm-hmac"); const l1 = el("label", "", "Outgoing Webhook HMAC Security Token"); l1.htmlFor = idT1; const hmac = el("input", "ch-in"); hmac.id = idT1; hmac.type = "password"; hmac.placeholder = "Base64 security token from Teams"; bindDraft(hmac, "teams_connect", "hmac_secret", ""); f1.append(l1, hmac);
+      const f2 = el("div", "ch-field"); const idT2 = nextId("tm-url"); const l2 = el("label", "", "Incoming / Workflow Webhook URL (optional, for outbound)"); l2.htmlFor = idT2; const url = el("input", "ch-in"); url.id = idT2; url.placeholder = "https://..."; bindDraft(url, "teams_connect", "webhook_url", ""); f2.append(l2, url);
+      const go = el("button", "btn primary", "Connect Microsoft Teams"); go.type = "submit"; go.style.alignSelf = "flex-start"; go.dataset.busyKey = "teams_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!hmac.value.trim() && !url.value.trim()) { toast("Enter an HMAC token and/or an Incoming Webhook URL.", 3500, true); return; }
+        doAct("teams_connect", { bot_name: bName.value.trim() || "LSCode", hmac_secret: hmac.value.trim(), webhook_url: url.value.trim() }, { formKey: "teams_connect", busyKey: "teams_connect" });
+      });
+      form.append(f0, f1, f2, go);
+      hero.append(form);
+    } else {
+      appendRuntimeBanner(hero, rt, "POST /v1/channels/teams/events (HMAC-SHA256 verified)");
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", t.policy?.send_alerts, "teams", "send_alerts");
+      hero.append(toggles);
+    }
+    into.append(hero);
+    if (t) {
+      buildOutboundCard(into, "teams", t.policy || {}, { idPlaceholder: "default or https://...", idHint: "Use 'default' for the saved Teams webhook or an explicit https:// webhook URL" });
+      buildInboundCard(into, "teams", t.policy || {}, { senderPlaceholder: "Teams User ID", groupPlaceholder: "Teams Conversation ID" });
+      buildWorkspaceCard(into, "teams", t.policy || {});
+    }
+  }
+
+  // ---- 9. GOOGLE CHAT VIEW ----
+  function buildGChatView(into) {
+    const p = PLATFORMS.find((x) => x.id === "gchat");
+    const g = Ch.data.gchat;
+    const rt = runtimeOf("gchat");
+    const btns = [];
+    if (g) {
+      if (g.has_webhook) {
+        const testBtn = el("button", "btn small", "Send Test…");
+        testBtn.type = "button";
+        testBtn.addEventListener("click", () => openSendTestDialog("gchat", "Google Chat", g.policy, { placeholder: "default (Space Webhook)" }));
+        btns.push(testBtn);
+      }
+      btns.push(confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("gchat_off")));
+    }
+    const hero = makeHero(p, g ? rt.state || "connected" : "off", g ? g.space_name : "Not connected", btns);
+    if (!g) {
+      const guide = el("div", "ch-guide");
+      guide.append(el("strong", "", "Connect Google Chat (Two-Way App & Space Webhooks)"));
+      guide.append(el("p", "ch-card-desc", "Configure your Google Chat App HTTP endpoint to POST /v1/channels/gchat/events on `lscode serve` with a verification token, and optionally add a Space Incoming Webhook URL for proactive alerts."));
+      hero.append(guide);
+      const form = el("form", "ch-form");
+      const f0 = el("div", "ch-field"); const idG0 = nextId("gc-sp"); const l0 = el("label", "", "Space / App Label"); l0.htmlFor = idG0; const sp = el("input", "ch-in"); sp.id = idG0; sp.placeholder = "Engineering Space"; bindDraft(sp, "gchat_connect", "space_name", ""); f0.append(l0, sp);
+      const f1 = el("div", "ch-field"); const idG1 = nextId("gc-tok"); const l1 = el("label", "", "Verification Token (Bearer or payload token)"); l1.htmlFor = idG1; const tok = el("input", "ch-in"); tok.id = idG1; tok.type = "password"; tok.placeholder = "Shared verification token"; bindDraft(tok, "gchat_connect", "verify_token", ""); f1.append(l1, tok);
+      const f2 = el("div", "ch-field"); const idG2 = nextId("gc-url"); const l2 = el("label", "", "Space Incoming Webhook URL (optional)"); l2.htmlFor = idG2; const url = el("input", "ch-in"); url.id = idG2; url.placeholder = "https://chat.googleapis.com/v1/spaces/..."; bindDraft(url, "gchat_connect", "webhook_url", ""); f2.append(l2, url);
+      const go = el("button", "btn primary", "Connect Google Chat"); go.type = "submit"; go.style.alignSelf = "flex-start"; go.dataset.busyKey = "gchat_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!tok.value.trim() && !url.value.trim()) { toast("Enter a verification token and/or Space Webhook URL.", 3500, true); return; }
+        doAct("gchat_connect", { space_name: sp.value.trim() || "Google Chat", verify_token: tok.value.trim(), webhook_url: url.value.trim() }, { formKey: "gchat_connect", busyKey: "gchat_connect" });
+      });
+      form.append(f0, f1, f2, go);
+      hero.append(form);
+    } else {
+      appendRuntimeBanner(hero, rt, "POST /v1/channels/gchat/events (token-verified)");
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", g.policy?.send_alerts, "gchat", "send_alerts");
+      hero.append(toggles);
+    }
+    into.append(hero);
+    if (g) {
+      buildOutboundCard(into, "gchat", g.policy || {}, { idPlaceholder: "default or https://chat.googleapis.com/...", idHint: "Use 'default' for the saved Space webhook or an explicit https:// URL" });
+      buildInboundCard(into, "gchat", g.policy || {}, { senderPlaceholder: "users/<id>", groupPlaceholder: "spaces/<id>" });
+      buildWorkspaceCard(into, "gchat", g.policy || {});
+    }
+  }
+
+  // ---- 10. IRC VIEW ----
+  function buildIrcView(into) {
+    const p = PLATFORMS.find((x) => x.id === "irc");
+    const i = Ch.data.irc;
+    const rt = runtimeOf("irc");
+    const btns = [];
+    if (i) {
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("irc", "IRC", i.policy, { placeholder: "#channel or nickname" }));
+      btns.push(testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("irc_off")));
+    }
+    const hero = makeHero(p, i ? rt.state || "connected" : "off", i ? `${i.nick}@${i.server}:${i.port}` : "Not connected", btns);
+    if (!i) {
+      const form = el("form", "ch-form");
+      const grid = el("div", "ch-grid");
+      const f1 = el("div", "ch-field"); const idI1 = nextId("ir-srv"); const l1 = el("label", "", "IRC Server"); l1.htmlFor = idI1; const srv = el("input", "ch-in"); srv.id = idI1; srv.placeholder = "irc.libera.chat"; bindDraft(srv, "irc_connect", "server", ""); f1.append(l1, srv);
+      const f2 = el("div", "ch-field"); const idI2 = nextId("ir-port"); const l2 = el("label", "", "Port (6697 TLS / 6667 plain)"); l2.htmlFor = idI2; const port = el("input", "ch-in"); port.id = idI2; port.type = "number"; port.placeholder = "6697"; bindDraft(port, "irc_connect", "port", "6697"); f2.append(l2, port);
+      const f3 = el("div", "ch-field"); const idI3 = nextId("ir-nick"); const l3 = el("label", "", "Nickname"); l3.htmlFor = idI3; const nick = el("input", "ch-in"); nick.id = idI3; nick.placeholder = "lscode-bot"; bindDraft(nick, "irc_connect", "nick", ""); f3.append(l3, nick);
+      const f4 = el("div", "ch-field"); const idI4 = nextId("ir-ch"); const l4 = el("label", "", "Auto-join Channels (comma-separated)"); l4.htmlFor = idI4; const chs = el("input", "ch-in"); chs.id = idI4; chs.placeholder = "#dev, #ops"; bindDraft(chs, "irc_connect", "channels", ""); f4.append(l4, chs);
+      grid.append(f1, f2, f3, f4);
+      const f5 = el("div", "ch-field"); const idI5 = nextId("ir-pw"); const l5 = el("label", "", "Server Password (optional)"); l5.htmlFor = idI5; const pw = el("input", "ch-in"); pw.id = idI5; pw.type = "password"; pw.placeholder = "Optional PASS"; bindDraft(pw, "irc_connect", "password", ""); f5.append(l5, pw);
+      const go = el("button", "btn primary", "Connect IRC"); go.type = "submit"; go.style.alignSelf = "flex-start"; go.dataset.busyKey = "irc_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!srv.value.trim() || !nick.value.trim()) { toast("Enter IRC server and nickname.", 3500, true); return; }
+        const pnum = Number(port.value) || 6697;
+        doAct("irc_connect", { server: srv.value.trim(), port: pnum, use_tls: pnum !== 6667, nick: nick.value.trim(), channels: chs.value.trim(), password: pw.value.trim() }, { formKey: "irc_connect", busyKey: "irc_connect" });
+      });
+      form.append(grid, f5, go);
+      hero.append(form);
+    } else {
+      appendRuntimeBanner(hero, rt, rt.detail || `${i.use_tls ? "TLS" : "TCP"} · ${(i.channels || []).join(", ")}`);
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", i.policy?.send_alerts, "irc", "send_alerts");
+      hero.append(toggles);
+    }
+    into.append(hero);
+    if (i) {
+      buildOutboundCard(into, "irc", i.policy || {}, { idPlaceholder: "#channel or nick", idHint: "IRC channel name (#room) or user nickname" });
+      buildInboundCard(into, "irc", i.policy || {}, { senderPlaceholder: "IRC nickname", groupPlaceholder: "#channel" });
+      buildWorkspaceCard(into, "irc", i.policy || {});
+    }
+  }
+
+  // ---- 11. ZULIP VIEW ----
+  function buildZulipView(into) {
+    const p = PLATFORMS.find((x) => x.id === "zulip");
+    const z = Ch.data.zulip;
+    const rt = runtimeOf("zulip");
+    const btns = [];
+    if (z) {
+      const testBtn = el("button", "btn small", "Send Test…");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", () => openSendTestDialog("zulip", "Zulip", z.policy, { placeholder: "stream|topic or user@org.com" }));
+      btns.push(testBtn, confirmBtn("Disconnect", "Confirm Disconnect?", "btn small quiet", () => doAct("zulip_off")));
+    }
+    const hero = makeHero(p, z ? rt.state || "connected" : "off", z ? `${z.bot_name} (${z.bot_email})` : "Not connected", btns);
+    if (!z) {
+      const form = el("form", "ch-form");
+      const f1 = el("div", "ch-field"); const idZ1 = nextId("zl-site"); const l1 = el("label", "", "Zulip Site URL"); l1.htmlFor = idZ1; const site = el("input", "ch-in"); site.id = idZ1; site.placeholder = "https://your-org.zulipchat.com"; bindDraft(site, "zulip_connect", "site_url", ""); f1.append(l1, site);
+      const f2 = el("div", "ch-field"); const idZ2 = nextId("zl-email"); const l2 = el("label", "", "Bot Email"); l2.htmlFor = idZ2; const email = el("input", "ch-in"); email.id = idZ2; email.placeholder = "lscode-bot@your-org.zulipchat.com"; bindDraft(email, "zulip_connect", "bot_email", ""); f2.append(l2, email);
+      const f3 = el("div", "ch-field"); const idZ3 = nextId("zl-key"); const l3 = el("label", "", "Bot API Key"); l3.htmlFor = idZ3; const key = el("input", "ch-in"); key.id = idZ3; key.type = "password"; key.placeholder = "Zulip bot API key"; bindDraft(key, "zulip_connect", "api_key", ""); f3.append(l3, key);
+      const go = el("button", "btn primary", "Connect Zulip"); go.type = "submit"; go.style.alignSelf = "flex-start"; go.dataset.busyKey = "zulip_connect";
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (!site.value.trim() || !email.value.trim() || !key.value.trim()) { toast("Enter Zulip site URL, bot email, and API key.", 3500, true); return; }
+        doAct("zulip_connect", { site_url: site.value.trim(), bot_email: email.value.trim(), api_key: key.value.trim() }, { formKey: "zulip_connect", busyKey: "zulip_connect" });
+      });
+      form.append(f1, f2, f3, go);
+      hero.append(form);
+    } else {
+      appendRuntimeBanner(hero, rt, rt.detail || z.site_url);
+      const toggles = el("div", "ch-toggles");
+      addPolicyToggle(toggles, "Receive Crew & Schedule alerts", z.policy?.send_alerts, "zulip", "send_alerts");
+      hero.append(toggles);
+    }
+    into.append(hero);
+    if (z) {
+      buildOutboundCard(into, "zulip", z.policy || {}, { idPlaceholder: "stream|topic or alice@org.com", idHint: "Stream thread (stream|topic) or direct message email" });
+      buildInboundCard(into, "zulip", z.policy || {}, { senderPlaceholder: "user@org.com", groupPlaceholder: "stream name" });
+      buildWorkspaceCard(into, "zulip", z.policy || {});
+    }
+  }
+
   // ---- SHARED CARD 1: WHERE AI CAN CONTACT (OUTBOUND FIREWALL) ----
   function buildOutboundCard(into, channel, policy, opts) {
     const card = el("section", "ch-card");
@@ -2535,7 +2730,7 @@
   // ---- Mount Sidebar Button & Page Section ----
   const btn = el("button", "btn wide channels-btn");
   btn.id = "open-channels";
-  btn.title = "WhatsApp QR Scan, Telegram, Discord, Slack, Matrix, Mattermost, Signal & Webhooks";
+  btn.title = "WhatsApp QR Scan, Telegram, Discord, Slack, Matrix, Mattermost, Signal, MS Teams, Google Chat, IRC, Zulip & Webhooks";
   const ico = svgNode(CH_ICONS.hub);
   if (ico) btn.append(ico);
   btn.append(el("span", "hub-lbl", "Channels"));

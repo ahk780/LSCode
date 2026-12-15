@@ -74,12 +74,13 @@ window.afterLoad = () => { syncEmpty(); foldAllUsers(); };
 // ---------- Settings: sections, and a list to move between them ----------
 S.settingsPage = "Work";
 // The sections in the order a person looks for them, under the short names the list shows.
-const PAGE_ORDER = ["Work", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "schedules", "hooks", "remote", "proxy", "About"];
-const PAGE_NAMES = { Work: "General", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", schedules: "Scheduled tasks", remote: "Remote control" };
+const PAGE_ORDER = ["Work", "rules", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "schedules", "hooks", "remote", "proxy", "About"];
+const PAGE_NAMES = { Work: "General", rules: "Permission rules", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", schedules: "Scheduled tasks", remote: "Remote control" };
 const PAGE_ICONS = {
   Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13"/>',
   Sounds: '<path d="M3 6.5v3h2.5L9 12.5v-9L5.5 6.5zM11.5 6a3 3 0 0 1 0 4"/>',
   Work: '<path d="M8 2l5 2.5v3.5c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4.5z"/>',
+  rules: '<path d="M8 1.8 13.2 4v3.8c0 3.3-2.3 5.5-5.2 6.4-2.9-.9-5.2-3.1-5.2-6.4V4z"/><path d="M5.7 8l1.6 1.6L10.6 6.3"/>',
   models: '<circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/>',
   team: '<circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c0-2.2 1.8-3.6 4-3.6s4 1.4 4 3.6"/><circle cx="11.5" cy="6.2" r="1.7"/><path d="M11.5 9.5c1.6 0 3 1 3 2.8"/>',
   subscriptions: '<path d="M9.5 2 4 8.8h4.2L6.5 14 12 7.2H7.8z"/>',
@@ -377,13 +378,14 @@ function runPalette(i) { const c = paletteItems[i]; closePalette(); if (c) c.run
 $("palette-input").addEventListener("input", () => { paletteAt = 0; drawPalette(); });
 palette.addEventListener("mousedown", (e) => { if (e.target === palette) closePalette(); });
 document.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); e.stopImmediatePropagation(); palette.hidden ? openPalette() : closePalette(); return; }
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (k === "k" || k === "p")) { e.preventDefault(); e.stopImmediatePropagation(); palette.hidden ? openPalette() : closePalette(); return; }
   if (palette.hidden) return;
   if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); closePalette(); }
   else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); e.stopImmediatePropagation(); movePalette(e.key === "ArrowDown" ? 1 : -1); }
   else if (e.key === "Enter") { e.preventDefault(); e.stopImmediatePropagation(); runPalette(paletteAt); }
 }, true);
-$("hint").textContent = "Enter to send · Shift+Enter for a new line · Ctrl+K for commands";
+$("hint").textContent = "Enter to send · !cmd for shell · @file · Ctrl+K / Ctrl+P commands";
 
 // Choosing a mode closes its list, like any other choice.
 document.querySelectorAll("#mode button").forEach((b) => b.addEventListener("click", () => closeMenus()));

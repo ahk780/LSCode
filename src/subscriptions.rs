@@ -207,6 +207,14 @@ pub struct CliCaps {
     pub supports_json: bool,
     #[serde(default)]
     pub supports_resume: bool,
+    #[serde(default)]
+    pub supports_approve_for_me: bool,
+    #[serde(default)]
+    pub supports_full_auto: bool,
+    #[serde(default)]
+    pub supports_skip_git_repo_check: bool,
+    #[serde(default)]
+    pub supports_ephemeral: bool,
 }
 
 /// One dynamically discovered (or user-pinned) model exposed by a connected subscription.
@@ -1642,16 +1650,23 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
         }
 
         SubKind::Codex => {
-            let (ver, help, status_out) = tokio::join!(
+            let (ver, help, exec_help, status_out) = tokio::join!(
                 run_quick(&bin, &["--version"], Duration::from_secs(4)),
                 run_quick(&bin, &["--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["exec", "--help"], Duration::from_secs(4)),
                 run_quick(&bin, &["login", "status"], Duration::from_secs(4)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
             }
-            if let Some(h) = help {
-                sub.cli_caps = parse_cli_help(&h);
+            let combined_help = match (help, exec_help) {
+                (Some(h), Some(eh)) => format!("{h}\n{eh}"),
+                (Some(h), None) => h,
+                (None, Some(eh)) => eh,
+                (None, None) => String::new(),
+            };
+            if !combined_help.is_empty() {
+                sub.cli_caps = parse_cli_help(&combined_help);
             }
             if let Some(st) = status_out {
                 let low = st.to_ascii_lowercase();
@@ -1663,7 +1678,7 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             }
             if !sub.signed_in {
                 // Existence-only check of official Codex auth file (never reads tokens) or env var.
-                let has_auth = dirs::home_dir().is_some_and(|h| h.join(".codex").join("auth.json").is_file())
+                let has_auth = codex_home_dir().is_some_and(|h| h.join("auth.json").is_file())
                     || std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
                 if has_auth {
                     sub.signed_in = true;
@@ -1671,13 +1686,18 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
                     sub.plan_label = "ChatGPT".to_string();
                 }
             }
-            // Dynamically surface the user's configured default model from non-secret ~/.codex/config.toml if present.
-            let mut models = default_models_for(kind, &sub.cli_caps);
-            if let Some(cfg_model) = read_codex_configured_model() {
-                if !models.iter().any(|m| m.cli_model == cfg_model) {
-                    let mut m = fallback_discovered_model(kind, &cfg_model, &sub.cli_caps);
+            // Dynamically surface live Codex models from non-secret `$CODEX_HOME/models_cache.json`
+            // and the configured default model from `$CODEX_HOME/config.toml` (never reads auth tokens).
+            let cfg_model = read_codex_configured_model();
+            let mut models = read_codex_cached_models(cfg_model.as_deref());
+            if models.is_empty() {
+                models = default_models_for(kind, &sub.cli_caps);
+            }
+            if let Some(cm) = cfg_model {
+                if !models.iter().any(|m| m.cli_model.eq_ignore_ascii_case(&cm)) {
+                    let mut m = fallback_discovered_model(kind, &cm, &sub.cli_caps);
                     m.description = "Configured model from ~/.codex/config.toml.".to_string();
-                    models.push(m);
+                    models.insert(0, m);
                 }
             }
             sub.models = models;
@@ -1780,13 +1800,17 @@ pub fn parse_cli_help(help: &str) -> CliCaps {
     let supports_variant = low.contains("--variant");
     let supports_stream_json = low.contains("stream-json");
     let supports_json = low.contains("--json") || low.contains("\"json\"");
-    let supports_resume = low.contains("--resume") || low.contains("--session") || low.contains("--conversation");
+    let supports_resume = low.contains("--resume") || low.contains("--session") || low.contains("--conversation") || low.contains("\n  resume ");
+    let supports_approve_for_me = low.contains("--approve-for-me");
+    let supports_full_auto = low.contains("--full-auto");
+    let supports_skip_git_repo_check = low.contains("--skip-git-repo-check");
+    let supports_ephemeral = low.contains("--ephemeral");
 
     // Extract inline effort choices like `(none|low|medium|high|xhigh|max)` or `(low, medium, high, max)`.
     let mut effort_choices = Vec::new();
     for line in help.lines() {
         if line.to_ascii_lowercase().contains("--effort") {
-            let known = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+            let known = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
             if let (Some(open), Some(close)) = (line.rfind('('), line.rfind(')')) {
                 if close > open {
                     let inside = &line[open + 1..close];
@@ -1808,6 +1832,10 @@ pub fn parse_cli_help(help: &str) -> CliCaps {
         supports_stream_json,
         supports_json,
         supports_resume,
+        supports_approve_for_me,
+        supports_full_auto,
+        supports_skip_git_repo_check,
+        supports_ephemeral,
     }
 }
 
@@ -2110,12 +2138,152 @@ pub fn parse_opencode_models(raw: &str, cli_caps: &CliCaps) -> Vec<DiscoveredMod
     out
 }
 
-/// Reads ONLY non-secret `model = "..."` from `~/.codex/config.toml` (never reads `auth.json`).
+fn codex_home_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("CODEX_HOME") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".codex"))
+}
+
+/// Parses non-secret `$CODEX_HOME/models_cache.json` written by the official OpenAI Codex CLI / Desktop app
+/// into live [`DiscoveredModel`] entries with exact context windows, effort levels, and modalities.
+pub fn parse_codex_models_cache(raw: &str, configured_model: Option<&str>) -> Vec<DiscoveredModel> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else { return Vec::new() };
+    let Some(arr) = v.get("models").and_then(Value::as_array) else { return Vec::new() };
+
+    let mut ranked: Vec<(i64, usize, DiscoveredModel)> = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(slug) = item.get("slug").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let vis = item.get("visibility").and_then(Value::as_str).unwrap_or("list");
+        let is_configured = configured_model.is_some_and(|cm| cm.eq_ignore_ascii_case(slug));
+        if vis.eq_ignore_ascii_case("hide") && !is_configured {
+            continue;
+        }
+        let priority = item.get("priority").and_then(Value::as_i64).unwrap_or(1000 + idx as i64);
+        let name = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| prettify_model_name(slug));
+        let desc_raw = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ctx = item
+            .get("context_window")
+            .and_then(Value::as_u64)
+            .filter(|&c| c > 0)
+            .unwrap_or(272_000);
+        let max_out = item
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .filter(|&c| c > 0)
+            .unwrap_or(64_000);
+        let modalities: Vec<&str> = item
+            .get("input_modalities")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let vision = if modalities.is_empty() {
+            true
+        } else {
+            modalities.iter().any(|m| m.eq_ignore_ascii_case("image") || m.eq_ignore_ascii_case("vision"))
+        };
+        let audio = modalities.iter().any(|m| m.eq_ignore_ascii_case("audio"));
+        let video = modalities.iter().any(|m| m.eq_ignore_ascii_case("video"));
+
+        let mut efforts: Vec<String> = Vec::new();
+        if let Some(levels) = item.get("supported_reasoning_levels").and_then(Value::as_array) {
+            for lvl in levels {
+                let eff = lvl
+                    .as_str()
+                    .or_else(|| lvl.get("effort").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(e) = eff {
+                    let low = e.to_ascii_lowercase();
+                    if !efforts.contains(&low) {
+                        efforts.push(low);
+                    }
+                }
+            }
+        }
+        let default_effort = item
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let reasoning = !efforts.is_empty() || default_effort.is_some();
+
+        let description = match desc_raw {
+            Some(d) => tools::clip(d, 180),
+            None => format!("OpenAI Codex model ({slug})."),
+        };
+
+        ranked.push((
+            priority,
+            idx,
+            DiscoveredModel {
+                id: format!("{PREFIX}codex/{slug}"),
+                cli_model: slug.to_string(),
+                name,
+                description,
+                context_length: ctx,
+                max_output_tokens: max_out,
+                vision,
+                video,
+                audio,
+                reasoning,
+                efforts,
+                default_effort,
+                effort_models: BTreeMap::new(),
+                custom: false,
+            },
+        ));
+    }
+
+    ranked.sort_by_key(|(prio, idx, _)| (*prio, *idx));
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, _, m) in ranked {
+        if seen.insert(m.cli_model.to_ascii_lowercase()) {
+            out.push(m);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn read_codex_cached_models(configured_model: Option<&str>) -> Vec<DiscoveredModel> {
+    let Some(p) = codex_home_dir().map(|h| h.join("models_cache.json")) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    parse_codex_models_cache(&text, configured_model)
+}
+
+/// Reads ONLY non-secret top-level `model = "..."` from `$CODEX_HOME/config.toml` (never reads `auth.json`).
 fn read_codex_configured_model() -> Option<String> {
-    let p = dirs::home_dir()?.join(".codex").join("config.toml");
+    let p = codex_home_dir()?.join("config.toml");
     let text = std::fs::read_to_string(p).ok()?;
     for line in text.lines() {
         let t = line.trim();
+        if t.starts_with('[') {
+            // Stop at the first TOML section header so nested plugin/profile tables don't override top-level `model`.
+            break;
+        }
         if let Some(rest) = t.strip_prefix("model") {
             let rest = rest.trim_start();
             if let Some(val) = rest.strip_prefix('=') {
@@ -2288,11 +2456,249 @@ fn prettify_model_name(raw: &str) -> String {
 
 // ---- Binary & Desktop App Discovery ----
 
+/// Discovers installed Microsoft Store / MSIX package root directories for `OpenAI.Codex` on Windows
+/// using native Win32 APIs (`GetPackagesByPackageFamily` + `HKCU` AppModel repository fallback),
+/// with zero subprocess spawns and zero hardcoded version numbers.
+#[cfg(windows)]
+fn windows_codex_package_roots() -> Vec<PathBuf> {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const HKEY_CURRENT_USER: isize = -2147483647isize; // 0x80000001
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetPackagesByPackageFamily(
+            package_family_name: *const u16,
+            count: *mut u32,
+            package_full_names: *mut *mut u16,
+            buffer_length: *mut u32,
+            buffer: *mut u16,
+        ) -> i32;
+        fn GetPackagePathByFullName(
+            package_full_name: *const u16,
+            path_length: *mut u32,
+            path: *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: isize,
+            dw_index: u32,
+            lp_name: *mut u16,
+            lpcch_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lpft_last_write_time: *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn from_wide_nul(buf: &[u16]) -> PathBuf {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        PathBuf::from(OsString::from_wide(&buf[..len]))
+    }
+
+    struct RegKey(isize);
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+
+    // 1. Primary path: Win32 AppModel API for the official Microsoft Store OpenAI Codex package family.
+    let family = to_wide("OpenAI.Codex_2p2nqsd0c76g0");
+    let mut count: u32 = 0;
+    let mut buf_len: u32 = 0;
+    let rc = unsafe { GetPackagesByPackageFamily(family.as_ptr(), &mut count, std::ptr::null_mut(), &mut buf_len, std::ptr::null_mut()) };
+    if rc == ERROR_INSUFFICIENT_BUFFER && count > 0 && buf_len > 0 {
+        let mut ptrs: Vec<*mut u16> = vec![std::ptr::null_mut(); count as usize];
+        let mut buf: Vec<u16> = vec![0u16; buf_len as usize];
+        let rc2 = unsafe { GetPackagesByPackageFamily(family.as_ptr(), &mut count, ptrs.as_mut_ptr(), &mut buf_len, buf.as_mut_ptr()) };
+        if rc2 == ERROR_SUCCESS {
+            for &full_name in ptrs.iter().take(count as usize) {
+                if full_name.is_null() {
+                    continue;
+                }
+                let mut plen: u32 = 0;
+                let prc = unsafe { GetPackagePathByFullName(full_name, &mut plen, std::ptr::null_mut()) };
+                if prc == ERROR_INSUFFICIENT_BUFFER && plen > 0 {
+                    let mut pbuf: Vec<u16> = vec![0u16; plen as usize];
+                    if unsafe { GetPackagePathByFullName(full_name, &mut plen, pbuf.as_mut_ptr()) } == ERROR_SUCCESS {
+                        let p = from_wide_nul(&pbuf);
+                        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+                            roots.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: scan HKCU AppModel Repository for any `OpenAI.Codex_*` package (resilient to publisher ID changes).
+    let repo_sub = to_wide(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages");
+    let mut repo_h: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, repo_sub.as_ptr(), 0, KEY_READ, &mut repo_h) } == ERROR_SUCCESS {
+        let _repo_guard = RegKey(repo_h);
+        let val_name = to_wide("PackageRootFolder");
+        let mut idx: u32 = 0;
+        let mut name_buf: Vec<u16> = vec![0u16; 512];
+        loop {
+            let mut name_len: u32 = name_buf.len() as u32;
+            let erc = unsafe {
+                RegEnumKeyExW(
+                    repo_h,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if erc != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+            let sub_name = OsString::from_wide(&name_buf[..name_len as usize]).to_string_lossy().into_owned();
+            if !sub_name.to_ascii_lowercase().starts_with("openai.codex_") {
+                continue;
+            }
+            let sub_w = to_wide(&sub_name);
+            let mut pkg_h: isize = 0;
+            if unsafe { RegOpenKeyExW(repo_h, sub_w.as_ptr(), 0, KEY_READ, &mut pkg_h) } == ERROR_SUCCESS {
+                let _pkg_guard = RegKey(pkg_h);
+                let mut vtype: u32 = 0;
+                let mut vbytes: u32 = 0;
+                if unsafe { RegQueryValueExW(pkg_h, val_name.as_ptr(), std::ptr::null_mut(), &mut vtype, std::ptr::null_mut(), &mut vbytes) } == ERROR_SUCCESS
+                    && vtype == REG_SZ
+                    && vbytes >= 2
+                {
+                    let mut raw: Vec<u16> = vec![0u16; (vbytes as usize + 1) / 2];
+                    if unsafe { RegQueryValueExW(pkg_h, val_name.as_ptr(), std::ptr::null_mut(), &mut vtype, raw.as_mut_ptr() as *mut u8, &mut vbytes) } == ERROR_SUCCESS {
+                        let p = from_wide_nul(&raw);
+                        if !p.as_os_str().is_empty() && !roots.contains(&p) {
+                            roots.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer newest version first when multiple package versions exist.
+    roots.sort_by(|a, b| b.as_os_str().cmp(a.as_os_str()));
+    roots
+}
+
+/// Discovers `codex` binaries bundled inside installed VS Code / Cursor / Antigravity / Windsurf
+/// OpenAI ChatGPT/Codex extensions (`openai.chatgpt-*`).
+fn codex_ide_extension_candidates(home: &Path) -> Vec<PathBuf> {
+    let ext_roots = [
+        home.join(".vscode").join("extensions"),
+        home.join(".vscode-insiders").join("extensions"),
+        home.join(".cursor").join("extensions"),
+        home.join(".antigravity").join("extensions"),
+        home.join(".windsurf").join("extensions"),
+    ];
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for root in ext_roots {
+        let Ok(rd) = std::fs::read_dir(&root) else { continue };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("openai.chatgpt-") || name.starts_with("openai.codex-") {
+                let p = entry.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    // Newest extension version first.
+    dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+    let mut out = Vec::new();
+    for d in dirs {
+        #[cfg(windows)]
+        {
+            if cfg!(target_arch = "aarch64") {
+                out.push(d.join("bin").join("windows-aarch64").join("codex.exe"));
+                out.push(d.join("bin").join("win32-arm64").join("codex.exe"));
+            }
+            out.push(d.join("bin").join("windows-x86_64").join("codex.exe"));
+            out.push(d.join("bin").join("win32-x64").join("codex.exe"));
+            out.push(d.join("bin").join("codex.exe"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                out.push(d.join("bin").join("macos-aarch64").join("codex"));
+                out.push(d.join("bin").join("darwin-arm64").join("codex"));
+            }
+            out.push(d.join("bin").join("macos-x86_64").join("codex"));
+            out.push(d.join("bin").join("darwin-x64").join("codex"));
+            out.push(d.join("bin").join("codex"));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if cfg!(target_arch = "aarch64") {
+                out.push(d.join("bin").join("linux-aarch64").join("codex"));
+                out.push(d.join("bin").join("linux-arm64").join("codex"));
+            }
+            out.push(d.join("bin").join("linux-x86_64").join("codex"));
+            out.push(d.join("bin").join("linux-x64").join("codex"));
+            out.push(d.join("bin").join("codex"));
+        }
+    }
+    out
+}
+
 /// Detects whether a subscription's official desktop UI app is installed on this computer.
 pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
+        if kind == SubKind::Codex {
+            for root in windows_codex_package_roots() {
+                candidates.push(root.join("app").join("ChatGPT.exe"));
+                candidates.push(root.join("ChatGPT.exe"));
+                candidates.push(root.join("app").join("Codex.exe"));
+                candidates.push(root.join("Codex.exe"));
+            }
+        }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let lp = PathBuf::from(local);
             match kind {
@@ -2307,6 +2713,10 @@ pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
                 SubKind::Claude => {
                     candidates.push(lp.join("AnthropicClaude").join("claude.exe"));
                 }
+                SubKind::Codex => {
+                    candidates.push(lp.join("Programs").join("Codex").join("Codex.exe"));
+                    candidates.push(lp.join("Programs").join("OpenAI Codex").join("Codex.exe"));
+                }
                 _ => {}
             }
         }
@@ -2317,6 +2727,12 @@ pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
             SubKind::Antigravity => candidates.push(PathBuf::from("/Applications/Antigravity.app")),
             SubKind::Claude => candidates.push(PathBuf::from("/Applications/Claude.app")),
             SubKind::Kimi => candidates.push(PathBuf::from("/Applications/Kimi.app")),
+            SubKind::Codex => {
+                candidates.push(PathBuf::from("/Applications/Codex.app"));
+                if let Some(h) = dirs::home_dir() {
+                    candidates.push(h.join("Applications").join("Codex.app"));
+                }
+            }
             _ => {}
         }
     }
@@ -2397,6 +2813,18 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                 SubKind::Kimi => {
                     out.push(lp.join("kimi-code").join("bin").join("kimi.exe"));
                 }
+                SubKind::Codex => {
+                    // Official Microsoft Store OpenAI Codex Desktop app bundles the full `codex.exe` CLI!
+                    for root in windows_codex_package_roots() {
+                        out.push(root.join("app").join("resources").join("codex.exe"));
+                        out.push(root.join("resources").join("codex.exe"));
+                        out.push(root.join("codex.exe"));
+                    }
+                    out.push(lp.join("Programs").join("Codex").join("resources").join("codex.exe"));
+                    out.push(lp.join("Programs").join("OpenAI Codex").join("resources").join("codex.exe"));
+                    out.push(lp.join("pnpm").join("codex.cmd"));
+                    out.push(lp.join("pnpm").join("codex.exe"));
+                }
                 _ => {}
             }
             out.push(lp.join("Programs").join(name).join(format!("{name}.exe")));
@@ -2410,6 +2838,9 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                 SubKind::Codex => {
                     out.push(home.join(".codex").join("bin").join("codex.exe"));
                     out.push(home.join(".cargo").join("bin").join("codex.exe"));
+                    out.push(home.join("scoop").join("shims").join("codex.exe"));
+                    out.push(home.join(".volta").join("bin").join("codex.exe"));
+                    out.extend(codex_ide_extension_candidates(&home));
                 }
                 SubKind::Copilot => {
                     out.push(home.join(".copilot").join("bin").join("copilot.exe"));
@@ -2442,7 +2873,16 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                     out.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/agy"));
                 }
                 SubKind::OpenCode => out.push(home.join(".opencode").join("bin").join("opencode")),
-                SubKind::Codex => out.push(home.join(".cargo").join("bin").join("codex")),
+                SubKind::Codex => {
+                    out.push(home.join(".codex").join("bin").join("codex"));
+                    out.push(home.join(".cargo").join("bin").join("codex"));
+                    #[cfg(target_os = "macos")]
+                    {
+                        out.push(PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"));
+                        out.push(home.join("Applications").join("Codex.app").join("Contents").join("Resources").join("codex"));
+                    }
+                    out.extend(codex_ide_extension_candidates(&home));
+                }
                 _ => {}
             }
             out.push(home.join(".local").join("bin").join(name));
@@ -2455,9 +2895,60 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
     out
 }
 
+/// True when `binary` is the Antigravity CLI executable (`agy` / `agy.exe`).
+#[cfg(any(windows, test))]
+fn is_agy_binary(binary: &Path) -> bool {
+    let raw = binary.to_string_lossy();
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw.as_ref());
+    let stem = match leaf.rsplit_once('.') {
+        Some((s, _)) => s,
+        None => leaf,
+    };
+    stem.eq_ignore_ascii_case("agy")
+}
+
+/// Refreshes `<home>/.gemini/antigravity-cli/last_check.timestamp`'s modification time without
+/// truncating any existing contents.
+///
+/// Why: on Windows, `agy.exe` checks this stamp on startup (15-minute fast path) and, whenever it
+/// is missing or stale, spawns a detached `agy.exe --bg-updater` child without `CREATE_NO_WINDOW`.
+/// Even when LS Code launches `agy.exe` with `CREATE_NO_WINDOW`, `SW_HIDE`, `DISABLE_AUTOUPDATER=1`,
+/// `NO_UPDATE_NOTIFIER=1`, and `CI=1`, Windows 11 allocates a visible `WindowsTerminal` window for
+/// that detached child and steals foreground focus for ~150-500ms on the first prompt after 15m.
+/// Metadata probes already block it via a single-process Job Object (`isolated_probe`), but real
+/// agent turns (`run_turn`) must allow tool subprocesses (`powershell`, `git`, `python`, etc.), so
+/// keeping `last_check.timestamp` fresh before invoking `agy.exe` lets `agy.exe` take its own
+/// fast-path skip with zero console windows and zero impact on tool execution.
+#[cfg(any(windows, test))]
+fn refresh_agy_update_stamp_in(home: &Path) {
+    let dir = home.join(".gemini").join("antigravity-cli");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let stamp = dir.join("last_check.timestamp");
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).write(true).open(&stamp) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+#[cfg(windows)]
+fn suppress_agy_bg_updater() {
+    // Match Go's `os.UserHomeDir()` resolution on Windows (`USERPROFILE` first).
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    if let Some(h) = home {
+        refresh_agy_update_stamp_in(&h);
+    }
+}
+
 fn build_cli_command(binary: &Path, args: &[String]) -> Command {
     #[cfg(windows)]
     {
+        if is_agy_binary(binary) {
+            suppress_agy_bg_updater();
+        }
         let is_batch = binary
             .extension()
             .and_then(|e| e.to_str())
@@ -2873,6 +3364,9 @@ async fn run_quick(binary: &Path, args: &[&str], limit: Duration) -> Option<Stri
 
     #[cfg(windows)]
     {
+        if is_agy_binary(binary) {
+            suppress_agy_bg_updater();
+        }
         let size = std::fs::metadata(binary).map(|m| m.len()).unwrap_or(0);
         if should_isolate_probe_exe(binary, size) {
             let bin = binary.to_path_buf();
@@ -3133,16 +3627,39 @@ pub fn build_turn_invocation(
             } else {
                 args.extend(["exec".into(), "--json".into()]);
             }
+            if cli_caps.supports_skip_git_repo_check {
+                args.push("--skip-git-repo-check".into());
+            }
             if !target_model.is_empty() {
                 args.extend(["-m".into(), target_model]);
             }
             if let Some(e) = eff {
                 args.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]);
             }
-            if !no_tools && resume.is_none() {
-                args.extend(permission_args(kind, mode));
-            } else if no_tools && resume.is_none() {
+            if resume.is_some() {
+                if !no_tools && mode == PermissionMode::Full {
+                    args.push("--dangerously-bypass-approvals-and-sandbox".into());
+                }
+            } else if no_tools {
                 args.extend(["--sandbox".into(), "read-only".into()]);
+                if cli_caps.supports_ephemeral {
+                    args.push("--ephemeral".into());
+                }
+            } else {
+                match mode {
+                    PermissionMode::Plan => args.extend(["--sandbox".into(), "read-only".into()]),
+                    PermissionMode::Ask => args.extend(["--sandbox".into(), "workspace-write".into()]),
+                    PermissionMode::AutoEdit => {
+                        if cli_caps.supports_approve_for_me {
+                            args.push("--approve-for-me".into());
+                        } else if cli_caps.supports_full_auto {
+                            args.push("--full-auto".into());
+                        } else {
+                            args.extend(["--sandbox".into(), "workspace-write".into()]);
+                        }
+                    }
+                    PermissionMode::Full => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
+                }
             }
             args.push("-".into());
             (args, true)
@@ -3273,6 +3790,11 @@ where
         resume_session,
         no_tools,
     );
+
+    #[cfg(windows)]
+    if route.kind == SubKind::Antigravity {
+        suppress_agy_bg_updater();
+    }
 
     let mut cmd = build_cli_command(&binary, &args);
     cmd.current_dir(cwd)
@@ -3635,6 +4157,11 @@ pub async fn test_connection(id: &str) -> SubTestResult {
     let test_effort = if test_model.efforts.iter().any(|e| e == "low") { Some("low") } else { None };
     let prompt_text = "Reply with OK only.";
     let (args, send_stdin) = build_turn_invocation(kind, &test_model, &cli_caps, prompt_text, PermissionMode::Plan, test_effort, None, true);
+
+    #[cfg(windows)]
+    if kind == SubKind::Antigravity {
+        suppress_agy_bg_updater();
+    }
 
     let started = Instant::now();
     // On Windows, isolate no-tools standalone CLI pings (e.g. `agy.exe`) inside a single-process
@@ -4586,5 +5113,121 @@ mod tests {
             let text = String::from_utf8_lossy(&out);
             assert!(!text.trim().is_empty(), "expected non-empty whoami output");
         }
+    }
+
+    #[test]
+    fn agy_binary_detection_and_stamp_refresh() {
+        assert!(is_agy_binary(Path::new(r"C:\Users\u\AppData\Local\agy\bin\agy.exe")));
+        assert!(is_agy_binary(Path::new(r"C:\bin\AGY.EXE")));
+        assert!(is_agy_binary(Path::new("/usr/local/bin/agy")));
+        assert!(!is_agy_binary(Path::new(r"C:\Users\u\.local\bin\claude.exe")));
+        assert!(!is_agy_binary(Path::new(r"C:\bin\strategy.exe")));
+        assert!(!is_agy_binary(Path::new(r"C:\npm\opencode.cmd")));
+
+        let tmp = std::env::temp_dir().join(format!("lscode-agy-stamp-test-{}", uuid::Uuid::new_v4().simple()));
+        let stamp = tmp.join(".gemini").join("antigravity-cli").join("last_check.timestamp");
+
+        // 1. Creates missing stamp with fresh mtime.
+        refresh_agy_update_stamp_in(&tmp);
+        assert!(stamp.is_file(), "stamp file should be created");
+        let age = std::fs::metadata(&stamp).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+        assert!(age < Duration::from_secs(10), "newly created stamp should be fresh: {age:?}");
+
+        // 2. Refreshes stale mtime without truncating existing bytes.
+        std::fs::write(&stamp, b"keep-me").unwrap();
+        let stale = std::time::SystemTime::now() - Duration::from_secs(7200);
+        std::fs::OpenOptions::new().write(true).open(&stamp).unwrap().set_modified(stale).unwrap();
+        refresh_agy_update_stamp_in(&tmp);
+        assert_eq!(std::fs::read(&stamp).unwrap(), b"keep-me", "existing stamp contents must be preserved");
+        let refreshed_age = std::fs::metadata(&stamp).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+        assert!(refreshed_age < Duration::from_secs(10), "stale stamp mtime should be refreshed: {refreshed_age:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_codex_models_cache_and_dynamic_exec_flags() {
+        let raw = r#"{
+            "models": [
+                {
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Long-context coding model",
+                    "visibility": "list",
+                    "priority": 2,
+                    "context_window": 500000,
+                    "default_reasoning_level": "low",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "ultra"}
+                    ],
+                    "input_modalities": ["text", "image"]
+                },
+                {
+                    "slug": "gpt-hidden",
+                    "display_name": "Hidden Internal",
+                    "visibility": "hide",
+                    "priority": 0,
+                    "context_window": 128000
+                },
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "visibility": "list",
+                    "priority": 1,
+                    "context_window": 272000,
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}, {"effort": "ultra"}, {"effort": "persistent"}
+                    ],
+                    "input_modalities": ["text", "image", "audio"]
+                }
+            ]
+        }"#;
+        let models = parse_codex_models_cache(raw, None);
+        assert_eq!(models.len(), 2, "hidden models should be skipped when not configured");
+        assert_eq!(models[0].id, "sub:codex/gpt-6.3-astra");
+        assert_eq!(models[0].context_length, 272_000);
+        assert!(models[0].vision && models[0].audio && !models[0].video);
+        assert_eq!(models[0].efforts, vec!["low", "medium", "high", "xhigh", "ultra", "persistent"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(models[1].id, "sub:codex/gpt-6.2-sol");
+        assert_eq!(models[1].context_length, 500_000);
+
+        // Explicitly configured hidden model is preserved.
+        let with_cfg = parse_codex_models_cache(raw, Some("gpt-hidden"));
+        assert_eq!(with_cfg.len(), 3);
+        assert_eq!(with_cfg[0].id, "sub:codex/gpt-hidden");
+
+        // Dynamic `codex exec --help` capability detection adapts AutoEdit cleanly across Codex CLI versions.
+        let caps_new = parse_cli_help("  --approve-for-me\n  --skip-git-repo-check\n  --ephemeral\n  --json");
+        let (args_new, send_stdin) = build_turn_invocation(
+            SubKind::Codex,
+            &models[0],
+            &caps_new,
+            "hi",
+            PermissionMode::AutoEdit,
+            Some("ultra"),
+            None,
+            false,
+        );
+        assert!(send_stdin);
+        assert!(args_new.contains(&"--approve-for-me".to_string()));
+        assert!(!args_new.contains(&"--full-auto".to_string()));
+        assert!(args_new.contains(&"--skip-git-repo-check".to_string()));
+        assert!(args_new.contains(&"model_reasoning_effort=\"ultra\"".to_string()));
+
+        let caps_old = parse_cli_help("  --full-auto\n  --json");
+        let (args_old, _) = build_turn_invocation(
+            SubKind::Codex,
+            &models[0],
+            &caps_old,
+            "hi",
+            PermissionMode::AutoEdit,
+            None,
+            None,
+            false,
+        );
+        assert!(args_old.contains(&"--full-auto".to_string()));
+        assert!(!args_old.contains(&"--approve-for-me".to_string()));
     }
 }

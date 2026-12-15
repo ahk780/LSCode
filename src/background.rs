@@ -10,20 +10,28 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 /// Output kept per job; older text is dropped from the front.
 const MAX_KEPT: usize = 400_000;
 const MAX_JOBS: usize = 8;
 
+/// Monotonic ring buffer tracking total bytes ever dropped from the front so `Job.read_to`
+/// never drifts, skips new logs, or slices mid-UTF-8 character after trimming.
+#[derive(Default)]
+struct OutputBuf {
+    text: String,
+    dropped: usize,
+}
+
 struct Job {
     command: String,
     pid: u32,
     started: Instant,
-    /// Everything the job has printed that is still kept.
-    output: Arc<Mutex<String>>,
-    /// How much of `output` has been handed to the model already.
+    /// Everything the job has printed that is still kept, plus cumulative dropped byte offset.
+    output: Arc<Mutex<OutputBuf>>,
+    /// Monotonic cumulative byte offset already handed to the model.
     read_to: usize,
     /// Set when the job has ended: its exit code, if it had one.
     ended: Arc<Mutex<Option<Option<i32>>>>,
@@ -81,18 +89,21 @@ pub(crate) fn kill_tree(pid: u32) {
     }
 }
 
-fn append(output: &Mutex<String>, line: &str) {
+fn append_chunk(output: &Mutex<OutputBuf>, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
     let mut o = output.lock().unwrap();
-    o.push_str(line);
-    o.push('\n');
+    o.text.push_str(chunk);
     // Cap unread background output in memory so noisy dev servers can never exhaust RAM.
     let cap = MAX_KEPT * 2;
-    if o.len() > cap {
-        let mut cut = o.len() - MAX_KEPT;
-        while !o.is_char_boundary(cut) {
+    if o.text.len() > cap {
+        let mut cut = o.text.len() - MAX_KEPT;
+        while cut < o.text.len() && !o.text.is_char_boundary(cut) {
             cut += 1;
         }
-        o.drain(..cut);
+        o.text.drain(..cut);
+        o.dropped = o.dropped.saturating_add(cut);
     }
 }
 
@@ -108,16 +119,24 @@ impl Jobs {
         cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| format!("Could not start the command: {e}"))?;
         let pid = child.id().unwrap_or(0);
-        let output = Arc::new(Mutex::new(String::new()));
+        let output = Arc::new(Mutex::new(OutputBuf::default()));
         let ended = Arc::new(Mutex::new(None));
         let stop = CancellationToken::new();
         let exited = Arc::new(tokio::sync::Notify::new());
-        for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
+        for mut pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
             let output = output.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    append(&output, &line);
+                // Chunked lossy UTF-8 reader: survives Windows CP1252 / arbitrary binary bytes and
+                // flushes `\r`-only progress spinners immediately without waiting for `\n`.
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let s = String::from_utf8_lossy(&buf[..n]);
+                            append_chunk(&output, &s);
+                        }
+                    }
                 }
             });
         }
@@ -157,21 +176,25 @@ impl Jobs {
         let mut inner = self.0.lock().unwrap();
         let known: Vec<String> = inner.jobs.keys().map(|k| k.to_string()).collect();
         let job = inner.jobs.get_mut(&id).ok_or_else(|| if known.is_empty() { "There are no background jobs.".to_string() } else { format!("There is no background job {id}. Jobs: {}.", known.join(", ")) })?;
-        let fresh = {
+        let (fresh, skipped) = {
             let mut out = job.output.lock().unwrap();
-            // Old output is dropped once there is a lot; the part not yet read is kept as far as possible.
-            if out.len() > MAX_KEPT {
-                let mut cut = out.len() - MAX_KEPT;
-                while !out.is_char_boundary(cut) {
+            // Old output is dropped once there is a lot; monotonic `dropped` keeps `read_to` exact.
+            if out.text.len() > MAX_KEPT {
+                let mut cut = out.text.len() - MAX_KEPT;
+                while cut < out.text.len() && !out.text.is_char_boundary(cut) {
                     cut += 1;
                 }
-                out.drain(..cut);
-                job.read_to = job.read_to.saturating_sub(cut);
+                out.text.drain(..cut);
+                out.dropped = out.dropped.saturating_add(cut);
             }
-            let from = job.read_to.min(out.len());
-            let text = out[from..].to_string();
-            job.read_to = out.len();
-            text
+            let skipped = out.dropped.saturating_sub(job.read_to);
+            let mut rel = job.read_to.saturating_sub(out.dropped).min(out.text.len());
+            while rel < out.text.len() && !out.text.is_char_boundary(rel) {
+                rel += 1;
+            }
+            let text = out.text[rel..].to_string();
+            job.read_to = out.dropped.saturating_add(out.text.len());
+            (text, skipped)
         };
         let ended = *job.ended.lock().unwrap();
         if ended.is_some() {
@@ -183,8 +206,14 @@ impl Jobs {
             Some(Some(code)) => format!("(job {id} ended with exit code {code})"),
             Some(None) => format!("(job {id} was stopped)"),
         };
-        let fresh = crate::tools::clip_middle(fresh.trim_end(), 30_000);
-        Ok(if fresh.is_empty() { format!("No new output.\n{state}") } else { format!("{fresh}\n{state}") })
+        let cleaned = crate::tools::clean_shell_output(fresh.trim_end());
+        let clipped = crate::tools::clip_middle(&cleaned, 30_000);
+        let body = if skipped > 0 && !clipped.is_empty() {
+            format!("[... skipped {} bytes of older unread output ...]\n{clipped}", crate::tools::thousands(skipped as u64))
+        } else {
+            clipped
+        };
+        Ok(if body.is_empty() { format!("No new output.\n{state}") } else { format!("{body}\n{state}") })
     }
 
     /// Stops a job and returns its last output.
@@ -216,8 +245,8 @@ impl Jobs {
         let inner = self.0.lock().unwrap();
         let job = inner.jobs.get(&id).ok_or_else(|| format!("There is no background job {id}."))?;
         let out = job.output.lock().unwrap();
-        let mut from = out.len().saturating_sub(6000);
-        while !out.is_char_boundary(from) {
+        let mut from = out.text.len().saturating_sub(6000);
+        while from < out.text.len() && !out.text.is_char_boundary(from) {
             from += 1;
         }
         let state = match *job.ended.lock().unwrap() {
@@ -226,10 +255,8 @@ impl Jobs {
             Some(Some(code)) => format!("(job {id} ended with exit code {code})"),
             Some(None) => format!("(job {id} was stopped)"),
         };
-        let text = out[from..].trim_end();
-        Ok(if text.is_empty() { format!("No output yet.
-{state}") } else { format!("{text}
-{state}") })
+        let cleaned = crate::tools::clean_shell_output(out.text[from..].trim_end());
+        Ok(if cleaned.is_empty() { format!("No output yet.\n{state}") } else { format!("{cleaned}\n{state}") })
     }
 
     /// The jobs that have ended without the model knowing: it neither read their end nor stopped them.
@@ -342,5 +369,50 @@ mod tests {
         assert_eq!(jobs.ended_untold().len(), 1, "the user looking does not count as the model knowing");
         assert!(jobs.read(late).unwrap().contains("late-result"));
         assert!(jobs.ended_untold().is_empty());
+    }
+
+    #[test]
+    fn output_buf_monotonic_ring_drain_with_utf8_and_ansi_never_panics_or_skips_new() {
+        let jobs = Jobs::default();
+        let output = Arc::new(Mutex::new(OutputBuf::default()));
+        {
+            let mut inner = jobs.0.lock().unwrap();
+            inner.next = 1;
+            inner.jobs.insert(
+                1,
+                Job {
+                    command: "dev-server".into(),
+                    pid: 0,
+                    started: Instant::now(),
+                    output: output.clone(),
+                    read_to: 0,
+                    ended: Arc::new(Mutex::new(None)),
+                    told: false,
+                    stop: CancellationToken::new(),
+                    exited: Arc::new(tokio::sync::Notify::new()),
+                },
+            );
+        }
+        // Push 100 KB of multibyte UTF-8 + ANSI + CR spinners, then read.
+        append_chunk(&output, "\x1b[32mbooting ✓ café 🔥\x1b[0m\r\nstep 1\rstep 2\rstep 3\n");
+        let first = jobs.read(1).unwrap();
+        assert!(first.contains("booting ✓ café 🔥") && first.contains("step 3") && !first.contains('\x1b'), "{first}");
+        assert!(jobs.read(1).unwrap().starts_with("No new output."));
+
+        // Flood > 900 KB of multibyte UTF-8 so append_chunk drains the ring buffer past read_to.
+        let line = "🔥 café status line — 0123456789abcdef\n";
+        for _ in 0..24_000 {
+            append_chunk(&output, line);
+        }
+        append_chunk(&output, "\x1b[36mFINAL_TAIL_MARKER ✓\x1b[0m\n");
+        let drained = jobs.read(1).unwrap();
+        assert!(drained.contains("skipped") && drained.contains("FINAL_TAIL_MARKER ✓"), "{drained}");
+        assert!(!drained.contains('\x1b'), "ANSI must be stripped in job read");
+
+        // Subsequent append after ring-buffer drain must still be read accurately (monotonic read_to!).
+        append_chunk(&output, "AFTER_DRAIN_OK\n");
+        let after = jobs.read(1).unwrap();
+        assert!(after.contains("AFTER_DRAIN_OK") && !after.contains("FINAL_TAIL_MARKER"), "{after}");
+        assert!(jobs.show(1).unwrap().contains("AFTER_DRAIN_OK"));
     }
 }

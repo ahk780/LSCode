@@ -444,6 +444,12 @@ fn clip(s: &str, n: usize) -> String {
     crate::tools::clip(s, n)
 }
 
+/// The last `n` characters of a long text, after "...": a path keeps its file name.
+fn clip_start(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    if count <= n { s.to_string() } else { format!("...{}", s.chars().skip(count - n).collect::<String>()) }
+}
+
 impl Conn {
     async fn send_raw(&self, id: u64, method: &str, params: Value, session: Option<&str>) -> Result<(), String> {
         let mut msg = json!({ "id": id, "method": method, "params": params });
@@ -699,11 +705,15 @@ pub struct Browser {
     pub approved: bool,
     /// Set by a step that stopped itself to ask.
     asking: Option<String>,
-    /// Whether sensitive steps (passwords, payment details, buttons that spend money or close an
-    /// account) are held for the user's yes. Off by default: the AI does the work it was asked to
-    /// do, including signing in and solving CAPTCHAs. The user can switch the holds back on in
-    /// Settings (browser_sensitive_off).
+    /// Set: sensitive steps (passwords, one-time codes, payment details, buttons that pay, order or
+    /// close an account, a file from outside the project or with secrets in it given to a site)
+    /// run without the user's yes. Not set by default, so they are held until the user switches
+    /// "Hold sensitive browser steps" off in Settings (browser_sensitive_off), or with full access.
     pub sensitive_off: bool,
+    /// Set: the guard is off (in Settings, or with full access). While it is on, a file where keys
+    /// or passwords are kept is never given to a site without the user's yes, even with the hold
+    /// on sensitive steps switched off, as a command reading such a file is asked about.
+    pub guard_off: bool,
     /// Whether the thing being clicked is one that can take the page somewhere (a button, a link):
     /// only then is the click watched a moment longer for the page to start moving.
     may_leave: std::sync::atomic::AtomicBool,
@@ -778,6 +788,8 @@ impl Step {
             "wait" => "wait".to_string(),
             "js" => "run a script".to_string(),
             "use_tab" => format!("use tab {}", self.num("tab").unwrap_or(0)),
+            // The file, so a yes to the step is a yes to that file. A long path keeps its end, where the name is.
+            "upload" => format!("upload {}{}", clip_start(self.str("path").unwrap_or("?"), 60), r(self)),
             other => format!("{other}{}", r(self)),
         }
     }
@@ -974,7 +986,7 @@ impl Browser {
         if shared_ref {
             OWN_USERS.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(Browser { conn, product, own, child, shared_ref, tabs: Vec::new(), current: None, next_tab: 1, pending: None, approved: false, asking: None, sensitive_off: false, may_leave: std::sync::atomic::AtomicBool::new(true), looks: Looks::default(), showing: None, process: None, window: None, bounds: None })
+        Ok(Browser { conn, product, own, child, shared_ref, tabs: Vec::new(), current: None, next_tab: 1, pending: None, approved: false, asking: None, sensitive_off: false, guard_off: false, may_leave: std::sync::atomic::AtomicBool::new(true), looks: Looks::default(), showing: None, process: None, window: None, bounds: None })
     }
 
     pub fn alive(&self) -> bool {
@@ -1718,12 +1730,13 @@ impl Browser {
             Ok(None) => step.clone(),
             Err(e) => return bad(e),
         };
-        // Passwords, payment details, and buttons that spend money or destroy an account are held
-        // for the user's yes unless they switched that off in Settings (sensitive_off, which is
-        // false until then).
+        // Passwords, payment details, buttons that spend money or destroy an account, and files
+        // that are not the project's given to a site are held for the user's yes unless they
+        // switched that off in Settings (sensitive_off, which is false until then). A file of keys
+        // or passwords is also held by the guard (guard_off, false until it is switched off).
         self.may_leave.store(true, Ordering::Relaxed);
-        if !self.sensitive_off {
-            if let Some(what) = self.sensitive(&step).await {
+        if !self.sensitive_off || !self.guard_off {
+            if let Some(what) = self.sensitive(&step, cwd).await {
                 if !std::mem::take(&mut self.approved) {
                     self.asking = Some(what);
                     return bad("held for the user's yes");
@@ -1736,36 +1749,50 @@ impl Browser {
         }
     }
 
-    /// Whether a step is one the user has to say yes to: typing into a password or payment field,
-    /// or pressing a button that pays, orders, moves money or closes an account. Pages on this
-    /// computer (a site being built and tried out) are left alone. Gives what the step would do.
-    async fn sensitive(&self, step: &Step) -> Option<String> {
-        if !matches!(step.act.as_str(), "type" | "click" | "select" | "upload") {
+    /// Whether a step is one the user has to say yes to: typing into a password, payment or
+    /// one-time-code field, or pressing a button that pays, orders, moves money or closes an
+    /// account, by any step that reaches it (see [`sensitive_reason`]), or giving a site a file
+    /// that is not the project's (see [`upload_reason`]). Pages on this computer (a site being
+    /// built and tried out) are left alone. Gives what the step would do.
+    async fn sensitive(&self, step: &Step, cwd: &std::path::Path) -> Option<String> {
+        if step.act == "upload" {
+            return self.upload_held(step, cwd).await;
+        }
+        if self.sensitive_off || !matches!(step.act.as_str(), "type" | "click" | "select" | "press") {
             return None;
         }
         self.may_leave.store(true, Ordering::Relaxed);
-        let n = step.num("ref")?;
+        let expr = match (step.act.as_str(), step.num("ref")) {
+            // A key that neither types nor presses anything (Tab, Escape, an arrow) is never held.
+            ("press", _) if key_effect(step.str("key").unwrap_or("")) == KeyEffect::Other => return None,
+            // A key goes to whatever has the keyboard once the step has put it on [ref], as the step
+            // itself does next: that is what is asked about (also inside a shadow root or a frame).
+            ("press", Some(n)) => format!("(()=>{{const f=window.__lsc.focus({n},false);return f&&f.gone?null:window.__lsc.sense(null)}})()"),
+            ("press", None) => "window.__lsc.sense(null)".to_string(),
+            (_, Some(n)) => format!("window.__lsc.sense({n})"),
+            (_, None) => return None,
+        };
         let tab = self.now().ok()?;
-        let r = self.eval(&tab, &format!("window.__lsc.sense({n})")).await.ok()?;
+        let r = self.eval(&tab, &expr).await.ok()?;
         if step.act == "click" {
             self.may_leave.store(r["button"] == true, Ordering::Relaxed);
         }
-        let (host, proto) = (r["host"].as_str().unwrap_or(""), r["proto"].as_str().unwrap_or(""));
-        if proto == "file:" || local_host(host) {
+        sensitive_reason(step, &r)
+    }
+
+    /// Whether giving the page the file of an "upload" step waits for the user's yes. An ordinary
+    /// file of the project goes ahead; so does a step that fails by itself (no file there, no
+    /// [ref], no tab). A page that cannot be asked where it is counts as a site, not as this computer.
+    async fn upload_held(&self, step: &Step, cwd: &std::path::Path) -> Option<String> {
+        step.num("ref")?;
+        let path = crate::tools::resolve(cwd, step.str("path")?);
+        if !path.is_file() {
             return None;
         }
-        let place = if host.is_empty() { "this page".to_string() } else { host.to_string() };
-        if step.act == "type" && r["pw"] == true {
-            return Some(format!("type into a password field on {place}"));
-        }
-        if step.act == "type" && r["card"] == true {
-            return Some(format!("type payment or bank details on {place}"));
-        }
-        let label = r["label"].as_str().unwrap_or("");
-        if step.act == "click" && r["button"] == true && commits(label) {
-            return Some(format!("press \"{}\" on {place}", clip(label, 60)));
-        }
-        None
+        let worry = upload_worry(cwd, &path)?;
+        let tab = self.now().ok()?;
+        let r = self.eval(&tab, "({host:location.hostname,proto:location.protocol})").await.unwrap_or(Value::Null);
+        upload_reason(&r, &crate::tools::display_path(cwd, &path), &worry, self.sensitive_off, self.guard_off)
     }
 
     /// Brings the tab LS Code is in to the front, for the user to look at or to do something in themselves.
@@ -2170,9 +2197,19 @@ impl Browser {
                 let mut params = json!({ "format": "jpeg", "quality": 72, "optimizeForSpeed": true });
                 if let Some(n) = step.num("ref") {
                     let b = self.eval(&tab, &format!("window.__lsc.box({n})")).await?;
-                    let Some(b) = b.as_array().filter(|b| b.len() == 4) else { return Err(gone(step)) };
+                    let Some(b) = b.as_array().filter(|b| b.len() >= 4) else { return Err(gone(step)) };
                     let f = |i: usize| b[i].as_f64().unwrap_or(0.0);
-                    params["clip"] = json!({ "x": f(0).max(0.0), "y": f(1).max(0.0), "width": f(2).max(1.0), "height": f(3).max(1.0), "scale": 1 });
+                    // The clip is measured from the top left corner of the whole page, and so is the box.
+                    // (Measured from the window's corner, it cut out whatever lay a scroll's worth above
+                    // the thing, or nothing at all.) A very tall thing is cut off, as a long page is.
+                    params["clip"] = json!({ "x": f(0).max(0.0), "y": f(1).max(0.0), "width": f(2).max(1.0), "height": f(3).clamp(1.0, 6000.0), "scale": 1 });
+                    // A thing that is not all on the screen (taller than the window, or held off it) is
+                    // drawn beyond the window for the picture, or what is off the screen comes out blank.
+                    // Only then: drawing beyond the window tells the page its window was resized, and a
+                    // page may answer that by closing the menu the picture was to show.
+                    if b.get(4).and_then(Value::as_bool) != Some(true) {
+                        params["captureBeyondViewport"] = json!(true);
+                    }
                 } else if step.flag("full").unwrap_or(false) {
                     params["captureBeyondViewport"] = json!(true);
                     let m = self.conn.call("Page.getLayoutMetrics", json!({}), Some(&tab.session)).await?;
@@ -2339,14 +2376,196 @@ pub fn local_host(host: &str) -> bool {
     h == "localhost" || h == "::1" || h.starts_with("127.") || h.ends_with(".localhost") || h.ends_with(".test")
 }
 
+/// What a pressed key does that the hold on sensitive steps has to know about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum KeyEffect {
+    /// Nothing the hold cares about: Tab, Escape, the arrows, Backspace, Delete, ctrl+a, a key it does not know.
+    Other,
+    /// Puts something into a field: a letter or a digit, or a paste (ctrl+v, cmd+v).
+    Types,
+    /// Space: a space typed into a field, or a press of the button that has the keyboard.
+    Space,
+    /// Enter: a press of the button or link that has the keyboard, or the form of the field that has it sent.
+    Enter,
+}
+
+fn key_effect(combo: &str) -> KeyEffect {
+    let Ok((mods, key)) = parse_keys(combo) else { return KeyEffect::Other };
+    let Some((name, _, _, _)) = key_parts(&key) else { return KeyEffect::Other };
+    // ctrl or meta held: the browser's own commands, of which only paste puts anything in.
+    let command = mods & 6 != 0;
+    match name.as_str() {
+        "Enter" => KeyEffect::Enter,
+        " " if !command => KeyEffect::Space,
+        k if command => if k.eq_ignore_ascii_case("v") { KeyEffect::Types } else { KeyEffect::Other },
+        k if mods & 1 == 0 && k.chars().count() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) => KeyEffect::Types,
+        _ => KeyEffect::Other,
+    }
+}
+
+/// Why a step has to wait for the user's yes, from what the page said of the thing it acts on
+/// (`window.__lsc.sense`; for a key, of what has the keyboard once the step has put it there), or
+/// None when it can go ahead. Every way a step reaches the same control is held alike: a button
+/// pressed by a click, by Enter or Space, or by "type" (which clicks what is not a field); a form
+/// sent by Enter in one of its fields, which presses the form's default button (HTML, implicit
+/// submission); a password, payment detail or one-time code typed, keyed in or pasted.
+fn sensitive_reason(step: &Step, r: &Value) -> Option<String> {
+    let (host, proto) = (r["host"].as_str().unwrap_or(""), r["proto"].as_str().unwrap_or(""));
+    if proto == "file:" || local_host(host) {
+        return None;
+    }
+    let place = if host.is_empty() { "this page".to_string() } else { host.to_string() };
+    let secret = || {
+        if r["pw"] == true {
+            Some(format!("type into a password field on {place}"))
+        } else if r["card"] == true {
+            Some(format!("type payment or bank details on {place}"))
+        } else if r["otp"] == true {
+            Some(format!("type a one-time code on {place}"))
+        } else {
+            None
+        }
+    };
+    let label = r["label"].as_str().unwrap_or("");
+    let press = || (r["button"] == true && commits(label)).then(|| format!("press \"{}\" on {place}", clip(label, 60)));
+    let sub = r["sub"].as_str().unwrap_or("");
+    let send = || commits(sub).then(|| format!("press \"{}\" on {place} (Enter in a field of its form presses it)", clip(sub, 60)));
+    match step.act.as_str() {
+        "click" => press(),
+        "type" => secret().or_else(press).or_else(|| if step.flag("submit").unwrap_or(false) { send() } else { None }),
+        "press" => {
+            let key = step.str("key").unwrap_or("");
+            let typed = || if r["field"] == true { secret() } else { None };
+            match key_effect(key) {
+                KeyEffect::Other => None,
+                // Inside a frame from another site nothing can be seen of what the key goes into: a card
+                // field of a payment provider is just such a frame.
+                _ if r["frame"] == true => Some(format!("press {key} inside a frame from another site on {place}, where LS Code cannot see what it goes into")),
+                KeyEffect::Types => typed(),
+                KeyEffect::Space => typed().or_else(press),
+                KeyEffect::Enter => press().or_else(send),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Why a file given to a page by "upload" may be one the user would not hand over. The page
+/// gets every byte of it, while the model itself is never shown a secret (the secret firewall).
+#[derive(Debug, Clone, PartialEq)]
+enum UploadWorry {
+    /// It is where keys, passwords or sign-ins are kept (`guard::credential_file`), in words.
+    Keys(String),
+    /// Its name says it holds secrets: an environment file, a private key, a store of keys.
+    Secret,
+    /// It is not in the project folder (nor among the pictures in LS Code's uploads folder).
+    Outside,
+}
+
+/// What, if anything, is worrying about giving a page this file. None for an ordinary file of
+/// the project, or a picture the user pasted or the browser took (LS Code's uploads folder).
+fn upload_worry(cwd: &std::path::Path, path: &std::path::Path) -> Option<UploadWorry> {
+    if let Some(why) = crate::guard::credential_file(path) {
+        return Some(UploadWorry::Keys(why));
+    }
+    if secret_file_name(path) {
+        return Some(UploadWorry::Secret);
+    }
+    let uploads = crate::settings::home_dir().join("uploads");
+    (!crate::tools::inside(cwd, path) && !crate::tools::inside(&uploads, path)).then_some(UploadWorry::Outside)
+}
+
+/// Whether a file's name says it holds secrets: `.env` and its kinds (not the example kept to be
+/// shared), private keys and stores of keys and certificates, and the files tools keep their
+/// passwords in. The name is read as written and as the file that is really opened is called,
+/// so a link, a short (8.3) name, or a Windows name with dots or spaces at its end
+/// (`server.pem.` opens `server.pem`) is taken for the file it stands for.
+fn secret_file_name(path: &std::path::Path) -> bool {
+    let resolved = crate::tools::canonical_or_ancestor(path);
+    [path, resolved.as_path()].iter().any(|p| {
+        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        secret_name(&name) || (cfg!(windows) && secret_name(windows_name(&name)))
+    })
+}
+
+/// A file's name as Windows opens it: without the dots and spaces at its end, and without a
+/// `:stream` after it, so `id_rsa.`, `.env ` and `server.pem::$DATA` are the files themselves.
+fn windows_name(name: &str) -> &str {
+    name.split(':').next().unwrap_or("").trim_end_matches(['.', ' '])
+}
+
+/// Whether a file name, in small letters, is one of the names `secret_file_name` looks for.
+fn secret_name(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let env = name == ".env" || (name.starts_with(".env.") && !matches!(ext, "example" | "sample" | "template" | "dist"));
+    env || matches!(ext, "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "ppk")
+        || matches!(name, "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | "id_ecdsa_sk" | "id_ed25519_sk" | ".npmrc" | ".pypirc" | ".netrc" | "_netrc" | ".git-credentials")
+}
+
+/// Why giving a page a file waits for the user's yes, or None when it can go ahead. `r` says
+/// where the page is (host, proto), `shown` is the file as the user reads it. Pages on this
+/// computer, and files, are the user's own work, as for every sensitive step. A file of keys is
+/// held while the guard is on or the hold on sensitive steps is (`guard_off`, `hold_off` say they
+/// are off); a file of secrets, or one from outside the project, while the hold is on.
+fn upload_reason(r: &Value, shown: &str, worry: &UploadWorry, hold_off: bool, guard_off: bool) -> Option<String> {
+    let (host, proto) = (r["host"].as_str().unwrap_or(""), r["proto"].as_str().unwrap_or(""));
+    if proto == "file:" || local_host(host) {
+        return None;
+    }
+    let (held, why) = match worry {
+        UploadWorry::Keys(why) => (!hold_off || !guard_off, why.as_str()),
+        UploadWorry::Secret => (!hold_off, "its name says it holds secrets, such as passwords or keys"),
+        UploadWorry::Outside => (!hold_off, "it is not in the project folder"),
+    };
+    let place = if host.is_empty() { "this page" } else { host };
+    held.then(|| format!("give the file {shown} to {place} ({why})"))
+}
+
 /// Whether a button's words say that pressing it pays, orders, moves money or closes an account.
+/// An icon's name or a mark before the words ("lock Pay $49.00", "🔒 Pay") and a yes before them
+/// ("Yes, delete my account", "Confirm & pay") do not hide what it does; words that say not to
+/// ("Don't pay now", "Cancel payment", "No, keep my account") are not taken for it.
 pub fn commits(label: &str) -> bool {
     const WORDS: &[&str] = &[
         "pay", "pay now", "buy", "buy now", "purchase", "order now", "place order", "place your order", "submit order", "complete order", "complete purchase", "confirm order", "confirm purchase", "confirm payment", "confirm and pay",
         "checkout", "check out", "proceed to checkout", "subscribe", "start subscription", "upgrade", "donate", "send money", "send payment", "transfer", "withdraw", "delete account", "delete my account", "close account", "close my account", "deactivate account",
+        "complete payment", "submit payment", "make payment", "make a payment", "authorize payment", "authorise payment", "deactivate my account",
     ];
-    let l = label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    WORDS.iter().any(|w| l == *w || l.strip_prefix(w).is_some_and(|rest| rest.starts_with([' ', ':', '(', '$', '€', '£'])))
+    // Unmistakable wherever they stand on a short label, as whole words.
+    const ANYWHERE: &[&str] = &[
+        "pay now", "buy now", "order now", "place order", "place your order", "submit order", "complete order", "complete purchase", "complete payment", "submit payment", "make payment", "make a payment", "authorize payment", "authorise payment",
+        "confirm order", "confirm purchase", "confirm payment", "confirm and pay", "send money", "send payment", "start subscription", "delete account", "delete my account", "close account", "close my account", "deactivate account", "deactivate my account",
+    ];
+    // A yes said before what the button does.
+    const YES: &[&str] = &["yes", "ok", "okay", "sure", "confirm", "and", "permanently", "i understand", "i agree", "agree", "accept"];
+    // Words that say the button does not do it.
+    const NO: &[&str] = &["don't", "don’t", "dont", "do not", "never", "cancel", "no", "not", "skip", "keep"];
+    let alnum = |c: char| c.is_alphanumeric();
+    let word_at_start = |s: &str, w: &str| s.strip_prefix(w).is_some_and(|rest| !rest.starts_with(alnum));
+    let whole = |l: &str, w: &str| l.match_indices(w).any(|(i, _)| !l[..i].ends_with(alnum) && !l[i + w.len()..].starts_with(alnum));
+    let joined = label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    // An icon or a mark before the words.
+    let l = joined.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let mut s = l;
+    for _ in 0..4 {
+        if NO.iter().any(|w| word_at_start(s, w)) {
+            return false;
+        }
+        if WORDS.iter().any(|w| s == *w || s.strip_prefix(w).is_some_and(|rest| rest.starts_with([' ', ':', '(', '$', '€', '£', '¥', '₹', '!', '.', ',']))) {
+            return true;
+        }
+        match YES.iter().find_map(|w| s.strip_prefix(w).filter(|rest| !rest.starts_with(alnum))) {
+            Some(rest) => s = rest.trim_start_matches(|c: char| !c.is_alphanumeric()),
+            None => break,
+        }
+    }
+    // An icon's name before the words ("lock Pay $49.00", "shopping_cart Buy now"): a short label
+    // that says it outright, with nothing in it that says not to.
+    if l.split(' ').count() > 6 || l.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’').any(|w| NO.contains(&w)) {
+        return false;
+    }
+    let pays_an_amount = l.match_indices("pay").any(|(i, _)| !l[..i].ends_with(alnum) && l[i + 3..].trim_start().starts_with(|c: char| c.is_ascii_digit() || "$€£¥₹".contains(c)));
+    pays_an_amount || ANYWHERE.iter().any(|w| whole(l, w))
 }
 
 /// The address the model gave, as one a browser opens. A bare name gets https (http for this
@@ -2556,11 +2775,178 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_told_apart_by_what_it_can_do_to_a_page() {
+        for k in ["Enter", "return", "shift+Enter", "ctrl+Enter"] {
+            assert_eq!(key_effect(k), KeyEffect::Enter, "{k}");
+        }
+        assert_eq!(key_effect("Space"), KeyEffect::Space);
+        for k in ["a", "Z", "7", "shift+a", "ctrl+v", "meta+V", "cmd+v"] {
+            assert_eq!(key_effect(k), KeyEffect::Types, "{k}");
+        }
+        for k in ["Tab", "shift+Tab", "Escape", "ArrowDown", "ArrowLeft", "Backspace", "Delete", "Home", "End", "PageDown", "F5", "ctrl+a", "ctrl+c", "ctrl+x", "ctrl+z", "ctrl+Space", "alt+f", "nosuchkey", "hyper+k", ""] {
+            assert_eq!(key_effect(k), KeyEffect::Other, "{k}");
+        }
+    }
+
+    #[test]
+    fn every_step_that_reaches_a_paying_button_or_a_secret_field_is_held() {
+        let step = |v: Value| parse_steps(&v).unwrap().remove(0);
+        let shop = |extra: Value| {
+            let mut r = json!({ "pw": false, "card": false, "otp": false, "button": false, "field": false, "frame": false, "label": "", "sub": "", "host": "shop.example", "proto": "https:" });
+            for (k, v) in extra.as_object().unwrap() {
+                r[k] = v.clone();
+            }
+            r
+        };
+        let held = |s: Value, r: Value| sensitive_reason(&step(s), &r);
+        let pay = shop(json!({ "button": true, "label": "Pay now" }));
+        let email = shop(json!({ "field": true, "label": "Email", "sub": "Pay now" }));
+        // A paying button, however it is pressed: a click, Enter or Space on it, or "type" (which clicks it).
+        for s in [json!({ "do": "click", "ref": 2 }), json!({ "do": "press", "ref": 2, "key": "Enter" }), json!({ "do": "press", "ref": 2, "key": "Space" }), json!({ "do": "press", "key": "Return" }), json!({ "do": "type", "ref": 2, "text": "x" })] {
+            assert_eq!(held(s.clone(), pay.clone()).as_deref(), Some("press \"Pay now\" on shop.example"), "{s}");
+        }
+        // Keys that only move about are never held, on a button or in a secret field.
+        for k in ["Tab", "Escape", "ArrowDown", "Backspace", "Delete"] {
+            assert_eq!(held(json!({ "do": "press", "ref": 2, "key": k }), pay.clone()), None, "{k}");
+            assert_eq!(held(json!({ "do": "press", "ref": 3, "key": k }), shop(json!({ "field": true, "pw": true }))), None, "{k}");
+        }
+        // A form sent by Enter in one of its fields presses its default button: held when that button pays.
+        let sent = Some("press \"Pay now\" on shop.example (Enter in a field of its form presses it)".to_string());
+        assert_eq!(held(json!({ "do": "type", "ref": 1, "text": "a@b.c", "submit": true }), email.clone()), sent);
+        assert_eq!(held(json!({ "do": "press", "ref": 1, "key": "Enter" }), email.clone()), sent);
+        // Typing alone, or Enter in a form whose button does not pay, goes ahead.
+        assert_eq!(held(json!({ "do": "type", "ref": 1, "text": "a@b.c" }), email.clone()), None);
+        assert_eq!(held(json!({ "do": "type", "ref": 1, "text": "shoes", "submit": true }), shop(json!({ "field": true, "sub": "Search" }))), None);
+        assert_eq!(held(json!({ "do": "press", "ref": 1, "key": "Space" }), email.clone()), None);
+        // Enter in a text area is a new line, not a form sent (it has no default button to press).
+        assert_eq!(held(json!({ "do": "press", "ref": 9, "key": "Enter" }), shop(json!({ "field": true, "label": "Note" }))), None);
+        // A plain div that a click presses counts as a button.
+        assert!(held(json!({ "do": "click", "ref": 3 }), shop(json!({ "button": true, "label": "Place order" }))).is_some());
+        assert_eq!(held(json!({ "do": "click", "ref": 3 }), shop(json!({ "button": false, "label": "Place order" }))), None, "words alone are not a button");
+        // Secret fields: typed, keyed in, pasted, or a space typed into them.
+        let otp = shop(json!({ "field": true, "otp": true }));
+        assert_eq!(held(json!({ "do": "type", "ref": 4, "text": "123456" }), otp.clone()).as_deref(), Some("type a one-time code on shop.example"));
+        for k in ["1", "ctrl+v", "meta+v", "Space"] {
+            assert!(held(json!({ "do": "press", "ref": 4, "key": k }), otp.clone()).is_some(), "{k}");
+            assert!(held(json!({ "do": "press", "key": k }), shop(json!({ "field": true, "card": true }))).is_some_and(|w| w.contains("payment")), "{k}");
+            assert!(held(json!({ "do": "press", "key": k }), shop(json!({ "field": true, "pw": true }))).is_some_and(|w| w.contains("password")), "{k}");
+        }
+        assert_eq!(held(json!({ "do": "type", "ref": 5, "text": "hunter2" }), shop(json!({ "pw": true }))).as_deref(), Some("type into a password field on shop.example"));
+        assert_eq!(held(json!({ "do": "press", "key": "1" }), shop(json!({ "pw": true }))), None, "a key typed into what is not a field types nothing");
+        // A key into a frame from another site, where nothing can be seen, is held; moving out of it is not.
+        assert!(held(json!({ "do": "press", "key": "ctrl+v" }), shop(json!({ "frame": true }))).is_some_and(|w| w.contains("frame from another site")));
+        assert_eq!(held(json!({ "do": "press", "key": "Tab" }), shop(json!({ "frame": true }))), None);
+        // Pages on this computer, and files, are the user's own work: nothing is held there.
+        for (host, proto) in [("localhost", "http:"), ("127.0.0.1", "http:"), ("shop.test", "http:"), ("", "file:")] {
+            let mut r = pay.clone();
+            r["host"] = json!(host);
+            r["proto"] = json!(proto);
+            for s in [json!({ "do": "click", "ref": 2 }), json!({ "do": "press", "ref": 2, "key": "Enter" })] {
+                assert_eq!(held(s, r.clone()), None, "{host} {proto}");
+            }
+        }
+        // A page with no address of its own is named as this page.
+        let mut blank = pay.clone();
+        blank["host"] = json!("");
+        blank["proto"] = json!("about:");
+        assert_eq!(held(json!({ "do": "click", "ref": 2 }), blank).as_deref(), Some("press \"Pay now\" on this page"));
+        // Steps that do not act on anything, and a thing the page no longer has, are not held.
+        assert_eq!(held(json!({ "do": "hover", "ref": 2 }), pay.clone()), None);
+        assert_eq!(held(json!({ "do": "click", "ref": 2 }), Value::Null), None);
+    }
+
+    #[test]
+    fn a_paying_button_is_known_through_icons_a_yes_before_it_and_not_through_a_no() {
+        for yes in ["Pay", "Pay $20.00", "Buy now", "Buy now!", "Place your order", "Submit order", "Subscribe", "Delete my account", "Checkout (3 items)", "Complete payment", "Submit payment", "Yes, delete my account", "lock Pay $49.00", "\u{1f512} Pay $49", "shopping_cart Buy now", "Confirm & pay", "Agree and pay", "OK, place order", "Permanently delete account", "  Make a   payment "] {
+            assert!(commits(yes), "{yes}");
+        }
+        for no in ["Payment methods", "Search", "Save", "Next", "Delete draft", "Order history", "Buyer guide", "Sign in", "Transferred files", "Payment history", "Don't pay now", "Don’t pay now", "Do not delete my account", "No, keep my account", "Cancel payment", "Not now", "Confirm", "Repay $50 later", "Delete my draft", "How to delete my account and what happens to your data", ""] {
+            assert!(!commits(no), "{no}");
+        }
+    }
+
+    #[test]
     fn a_step_reads_in_a_few_words_for_the_screen() {
         let s = |v: Value| parse_steps(&v).unwrap()[0].brief();
         assert_eq!(s(json!({ "do": "open", "url": "example.com" })), "open example.com");
         assert_eq!(s(json!({ "do": "click", "ref": 12 })), "click [12]");
         assert_eq!(s(json!({ "do": "type", "ref": 3, "text": "hello" })), "type \"hello\" [3]");
         assert_eq!(s(json!({ "do": "press", "key": "Enter" })), "press Enter");
+        // An upload names its file, so a yes to the step is a yes to that file; a long path keeps its name.
+        assert_eq!(s(json!({ "do": "upload", "ref": 5, "path": "C:/Users/me/.ssh/id_ed25519" })), "upload C:/Users/me/.ssh/id_ed25519 [5]");
+        let long = format!("C:/Users/me/{}/secrets/.env.production", "deep/".repeat(20));
+        let shown = s(json!({ "do": "upload", "ref": 2, "path": long }));
+        assert!(shown.starts_with("upload ...") && shown.ends_with("/secrets/.env.production [2]") && shown.chars().count() <= "upload ... [2]".len() + 60, "{shown}");
+    }
+
+    #[test]
+    fn a_file_given_to_a_site_waits_for_a_yes_unless_it_is_the_project_s() {
+        let base = std::env::temp_dir().join(format!("lscode-upload-worry-{}", std::process::id()));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("certs")).unwrap();
+        let home = if cfg!(windows) { std::path::PathBuf::from(r"C:\Users\me") } else { std::path::PathBuf::from("/home/me") };
+        let own = crate::settings::home_dir();
+        // What is worrying about a file, by where it is and what it is called.
+        for fine in [proj.join("photo.png"), proj.join("dist").join("app.zip"), proj.join(".env.example"), own.join("uploads").join("paste-1.png")] {
+            assert_eq!(upload_worry(&proj, &fine), None, "{}", fine.display());
+        }
+        for secret in [proj.join(".env"), proj.join(".env.local"), proj.join("certs").join("server.pem"), proj.join("certs").join("site.KEY"), proj.join("release.jks"), proj.join("id_rsa"), proj.join(".npmrc")] {
+            assert_eq!(upload_worry(&proj, &secret), Some(UploadWorry::Secret), "{}", secret.display());
+        }
+        for outside in [base.join("other").join("report.pdf"), proj.join("..").join("notes.txt"), home.join("Documents").join("tax-return.pdf")] {
+            assert_eq!(upload_worry(&proj, &crate::tools::resolve(&proj, &outside.to_string_lossy())), Some(UploadWorry::Outside), "{}", outside.display());
+        }
+        for keys in [home.join(".ssh").join("id_ed25519"), home.join(".aws").join("credentials"), own.join("auth.json"), proj.join(".ssh").join("id_ed25519")] {
+            assert!(matches!(upload_worry(&proj, &keys), Some(UploadWorry::Keys(_))), "{}", keys.display());
+        }
+        // Windows opens a name with dots or spaces at its end, or with `::$DATA` after it, as the
+        // file itself, and so does the browser: `server.pem.` gives the page `server.pem`.
+        std::fs::write(proj.join("certs").join("server.pem"), "-----BEGIN PRIVATE KEY----- fake").unwrap();
+        std::fs::write(proj.join("id_rsa"), "fake").unwrap();
+        std::fs::write(proj.join(".env"), "API_KEY=fake").unwrap();
+        if cfg!(windows) {
+            for secret in [proj.join("certs").join("server.pem."), proj.join("certs").join("server.pem "), proj.join("certs").join("server.pem::$DATA"), proj.join("id_rsa."), proj.join("id_rsa. ."), proj.join(".env::$DATA")] {
+                assert!(secret.is_file(), "Windows opens {} as the file itself", secret.display());
+                assert_eq!(upload_worry(&proj, &secret), Some(UploadWorry::Secret), "{}", secret.display());
+            }
+        }
+        // A link is the file it leads to (a computer that may not make links skips this).
+        let link = proj.join("notes.txt");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(".env", &link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(".env", &link);
+        match linked {
+            Ok(()) => assert_eq!(upload_worry(&proj, &link), Some(UploadWorry::Secret), "{} leads to .env", link.display()),
+            Err(e) => eprintln!("skipped the link to .env: {e}"),
+        }
+        // Names that only end like one are ordinary files of the project.
+        for fine in [proj.join("server.pem.txt"), proj.join("id_rsa.pub"), proj.join("notes.env.md")] {
+            std::fs::write(&fine, "x").unwrap();
+            assert_eq!(upload_worry(&proj, &fine), None, "{}", fine.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Whether it is held: by where the page is, what the file is, and which switch is on.
+        let site = json!({ "host": "files.example", "proto": "https:" });
+        let keys = UploadWorry::Keys("it is where keys for signing in are kept".to_string());
+        let held = |r: &Value, w: &UploadWorry, hold_off: bool, guard_off: bool| upload_reason(r, "C:/Users/me/.ssh/id_ed25519", w, hold_off, guard_off);
+        assert_eq!(held(&site, &keys, false, false).as_deref(), Some("give the file C:/Users/me/.ssh/id_ed25519 to files.example (it is where keys for signing in are kept)"));
+        // A file of keys: the guard holds it also with the hold on sensitive steps switched off.
+        assert!(held(&site, &keys, true, false).is_some());
+        assert!(held(&site, &keys, false, true).is_some());
+        assert_eq!(held(&site, &keys, true, true), None, "both switched off (or full access): it goes");
+        for (w, why) in [(UploadWorry::Secret, "its name says it holds secrets"), (UploadWorry::Outside, "it is not in the project folder")] {
+            assert!(held(&site, &w, false, false).is_some_and(|s| s.contains(why)), "{w:?}");
+            assert!(held(&site, &w, false, true).is_some(), "{w:?}: the hold alone holds it");
+            assert_eq!(held(&site, &w, true, false), None, "{w:?}: with the hold off it goes, guard or not");
+        }
+        // Pages on this computer, and files, are the user's own work.
+        for (host, proto) in [("localhost", "http:"), ("127.0.0.1", "http:"), ("shop.test", "http:"), ("", "file:")] {
+            assert_eq!(held(&json!({ "host": host, "proto": proto }), &keys, false, false), None, "{host} {proto}");
+        }
+        // A page with no address of its own, or one that could not be asked, is not taken for this computer.
+        assert!(held(&json!({ "host": "", "proto": "about:" }), &keys, false, false).is_some_and(|s| s.contains(" to this page ")));
+        assert!(held(&Value::Null, &UploadWorry::Outside, false, false).is_some_and(|s| s.contains(" to this page ")));
     }
 }

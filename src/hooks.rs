@@ -28,13 +28,28 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::settings::home_dir;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Hooks {
+    /// Commands run before executing a shell command (`{command}` / `LSCODE_COMMAND`).
+    /// Exiting with code 2 blocks the command and feeds stdout/stderr to the model.
+    #[serde(default)]
+    pub before_shell: Vec<String>,
+    /// Commands run before writing/editing a file (`{path}` / `LSCODE_PATH`).
+    /// Exiting with code 2 blocks the edit and feeds stdout/stderr to the model.
+    #[serde(default)]
+    pub before_edit: Vec<String>,
+    /// Commands run after creating or editing a file (`{path}` / `LSCODE_PATH`).
+    /// Non-zero exit feeds stdout/stderr back to the model so formatters/linters get fixed automatically.
     #[serde(default)]
     pub after_edit: Vec<String>,
+    /// Commands run asynchronously after conversation compaction (`LSCODE_SUMMARY`, `LSCODE_CWD`).
+    #[serde(default)]
+    pub on_compact: Vec<String>,
+    /// Commands run asynchronously when a task finishes (`LSCODE_STATUS`, `LSCODE_SUMMARY`, `LSCODE_CWD`).
     #[serde(default)]
     pub on_finish: Vec<String>,
 }
@@ -78,7 +93,11 @@ impl Hooks {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.after_edit.is_empty() && self.on_finish.is_empty()
+        self.before_shell.is_empty()
+            && self.before_edit.is_empty()
+            && self.after_edit.is_empty()
+            && self.on_compact.is_empty()
+            && self.on_finish.is_empty()
     }
 }
 
@@ -121,59 +140,162 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> V
     out
 }
 
+/// Substitutes `{path}` safely without double-quoting when the user already wrote `"{path}"` or `'{path}'`.
+fn substitute_path(template: &str, path: &Path) -> String {
+    let raw = path.display().to_string();
+    let safe_raw = if cfg!(windows) { raw.replace('"', "") } else { raw.replace('\'', "'\\''") };
+    template
+        .replace("\"{path}\"", &format!("\"{safe_raw}\""))
+        .replace("'{path}'", &format!("'{safe_raw}'"))
+        .replace("{path}", &quoted(path))
+}
+
+/// Runs one blocking/cancellable hook command and returns `(exit_code, combined_output)`.
+async fn run_hook_cmd(
+    command: &str,
+    cwd: &Path,
+    envs: &[(&str, String)],
+    cancel: &CancellationToken,
+) -> Result<(Option<i32>, String), String> {
+    let mut cmd = shell(command);
+    cmd.current_dir(cwd)
+        .env("LSCODE_CWD", cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not be started: {e}"))?;
+    let out_t = tokio::spawn(read_capped(child.stdout.take().expect("piped"), 32 * 1024));
+    let err_t = tokio::spawn(read_capped(child.stderr.take().expect("piped"), 32 * 1024));
+    let waited = tokio::select! {
+        _ = cancel.cancelled() => {
+            if let Some(pid) = child.id() {
+                crate::background::kill_tree(pid);
+            }
+            let _ = child.kill().await;
+            return Err("stopped by user".to_string());
+        }
+        res = tokio::time::timeout(Duration::from_secs(60), child.wait()) => res,
+    };
+    let status = match waited {
+        Err(_) => {
+            if let Some(pid) = child.id() {
+                crate::background::kill_tree(pid);
+            }
+            let _ = child.kill().await;
+            return Err("did not finish within 60 seconds".to_string());
+        }
+        Ok(Err(e)) => return Err(format!("failed: {e}")),
+        Ok(Ok(s)) => s,
+    };
+    let (stdout, stderr) = tokio::join!(
+        async { tokio::time::timeout(Duration::from_secs(2), out_t).await.ok().and_then(|r| r.ok()).unwrap_or_default() },
+        async { tokio::time::timeout(Duration::from_secs(2), err_t).await.ok().and_then(|r| r.ok()).unwrap_or_default() },
+    );
+    let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    let text: String = text.trim().chars().take(4000).collect();
+    Ok((status.code(), text))
+}
+
+/// Runs `before_shell` hooks before a shell call. Exit code `2` deterministically blocks execution.
+pub async fn before_shell(hooks: &Hooks, cwd: &Path, shell_cmd: &str, cancel: &CancellationToken) -> Result<(), String> {
+    for template in &hooks.before_shell {
+        let envs = [("LSCODE_COMMAND", shell_cmd.chars().take(4000).collect::<String>())];
+        match run_hook_cmd(template, cwd, &envs, cancel).await {
+            Ok((Some(2), out)) => {
+                let detail = if out.is_empty() { String::new() } else { format!(":\n{out}") };
+                return Err(format!("Blocked by `before_shell` hook `{template}`{detail}"));
+            }
+            Err(why) if why == "stopped by user" => return Err("Stopped.".to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Runs `before_edit` hooks before writing/editing a file. Exit code `2` deterministically blocks the edit.
+pub async fn before_edit(hooks: &Hooks, cwd: &Path, file: &Path, cancel: &CancellationToken) -> Result<(), String> {
+    for template in &hooks.before_edit {
+        let command = substitute_path(template, file);
+        let envs = [("LSCODE_PATH", file.display().to_string())];
+        match run_hook_cmd(&command, cwd, &envs, cancel).await {
+            Ok((Some(2), out)) => {
+                let detail = if out.is_empty() { String::new() } else { format!(":\n{out}") };
+                return Err(format!("Blocked by `before_edit` hook `{template}`{detail}"));
+            }
+            Err(why) if why == "stopped by user" => return Err("Stopped.".to_string()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Runs the after_edit hooks for one file. Returns what failed, for the model to read; None when all went well.
-pub async fn after_edit(hooks: &Hooks, cwd: &Path, file: &Path) -> Option<String> {
+pub async fn after_edit(hooks: &Hooks, cwd: &Path, file: &Path, cancel: &CancellationToken) -> Option<String> {
     let mut problems = Vec::new();
     for template in &hooks.after_edit {
-        let command = template.replace("{path}", &quoted(file));
-        let mut cmd = shell(&command);
-        cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        let mut child = match cmd.spawn() {
-            Err(e) => {
-                problems.push(format!("The hook `{template}` could not be started: {e}"));
-                continue;
-            }
-            Ok(c) => c,
-        };
-        let out_t = tokio::spawn(read_capped(child.stdout.take().expect("piped"), 32 * 1024));
-        let err_t = tokio::spawn(read_capped(child.stderr.take().expect("piped"), 32 * 1024));
-        let status = match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
-            Err(_) => {
-                if let Some(pid) = child.id() {
-                    crate::background::kill_tree(pid);
+        let command = substitute_path(template, file);
+        let envs = [("LSCODE_PATH", file.display().to_string())];
+        match run_hook_cmd(&command, cwd, &envs, cancel).await {
+            Err(why) => {
+                if why == "stopped by user" {
+                    break;
                 }
-                let _ = child.kill().await;
-                problems.push(format!("The hook `{template}` did not finish within 60 seconds."));
-                continue;
+                problems.push(format!("The hook `{template}` {why}."));
             }
-            Ok(Err(e)) => {
-                problems.push(format!("The hook `{template}` failed: {e}"));
-                continue;
+            Ok((Some(0), _)) => {}
+            Ok((_, text)) => {
+                problems.push(format!("The user's hook `{template}` reported a problem with this file:\n{text}"));
             }
-            Ok(Ok(s)) => s,
-        };
-        if !status.success() {
-            let (stdout, stderr) = tokio::join!(
-                async { tokio::time::timeout(Duration::from_secs(2), out_t).await.ok().and_then(|r| r.ok()).unwrap_or_default() },
-                async { tokio::time::timeout(Duration::from_secs(2), err_t).await.ok().and_then(|r| r.ok()).unwrap_or_default() },
-            );
-            let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-            let text: String = text.trim().chars().take(4000).collect();
-            problems.push(format!("The user's hook `{template}` reported a problem with this file:\n{text}"));
         }
     }
     (!problems.is_empty()).then(|| problems.join("\n\n"))
+}
+
+/// Starts `on_compact` hooks asynchronously after conversation compaction.
+pub fn on_compact(hooks: &Hooks, cwd: &Path, summary: &str) {
+    for command in &hooks.on_compact {
+        let mut cmd = shell(command);
+        cmd.current_dir(cwd)
+            .env("LSCODE_SUMMARY", summary.chars().take(500).collect::<String>())
+            .env("LSCODE_CWD", cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            tokio::spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(60), child.wait()).await.is_err() {
+                    if let Some(pid) = child.id() {
+                        crate::background::kill_tree(pid);
+                    }
+                    let _ = child.kill().await;
+                }
+            });
+        }
+    }
 }
 
 /// Starts the on_finish hooks and does not wait for them.
 pub fn on_finish(hooks: &Hooks, cwd: &Path, status: &str, summary: &str) {
     for command in &hooks.on_finish {
         let mut cmd = shell(command);
-        cmd.current_dir(cwd).env("LSCODE_STATUS", status).env("LSCODE_SUMMARY", summary.chars().take(500).collect::<String>()).env("LSCODE_CWD", cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.current_dir(cwd)
+            .env("LSCODE_STATUS", status)
+            .env("LSCODE_SUMMARY", summary.chars().take(500).collect::<String>())
+            .env("LSCODE_CWD", cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         if let Ok(mut child) = cmd.spawn() {
             tokio::spawn(async move {
-                // A hook that hangs is stopped rather than left behind.
+                // A hook that hangs is stopped cleanly (entire process tree) rather than left behind.
                 if tokio::time::timeout(Duration::from_secs(60), child.wait()).await.is_err() {
+                    if let Some(pid) = child.id() {
+                        crate::background::kill_tree(pid);
+                    }
                     let _ = child.kill().await;
                 }
             });
@@ -186,25 +308,34 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn after_edit_reports_only_failures() {
+    async fn after_edit_reports_only_failures_and_before_hooks_block_on_exit_2() {
         let cwd = std::env::temp_dir();
         let file = cwd.join("lscode hook test.txt");
-        let ok = Hooks { after_edit: vec!["echo fine {path}".into()], on_finish: vec![] };
-        assert!(after_edit(&ok, &cwd, &file).await.is_none());
-        let bad = Hooks { after_edit: vec!["echo lint-error-here && exit 3".into()], on_finish: vec![] };
+        let cancel = CancellationToken::new();
+        let ok = Hooks { after_edit: vec!["echo fine {path}".into()], ..Hooks::default() };
+        assert!(after_edit(&ok, &cwd, &file, &cancel).await.is_none());
+        let bad = Hooks { after_edit: vec!["echo lint-error-here && exit 3".into()], ..Hooks::default() };
         // Quotes and a pipe character inside them reach the command as written.
-        let quoted = Hooks { after_edit: vec!["python -c \"import sys; sys.exit('a|b' if len(sys.argv) > 1 else 0)\" {path}".into()], on_finish: vec![] };
+        let quoted_h = Hooks { after_edit: vec!["python -c \"import sys; sys.exit('a|b' if len(sys.argv) > 1 else 0)\" {path}".into()], ..Hooks::default() };
         if std::process::Command::new("python").quiet().arg("--version").output().is_ok() {
-            assert!(after_edit(&quoted, &cwd, &file).await.unwrap().contains("a|b"));
+            assert!(after_edit(&quoted_h, &cwd, &file, &cancel).await.unwrap().contains("a|b"));
         }
-        let report = after_edit(&bad, &cwd, &file).await.unwrap();
+        let report = after_edit(&bad, &cwd, &file, &cancel).await.unwrap();
         assert!(report.contains("lint-error-here") && report.contains("reported a problem"));
+
+        // `before_shell` blocks deterministically on exit code 2.
+        let blocker = Hooks { before_shell: vec!["echo policy-blocked && exit 2".into()], ..Hooks::default() };
+        let err = before_shell(&blocker, &cwd, "rm -rf /", &cancel).await.unwrap_err();
+        assert!(err.contains("policy-blocked") && err.contains("before_shell"), "{err}");
+
+        // Double-quoting `{path}` never produces `""path""`.
+        assert!(!substitute_path("fmt \"{path}\"", &file).contains("\"\""));
     }
 
     #[test]
     fn config_is_optional_and_checked() {
-        let h: Hooks = serde_json::from_str(r#"{"after_edit":["fmt {path}"]}"#).unwrap();
-        assert!(h.on_finish.is_empty() && !h.is_empty());
+        let h: Hooks = serde_json::from_str(r#"{"after_edit":["fmt {path}"],"before_shell":["check"]}"#).unwrap();
+        assert!(h.on_finish.is_empty() && !h.before_shell.is_empty() && !h.is_empty());
         assert!(serde_json::from_str::<Hooks>(r#"{"after_edit":"not a list"}"#).is_err());
     }
 }

@@ -184,7 +184,17 @@ mod tests {
         if std::process::Command::new("git").quiet().arg("--version").output().is_err() {
             return;
         }
-        unsafe { std::env::set_var("LSCODE_HOME", std::env::temp_dir().join("lscode-worktree-tests")) };
+        let home = std::env::temp_dir().join(format!("lscode-worktree-home-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&home).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        struct WtHomeGuard(std::path::PathBuf);
+        impl Drop for WtHomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _home_guard = WtHomeGuard(home);
         let repo = std::env::temp_dir().join(format!("lscode-wt-repo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&repo);
         std::fs::create_dir_all(repo.join("src")).unwrap();

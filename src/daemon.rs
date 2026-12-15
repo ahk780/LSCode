@@ -44,7 +44,7 @@ const NEW_COPY_WAIT: Duration = Duration::from_secs(30);
 pub enum Hello {
     /// Start a session in this folder and attach to it.
     New { cwd: PathBuf, settings: Settings },
-    /// Attach to a session; None = the one used most recently.
+    /// Attach to a session; None = the user's own session used most recently (see `pick_attach_target`).
     Attach { session: Option<String> },
     List,
     Ping,
@@ -371,6 +371,24 @@ pub fn info(s: &Session) -> SessionInfo {
     SessionInfo { id: s.id.clone(), cwd, title: sh.title.clone(), busy: sh.busy, waiting: sh.pending.is_some(), attached: sh.subs.iter().filter(|t| !t.is_closed()).count(), idle_secs: sh.last_active.elapsed().as_secs(), robot: s.robot, saved, repeating }
 }
 
+/// Which session [`Hello::Attach`] opens. A full id opens exactly that session, whatever it is.
+/// A short id, or none at all (a bare `lscode attach`), picks the most recently active of the
+/// user's own sessions only: a robot's turn or a scheduled run is left out of every list a person
+/// sees (`SessionInfo::robot`), and is usually the newest session while a crew works, so what the
+/// user types must not land in it by default or by a prefix it happens to share.
+fn pick_attach_target(map: &HashMap<String, Arc<Session>>, session: Option<&str>) -> Option<Arc<Session>> {
+    if let Some(id) = session {
+        if let Some(s) = map.get(id) {
+            return Some(s.clone());
+        }
+        if id.is_empty() {
+            return None;
+        }
+    }
+    let prefix = session.unwrap_or("");
+    map.values().filter(|s| !s.robot && s.id.starts_with(prefix)).min_by_key(|s| s.shared.lock().unwrap().last_active.elapsed()).cloned()
+}
+
 /// Cached by `hand_over_when_replaced` so `Hello::Ping` does zero synchronous `stat` calls.
 static REPLACED_ON_DISK: AtomicBool = AtomicBool::new(false);
 
@@ -649,10 +667,7 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
         Hello::Attach { session } => {
             let found = {
                 let map = sessions.lock().unwrap();
-                match session {
-                    Some(id) => map.get(&id).cloned().or_else(|| map.values().find(|s| s.id.starts_with(&id)).cloned()),
-                    None => map.values().min_by_key(|s| s.shared.lock().unwrap().last_active.elapsed()).cloned(),
-                }
+                pick_attach_target(&map, session.as_deref())
             };
             match found {
                 Some(s) => (s, false),
@@ -904,7 +919,10 @@ pub async fn serve() -> Result<()> {
                 // Short-circuit: only touch disk to check bots/schedules/crews when the daemon is actually idle.
                 let (listening, replaced) = if idle {
                     tokio::task::spawn_blocking(|| {
-                        let listening = crate::channels::Config::load().listening() || !crate::schedule::load().is_empty() || crate::crew::any_on();
+                        let listening = crate::channels::Config::load().listening()
+                            || !crate::schedule::load().is_empty()
+                            || crate::workflows::any_enabled()
+                            || crate::crew::any_on();
                         let replaced = read_lock().map(|l| l.pid != std::process::id()).unwrap_or(true);
                         (listening, replaced)
                     })
@@ -1401,6 +1419,51 @@ mod tests {
         assert!(matches!(log[1].as_ref(), Event::Notice(n) if n == "n"));
         assert!(matches!(log[2].as_ref(), Event::Text(t) if t == "again"));
         assert!(matches!(cur.usage, Some(Event::Usage(ref u)) if u.requests == 2));
+    }
+
+    /// A session in the service as `pick_attach_target` sees it, last active `idle_secs` ago.
+    fn parked(id: &str, robot: bool, idle_secs: u64) -> Arc<Session> {
+        let (handle, _commands) = EngineHandle::detached();
+        let last_active = Instant::now().checked_sub(Duration::from_secs(idle_secs)).expect("the clock reaches back this far");
+        let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active, ended: false, current: Current::default() }));
+        let startup = Arc::new(Mutex::new(AttachedStartup { signed_in: false, remote: Default::default(), models: Vec::new(), offline_note: None }));
+        Arc::new(Session { id: id.into(), robot, cwd: PathBuf::from("."), handle, shared, startup })
+    }
+
+    fn service(sessions: Vec<Arc<Session>>) -> HashMap<String, Arc<Session>> {
+        sessions.into_iter().map(|s| (s.id.clone(), s)).collect()
+    }
+
+    fn picked(map: &HashMap<String, Arc<Session>>, session: Option<&str>) -> Option<String> {
+        pick_attach_target(map, session).map(|s| s.id.clone())
+    }
+
+    #[test]
+    fn a_bare_attach_opens_the_users_own_latest_session_never_a_robots_turn() {
+        // A crew robot streams every second and a scheduled run was busy a moment ago: both are newer
+        // than anything of the user's, and neither is what `lscode attach` means.
+        let map = service(vec![parked("a1b2c3d4", false, 20), parked("0f0f0f0f", false, 40), parked("9f8e7d6c", true, 1), parked("5c5c5c5c", true, 10)]);
+        assert_eq!(picked(&map, None).as_deref(), Some("a1b2c3d4"), "the user's most recently active session");
+
+        let only_robots = service(vec![parked("9f8e7d6c", true, 1), parked("5c5c5c5c", true, 10)]);
+        assert_eq!(picked(&only_robots, None), None, "nothing of the user's to open: 'There is no such session'");
+        assert_eq!(picked(&service(Vec::new()), None), None, "an empty service");
+    }
+
+    #[test]
+    fn an_attach_by_id_opens_that_session_and_a_short_id_only_the_users_own() {
+        let map = service(vec![parked("abcd1111", false, 30), parked("abcd2222", true, 1), parked("abce3333", false, 5), parked("ffff0000", true, 2)]);
+        // A full id is a session named on purpose, whatever it is.
+        assert_eq!(picked(&map, Some("abcd2222")).as_deref(), Some("abcd2222"), "a robot's turn by its full id");
+        assert_eq!(picked(&map, Some("abcd1111")).as_deref(), Some("abcd1111"));
+        // A prefix shared with a newer robot turn still lands on the user's own session.
+        assert_eq!(picked(&map, Some("abcd")).as_deref(), Some("abcd1111"));
+        // Among the user's own sessions sharing a prefix, the most recently active, not HashMap order.
+        assert_eq!(picked(&map, Some("abc")).as_deref(), Some("abce3333"));
+        // A prefix that only a robot's turn has is no session of the user's.
+        assert_eq!(picked(&map, Some("ffff")), None);
+        assert_eq!(picked(&map, Some("")), None, "an empty id names nothing");
+        assert_eq!(picked(&map, Some("12345678")), None, "an unknown id");
     }
 
     #[test]

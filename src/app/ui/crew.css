@@ -902,6 +902,13 @@ input.sw:checked::after, .rob-form .field-row.check input:checked::after { trans
 .crew-model-menu .cm-foot-btn:hover { background: var(--bg-3); color: var(--ink); }
 .budget-edit { display: grid; gap: 10px; }
 .budget-presets { display: flex; gap: 6px; flex-wrap: wrap; }
+/* A wrong daily limit is written under its field in --bad and the field's border turns --bad too (WCAG 2.1 SC 3.3.1,
+   1.4.1); taking the limit off is said in --accent-strong before it is saved (SC 3.3.4). */
+.budget-err, .budget-warn { margin: 0; font-size: 12.5px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.budget-err { color: var(--bad); }
+.budget-warn { color: var(--accent-strong); }
+.budget-edit .field[aria-invalid="true"], .crew-form .field[aria-invalid="true"] { border-color: var(--bad); }
+.budget-edit .field[aria-invalid="true"]:focus, .crew-form .field[aria-invalid="true"]:focus { border-color: var(--bad); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bad) 32%, transparent); }
 
 /* Section entrance */
 .crew-page .deck { animation: crew-in 0.36s var(--ease) both; }

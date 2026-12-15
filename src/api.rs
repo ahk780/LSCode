@@ -32,23 +32,58 @@ pub enum ApiError {
     /// The server answered with an error we can show as it is.
     #[error("{message}")]
     Server { status: u16, code: String, message: String },
+    /// Rate-limited or overloaded with an explicit `Retry-After` wait hint from the server.
+    #[error("{message}")]
+    RateLimited { status: u16, code: String, message: String, retry_after: Duration },
     #[error("Could not reach LessStrict: {0}")]
     Network(String),
     #[error("Cancelled")]
     Cancelled,
 }
 
+/// Parses standard `retry-after-ms` or `retry-after` (integer/float seconds) headers into a
+/// bounded backoff duration (`1..=120s`) so 429/503/529 retries honor upstream guidance.
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok()) {
+        return Some(Duration::from_millis(ms.clamp(1_000, 120_000)));
+    }
+    if let Some(raw) = headers.get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if let Ok(secs) = trimmed.parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                return Some(Duration::from_secs((secs.ceil() as u64).clamp(1, 120)));
+            }
+        }
+    }
+    None
+}
+
 impl ApiError {
     pub fn code(&self) -> &str {
         match self {
-            ApiError::Server { code, .. } => code,
+            ApiError::Server { code, .. } | ApiError::RateLimited { code, .. } => code,
             _ => "",
         }
     }
     pub fn status(&self) -> u16 {
         match self {
-            ApiError::Server { status, .. } => *status,
+            ApiError::Server { status, .. } | ApiError::RateLimited { status, .. } => *status,
             _ => 0,
+        }
+    }
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            ApiError::RateLimited { retry_after, .. } => Some(*retry_after),
+            _ => None,
+        }
+    }
+    /// Attaches a parsed `Retry-After` hint onto a retryable `Server` error.
+    pub(crate) fn with_retry_after(self, wait: Option<Duration>) -> Self {
+        match (self, wait) {
+            (ApiError::Server { status, code, message }, Some(retry_after)) if status == 429 || status == 503 || status == 529 => {
+                ApiError::RateLimited { status, code, message, retry_after }
+            }
+            (other, _) => other,
         }
     }
     /// Formats the error accurately for LessStrict, BYO providers, or local models so a local
@@ -70,11 +105,11 @@ impl ApiError {
         }
     }
 
-    /// Worth trying again after a pause: rate limits, busy slots and server hiccups.
+    /// Worth trying again after a pause: timeouts, rate limits, busy slots and server hiccups.
     pub fn retryable(&self) -> bool {
         match self {
-            ApiError::Server { status, .. } => *status == 429 || *status >= 500,
-            ApiError::Network(_) => true,
+            ApiError::Server { status, .. } => *status == 408 || *status == 429 || *status >= 500,
+            ApiError::RateLimited { .. } | ApiError::Network(_) => true,
             ApiError::Cancelled => false,
         }
     }
@@ -880,11 +915,13 @@ impl Api {
         };
         let status = res.status();
         if !status.is_success() {
+            let retry_after = parse_retry_after(res.headers());
             let text = tokio::select! {
                 _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_secs(15)) => String::new(),
                 t = res.text() => t.unwrap_or_default(),
             };
-            return Err(server_error(status.as_u16(), &text));
+            return Err(server_error(status.as_u16(), &text).with_retry_after(retry_after));
         }
 
         let mut out = Completion::default();
@@ -892,9 +929,38 @@ impl Api {
         let mut buf: Vec<u8> = Vec::with_capacity(8192);
         // Set when the server says the answer is finished. A stream that just stops was cut off.
         let mut finished = false;
+        let process_line = |raw_line: &str, out: &mut Completion, finished: &mut bool| -> Result<(), ApiError> {
+            let line = raw_line.trim();
+            let Some(data) = line.strip_prefix("data:") else { return Ok(()) };
+            let data = data.trim();
+            if data == "[DONE]" {
+                *finished = true;
+                return Ok(());
+            }
+            if data.is_empty() {
+                return Ok(());
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+            if let Some(err) = v.get("error") {
+                let message = err.get("message").and_then(Value::as_str).unwrap_or("The model stopped with an error.").to_string();
+                let code = err.get("code").and_then(Value::as_str).unwrap_or("model_error").to_string();
+                let low = code.to_ascii_lowercase();
+                let status = if low.contains("rate_limit") || low == "429" {
+                    429
+                } else if low.contains("overload") || low == "529" || low == "503" {
+                    529
+                } else {
+                    520
+                };
+                return Err(ApiError::Server { status, code, message });
+            }
+            apply_chunk(&v, out, events);
+            Ok(())
+        };
         loop {
             let chunk = tokio::select! {
                 _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_secs(120)) => return Err(ApiError::Network("the stream stalled with no data for 120s".to_string())),
                 c = stream.next() => c,
             };
             let Some(chunk) = chunk else { break };
@@ -905,28 +971,16 @@ impl Api {
                 let end = cursor + rel + 1;
                 let line = String::from_utf8_lossy(&buf[cursor..end]);
                 cursor = end;
-                let line = line.trim();
-                let Some(data) = line.strip_prefix("data:") else { continue };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    finished = true;
-                    continue;
-                }
-                if data.is_empty() {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-                if let Some(err) = v.get("error") {
-                    let message = err.get("message").and_then(Value::as_str).unwrap_or("The model stopped with an error.").to_string();
-                    let code = err.get("code").and_then(Value::as_str).unwrap_or("model_error").to_string();
-                    // 520: the model itself gave up partway. Worth a few more tries, not a long wait.
-                    return Err(ApiError::Server { status: 520, code, message });
-                }
-                apply_chunk(&v, &mut out, events);
+                process_line(&line, &mut out, &mut finished)?;
             }
             if cursor > 0 {
                 buf.drain(..cursor);
             }
+        }
+        // Flush any final unterminated SSE line left at EOF (e.g., final chunk or `data: [DONE]` without `\n`).
+        if !buf.is_empty() {
+            let tail = String::from_utf8_lossy(&buf);
+            process_line(&tail, &mut out, &mut finished)?;
         }
         if !finished && out.finish_reason.is_empty() {
             return Err(ApiError::Network("the connection closed before the answer was complete".to_string()));
@@ -1027,7 +1081,7 @@ fn build_body(req: &ChatRequest<'_>) -> Value {
                 json!({ "role": "user", "content": parts })
             }
             Msg::User { content } => {
-                if mark {
+                if mark && !content.trim().is_empty() {
                     json!({ "role": "user", "content": [text_part(content, true)] })
                 } else {
                     json!({ "role": "user", "content": content })
@@ -1046,10 +1100,11 @@ fn build_body(req: &ChatRequest<'_>) -> Value {
                 o
             }
             Msg::Tool { tool_call_id, name, content } => {
+                let safe = if content.trim().is_empty() { "(no output)" } else { content.as_str() };
                 if mark {
-                    json!({ "role": "tool", "tool_call_id": tool_call_id, "name": name, "content": [text_part(content, true)] })
+                    json!({ "role": "tool", "tool_call_id": tool_call_id, "name": name, "content": [text_part(safe, true)] })
                 } else {
-                    json!({ "role": "tool", "tool_call_id": tool_call_id, "name": name, "content": content })
+                    json!({ "role": "tool", "tool_call_id": tool_call_id, "name": name, "content": safe })
                 }
             }
         });
@@ -1204,5 +1259,63 @@ mod body_tests {
         assert_eq!(m.team_name, "Acme Eng");
         assert_eq!(m.team_provider, "Anthropic");
         assert_eq!(m.team_provider_id, "p1");
+    }
+
+    #[test]
+    fn wave4_retry_after_parsing_408_retryable_and_empty_cache_control_guard() {
+        let mut h_ms = reqwest::header::HeaderMap::new();
+        h_ms.insert("retry-after-ms", "2500".parse().unwrap());
+        assert_eq!(parse_retry_after(&h_ms), Some(Duration::from_millis(2500)));
+
+        let mut h_sec = reqwest::header::HeaderMap::new();
+        h_sec.insert("retry-after", "15".parse().unwrap());
+        assert_eq!(parse_retry_after(&h_sec), Some(Duration::from_secs(15)));
+
+        // Clamp absurdly large Retry-After to 120s and sub-second values to 1s.
+        let mut h_huge = reqwest::header::HeaderMap::new();
+        h_huge.insert("retry-after", "99999".parse().unwrap());
+        assert_eq!(parse_retry_after(&h_huge), Some(Duration::from_secs(120)));
+
+        assert!(ApiError::Server { status: 408, code: "timeout".into(), message: "req timeout".into() }.retryable());
+        let rl = ApiError::RateLimited {
+            status: 429,
+            code: "rate_limited".into(),
+            message: "slow down".into(),
+            retry_after: Duration::from_secs(7),
+        };
+        assert!(rl.retryable());
+        assert_eq!(rl.retry_after(), Some(Duration::from_secs(7)));
+
+        // Empty Msg::Tool normalizes to "(no output)" and blank Msg::User never receives cache_control.
+        let msgs = vec![
+            Msg::User { content: "hi".into() },
+            Msg::Assistant { content: "".into(), tool_calls: vec![ToolCall { id: "t1".into(), name: "shell".into(), arguments: "{}".into() }], reasoning_details: Vec::new() },
+            Msg::Tool { tool_call_id: "t1".into(), name: "shell".into(), content: "   ".into() },
+            Msg::User { content: "   ".into() },
+        ];
+        let body = build_body(&ChatRequest {
+            model: "m",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+            session: "s",
+            task: None,
+            cache: true,
+        });
+        let arr = body["messages"].as_array().unwrap();
+        // Tool message must have non-empty "(no output)" text.
+        let tool_msg = arr.iter().find(|m| m["role"] == "tool").unwrap();
+        let tool_txt = match &tool_msg["content"] {
+            Value::String(s) => s.as_str(),
+            Value::Array(parts) => parts[0]["text"].as_str().unwrap_or(""),
+            _ => "",
+        };
+        assert_eq!(tool_txt, "(no output)");
+        // Blank user message must NOT have an empty-text cache_control block (which Anthropic rejects with HTTP 400).
+        let last = arr.last().unwrap();
+        assert!(!last["content"].is_array(), "blank user message must not receive cache_control array: {last}");
     }
 }

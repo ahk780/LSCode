@@ -253,7 +253,9 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// A provider id from a name the user typed: lower-case letters, digits and dashes.
+/// A provider id from a name the user typed: lower-case letters, digits and dashes, at most 48 of
+/// them (long enough that "Company Gateway Staging" and "Company Gateway Production" stay two
+/// ids), and never ending in a dash, also where the cut falls.
 pub fn slug(name: &str) -> String {
     let mut out = String::new();
     for c in name.trim().to_lowercase().chars() {
@@ -263,7 +265,8 @@ pub fn slug(name: &str) -> String {
             out.push('-');
         }
     }
-    out.trim_matches('-').chars().take(24).collect()
+    let cut: String = out.trim_matches('-').chars().take(48).collect();
+    cut.trim_end_matches('-').to_string()
 }
 
 // ---- What is switched on in this process ----
@@ -272,8 +275,8 @@ pub fn slug(name: &str) -> String {
 pub struct Route {
     pub provider: Provider,
     key: String,
-    /// Optional request fields this server answered an error to. They are left off from then on.
-    dropped: Mutex<HashSet<&'static str>>,
+    /// Optional request fields refused per model on this provider (never contaminating sibling models).
+    dropped: Mutex<HashMap<String, HashSet<&'static str>>>,
     /// The largest reply this account can pay for, when the server said its credit would not
     /// cover the size asked for. Kept for the session, so every later request starts there.
     limit: Mutex<Option<u32>>,
@@ -310,7 +313,7 @@ pub fn local_route(name: &str, base: &str) -> Arc<Route> {
                 signed_in: false,
             },
             key: String::new(),
-            dropped: Mutex::new(HashSet::new()),
+            dropped: Mutex::new(HashMap::new()),
             limit: Mutex::new(None),
         });
         if map.len() > 32 {
@@ -335,7 +338,7 @@ pub fn local_route(name: &str, base: &str) -> Arc<Route> {
             signed_in: false,
         },
         key: String::new(),
-        dropped: Mutex::new(HashSet::new()),
+        dropped: Mutex::new(HashMap::new()),
         limit: Mutex::new(None),
     })
 }
@@ -367,7 +370,7 @@ pub fn direct_route(id: &str, name: &str, base: &str, wire: Wire, key: &str) -> 
                 signed_in: false,
             },
             key: key.to_string(),
-            dropped: Mutex::new(HashSet::new()),
+            dropped: Mutex::new(HashMap::new()),
             limit: Mutex::new(None),
         });
         if map.len() > 48 {
@@ -392,7 +395,7 @@ pub fn direct_route(id: &str, name: &str, base: &str, wire: Wire, key: &str) -> 
             signed_in: false,
         },
         key: key.to_string(),
-        dropped: Mutex::new(HashSet::new()),
+        dropped: Mutex::new(HashMap::new()),
         limit: Mutex::new(None),
     })
 }
@@ -513,43 +516,97 @@ pub struct Adding {
     /// For `custom`: how many tokens its models hold, when the user knows.
     pub context: Option<u64>,
     pub signed_in: bool,
+    /// For `custom`: the id of the saved provider this changes (its Change key form). Without it
+    /// the custom provider is a new one, and a name one of the saved providers has is refused.
+    pub replace_id: Option<String>,
 }
 
-/// Adds a provider (or replaces the one with the same id): asks it for its models with the key
-/// given, and only when that works saves the key and the list.
-pub async fn add(a: Adding) -> Result<Provider, String> {
-    let key = a.key.trim().to_string();
-    // Replacing a provider with an empty key field keeps the key it already has.
-    let old_key = load().providers.iter().find(|p| p.id == a.preset || (a.preset == CUSTOM && p.id == slug(&a.name))).and_then(|p| load_key(p)).unwrap_or_default();
-    let key = if key.is_empty() { old_key } else { key };
-    let mut p = match preset(&a.preset) {
-        Some(pre) => Provider { id: pre.id.to_string(), preset: pre.id.to_string(), name: pre.name.to_string(), base: pre.base.to_string(), wire: pre.wire, models: vec![], hidden: vec![], chosen: None, fetched: 0, signed_in: a.signed_in, context: None, problem: None },
+/// The saved provider that already has the name typed for a custom one, if any: the same id, or a
+/// name that makes the same id. The second also finds a provider whose id was cut at 24 characters
+/// before ids could be 48 long. `except` is the provider being changed, which may keep its name.
+pub fn name_taken<'a>(saved: &'a Saved, name: &str, except: Option<&str>) -> Option<&'a Provider> {
+    let id = slug(name);
+    if id.is_empty() {
+        return None;
+    }
+    saved.providers.iter().filter(|x| Some(x.id.as_str()) != except).find(|x| x.id == id || slug(&x.name) == id)
+}
+
+/// What to say when a new custom provider would take the name of a saved one.
+fn taken_note(other: &Provider) -> String {
+    format!("You already have a provider called \"{}\" ({}). To change its key or address, use Change key on it; to keep both, give this one another name.", other.name, other.id)
+}
+
+/// What adding with `a` comes to, decided before any key is read or any server is asked: the
+/// provider to save, and the saved one it takes the place of. A preset takes the place of its own
+/// entry. A custom provider takes the place of one only when `replace_id` names it (and keeps that
+/// provider's id); otherwise it is new, and may not have a name a saved provider has.
+fn prepare(a: &Adding, saved: &Saved) -> Result<(Provider, Option<Provider>), String> {
+    match preset(&a.preset) {
+        Some(pre) => {
+            let old = saved.providers.iter().find(|x| x.id == pre.id).cloned();
+            Ok((Provider { id: pre.id.to_string(), preset: pre.id.to_string(), name: pre.name.to_string(), base: pre.base.to_string(), wire: pre.wire, models: vec![], hidden: vec![], chosen: None, fetched: 0, signed_in: a.signed_in, context: None, problem: None }, old))
+        }
         None if a.preset == CUSTOM => {
             let name = a.name.trim().to_string();
-            let id = slug(&name);
-            if id.is_empty() {
+            let made = slug(&name);
+            if made.is_empty() {
                 return Err("Give it a name, such as Ollama.".to_string());
             }
-            if preset(&id).is_some() {
+            if preset(&made).is_some() {
                 return Err(format!("\"{name}\" is the name of a provider LS Code already knows. Choose it from the list instead, or give this one another name."));
+            }
+            let old = a.replace_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).and_then(|id| saved.providers.iter().find(|x| x.id == id && x.preset == CUSTOM)).cloned();
+            if let Some(other) = name_taken(saved, &name, old.as_ref().map(|o| o.id.as_str())) {
+                return Err(taken_note(other));
             }
             let base = a.base.trim().trim_end_matches('/').to_string();
             if !(base.starts_with("https://") || base.starts_with("http://")) {
                 return Err("The address must start with https:// (or http:// for a server on this computer), for example http://localhost:11434/v1".to_string());
             }
-            Provider { id, preset: CUSTOM.to_string(), name, base, wire: Wire::OpenAi, models: vec![], hidden: vec![], chosen: None, fetched: 0, signed_in: false, context: a.context.filter(|c| *c >= 2000), problem: None }
+            let id = old.as_ref().map(|o| o.id.clone()).unwrap_or(made);
+            Ok((Provider { id, preset: CUSTOM.to_string(), name, base, wire: Wire::OpenAi, models: vec![], hidden: vec![], chosen: None, fetched: 0, signed_in: false, context: a.context.filter(|c| *c >= 2000), problem: None }, old))
         }
-        None => return Err("That is not a provider LS Code knows.".to_string()),
-    };
-    if key.is_empty() && p.preset != CUSTOM {
-        return Err(format!("Paste your {} key.", p.name));
+        None => Err("That is not a provider LS Code knows.".to_string()),
     }
+}
+
+/// The key to add `p` with: the one typed, or else the key saved for `old` (read by `kept`), but
+/// only while `p` has the address that key was saved for. A saved key is never sent anywhere else.
+/// A custom provider whose address changed is refused rather than quietly sent without its key;
+/// a preset gets no key here, so the user is asked to paste it.
+fn key_to_use(typed: &str, p: &Provider, old: Option<&Provider>, kept: impl FnOnce(&Provider) -> Option<String>) -> Result<String, String> {
+    let typed = typed.trim();
+    if !typed.is_empty() {
+        return Ok(typed.to_string());
+    }
+    let Some(old) = old else { return Ok(String::new()) };
+    let key = kept(old).unwrap_or_default();
+    if key.is_empty() || old.base == p.base {
+        return Ok(key);
+    }
+    if p.preset == CUSTOM {
+        return Err(format!("The address of {} changed, and a saved key is only sent to the address it was saved for. Paste the key again for the new address (if the server there needs no key, remove {} and add it again).", old.name, old.name));
+    }
+    Ok(String::new())
+}
+
+/// Adds a provider, or changes a saved one (a preset's own entry, or the custom provider
+/// `replace_id` names): asks it for its models with the key given, and only when that works
+/// saves the key and the list.
+pub async fn add(a: Adding) -> Result<Provider, String> {
+    let (mut p, old) = prepare(&a, &load())?;
     // Development builds can point a known provider at a stand-in server, for tests:
     // LSCODE_PROVIDER_ANTHROPIC=http://127.0.0.1:4600/v1. Release builds always use the real address.
     if cfg!(debug_assertions) {
         if let Ok(base) = std::env::var(format!("LSCODE_PROVIDER_{}", p.id.to_uppercase().replace('-', "_"))) {
             p.base = base.trim_end_matches('/').to_string();
         }
+    }
+    // An empty key field keeps the saved key, for the address it was saved for only.
+    let key = key_to_use(&a.key, &p, old.as_ref(), load_key)?;
+    if key.is_empty() && p.preset != CUSTOM {
+        return Err(format!("Paste your {} key.", p.name));
     }
     // A provider that answers the key but not /models (or lists nothing) is still saved: the user
     // can add a model by id. The key is checked by the model list call whenever there is one.
@@ -564,13 +621,19 @@ pub async fn add(a: Adding) -> Result<Provider, String> {
         }
     }
     p.fetched = now();
+    let mut saved = load();
+    // Another window may have added a provider with this name while the server was being asked.
+    if old.is_none() && p.preset == CUSTOM {
+        if let Some(other) = name_taken(&saved, &p.name, None) {
+            return Err(taken_note(other));
+        }
+    }
     if key.is_empty() && p.preset == CUSTOM {
         // A custom server with no key: an old key for the same name is not left behind.
         delete_key(&p.id);
     } else if !key.is_empty() {
         save_key(&p, &key)?;
     }
-    let mut saved = load();
     match saved.providers.iter().find(|x| x.id == p.id) {
         // Choices about which models show are kept when a key is replaced.
         Some(old) => {
@@ -1275,7 +1338,7 @@ async fn send(r: reqwest::RequestBuilder, timeout_secs: u64, cancel: &Cancellati
 
 /// Reads a stream of server-sent events, handing each `data:` line to `on`. Returns true when the
 /// stream said it was finished (`[DONE]`, or `on` said so).
-async fn read_events(res: reqwest::Response, cancel: &CancellationToken, mut on: impl FnMut(&Value) -> bool) -> Result<bool, ApiError> {
+async fn read_events(res: reqwest::Response, cancel: &CancellationToken, chunk_timeout_secs: u64, mut on: impl FnMut(&Value) -> bool) -> Result<bool, ApiError> {
     let mut stream = res.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let mut finished = false;
@@ -1295,6 +1358,7 @@ async fn read_events(res: reqwest::Response, cancel: &CancellationToken, mut on:
     loop {
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_secs(chunk_timeout_secs)) => return Err(ApiError::Network(format!("the stream stalled with no data for {chunk_timeout_secs}s"))),
             c = stream.next() => c,
         };
         let Some(chunk) = chunk else { break };
@@ -1331,7 +1395,7 @@ pub async fn chat(http: &reqwest::Client, route: &Route, model: &str, req: &Chat
 // ---- The OpenAI chat format ----
 
 /// Fields that are worth sending but that some servers do not know. One that a server refuses is left off afterwards.
-const OPTIONAL: &[&str] = &["stream_options", "reasoning_effort", "reasoning", "temperature", "max_completion_tokens", "max_tokens"];
+const OPTIONAL: &[&str] = &["stream_options", "reasoning_effort", "reasoning", "temperature", "max_completion_tokens", "max_tokens", "prompt_cache_key"];
 
 /// The optional field an error answer complains about, if it names one that was sent.
 fn refused_field(body: &Value, error_text: &str) -> Option<&'static str> {
@@ -1362,7 +1426,7 @@ fn openai_body(p: &Provider, model: &str, req: &ChatRequest<'_>, dropped: &HashS
     let preset = p.preset.as_str();
     // OpenRouter passes cache marks on to the models that use them; elsewhere they are unknown fields.
     let marks = req.cache && preset == "openrouter";
-    let text = |t: &str, mark: bool| if mark { json!([{ "type": "text", "text": t, "cache_control": { "type": "ephemeral" } }]) } else { Value::String(t.to_string()) };
+    let text = |t: &str, mark: bool| if mark && !t.trim().is_empty() { json!([{ "type": "text", "text": t, "cache_control": { "type": "ephemeral" } }]) } else { Value::String(t.to_string()) };
     let call_id = |id: &str| if preset == "mistral" { nine(id) } else { id.to_string() };
     let mut messages: Vec<Value> = Vec::with_capacity(req.messages.len() + 1);
     if !req.system.trim().is_empty() {
@@ -1444,6 +1508,9 @@ fn openai_body(p: &Provider, model: &str, req: &ChatRequest<'_>, dropped: &HashS
         }
     }
     let mut body = json!({ "model": model, "stream": true, "messages": messages });
+    if req.cache && preset == "openai" && !req.session.is_empty() && !dropped.contains("prompt_cache_key") {
+        body["prompt_cache_key"] = Value::String(req.session.to_string());
+    }
     if !req.tools.is_empty() {
         body["tools"] = Value::Array(req.tools.iter().map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } })).collect());
     }
@@ -1814,7 +1881,7 @@ async fn openai_chat(http: &reqwest::Client, route: &Route, model: &str, req: &C
         None => req.max_tokens,
     };
     let res = loop {
-        let dropped = route.dropped.lock().map(|d| d.clone()).unwrap_or_default();
+        let dropped = route.dropped.lock().ok().and_then(|d| d.get(model).cloned()).unwrap_or_default();
         let mut asked = *req;
         asked.max_tokens = limit;
         let body = openai_body(p, model, &asked, &dropped);
@@ -1822,22 +1889,30 @@ async fn openai_chat(http: &reqwest::Client, route: &Route, model: &str, req: &C
         if !route.key.is_empty() {
             r = r.bearer_auth(&route.key);
         }
+        if req.cache && p.preset == "xai" && !req.session.is_empty() {
+            r = r.header("x-grok-conv-id", req.session);
+        }
         let header_timeout = if p.id == "local" { 600 } else { 150 };
         let res = send(r, header_timeout, cancel).await?;
         let status = res.status().as_u16();
         if (200..300).contains(&status) {
             break res;
         }
-        let text = res.text().await.unwrap_or_default();
+        let retry_after = crate::api::parse_retry_after(res.headers());
+        let text = tokio::select! {
+            _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_secs(15)) => String::new(),
+            t = res.text() => t.unwrap_or_default(),
+        };
         // Check context-overflow FIRST so an overflow error mentioning `max_tokens` never permanently drops it.
-        let perr = provider_error(&p.name, status, &text);
+        let perr = provider_error(&p.name, status, &text).with_retry_after(retry_after);
         if matches!(&perr, ApiError::Server { code, .. } if code == "context_length_exceeded") {
             return Err(perr);
         }
-        // A server that does not know one of the optional fields says so. It is asked again without it.
+        // A server that does not know one of the optional fields says so. It is asked again without it (per model).
         if matches!(status, 400 | 404 | 422) {
             if let Some(field) = refused_field(&body, &said(&text)) {
-                let fresh = route.dropped.lock().map(|mut d| d.insert(field)).unwrap_or(false);
+                let fresh = route.dropped.lock().map(|mut m| m.entry(model.to_string()).or_default().insert(field)).unwrap_or(false);
                 if fresh {
                     continue;
                 }
@@ -1858,13 +1933,22 @@ async fn openai_chat(http: &reqwest::Client, route: &Route, model: &str, req: &C
         return Err(perr);
     };
     let mut stream = OpenAiStream::default();
-    let finished = read_events(res, cancel, |v| {
+    let chunk_timeout = if p.id == "local" { 600 } else { 120 };
+    let finished = read_events(res, cancel, chunk_timeout, |v| {
         stream.feed(v, events);
         false
     })
     .await?;
     if let Some((code, message)) = stream.error.take() {
-        return Err(ApiError::Server { status: 520, code, message: format!("{}: {message}", p.name) });
+        let low = code.to_ascii_lowercase();
+        let status = if low.contains("rate_limit") || low == "429" {
+            429
+        } else if low.contains("overload") || low == "529" || low == "503" {
+            529
+        } else {
+            520
+        };
+        return Err(ApiError::Server { status, code, message: format!("{}: {message}", p.name) });
     }
     if !finished && stream.out.finish_reason.is_empty() {
         return Err(ApiError::Network("the connection closed before the answer was complete".to_string()));
@@ -2126,10 +2210,16 @@ async fn claude_chat(http: &reqwest::Client, route: &Route, model: &str, own: Op
     let res = send(r, 150, cancel).await?;
     let status = res.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(provider_error(&p.name, status, &res.text().await.unwrap_or_default()));
+        let retry_after = crate::api::parse_retry_after(res.headers());
+        let text = tokio::select! {
+            _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_secs(15)) => String::new(),
+            t = res.text() => t.unwrap_or_default(),
+        };
+        return Err(provider_error(&p.name, status, &text).with_retry_after(retry_after));
     }
     let mut stream = ClaudeStream::default();
-    let finished = read_events(res, cancel, |v| stream.feed(v, events)).await?;
+    let finished = read_events(res, cancel, 120, |v| stream.feed(v, events)).await?;
     if let Some((kind, message)) = stream.error.take() {
         // Overloaded is worth waiting out; anything else the model itself gave up on.
         return Err(ApiError::Server { status: if kind == "overloaded_error" || kind == "rate_limit_error" { 529 } else { 520 }, code: kind, message: format!("{}: {message}", p.name) });
@@ -2567,6 +2657,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    fn custom(id: &str, name: &str, base: &str) -> Provider {
+        let mut p = provider("other");
+        p.id = id.to_string();
+        p.preset = CUSTOM.to_string();
+        p.name = name.to_string();
+        p.base = base.to_string();
+        p
+    }
+
+    fn adding(name: &str, base: &str, replace_id: Option<&str>) -> Adding {
+        Adding { preset: CUSTOM.to_string(), name: name.to_string(), base: base.to_string(), replace_id: replace_id.map(str::to_string), ..Default::default() }
+    }
+
+    #[test]
+    fn a_provider_id_is_cut_at_48_and_never_ends_in_a_dash() {
+        assert_eq!(slug("Company Internal Gateway Staging"), "company-internal-gateway-staging");
+        assert_ne!(slug("Company Internal Gateway Staging"), slug("Company Internal Gateway Production"), "two long names stay two ids");
+        let long = slug(&"long word ".repeat(20));
+        assert!(long.len() <= 48 && !long.ends_with('-'), "{long}");
+        // The cut falls right after a dash: the dash goes too.
+        assert_eq!(slug(&format!("{} tail", "a".repeat(47))), "a".repeat(47));
+        assert_eq!(slug("  My Ollama box! "), "my-ollama-box");
+        assert_eq!(slug("***"), "");
+    }
+
+    #[test]
+    fn a_new_custom_provider_never_takes_the_place_of_a_saved_one() {
+        let saved = Saved {
+            providers: vec![
+                custom("work-gateway", "Work Gateway", "http://127.0.0.1:49405/v1"),
+                // Saved when ids were cut at 24 characters.
+                custom("company-internal-gateway", "Company Internal Gateway Staging", "http://127.0.0.1:49407/v1"),
+                provider("openai"),
+            ],
+        };
+        // The same name in other letters, or a name that makes the same id: refused, naming the saved one.
+        for name in ["work gateway", "WORK-GATEWAY!", "  Work  Gateway "] {
+            let e = prepare(&adding(name, "http://127.0.0.1:49406/v1", None), &saved).unwrap_err();
+            assert!(e.contains("You already have a provider called \"Work Gateway\" (work-gateway)") && e.contains("Change key"), "{name}: {e}");
+        }
+        let e = prepare(&adding("Company Internal Gateway Staging", "http://127.0.0.1:49406/v1", None), &saved).unwrap_err();
+        assert!(e.contains("(company-internal-gateway)"), "the 24-character id of the same name is found: {e}");
+        // A name that only used to be cut to the same id is a provider of its own now.
+        let (p, old) = prepare(&adding("Company Internal Gateway Production", "http://127.0.0.1:49406/v1", None), &saved).unwrap();
+        assert_eq!((p.id.as_str(), old.is_none()), ("company-internal-gateway-production", true));
+        // A name nobody has: a new provider.
+        let (p, old) = prepare(&adding("Lab Box", "http://127.0.0.1:49406/v1/", None), &saved).unwrap();
+        assert_eq!((p.id.as_str(), p.base.as_str(), old.is_none()), ("lab-box", "http://127.0.0.1:49406/v1", true));
+        // The Change key form names the provider it changes: that one is replaced, and keeps its id,
+        // also when it is renamed or its id was made by the old 24-character cut.
+        let (p, old) = prepare(&adding("Work Gateway", "http://127.0.0.1:49405/v1", Some("work-gateway")), &saved).unwrap();
+        assert_eq!((p.id.as_str(), old.map(|o| o.id)), ("work-gateway", Some("work-gateway".to_string())));
+        let (p, old) = prepare(&adding("Company Internal Gateway Staging", "http://127.0.0.1:49407/v1", Some("company-internal-gateway")), &saved).unwrap();
+        assert_eq!((p.id.as_str(), old.is_some()), ("company-internal-gateway", true));
+        let (p, _) = prepare(&adding("Work Gateway EU", "http://127.0.0.1:49405/v1", Some("work-gateway")), &saved).unwrap();
+        assert_eq!((p.id.as_str(), p.name.as_str()), ("work-gateway", "Work Gateway EU"));
+        // ...but it may not be renamed to another saved provider's name.
+        assert!(prepare(&adding("work gateway", "http://127.0.0.1:49407/v1", Some("company-internal-gateway")), &saved).unwrap_err().contains("(work-gateway)"));
+        // A replace_id that names no saved custom provider changes nothing: the add is a new one.
+        assert!(prepare(&adding("work gateway", "http://127.0.0.1:49406/v1", Some("openai")), &saved).is_err());
+        assert!(prepare(&adding("work gateway", "http://127.0.0.1:49406/v1", Some("gone")), &saved).is_err());
+        // What was refused before still is.
+        assert!(prepare(&adding("***", "http://x/v1", None), &saved).unwrap_err().contains("Give it a name"));
+        assert!(prepare(&adding("OpenAI", "http://x/v1", None), &saved).unwrap_err().contains("already knows"));
+        assert!(prepare(&adding("New", "ftp://x/v1", None), &saved).unwrap_err().contains("must start with https://"));
+        // A preset always takes the place of its own entry.
+        let (p, old) = prepare(&Adding { preset: "openai".to_string(), key: "sk".to_string(), ..Default::default() }, &saved).unwrap();
+        assert_eq!((p.id.as_str(), old.map(|o| o.id)), ("openai", Some("openai".to_string())));
+        let (p, old) = prepare(&Adding { preset: "groq".to_string(), ..Default::default() }, &saved).unwrap();
+        assert_eq!((p.id.as_str(), old.is_none()), ("groq", true));
+    }
+
+    #[test]
+    fn a_saved_key_is_only_used_again_for_the_address_it_was_saved_for() {
+        let a = "http://127.0.0.1:49405/v1";
+        let b = "http://127.0.0.1:49406/v1";
+        let old = custom("work-gateway", "Work Gateway", a);
+        let saved_key = |_: &Provider| Some("sk-SECRET-A".to_string());
+        let never = |_: &Provider| -> Option<String> { panic!("the keychain is not read") };
+        // A typed key is used as it is, and the keychain is not read for it.
+        assert_eq!(key_to_use("  sk-new ", &custom("work-gateway", "Work Gateway", b), Some(&old), never), Ok("sk-new".to_string()));
+        // A new provider has no saved key to fall back on.
+        assert_eq!(key_to_use("", &custom("lab", "Lab", a), None, never), Ok(String::new()));
+        // Same address: the empty field keeps the saved key (the Change key form's promise).
+        assert_eq!(key_to_use("", &custom("work-gateway", "Work Gateway", a), Some(&old), saved_key), Ok("sk-SECRET-A".to_string()));
+        // Another address: refused before any server is asked, and the key is not in what is said.
+        let e = key_to_use(" ", &custom("work-gateway", "Work Gateway", b), Some(&old), saved_key).unwrap_err();
+        assert!(e.contains("only sent to the address it was saved for") && !e.contains("sk-SECRET-A"), "{e}");
+        // Another address and no key saved (a local server): nothing to keep, so it goes on without one.
+        assert_eq!(key_to_use("", &custom("work-gateway", "Work Gateway", b), Some(&old), |_| None), Ok(String::new()));
+        // A preset whose address is not the one its key was saved for gets no key, so it is asked for.
+        let mut openai = provider("openai");
+        let mut moved = openai.clone();
+        moved.base = "http://127.0.0.1:4600/v1".to_string();
+        assert_eq!(key_to_use("", &moved, Some(&openai), saved_key), Ok(String::new()));
+        openai.base = moved.base.clone();
+        assert_eq!(key_to_use("", &moved, Some(&openai), saved_key), Ok("sk-SECRET-A".to_string()));
+    }
+
+    #[tokio::test]
+    async fn adding_a_name_that_is_taken_asks_no_server_and_changes_nothing() {
+        let home = std::env::temp_dir().join(format!("lscode-name-taken-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&home);
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        // Server B: whoever connects to it would get a key it was never given.
+        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        b.set_nonblocking(true).unwrap();
+        let b_base = format!("http://{}/v1", b.local_addr().unwrap());
+        save(&Saved { providers: vec![custom("work-gateway", "Work Gateway", "http://127.0.0.1:9/v1")] }).unwrap();
+        let before = std::fs::read_to_string(path()).unwrap();
+
+        let e = add(Adding { preset: CUSTOM.to_string(), name: "work gateway".to_string(), base: b_base.clone(), ..Default::default() }).await.unwrap_err();
+        assert!(e.contains("You already have a provider called \"Work Gateway\""), "{e}");
+        assert!(matches!(b.accept(), Err(ref x) if x.kind() == std::io::ErrorKind::WouldBlock), "server B was never contacted");
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), before, "the saved provider is untouched");
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn think_splitter_handles_split_tags_preserves_code_fences_and_fixes_parallel_index_zero_calls() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2604,5 +2814,55 @@ mod tests {
         // llama-server context overflow error maps to context_length_exceeded!
         let err = provider_error("Built-in GGUF runner", 400, r#"{"error":{"type":"exceed_context_size_error","message":"request (34120 tokens) exceeds the available context size (32768 tokens)"}}"#);
         assert!(matches!(err, ApiError::Server { code, .. } if code == "context_length_exceeded"));
+    }
+
+    #[test]
+    fn wave4_per_model_dropped_isolation_and_prompt_cache_key() {
+        let route = Route {
+            provider: Provider {
+                id: "openai".into(),
+                preset: "openai".into(),
+                name: "OpenAI".into(),
+                base: "https://api.openai.com/v1".into(),
+                wire: Wire::OpenAi,
+                context: None,
+                models: Vec::new(),
+                hidden: Vec::new(),
+                chosen: None,
+                fetched: 0,
+                problem: None,
+                signed_in: false,
+            },
+            key: "sk-test".into(),
+            dropped: Mutex::new(HashMap::new()),
+            limit: Mutex::new(None),
+        };
+        // Dropping an optional field on model-a must NOT contaminate model-b on the same Route.
+        route.dropped.lock().unwrap().entry("model-a".into()).or_default().insert("reasoning_effort");
+        let da = route.dropped.lock().unwrap().get("model-a").cloned().unwrap_or_default();
+        let db = route.dropped.lock().unwrap().get("model-b").cloned().unwrap_or_default();
+        assert!(da.contains("reasoning_effort"));
+        assert!(!db.contains("reasoning_effort"));
+
+        let msgs = vec![Msg::User { content: "hello".into() }];
+        let req = ChatRequest {
+            model: "gpt-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &[],
+            effort: None,
+            max_tokens: None,
+            temperature: None,
+            session: "sess_abc123",
+            task: None,
+            cache: true,
+        };
+        let body = openai_body(&route.provider, "gpt-5", &req, &db);
+        assert_eq!(body["prompt_cache_key"], "sess_abc123", "OpenAI direct must send prompt_cache_key");
+
+        let mut drop_key = HashSet::new();
+        drop_key.insert("prompt_cache_key");
+        let body_no_key = openai_body(&route.provider, "gpt-5", &req, &drop_key);
+        assert!(body_no_key.get("prompt_cache_key").is_none(), "dropped prompt_cache_key must be omitted");
     }
 }

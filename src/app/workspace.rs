@@ -4,7 +4,7 @@
 //! project root so a crafted path can never escape the workspace.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,10 +48,30 @@ fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args).env("GIT_OPTIONAL_LOCKS", "0").stdin(std::process::Stdio::null());
+    cmd.arg("-C").arg(cwd).arg("-c").arg("core.quotepath=false").args(args).env("GIT_OPTIONAL_LOCKS", "0").stdin(std::process::Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output().ok()
+}
+
+fn git_write_cmd(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(cwd).arg("-c").arg("core.quotepath=false").args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.output().ok()
+}
+
+fn clean_rel_path(rel: &str) -> Result<String, String> {
+    let clean = rel.trim().replace('\\', "/");
+    if clean.is_empty() || clean.contains("..") || Path::new(&clean).is_absolute() {
+        return Err("Invalid file path.".to_string());
+    }
+    Ok(clean)
+}
+
+fn has_head_commit(cwd: &Path) -> bool {
+    git_cmd(cwd, &["rev-parse", "--verify", "HEAD"]).is_some_and(|o| o.status.success())
 }
 
 /// Resolves `rel` strictly inside `cwd`, rejecting `..` escapes, symlinks pointing outside `cwd`,
@@ -83,7 +103,7 @@ pub fn git_info(cwd: &Path) -> Value {
     let mut branch = String::new();
     let mut ahead: u32 = 0;
     let mut behind: u32 = 0;
-    let mut entries: Vec<(String, String, bool)> = Vec::new();
+    let mut entries: Vec<(String, String, bool, bool)> = Vec::new();
     let mut has_unstaged = false;
     let mut has_staged = false;
 
@@ -131,25 +151,20 @@ pub fn git_info(cwd: &Path) -> Value {
             "M"
         };
         let staged = x != ' ' && x != '?';
+        let unstaged = (y != ' ' && y != '?') || (x == '?' && y == '?');
         if staged {
             has_staged = true;
         }
         if y != ' ' && y != '?' {
             has_unstaged = true;
         }
-        entries.push((path, status.to_string(), staged));
+        entries.push((path, status.to_string(), staged, unstaged));
     }
 
-    // Collect +/- counts only for diff categories that actually have entries (saves 2 git spawns on clean repos).
-    let mut stats: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut diff_runs: Vec<&[&str]> = Vec::with_capacity(2);
-    if has_unstaged {
-        diff_runs.push(&["diff", "--numstat"][..]);
-    }
-    if has_staged {
-        diff_runs.push(&["diff", "--cached", "--numstat"][..]);
-    }
-    for args in diff_runs {
+    // Collect +/- counts separately for staged vs unstaged so the Git workbench can render accurate badges per group.
+    let mut staged_stats: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut unstaged_stats: HashMap<String, (u64, u64)> = HashMap::new();
+    let parse_numstat = |args: &[&str], map: &mut HashMap<String, (u64, u64)>| {
         if let Some(o) = git_cmd(cwd, args) {
             if o.status.success() {
                 for line in String::from_utf8_lossy(&o.stdout).lines() {
@@ -158,25 +173,40 @@ pub fn git_info(cwd: &Path) -> Value {
                     let added = a.parse::<u64>().unwrap_or(0);
                     let removed = d.parse::<u64>().unwrap_or(0);
                     let key = p.trim_matches('"').replace('\\', "/");
-                    let entry = stats.entry(key).or_insert((0, 0));
+                    let entry = map.entry(key).or_insert((0, 0));
                     entry.0 += added;
                     entry.1 += removed;
                 }
             }
         }
+    };
+    if has_unstaged {
+        parse_numstat(&["diff", "--numstat"], &mut unstaged_stats);
+    }
+    if has_staged {
+        parse_numstat(&["diff", "--cached", "--numstat"], &mut staged_stats);
     }
 
     let root = std::fs::canonicalize(cwd).ok();
     let mut scanned_untracked_bytes = 0u64;
     let mut total_added = 0u64;
     let mut total_removed = 0u64;
+    let mut staged_count = 0usize;
+    let mut unstaged_count = 0usize;
     let files: Vec<Value> = entries
         .into_iter()
         .take(300)
-        .map(|(path, status, staged)| {
-            let (mut a, r) = stats.get(&path).copied().unwrap_or((0, 0));
+        .map(|(path, status, staged, unstaged)| {
+            if staged {
+                staged_count += 1;
+            }
+            if unstaged {
+                unstaged_count += 1;
+            }
+            let (sa, sr) = staged_stats.get(&path).copied().unwrap_or((0, 0));
+            let (mut ua, ur) = unstaged_stats.get(&path).copied().unwrap_or((0, 0));
             // For untracked text files, count lines cheaply with mtime+len cache and a per-call byte cap.
-            if status == "U" && a == 0 {
+            if status == "U" && ua == 0 {
                 if let Some(ref root_dir) = root {
                     if !path.contains("..") && !Path::new(&path).is_absolute() {
                         let candidate = root_dir.join(&path);
@@ -190,7 +220,7 @@ pub fn git_info(cwd: &Path) -> Value {
                                     })
                                 });
                                 if let Some(lines) = cached {
-                                    a = lines;
+                                    ua = lines;
                                 } else if scanned_untracked_bytes.saturating_add(len) <= MAX_UNTRACKED_SCAN_BYTES {
                                     if let Ok(canon) = std::fs::canonicalize(&candidate) {
                                         if canon.starts_with(root_dir) {
@@ -201,7 +231,7 @@ pub fn git_info(cwd: &Path) -> Value {
                                                 } else {
                                                     bytes.iter().filter(|&&b| b == b'\n').count() as u64 + if bytes.is_empty() || bytes.last() == Some(&b'\n') { 0 } else { 1 }
                                                 };
-                                                a = lines;
+                                                ua = lines;
                                                 if let Some(mt) = mtime {
                                                     if let Ok(mut c) = UNTRACKED_LINES_CACHE.lock() {
                                                         if c.len() > 512 {
@@ -219,9 +249,22 @@ pub fn git_info(cwd: &Path) -> Value {
                     }
                 }
             }
+            let a = sa + ua;
+            let r = sr + ur;
             total_added += a;
             total_removed += r;
-            json!({ "path": path, "status": status, "staged": staged, "added": a, "removed": r })
+            json!({
+                "path": path,
+                "status": status,
+                "staged": staged,
+                "unstaged": unstaged,
+                "added": a,
+                "removed": r,
+                "staged_added": sa,
+                "staged_removed": sr,
+                "unstaged_added": ua,
+                "unstaged_removed": ur,
+            })
         })
         .collect();
 
@@ -232,59 +275,93 @@ pub fn git_info(cwd: &Path) -> Value {
         "behind": behind,
         "added": total_added,
         "removed": total_removed,
+        "staged_count": staged_count,
+        "unstaged_count": unstaged_count,
         "files": files,
     })
 }
 
 /// Unified diff for one file (or the whole working tree when `path` is None/empty).
-pub fn git_diff(cwd: &Path, path: Option<&str>) -> Value {
+/// `scope` may be `"all"` (default, diff against HEAD), `"staged"` (`--cached`), or `"unstaged"`.
+pub fn git_diff(cwd: &Path, path: Option<&str>, scope: Option<&str>) -> Value {
+    let scope_norm = match scope.map(str::trim) {
+        Some("staged") => "staged",
+        Some("unstaged") => "unstaged",
+        _ => "all",
+    };
     let rel = path.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.replace('\\', "/"));
     if let Some(ref p) = rel {
         if p.contains("..") || Path::new(p).is_absolute() {
-            return json!({ "path": p, "diff": "", "error": "Invalid path." });
+            return json!({ "path": p, "scope": scope_norm, "diff": "", "error": "Invalid path." });
         }
-        // Check whether file is untracked; if so synthesize a unified add diff.
-        if let Some(st) = git_cmd(cwd, &["status", "--porcelain=v1", "--", p]) {
-            let line = String::from_utf8_lossy(&st.stdout);
-            if line.starts_with("??") {
-                if let Ok((canon, clean)) = resolve_inside(cwd, p) {
-                    return match read_bounded(&canon, MAX_PREVIEW_BYTES) {
-                        Ok((bytes, truncated)) => {
-                            if bytes.iter().take(4096).any(|&b| b == 0) {
-                                json!({ "path": clean, "diff": "", "binary": true })
-                            } else {
-                                let text = String::from_utf8_lossy(&bytes);
-                                let lines: Vec<&str> = text.lines().collect();
-                                let mut out = format!("--- /dev/null\n+++ b/{clean}\n@@ -0,0 +1,{} @@\n", lines.len());
-                                for l in lines {
-                                    out.push('+');
-                                    out.push_str(l);
-                                    out.push('\n');
+        // Check whether file is untracked; if so synthesize a unified add diff (except when asking strictly for staged).
+        if scope_norm != "staged" {
+            if let Some(st) = git_cmd(cwd, &["status", "--porcelain=v1", "--", p]) {
+                let line = String::from_utf8_lossy(&st.stdout);
+                if line.starts_with("??") {
+                    if let Ok((canon, clean)) = resolve_inside(cwd, p) {
+                        return match read_bounded(&canon, MAX_PREVIEW_BYTES) {
+                            Ok((bytes, truncated)) => {
+                                if bytes.iter().take(4096).any(|&b| b == 0) {
+                                    json!({ "path": clean, "scope": scope_norm, "diff": "", "binary": true })
+                                } else {
+                                    let text = String::from_utf8_lossy(&bytes);
+                                    let lines: Vec<&str> = text.lines().collect();
+                                    let mut out = format!("--- /dev/null\n+++ b/{clean}\n@@ -0,0 +1,{} @@\n", lines.len());
+                                    for l in lines {
+                                        out.push('+');
+                                        out.push_str(l);
+                                        out.push('\n');
+                                    }
+                                    json!({ "path": clean, "scope": scope_norm, "diff": out, "untracked": true, "truncated": truncated })
                                 }
-                                json!({ "path": clean, "diff": out, "untracked": true, "truncated": truncated })
                             }
-                        }
-                        Err(e) => json!({ "path": clean, "diff": "", "error": e.to_string() }),
-                    };
+                            Err(e) => json!({ "path": clean, "scope": scope_norm, "diff": "", "error": e.to_string() }),
+                        };
+                    }
                 }
             }
         }
     }
 
-    let mut args = vec!["diff", "--no-color", "-U3", "HEAD", "--"];
-    if let Some(ref p) = rel {
-        args.push(p.as_str());
-    }
-    let out = git_cmd(cwd, &args).filter(|o| o.status.success()).or_else(|| {
-        // Fallback for repos with no HEAD commit yet.
-        let mut fallback = vec!["diff", "--no-color", "-U3", "--"];
-        if let Some(ref p) = rel {
-            fallback.push(p.as_str());
+    let out = match scope_norm {
+        "staged" => {
+            let mut args = vec!["diff", "--cached", "--no-color", "-U3", "--"];
+            if let Some(ref p) = rel {
+                args.push(p.as_str());
+            }
+            git_cmd(cwd, &args)
         }
-        git_cmd(cwd, &fallback)
-    });
+        "unstaged" => {
+            let mut args = vec!["diff", "--no-color", "-U3", "--"];
+            if let Some(ref p) = rel {
+                args.push(p.as_str());
+            }
+            git_cmd(cwd, &args)
+        }
+        _ => {
+            let mut args = vec!["diff", "--no-color", "-U3", "HEAD", "--"];
+            if let Some(ref p) = rel {
+                args.push(p.as_str());
+            }
+            git_cmd(cwd, &args).filter(|o| o.status.success()).or_else(|| {
+                // Fallback for repos with no HEAD commit yet: show staged first if present, else unstaged.
+                let mut cached = vec!["diff", "--cached", "--no-color", "-U3", "--"];
+                if let Some(ref p) = rel {
+                    cached.push(p.as_str());
+                }
+                git_cmd(cwd, &cached).filter(|o| o.status.success() && !o.stdout.is_empty()).or_else(|| {
+                    let mut fallback = vec!["diff", "--no-color", "-U3", "--"];
+                    if let Some(ref p) = rel {
+                        fallback.push(p.as_str());
+                    }
+                    git_cmd(cwd, &fallback)
+                })
+            })
+        }
+    };
     let Some(o) = out else {
-        return json!({ "path": rel, "diff": "", "error": "git is not available." });
+        return json!({ "path": rel, "scope": scope_norm, "diff": "", "error": "git is not available." });
     };
     let raw = String::from_utf8_lossy(&o.stdout);
     let truncated = raw.len() > MAX_DIFF_BYTES;
@@ -297,27 +374,137 @@ pub fn git_diff(cwd: &Path, path: Option<&str>) -> Value {
     } else {
         raw.into_owned()
     };
-    json!({ "path": rel, "diff": diff, "truncated": truncated })
+    json!({ "path": rel, "scope": scope_norm, "diff": diff, "truncated": truncated })
 }
 
-/// Discards uncommitted changes to a single tracked file inside `cwd`.
-pub fn git_revert_file(cwd: &Path, rel: &str) -> Result<String, String> {
-    let clean = rel.trim().replace('\\', "/");
-    if clean.is_empty() || clean.contains("..") || Path::new(&clean).is_absolute() {
-        return Err("Invalid file path.".to_string());
+/// Stages one file (or all working-tree changes when `rel` is None/empty).
+pub fn git_stage(cwd: &Path, rel: Option<&str>) -> Result<String, String> {
+    let target = rel.map(str::trim).filter(|s| !s.is_empty());
+    let (out, msg) = if let Some(p) = target {
+        let clean = clean_rel_path(p)?;
+        let out = git_write_cmd(cwd, &["add", "--", &clean]).ok_or("git is not available.")?;
+        (out, format!("Staged {clean}."))
+    } else {
+        let out = git_write_cmd(cwd, &["add", "-A"]).ok_or("git is not available.")?;
+        (out, "Staged all changes.".to_string())
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "Could not stage changes.".to_string() } else { err });
     }
+    invalidate_index(cwd);
+    Ok(msg)
+}
+
+/// Unstages one file (or all staged changes when `rel` is None/empty), including on repos with no commits yet.
+pub fn git_unstage(cwd: &Path, rel: Option<&str>) -> Result<String, String> {
+    let target = rel.map(str::trim).filter(|s| !s.is_empty());
+    let has_head = has_head_commit(cwd);
+    let (out, msg) = if let Some(p) = target {
+        let clean = clean_rel_path(p)?;
+        let out = if has_head {
+            git_write_cmd(cwd, &["reset", "HEAD", "--", &clean])
+        } else {
+            git_write_cmd(cwd, &["rm", "--cached", "--", &clean])
+        }
+        .ok_or("git is not available.")?;
+        (out, format!("Unstaged {clean}."))
+    } else {
+        let out = if has_head {
+            git_write_cmd(cwd, &["reset", "HEAD"])
+        } else {
+            git_write_cmd(cwd, &["rm", "--cached", "-r", "."])
+        }
+        .ok_or("git is not available.")?;
+        (out, "Unstaged all changes.".to_string())
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "Could not unstage changes.".to_string() } else { err });
+    }
+    invalidate_index(cwd);
+    Ok(msg)
+}
+
+/// Discards uncommitted changes to a single tracked file inside `cwd` (or unstages a newly added file not yet in HEAD).
+pub fn git_revert_file(cwd: &Path, rel: &str) -> Result<String, String> {
+    let clean = clean_rel_path(rel)?;
     let st = git_cmd(cwd, &["status", "--porcelain=v1", "--", &clean]).ok_or("git is not available.")?;
     let status_out = String::from_utf8_lossy(&st.stdout);
     if status_out.starts_with("??") {
-        return Err("That file is untracked — delete it manually if you want to remove it.".to_string());
+        return Err("That file is untracked — use Discard untracked if you want to delete it.".to_string());
     }
-    let out = git_cmd(cwd, &["checkout", "HEAD", "--", &clean]).ok_or("git is not available.")?;
+    // Check whether this path exists in HEAD; newly staged `"A"` files cannot be checked out from HEAD.
+    let in_head = has_head_commit(cwd)
+        && git_cmd(cwd, &["cat-file", "-e", &format!("HEAD:{clean}")]).is_some_and(|o| o.status.success());
+    if !in_head {
+        let out = if has_head_commit(cwd) {
+            git_write_cmd(cwd, &["reset", "HEAD", "--", &clean])
+        } else {
+            git_write_cmd(cwd, &["rm", "--cached", "--", &clean])
+        }
+        .ok_or("git is not available.")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() { format!("Could not unstage {clean}.") } else { err });
+        }
+        invalidate_index(cwd);
+        return Ok(format!("Unstaged new file {clean} (not in HEAD yet)."));
+    }
+    let out = git_write_cmd(cwd, &["checkout", "HEAD", "--", &clean]).ok_or("git is not available.")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() { format!("Could not revert {clean}.") } else { err });
     }
     invalidate_index(cwd);
     Ok(format!("Reverted changes to {clean}."))
+}
+
+/// Deletes a single untracked file strictly inside `cwd` after verifying git reports it as untracked (`??`).
+pub fn git_discard_untracked(cwd: &Path, rel: &str) -> Result<String, String> {
+    let clean = clean_rel_path(rel)?;
+    let (canon, display) = resolve_inside(cwd, &clean)?;
+    let st = git_cmd(cwd, &["status", "--porcelain=v1", "--", &display]).ok_or("git is not available.")?;
+    let status_out = String::from_utf8_lossy(&st.stdout);
+    if !status_out.starts_with("??") {
+        return Err("Only untracked files can be discarded with this action.".to_string());
+    }
+    let meta = std::fs::symlink_metadata(&canon).map_err(|e| format!("Could not inspect {display}: {e}"))?;
+    if !meta.is_file() {
+        return Err("Refused to delete a folder.".to_string());
+    }
+    std::fs::remove_file(&canon).map_err(|e| format!("Could not delete {display}: {e}"))?;
+    invalidate_index(cwd);
+    Ok(format!("Deleted untracked file {display}."))
+}
+
+/// Commits currently staged changes with `message`.
+pub fn git_commit(cwd: &Path, message: &str) -> Result<String, String> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err("Enter a commit message first.".to_string());
+    }
+    // Check whether anything is staged before spawning commit.
+    if let Some(check) = git_cmd(cwd, &["diff", "--cached", "--quiet"]) {
+        if check.status.success() {
+            return Err("Nothing is staged yet. Stage at least one file before committing.".to_string());
+        }
+    }
+    let out = git_write_cmd(cwd, &["commit", "-m", msg]).ok_or("git is not available.")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(if !err.is_empty() { err } else if !stdout.is_empty() { stdout } else { "Commit failed.".to_string() });
+    }
+    invalidate_index(cwd);
+    let summary = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Committed staged changes.")
+        .to_string();
+    Ok(summary)
 }
 
 pub fn invalidate_index(cwd: &Path) {
@@ -456,7 +643,14 @@ pub fn files_search(cwd: &Path, query: &str, limit: usize) -> Value {
 }
 
 /// Safe read-only preview of a text file inside the project folder.
+#[allow(dead_code)]
 pub fn file_read(cwd: &Path, rel: &str) -> Value {
+    file_read_at(cwd, rel, None)
+}
+
+/// Safe read-only preview of a text file inside `cwd`, with streaming windowed reads around
+/// `target_line` when a file exceeds `MAX_PREVIEW_BYTES` (so `src/tui/mod.rs:5124` lands on line 5124).
+pub fn file_read_at(cwd: &Path, rel: &str, target_line: Option<usize>) -> Value {
     let (canon, display) = match resolve_inside(cwd, rel) {
         Ok(ok) => ok,
         Err(e) => return json!({ "path": rel, "error": e }),
@@ -467,17 +661,119 @@ pub fn file_read(cwd: &Path, rel: &str) -> Value {
         Err(e) => return json!({ "path": display, "error": e.to_string() }),
     };
     let size = meta.len();
-    let (bytes, truncated) = match read_bounded(&canon, MAX_PREVIEW_BYTES) {
+    let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let target = target_line.filter(|&l| l > 0);
+
+    // Fast path for normal files or reads starting at line 1.
+    if size <= MAX_PREVIEW_BYTES as u64 || target.is_none() || target == Some(1) {
+        let (bytes, truncated) = match read_bounded(&canon, MAX_PREVIEW_BYTES) {
+            Ok(b) => b,
+            Err(e) => return json!({ "path": display, "error": e.to_string() }),
+        };
+        if bytes.iter().take(4096).any(|&b| b == 0) {
+            return json!({ "path": display, "binary": true, "size": size });
+        }
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let lines = content.lines().count();
+        let mut out = json!({
+            "path": display,
+            "ext": ext,
+            "content": content,
+            "lines": lines,
+            "start_line": 1,
+            "total_lines": if truncated { Value::Null } else { json!(lines) },
+            "size": size,
+            "truncated": truncated,
+            "windowed": false,
+        });
+        if let Some(l) = target {
+            out["line"] = json!(l);
+        }
+        return out;
+    }
+
+    // Large file with explicit target line: sniff binary header first, then stream a 600-line window centered on `target`.
+    let target_l = target.unwrap();
+    let (head, _) = match read_bounded(&canon, 4096) {
         Ok(b) => b,
         Err(e) => return json!({ "path": display, "error": e.to_string() }),
     };
-    if bytes.iter().take(4096).any(|&b| b == 0) {
+    if head.iter().any(|&b| b == 0) {
         return json!({ "path": display, "binary": true, "size": size });
     }
-    let content = String::from_utf8_lossy(&bytes).into_owned();
-    let lines = content.lines().count();
-    let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    json!({ "path": display, "ext": ext, "content": content, "lines": lines, "size": size, "truncated": truncated })
+
+    let read_window = |win_start: usize, win_max_lines: usize, count_tail: bool| -> std::io::Result<(String, usize, usize, Option<usize>)> {
+        let f = std::fs::File::open(&canon)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, f);
+        let mut buf = Vec::with_capacity(256);
+        let mut line_no = 0usize;
+        let mut out = String::new();
+        let mut collected = 0usize;
+        let win_end = win_start.saturating_add(win_max_lines).saturating_sub(1);
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            if line_no >= win_start && line_no <= win_end {
+                let s = String::from_utf8_lossy(&buf);
+                if out.len() + s.len() > MAX_PREVIEW_BYTES {
+                    if out.is_empty() {
+                        // Single huge minified line: clip safely at char boundary.
+                        let mut end = MAX_PREVIEW_BYTES.min(s.len());
+                        while end > 0 && !s.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        out.push_str(&s[..end]);
+                        collected += 1;
+                    }
+                    if !count_tail {
+                        return Ok((out, win_start, collected, None));
+                    }
+                } else {
+                    out.push_str(&s);
+                    collected += 1;
+                }
+            } else if line_no > win_end && !count_tail {
+                return Ok((out, win_start, collected, None));
+            }
+        }
+        Ok((out, win_start, collected, Some(line_no)))
+    };
+
+    let count_tail = size <= 24 * 1024 * 1024;
+    let win_start = target_l.saturating_sub(250).max(1);
+    let (mut content, mut actual_start, mut collected, total_lines) = match read_window(win_start, 600, count_tail) {
+        Ok(r) => r,
+        Err(e) => return json!({ "path": display, "error": e.to_string() }),
+    };
+    // If the requested line was past EOF, fall back cleanly to the tail of the file.
+    if collected == 0 {
+        if let Some(total) = total_lines {
+            if total > 0 {
+                let fallback_start = total.saturating_sub(240).max(1);
+                if let Ok((c2, s2, n2, _)) = read_window(fallback_start, 260, false) {
+                    content = c2;
+                    actual_start = s2;
+                    collected = n2;
+                }
+            }
+        }
+    }
+    json!({
+        "path": display,
+        "ext": ext,
+        "content": content,
+        "lines": collected,
+        "start_line": actual_start,
+        "total_lines": total_lines,
+        "size": size,
+        "truncated": true,
+        "windowed": actual_start > 1,
+        "line": target_l,
+    })
 }
 
 /// Opens a file strictly inside `cwd` using the OS default application / editor.
@@ -587,6 +883,85 @@ mod tests {
         let cancel = AtomicU64::new(2);
         let res = search_sessions_cancellable("anything", 10, Some((&cancel, 1)));
         assert_eq!(res["hits"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave4_windowed_large_file_read_and_git_workbench_stage_commit_unicode_revert() {
+        let root = std::env::temp_dir().join(format!("lscode-ws-wave4-{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Large (>200 KB, 5,500 lines) file windowed read around line 4200.
+        let mut huge = String::with_capacity(240_000);
+        for i in 1..=5_500 {
+            huge.push_str(&format!("pub fn generated_line_{i:04}() -> usize {{ {i} }}\n"));
+        }
+        assert!(huge.len() > MAX_PREVIEW_BYTES);
+        std::fs::write(root.join("huge.rs"), &huge).unwrap();
+
+        let win = file_read_at(&root, "huge.rs", Some(4200));
+        assert_eq!(win["windowed"], true, "{win}");
+        assert_eq!(win["truncated"], true);
+        let start_line = win["start_line"].as_u64().unwrap() as usize;
+        let line_cnt = win["lines"].as_u64().unwrap() as usize;
+        assert!(start_line <= 4200 && start_line + line_cnt > 4200, "window {start_line}..+{} missed 4200", line_cnt);
+        assert_eq!(win["total_lines"], 5500);
+        assert!(win["content"].as_str().unwrap().contains("generated_line_4200()"));
+
+        // Out-of-bounds target line falls back cleanly to tail instead of returning empty!
+        let oob = file_read_at(&root, "huge.rs", Some(99_999));
+        assert!(oob["content"].as_str().unwrap().contains("generated_line_5500()"), "{oob}");
+
+        // 2. Real git workbench workflow (init, Unicode filename, stage/unstage pre-HEAD, commit, scoped diffs, revert "A", discard untracked).
+        let run_git = |args: &[&str]| {
+            git_write_cmd(&root, args).expect("git installed").status.success()
+        };
+        if run_git(&["init"]) {
+            assert!(run_git(&["config", "user.email", "test@lscode.dev"]));
+            assert!(run_git(&["config", "user.name", "LSCode Test"]));
+            let uni_name = "café_notes.txt";
+            std::fs::write(root.join(uni_name), "hello café\n").unwrap();
+            let info0 = git_info(&root);
+            assert_eq!(info0["is_repo"], true);
+            assert!(
+                info0["files"].as_array().unwrap().iter().any(|f| f["path"] == uni_name && f["status"] == "U"),
+                "core.quotepath=false must keep Unicode filename unescaped: {info0}"
+            );
+
+            // Stage & unstage before initial commit (no HEAD yet!).
+            assert!(git_stage(&root, Some(uni_name)).is_ok());
+            let staged_diff = git_diff(&root, Some(uni_name), Some("staged"));
+            assert!(staged_diff["diff"].as_str().unwrap().contains("+hello café"), "{staged_diff}");
+            assert!(git_unstage(&root, Some(uni_name)).is_ok());
+
+            // Stage & commit initial file.
+            assert!(git_commit(&root, "empty should fail").is_err(), "cannot commit with nothing staged");
+            assert!(git_stage(&root, Some(uni_name)).is_ok());
+            let cmsg = git_commit(&root, "Initial café commit").unwrap();
+            assert!(!cmsg.is_empty());
+
+            // Create a newly added staged file (`A`) not in HEAD: `git_revert_file` must unstage cleanly instead of failing!
+            std::fs::write(root.join("brand_new.rs"), "pub const X: i32 = 1;\n").unwrap();
+            assert!(git_stage(&root, Some("brand_new.rs")).is_ok());
+            let rev_a = git_revert_file(&root, "brand_new.rs").unwrap();
+            assert!(rev_a.contains("Unstaged new file"), "{rev_a}");
+
+            // Now brand_new.rs is untracked: `git_discard_untracked` deletes it, while refusing tracked café_notes.txt!
+            assert!(git_discard_untracked(&root, uni_name).is_err(), "must refuse deleting tracked file");
+            assert!(git_discard_untracked(&root, "brand_new.rs").is_ok());
+            assert!(!root.join("brand_new.rs").exists());
+
+            // Modify tracked file with both staged AND unstaged edits: verify staged vs unstaged scopes!
+            std::fs::write(root.join(uni_name), "hello café\nstaged line\n").unwrap();
+            assert!(git_stage(&root, Some(uni_name)).is_ok());
+            std::fs::write(root.join(uni_name), "hello café\nstaged line\nunstaged line\n").unwrap();
+            let d_staged = git_diff(&root, Some(uni_name), Some("staged"));
+            let d_unstaged = git_diff(&root, Some(uni_name), Some("unstaged"));
+            assert!(d_staged["diff"].as_str().unwrap().contains("+staged line") && !d_staged["diff"].as_str().unwrap().contains("+unstaged line"), "{d_staged}");
+            assert!(d_unstaged["diff"].as_str().unwrap().contains("+unstaged line"), "{d_unstaged}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

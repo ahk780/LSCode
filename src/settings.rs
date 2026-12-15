@@ -15,7 +15,11 @@ thread_local! {
     pub static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `~/.lscode` (or LSCODE_HOME).
+#[cfg(test)]
+static TEST_FALLBACK_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// `~/.lscode` (or LSCODE_HOME). Under `#[cfg(test)]`, never falls back to the user's real `~/.lscode`
+/// so neither unisolated tests nor `spawn_blocking` worker threads can pollute real sessions/settings.
 pub fn home_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_HOME.with(|h| h.borrow().clone()) {
@@ -26,6 +30,17 @@ pub fn home_dir() -> PathBuf {
             return PathBuf::from(v);
         }
     }
+    #[cfg(test)]
+    {
+        return TEST_FALLBACK_HOME
+            .get_or_init(|| {
+                let dir = std::env::temp_dir().join(format!("lscode-test-home-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            })
+            .clone();
+    }
+    #[cfg(not(test))]
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".lscode")
 }
 
@@ -52,6 +67,16 @@ pub enum PermissionMode {
 
 impl PermissionMode {
     pub const ALL: [PermissionMode; 4] = [PermissionMode::Ask, PermissionMode::AutoEdit, PermissionMode::Full, PermissionMode::Plan];
+
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(PermissionMode::Ask),
+            "auto-edit" | "autoedit" | "auto" => Some(PermissionMode::AutoEdit),
+            "full" | "full-access" | "full access" => Some(PermissionMode::Full),
+            "plan" => Some(PermissionMode::Plan),
+            _ => None,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -141,6 +166,10 @@ pub struct Settings {
     /// Do not make room in a long conversation by itself; wait for /compact (or for the model's limit).
     #[serde(default)]
     pub compact_off: bool,
+    /// Disable automatic executable completion checks (LSP errors + detected build/test check)
+    /// when code was edited in a turn. On by default.
+    #[serde(default)]
+    pub verify_on_finish_off: bool,
     /// How full the model's limit may get, in percent, before room is made. None = 80.
     #[serde(default)]
     pub compact_at: Option<u32>,
@@ -155,6 +184,11 @@ pub struct Settings {
     /// No sounds: not when the AI asks something, needs a yes, or finishes.
     #[serde(default)]
     pub sounds_off: bool,
+    /// The terminal screen's colours: "dark" or "light", for the background of the terminal it is
+    /// drawn in. None = auto (what the terminal says about itself, else dark). `LSCODE_THEME`
+    /// overrides it in one terminal. See tui/theme.rs.
+    #[serde(default)]
+    pub tui_theme: Option<String>,
     /// The guard is off: in ask and auto-edit, commands that delete outside the project, drop
     /// data, rewrite git history and the like are asked about like any other step, and "always"
     /// covers them. (With full access nothing is asked, whatever this says.)
@@ -166,10 +200,12 @@ pub struct Settings {
     /// Browser work happens in LS Code's own browser window, not in the user's own Chrome.
     #[serde(default)]
     pub browser_own: bool,
-    /// Set: browser steps that type a password, a one-time code or payment details, or press a
-    /// button that pays, orders or closes an account, run without being held for a yes. Not set by
-    /// default, so those steps wait for the user's yes (with nobody there they are not done) until
-    /// "Hold sensitive browser steps" is switched off. With full access nothing is held either way.
+    /// Set: browser steps that type a password, a one-time code or payment details, press a button
+    /// that pays, orders or closes an account, or give a site a file from outside the project or
+    /// with secrets in it, run without being held for a yes. Not set by default, so those steps
+    /// wait for the user's yes (with nobody there they are not done) until "Hold sensitive browser
+    /// steps" is switched off. A file of keys or passwords still waits while the guard is on. With
+    /// full access nothing is held either way.
     #[serde(default)]
     pub browser_sensitive_off: bool,
     /// No pointer in the browser. Unless this is set, a pointer in the AI's colour glides to what
@@ -525,6 +561,8 @@ impl Settings {
             }
         }
         self.task_budget_usd = self.task_budget_usd.filter(|b| b.is_finite() && *b > 0.0 && *b < 1_000_000.0);
+        // Only "dark" and "light" are choices; anything else is auto.
+        self.tui_theme = self.tui_theme.as_deref().map(|t| t.trim().to_ascii_lowercase()).filter(|t| t == "dark" || t == "light");
         let name_ok = |n: &String| !n.is_empty() && n.len() <= MAX_NAME_LEN && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | ' '));
         for list in [&mut self.disabled_skills, &mut self.enabled_skills, &mut self.mcp_off, &mut self.mcp_on] {
             list.retain(name_ok);
@@ -757,9 +795,12 @@ mod tests {
             disabled_skills: vec!["plan".into(), "plan".into(), "bad\nname".into(), "y".repeat(200), String::new()],
             mcp_off: (0..1000).map(|i| format!("server-{i}")).collect(),
             worker: true,
+            tui_theme: Some("solarized\n".into()),
             ..Settings::default()
         }
         .cleaned();
+        assert_eq!(wild.tui_theme, None, "an unknown colour scheme is auto");
+        assert_eq!(Settings { tui_theme: Some(" Light ".into()), ..Settings::default() }.cleaned().tui_theme.as_deref(), Some("light"));
         assert_eq!(wild.temperature, None);
         assert_eq!((wild.limit("judge"), wild.limit("questions"), wild.limit("rounds")), (500, 5, 1));
         assert_eq!((wild.judge_max_steps, wild.judge_questions, wild.goal_max_rounds), (Some(500), Some(5), Some(1)));
