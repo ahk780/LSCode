@@ -126,15 +126,17 @@ fn fast_256(c: Color) -> Color {
         dark::AMBER => Color::Indexed(215),
         dark::PLUM => Color::Indexed(141),
         dark::GREEN => Color::Indexed(114),
-        dark::RED => Color::Indexed(203),
+        dark::RED => Color::Indexed(210),
         dark::BLUE => Color::Indexed(111),
         dark::TEXT => Color::Indexed(254),
         dark::DIM => Color::Indexed(103),
         // #878787: 5.45:1 on #0C0C0C (the 60 it had was 3.24:1).
         dark::FAINT => Color::Indexed(102),
         dark::CODE => Color::Indexed(189),
-        dark::SELECT => Color::Indexed(60),
-        dark::PICK => Color::Indexed(61),
+        // #00005f (deep indigo) and #0000af (cobalt) stay distinct from #0C0C0C/#262626 while
+        // keeping >= 4.5:1 WCAG AA contrast for every accent ink (amber, green, red, text) in 256-colour terminals.
+        dark::SELECT => Color::Indexed(17),
+        dark::PICK => Color::Indexed(19),
         dark::BAND => Color::Indexed(235),
         dark::DIFF_ADD_BG => Color::Indexed(22),
         dark::DIFF_DEL_BG => Color::Indexed(52),
@@ -282,7 +284,7 @@ mod tests {
         assert!(sel.bg == theme::dark::SELECT && plain.fg == theme::dark::DIM);
         // 256 colours: a background that is one of the 256 and is not near-black.
         let (sel, plain) = draw(Depth::C256);
-        assert!(sel.bg == Color::Indexed(60) && matches!(sel.fg, Color::Indexed(_)) && matches!(plain.fg, Color::Indexed(_)) && plain.bg == Color::Reset);
+        assert!(sel.bg == Color::Indexed(17) && matches!(sel.fg, Color::Indexed(_)) && matches!(plain.fg, Color::Indexed(_)) && plain.bg == Color::Reset);
         // 16 colours: a blue bar with readable text; no 24-bit colour is left anywhere.
         let (sel, plain) = draw(Depth::C16);
         assert!(sel.bg == Color::Blue && !matches!(sel.fg, Color::Rgb(..) | Color::Black | Color::Blue) && !matches!(plain.fg, Color::Rgb(..)) && plain.bg == Color::Reset);
@@ -316,6 +318,16 @@ mod tests {
                 need(format!("light {ink:?}"), to(ink), page);
             }
         }
+        // The dark bars, as the 256-colour terminal shows them.
+        let d = theme::DARK;
+        for ink in [d.text, d.amber, d.green, d.red] {
+            need(format!("dark {ink:?} on the chosen row"), to(ink), to(d.select));
+        }
+        need("dark typed text".into(), to(d.text), to(d.band));
+        need("dark › of typed text".into(), to(d.amber), to(d.band));
+        need("dark picked text".into(), to(d.text), to(d.pick));
+        need("dark added line".into(), to(d.green), to(d.diff_add_bg));
+        need("dark removed line".into(), to(d.red), to(d.diff_del_bg));
         // The light bars, as the 256-colour terminal shows them.
         for ink in [l.text, l.amber, l.green, l.red] {
             need(format!("light {ink:?} on the chosen row"), to(ink), to(l.select));
