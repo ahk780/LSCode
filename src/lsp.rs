@@ -792,7 +792,25 @@ impl LspManager {
                 }
                 let c = match self.client_for_path(root, &file).await {
                     Ok(c) => c,
-                    Err(why) => return (false, why),
+                    Err(why) => {
+                        // Zero-binary structural + grep fallback so `definition` and `references` still
+                        // work cleanly on unfamiliar repos when no external LSP server is installed.
+                        if matches!(action.as_str(), "definition" | "references") {
+                            let root_owned = root.to_path_buf();
+                            let file_owned = file.clone();
+                            let act_owned = action.clone();
+                            let fb = tokio::task::spawn_blocking(move || {
+                                fallback_def_or_refs(&root_owned, &file_owned, line_1, col_1, &act_owned)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(res) = fb {
+                                return (true, res);
+                            }
+                        }
+                        return (false, why);
+                    }
                 };
                 let uri = match c.sync_file(&file) {
                     Ok(u) => u,
@@ -1017,7 +1035,10 @@ pub fn extract_structural_symbols(path: &Path) -> Result<Vec<CodeSymbol>, String
 
 pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
     static RUST_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|type|const|static|mod|impl)\s+(?:<[^>]*>\s*)?([A-Za-z_][A-Za-z0-9_:]*)").unwrap()
+        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|type|const|static|mod)\s+(?:<[^>]*>\s*)?([A-Za-z_][A-Za-z0-9_:]*)").unwrap()
+    });
+    static RUST_IMPL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+\s+for\s+)?([A-Za-z_][A-Za-z0-9_:]*)").unwrap()
     });
     static TS_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
@@ -1025,14 +1046,23 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
     static TS_CONST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
     });
+    static TS_METHOD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s{2,}(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::\s*[^\{]+)?\{").unwrap()
+    });
     static PY_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
     static GO_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(func|type)\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
-    static C_JAVA_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:public|private|protected|internal|static|final|abstract|virtual|override|async|\s)*(class|struct|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    static C_JAVA_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:public|private|protected|internal|static|final|abstract|virtual|override|async|sealed|data|open|\s)*(class|struct|interface|enum|record|trait|module|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    static OTHER_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:pub\s+|export\s+|public\s+|private\s+|protected\s+|internal\s+|static\s+|async\s+|override\s+|suspend\s+)*(?:def|defp|fun|func|function|fn)\s+([A-Za-z_][A-Za-z0-9_?!]*)").unwrap()
+    });
+    static C_LIKE_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:(?:public|private|protected|internal|static|inline|virtual|override|extern|constexpr|async|final)\s+)*(?:[A-Za-z_][A-Za-z0-9_:<>?*\[\]\s&]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?(?:throws\s+[^{]+)?\{").unwrap()
     });
     static MD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,4})\s+(.+)$").unwrap());
 
@@ -1043,6 +1073,8 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
             "rs" => {
                 if let Some(c) = RUST_RE.captures(line) {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
+                } else if let Some(c) = RUST_IMPL_RE.captures(line) {
+                    out.push(CodeSymbol { kind: "impl".to_string(), name: c[1].to_string(), line: line_no, detail: String::new() });
                 }
             }
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
@@ -1050,6 +1082,11 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = TS_CONST_FN_RE.captures(line) {
                     out.push(CodeSymbol { kind: "fn".to_string(), name: c[2].to_string(), line: line_no, detail: c[1].to_string() });
+                } else if let Some(c) = TS_METHOD_RE.captures(line) {
+                    let name = &c[1];
+                    if !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return" | "constructor") {
+                        out.push(CodeSymbol { kind: "method".to_string(), name: name.to_string(), line: line_no, detail: String::new() });
+                    }
                 }
             }
             "py" | "pyi" => {
@@ -1070,13 +1107,109 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                 }
             }
             _ => {
-                if let Some(c) = C_JAVA_RE.captures(line) {
+                if let Some(c) = C_JAVA_TYPE_RE.captures(line) {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
+                } else if let Some(c) = OTHER_FN_RE.captures(line) {
+                    out.push(CodeSymbol { kind: "fn".to_string(), name: c[1].to_string(), line: line_no, detail: String::new() });
+                } else if let Some(c) = C_LIKE_FN_RE.captures(line) {
+                    let name = &c[1];
+                    if !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof") {
+                        out.push(CodeSymbol { kind: "fn".to_string(), name: name.to_string(), line: line_no, detail: String::new() });
+                    }
                 }
             }
         }
     }
     out
+}
+
+fn ident_at(text: &str, line_1: u32, col_1: u32) -> Option<String> {
+    let line = text.lines().nth(line_1.saturating_sub(1) as usize)?;
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let mut idx = (col_1.saturating_sub(1) as usize).min(chars.len() - 1);
+    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    if !is_id(chars[idx]) && idx > 0 && is_id(chars[idx - 1]) {
+        idx -= 1;
+    }
+    if !is_id(chars[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_id(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_id(chars[end]) {
+        end += 1;
+    }
+    let ident: String = chars[start..end].iter().collect();
+    (ident.len() >= 2).then_some(ident)
+}
+
+fn fallback_def_or_refs(root: &Path, file: &Path, line_1: u32, col_1: u32, action: &str) -> Option<String> {
+    let content = std::fs::read_to_string(file).ok()?;
+    let ident = ident_at(&content, line_1, col_1)?;
+    if action == "definition" {
+        let mut defs = Vec::new();
+        // Check current file first, then workspace structural symbols.
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        for s in extract_symbols_from_text(&ext, &content) {
+            if s.name == ident {
+                defs.push(format!("{}:{} [{}] {}", crate::tools::display_path(root, file), s.line, s.kind, s.name));
+            }
+        }
+        if defs.is_empty() {
+            for hit in search_workspace_symbols_fallback(root, &ident, 15) {
+                if hit.ends_with(&format!(" {ident}")) || hit.contains(&format!(" {ident} ")) {
+                    defs.push(hit);
+                }
+            }
+        }
+        if defs.is_empty() {
+            return Some(format!("No structural definition found for `{ident}` (no LSP server installed)."));
+        }
+        return Some(format!("Definitions of `{ident}` (built-in structural search):\n{}", defs.join("\n")));
+    }
+    // `references`: fast word-boundary scan across .gitignore-filtered source files.
+    let re = Regex::new(&format!(r"\b{}\b", regex::escape(&ident))).ok()?;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .max_depth(Some(8))
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | "__pycache__" | ".venv")
+        })
+        .build();
+    let mut hits = Vec::new();
+    for entry in walker.flatten() {
+        if hits.len() >= 40 {
+            break;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len() > 256 * 1024).unwrap_or(true) {
+            continue;
+        }
+        let Ok(txt) = std::fs::read_to_string(entry.path()) else { continue };
+        let rel = crate::tools::display_path(root, entry.path());
+        for (idx, line) in txt.lines().enumerate() {
+            if re.is_match(line) {
+                hits.push(format!("{rel}:{}  {}", idx + 1, line.trim()));
+                if hits.len() >= 40 {
+                    break;
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        Some(format!("No references found for `{ident}` (built-in search)."))
+    } else {
+        Some(format!("References to `{ident}` (built-in structural search):\n{}", hits.join("\n")))
+    }
 }
 
 /// Fast `.gitignore`-aware fallback symbol search across workspace files for `workspace_symbols` & `@symbol:`.

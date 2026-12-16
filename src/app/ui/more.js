@@ -156,7 +156,10 @@ const MORE = [
     const t = S.totals;
     if (!t) return toast("Nothing has been used yet.");
     dialog("Usage and cost", (body) => {
-      const rows = [["Requests", t.requests], ["Tokens read", t.input_tokens.toLocaleString()], ["of which from cache", t.cached_tokens.toLocaleString()], ["Tokens written", t.output_tokens.toLocaleString()], ["Size of the conversation", t.context_window ? `${t.context_tokens.toLocaleString()} of ${t.context_window.toLocaleString()} tokens (${Math.round((t.context_tokens * 100) / t.context_window)}%)` : t.context_tokens.toLocaleString()], ["This task", `$${t.task_usd.toFixed(4)}`], ["This conversation is worth", `$${t.value_usd.toFixed(4)}`], ["of which charged to your wallet", `$${t.wallet_usd.toFixed(4)}`]];
+      const context = t.cli_context_estimate
+        ? ["Local chat estimate", `${t.context_tokens.toLocaleString()} tokens`]
+        : ["Size of the conversation", t.context_window ? `${t.context_tokens.toLocaleString()} of ${t.context_window.toLocaleString()} tokens (${Math.round((t.context_tokens * 100) / t.context_window)}%)` : t.context_tokens.toLocaleString()];
+      const rows = [["Requests", t.requests], ["Tokens read", t.input_tokens.toLocaleString()], ["of which from cache", t.cached_tokens.toLocaleString()], ["Tokens written", t.output_tokens.toLocaleString()], context, ["This task", `$${t.task_usd.toFixed(4)}`], ["This conversation is worth", `$${t.value_usd.toFixed(4)}`], ["of which charged to your wallet", `$${t.wallet_usd.toFixed(4)}`]];
       const tb = el("table", "kv");
       for (const [k, v] of rows) { const tr = el("tr"); tr.append(el("td", "", k), el("td", "", String(v))); tb.appendChild(tr); }
       body.appendChild(tb);
@@ -258,12 +261,14 @@ const PARTS = [
   ["providers", "Your own models", "providers"],
   ["local", "Local models", "local"],
   ["skills", "Skills", "skills"],
+  ["plugins", "Plugins", "plugins"],
   ["custom", "Commands & agents", "custom"],
   ["mcp", "MCP servers (extra tools)", "mcp"],
   ["memory", "Memory", "memory"],
   ["servers", "Servers", "servers"],
   ["dbs", "Databases", "dbs"],
   ["schedules", "Scheduled tasks", "schedules"],
+  ["workflows", "Workflows", "workflows"],
   ["hooks", "Hooks", "hooks"],
   ["remote", "Remote control", "remote"],
   ["proxy", "Proxy", "proxy"],
@@ -517,7 +522,11 @@ let drawPart = function (key, box) {
     num("subagent_max_steps", "Research steps", "Steps a research subagent may take on one question.", 10, 300, 40);
     num("compact_at", "Make room at (%)", "How full the model's limit may get before room is made.", 40, 95, 80);
   } else if (key === "skills") {
-    drawSkillsSection(box, Array.isArray(d) ? d : []);
+    drawSkillsSection(box, d);
+  } else if (key === "plugins") {
+    drawPluginsSection(box, d || { plugins: [], active_count: 0, untrusted_count: 0 });
+  } else if (key === "workflows") {
+    drawWorkflowsSection(box, d || { workflows: [] });
   } else if (key === "mcp") {
     drawMcpSection(box, d || { servers: [], catalog: [] });
   } else if (key === "memory") {
@@ -647,27 +656,54 @@ let drawPart = function (key, box) {
       { key: "note", label: "Note for the AI (optional)", placeholder: "production orders database" },
     ], "Save", (v) => { act("db_add", v); })));
   } else if (key === "schedules") {
-    para(box, "Work that starts by itself, in the background, in the project folder that is open now. A task's runs are kept here with it, not among your conversations.");
-    for (const j of d) {
+    const items = Array.isArray(d) ? d : [];
+    para(box, "Autonomous background tasks with standard 5-field cron, timezones, retries, targeted channel delivery, and workflow/Crew chaining.");
+    for (const j of items) {
       const card = el("div", "sched");
       const head = el("div", "sched-head");
-      head.append(el("b", "", j.when), el("span", "muted", `${short(j.folder)} · ${j.mode} mode`), el("span", "sched-state" + (j.running ? " on" : ""), j.running ? "Running now" : j.ran ? `Last run ${ago(j.ran)}` : "Has not run yet"));
+      const titleLabel = j.name ? `${j.name} · ${j.when}` : j.when;
+      const stateText = j.running ? "Running now" : j.enabled === false ? "Paused" : j.ran ? `Last run ${ago(j.ran)}` : "Scheduled";
+      head.append(
+        el("b", "", titleLabel),
+        el("span", "muted", `${short(j.folder)} · ${j.mode} mode${j.timezone ? ` · ${j.timezone}` : ""}${j.max_retries ? ` · ${j.max_retries} retr${j.max_retries === 1 ? "y" : "ies"}` : ""}`),
+        el("span", "sched-state" + (j.running ? " on" : ""), stateText)
+      );
       card.append(head, folded(j.task, 3));
+      if (Array.isArray(j.next_runs) && j.next_runs.length && j.enabled !== false) {
+        card.append(el("div", "d mono", `Next runs: ${j.next_runs.join("  ·  ")}`));
+      }
       if (j.last) card.append(el("div", "sub", j.running ? "What the run before this one reported" : "What it reported"), folded(j.last, 4));
       const acts = el("div", "chips");
-      // The run itself, step by step. Reading it changes nothing; writing in it starts a conversation of the user's own.
       if (j.run) acts.append(button(j.running ? "See the run so far" : "Open the last run", () => { $("close-settings").click(); post({ t: "resume", id: j.run }); }));
-      acts.append(button("Run now", () => { S.schedWatch = Date.now() + 45000; act("schedule_run", { n: j.n }); }), button("Remove", () => act("schedule_remove", { n: j.n })));
+      acts.append(
+        button(j.enabled === false ? "Resume" : "Pause", () => act("schedule_toggle", { id: j.id || String(j.n), enabled: j.enabled === false })),
+        button("Run now", () => { S.schedWatch = Date.now() + 45000; act("schedule_run", { n: j.n }); }),
+        button("Remove", () => act("schedule_remove", { n: j.n }))
+      );
       card.appendChild(acts);
       box.appendChild(card);
     }
-    // While a run is under way (or one was just asked for), the list keeps itself up to date.
     clearTimeout(S.schedPoll);
-    if (d.some((j) => j.running) || Date.now() < (S.schedWatch || 0)) S.schedPoll = setTimeout(() => { if (!$("settings").hidden && box.offsetParent !== null) post({ t: "q", what: "schedules" }); }, 4000);
+    if (items.some((j) => j.running) || Date.now() < (S.schedWatch || 0)) S.schedPoll = setTimeout(() => { if (!$("settings").hidden && box.offsetParent !== null) post({ t: "q", what: "schedules" }); }, 4000);
     box.appendChild(button("Schedule a task…", () => form("Schedule a task", [
-      { key: "when", label: "When", placeholder: "daily 09:00", hint: "every 2h · every 30m · daily 09:00 · weekdays 9:30 · once 18:30 · once 2026-12-01 18:30" },
+      { key: "name", label: "Label (optional)", placeholder: "Morning CI check" },
+      { key: "when", label: "Schedule or 5-field cron", placeholder: "daily 09:00  or  cron \"0 9 * * 1-5\"", hint: "every 30m · daily 09:00 · weekdays 9:30 · in 45m · @daily · @weekdays · cron \"0 9 * * 1-5\"" },
+      { key: "timezone", label: "Timezone (optional)", placeholder: "Local (or UTC, America/New_York, Asia/Karachi)" },
+      { key: "max_retries", label: "Auto-retries on failure (0-5)", placeholder: "0" },
       { key: "task", label: "The task", type: "textarea", rows: 4, placeholder: "What the AI should do each time." },
-    ], "Schedule", (v) => { act("schedule_add", { when: v.when.trim(), task: v.task.trim() }); }, "It runs with the permission mode this conversation has now.")));
+    ], "Schedule", (v) => {
+      const retries = parseInt(v.max_retries || "0", 10) || 0;
+      const rawWhen = (v.when || "").trim();
+      const isBareCron = rawWhen.split(/\s+/).length === 5 && !/^(every|daily|weekdays|once|in|at|cron)\b/i.test(rawWhen);
+      act("schedule_add", {
+        name: (v.name || "").trim(),
+        when: isBareCron ? "" : rawWhen,
+        cron: isBareCron ? rawWhen : "",
+        timezone: (v.timezone || "").trim(),
+        max_retries: Math.max(0, Math.min(5, retries)),
+        task: (v.task || "").trim(),
+      });
+    }, "Runs in this project folder with the active permission mode.")));
   } else if (key === "custom") {
     para(box, "Your own reusable /commands and subagents from .lscode/, .claude/, and .opencode/ (both in this project and in your home folder).");
     const cmds = d.commands || [], agents = d.agents || [];
@@ -849,7 +885,8 @@ window.trySkill = function (name, rest) {
   if (S.busy) { $("input").value = `/${name}${rest.trim() ? " " + rest.trim() : ""}`; grow(); toast("Wait for the current task to finish first"); return true; }
   // One of the user's own commands goes as typed; the engine puts its saved text in.
   const typed = `/${k[0]}${rest.trim() ? " " + rest.trim() : ""}`;
-  const text = k[2] === "command" ? typed : rest.trim() ? `Use the ${k[0]} skill: ${rest.trim()}` : `Use the ${k[0]} skill.`;
+  const isDirectCmd = k[2] === "command" || String(k[2] || "").startsWith("plugin:");
+  const text = isDirectCmd ? typed : rest.trim() ? `Use the ${k[0]} skill: ${rest.trim()}` : `Use the ${k[0]} skill.`;
   userMessage(`/${name}${rest.trim() ? " " + rest.trim() : ""}`, S.busy);
   S.own.push(text);
   post({ t: "cmd", cmd: { Submit: text } });
@@ -1083,7 +1120,155 @@ function renderSkillDetailModal(payload) {
   }, acts);
 }
 
-function drawSkillsSection(box, list) {
+function drawPluginsSection(box, d) {
+  const plugins = Array.isArray(d && d.plugins) ? d.plugins : [];
+  const activeCount = d && typeof d.active_count === "number" ? d.active_count : plugins.filter((p) => p.active).length;
+  const untrustedCount = d && typeof d.untrusted_count === "number" ? d.untrusted_count : plugins.filter((p) => p.origin === "project" && !p.trusted).length;
+
+  const head = el("div", "ms-head");
+  const kpi = el("div", "ms-kpi");
+  kpi.append(
+    el("span", "ms-stat", `${activeCount} active of ${plugins.length}`),
+  );
+  if (untrustedCount > 0) kpi.append(el("span", "ms-stat", `${untrustedCount} awaiting trust`));
+  const headBtns = el("div", "ms-head-acts");
+  headBtns.append(
+    button("+ Create plugin", () => form("Create starter plugin", [
+      { key: "id", label: "Plugin ID", placeholder: "my-guardrail", hint: "Lowercase letters, digits, hyphens, or underscores." },
+      { key: "description", label: "Description", placeholder: "What hooks, tools, or /commands this plugin provides" },
+      { key: "project", label: "Create in this project (.lscode/plugins) instead of personal home", type: "check", value: false },
+    ], "Create", (v) => {
+      if (!v.id || !v.id.trim()) return false;
+      act("plugin_create", { id: v.id.trim(), description: (v.description || "").trim(), project: !!v.project });
+    }), "primary"),
+    button("Install folder…", () => form("Install plugin from folder", [
+      { key: "folder", label: "Folder path containing lscode-plugin.json", placeholder: "C:\\path\\to\\my-plugin" },
+      { key: "project", label: "Install into this project (.lscode/plugins)", type: "check", value: false },
+    ], "Install", (v) => {
+      if (!v.folder || !v.folder.trim()) return false;
+      act("plugin_install", { folder: v.folder.trim(), project: !!v.project });
+    }))
+  );
+  head.append(kpi, headBtns);
+  box.append(head);
+
+  para(box, "Runtime plugins extend LS Code with lifecycle hooks (before_tool, after_tool, before_prompt, on_file_edit, on_permission, on_turn_end, on_error), custom tools, and /slash commands. Project plugins never execute until explicitly trusted.");
+
+  if (!plugins.length) {
+    para(box, `No runtime plugins installed yet. Personal folder: ${d.personal_dir || "~/.lscode/plugins"} · Project folder: ${d.project_dir || ".lscode/plugins"}`);
+    return;
+  }
+
+  for (const p of plugins) {
+    const r = el("div", "row sk-row");
+    const info = el("div", "ms-info");
+    const top = el("div", "ms-title-row");
+    const statusText = p.active ? "active" : !p.trusted ? "untrusted" : "disabled";
+    top.append(
+      el("span", "n", `${p.name || p.id} v${p.version || "0.1.0"}`),
+      el("code", "sk-slash", p.id),
+      el("span", `sk-badge orig-${p.origin || "personal"}`, p.origin || "personal"),
+      el("span", "sk-badge", statusText),
+      el("span", "sk-badge", `${(p.hooks || []).length} hooks · ${(p.tools || []).length} tools · ${(p.commands || []).length} cmds`)
+    );
+    const desc = p.description || p.dir || "";
+    const cmdHint = Array.isArray(p.commands) && p.commands.length ? `  ·  Commands: ${p.commands.map((c) => "/" + c.name).join(", ")}` : "";
+    info.append(top, el("div", "d", `${desc}${cmdHint}`));
+
+    const chips = el("div", "chips");
+    if (p.origin === "project") {
+      chips.append(button(p.trusted ? "Untrust" : "Trust", () => act("plugin_trust", { id: p.id, trusted: !p.trusted }), p.trusted ? "ghost" : "primary"));
+    }
+    const sw = toggle(p.enabled, () => act("plugin_toggle", { id: p.id, enabled: !p.enabled }));
+    sw.setAttribute("aria-label", `Enable plugin ${p.id}`);
+    chips.append(
+      sw,
+      button("Validate", () => act("plugin_test", { id: p.id }), "ghost"),
+      button("Remove", () => act("plugin_remove", { id: p.id }), "ghost")
+    );
+    r.append(info, chips);
+    box.append(r);
+  }
+}
+
+function drawWorkflowsSection(box, d) {
+  const list = Array.isArray(d && d.workflows) ? d.workflows : [];
+  const enabledCount = list.filter((w) => w.enabled).length;
+
+  const head = el("div", "ms-head");
+  const kpi = el("div", "ms-kpi");
+  kpi.append(el("span", "ms-stat", `${enabledCount} of ${list.length} enabled`));
+  const headBtns = el("div", "ms-head-acts");
+  headBtns.append(
+    button("+ New workflow", () => form("Create automated workflow", [
+      { key: "slug", label: "Slug", placeholder: "pr-triage", hint: "Endpoint will be POST /v1/webhooks/<slug>" },
+      { key: "name", label: "Display name", placeholder: "PR Auto Triage" },
+      { key: "source", label: "Signature source", type: "select", value: "custom", options: [["custom", "Custom (X-LSCode-Signature-256)"], ["github", "GitHub (X-Hub-Signature-256)"], ["stripe", "Stripe (Stripe-Signature)"], ["sentry", "Sentry (Sentry-Hook-Signature)"]] },
+      { key: "events", label: "Event filters (comma-separated, optional)", placeholder: "pull_request.opened, push" },
+      { key: "schedule", label: "Optional cron/schedule", placeholder: "cron \"0 9 * * 1-5\"  or  @daily  (leave blank for webhook-only)" },
+      { key: "max_retries", label: "Retries on failure (0-5)", placeholder: "0" },
+      { key: "prompt_template", label: "Prompt template", type: "textarea", rows: 4, placeholder: "Inspect {{event}} payload {{payload.id}} and summarize findings." },
+    ], "Create", (v) => {
+      if (!v.slug || !v.slug.trim() || !v.prompt_template || !v.prompt_template.trim()) return false;
+      const events = (v.events || "").split(",").map((s) => s.trim()).filter(Boolean);
+      act("workflow_add", {
+        slug: v.slug.trim(),
+        name: (v.name || "").trim(),
+        source: v.source || "custom",
+        events,
+        schedule: (v.schedule || "").trim(),
+        max_retries: Math.max(0, Math.min(5, parseInt(v.max_retries || "0", 10) || 0)),
+        prompt_template: v.prompt_template.trim(),
+        notify: true,
+      });
+    }), "primary")
+  );
+  head.append(kpi, headBtns);
+  box.append(head);
+
+  para(box, "HMAC-SHA256 verified webhook and cron-triggered workflows with payload conditions, automatic retries, targeted channel delivery, and Crew board handoff.");
+
+  if (!list.length) {
+    para(box, "No workflows configured yet. Click + New workflow to add a webhook or scheduled automation.");
+    return;
+  }
+
+  for (const w of list) {
+    const card = el("div", "sched");
+    const wh = el("div", "sched-head");
+    wh.append(
+      el("b", "", `${w.name || w.slug}`),
+      el("span", "muted mono", `${w.endpoint || `/v1/webhooks/${w.slug}`} · ${w.source} · ${w.mode}`),
+      el("span", "sched-state" + (w.enabled ? " on" : ""), w.enabled ? `${w.run_count || 0} runs` : "Disabled")
+    );
+    card.append(wh);
+    if (w.schedule_label) {
+      const nextStr = Array.isArray(w.next_runs) && w.next_runs.length ? ` · next: ${w.next_runs.join(", ")}` : "";
+      card.append(el("div", "d mono", `Schedule: ${w.schedule_label}${nextStr}`));
+    }
+    card.append(folded(w.prompt_template || "", 2));
+    if (w.last_result) {
+      card.append(el("div", "d", `Last (${w.last_status || "ok"}): ${w.last_result}`));
+    }
+    const acts = el("div", "chips");
+    const sw = toggle(w.enabled, () => act("workflow_toggle", { target: w.id || w.slug, enabled: !w.enabled }));
+    sw.setAttribute("aria-label", `Enable workflow ${w.slug}`);
+    acts.append(
+      sw,
+      button("Dry-run", () => act("workflow_trigger", { target: w.slug, event: "manual", payload: {}, dry_run: true }), "ghost"),
+      button("Rotate secret", () => act("workflow_rotate_secret", { target: w.id || w.slug }), "ghost"),
+      button("Remove", () => act("workflow_remove", { target: w.id || w.slug }), "ghost")
+    );
+    card.append(acts);
+    box.append(card);
+  }
+}
+
+function drawSkillsSection(box, raw) {
+  const list = Array.isArray(raw) ? raw : (Array.isArray(raw && raw.skills) ? raw.skills : []);
+  const proposals = (!Array.isArray(raw) && raw && Array.isArray(raw.proposals)) ? raw.proposals : [];
+  const snapshots = (!Array.isArray(raw) && raw && Array.isArray(raw.snapshots)) ? raw.snapshots : [];
+  const audit = (!Array.isArray(raw) && raw && raw.audit) ? raw.audit : null;
   const onCount = list.filter((k) => k.on).length;
   const promptToks = list.filter((k) => k.on).reduce((n, k) => n + (k.tokens || 0), 0);
   const totalUses = list.reduce((n, k) => n + (Number(k.uses) || 0), 0);
@@ -1095,14 +1280,46 @@ function drawSkillsSection(box, list) {
     el("span", "ms-stat mono", `~${promptToks} prompt tok`),
   );
   if (totalUses > 0) kpi.append(el("span", "ms-stat", `${totalUses} total run${totalUses === 1 ? "" : "s"}`));
+  if (proposals.length > 0) kpi.append(el("span", "ms-stat", `${proposals.length} proposal${proposals.length === 1 ? "" : "s"}`));
   const headBtns = el("div", "ms-head-acts");
   headBtns.append(
     button("+ New skill", () => openSkillEditor({}), "primary"),
+    button("Audit", () => act("skill_audit"), "ghost"),
+    button("Prune stats", () => act("skill_prune"), "ghost"),
     button("Reload", () => act("skill_reload")),
     button("Open folder", () => act("skill_open_dir", { scope: "personal" }), "ghost"),
   );
   head.append(kpi, headBtns);
   box.append(head);
+
+  if (proposals.length > 0) {
+    box.appendChild(el("div", "sub", `Autonomous skill proposals (${proposals.length})`));
+    for (const p of proposals.slice(0, 6)) {
+      const r = el("div", "row sk-row");
+      const info = el("div", "ms-info");
+      const top = el("div", "ms-title-row");
+      top.append(el("span", "n", p.title || p.skill_name), el("span", "sk-badge", String(p.kind || "proposal").toUpperCase()));
+      info.append(top, el("div", "d", p.reason || ""));
+      const chips = el("div", "chips");
+      chips.append(
+        button("Approve", () => act("skill_proposal_approve", { id: p.id }), "primary"),
+        button("Dismiss", () => act("skill_proposal_dismiss", { id: p.id }), "ghost")
+      );
+      r.append(info, chips);
+      box.append(r);
+    }
+  }
+  if (audit && Array.isArray(audit.duplicates) && audit.duplicates.length > 0) {
+    box.appendChild(el("div", "sub", `Overlapping custom skills detected (${audit.duplicates.length})`));
+    for (const dup of audit.duplicates.slice(0, 3)) {
+      line(
+        box,
+        `${dup.a} ↔ ${dup.b}`,
+        `${Math.round((dup.similarity || 0) * 100)}% overlap — ${dup.reason || ""}`,
+        button("Consolidate", () => act("skill_consolidate", { keep: dup.a, merge: dup.b }))
+      );
+    }
+  }
 
   para(box, "Skills load specialized workflows on demand. Only enabled skill titles and short descriptions are sent in each prompt; full instructions load when invoked.");
 
@@ -1137,6 +1354,11 @@ function drawSkillsSection(box, list) {
       top.append(el("span", "n", k.name), el("code", "sk-slash", `/${k.name}`), el("span", `sk-badge orig-${k.origin || "built-in"}`, k.origin || "built-in"));
       if (k.parts && k.parts.length) top.append(el("span", "sk-badge", `${k.parts.length} part${k.parts.length === 1 ? "" : "s"}`));
       if (Number(k.uses) > 0) top.append(el("span", "sk-badge sk-uses", `${k.uses}× used`));
+      const outcomes = (Number(k.successes) || 0) + (Number(k.failures) || 0);
+      if (outcomes > 0) {
+        const pct = Math.round(((Number(k.successes) || 0) * 100) / outcomes);
+        top.append(el("span", "sk-badge", `${pct}% ok`));
+      }
       if (k.tokens) top.append(el("span", "sk-tok", `~${k.tokens} tok`));
       info.append(top, el("div", "d", k.about || "No description"));
 
@@ -1154,9 +1376,11 @@ function drawSkillsSection(box, list) {
       }, "ghost");
       useBtn.title = `Use /${k.name} in this conversation`;
       const inspectBtn = button(k.builtin ? "Inspect" : "Edit", () => openSkillDetail(k.name), "ghost");
+      const hasSnap = !k.builtin && snapshots.some((sn) => String(sn.skill_name || "").toLowerCase() === String(k.name || "").toLowerCase());
 
       const chips = el("div", "chips");
       chips.append(sw, useBtn, inspectBtn);
+      if (hasSnap) chips.append(button("Rollback", () => act("skill_rollback", { name: k.name }), "ghost"));
       r.append(info, chips);
       listHost.append(r);
     }
@@ -3308,6 +3532,8 @@ const SLASH = [
   ["unload", "Unload loaded local AI models to free GPU and system memory", "", "Workspace"],
   ["jobs", "Commands the AI left running", "", "Workspace"],
   ["timers", "Timers the AI set to wake itself later", "", "Workspace"],
+  ["plugins", "Open Settings → Plugins (hooks, custom tools, /commands & trust)", "", "Workspace"],
+  ["workflows", "Open Settings → Workflows (HMAC webhooks & cron automations)", "", "Workspace"],
   ["settings", "Open Settings (models, subscriptions, providers, MCP, skills & more)", "", "Workspace"],
 ];
 const slashBox = el("div", "slash");
@@ -3321,7 +3547,13 @@ let slashAt = 0, slashItems = [], slashShut = null;
 function slashList(typed) {
   const t = typed.toLowerCase();
   const all = SLASH.map(([name, about, hint, group]) => ({ name, about, hint, group, kind: "" }));
-  for (const k of S.skills) if (!all.some((c) => c.name === String(k[0]).toLowerCase())) all.push({ name: k[0], about: k[1] || "", hint: "", group: "Skills & custom", kind: k[2] === "command" ? "your command" : "skill" });
+  for (const k of S.skills) {
+    if (!all.some((c) => c.name === String(k[0]).toLowerCase())) {
+      const orig = String(k[2] || "");
+      const kind = orig === "command" ? "your command" : orig.startsWith("plugin:") ? "plugin command" : "skill";
+      all.push({ name: k[0], about: k[1] || "", hint: "", group: "Skills & custom", kind });
+    }
+  }
   const starts = all.filter((c) => c.name.toLowerCase().startsWith(t));
   const has = all.filter((c) => !c.name.toLowerCase().startsWith(t) && c.name.toLowerCase().includes(t));
   // What was typed in full comes first, so Enter sends it.

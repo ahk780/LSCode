@@ -24,10 +24,14 @@ use crate::skills::{self, Skill};
 use crate::settings::{PermissionMode, Settings};
 use crate::tools::{self, Access, ToolContext, ToolOutput};
 
+mod collab_writers;
+mod collaboration;
+pub use collaboration::Collaboration;
+
 /// Tools a research subagent may use: looking only, so several can run at once without asking.
-const RESEARCH_TOOLS: [&str; 6] = ["read_file", "list_dir", "glob", "grep", "web_search", "web_fetch"];
+const RESEARCH_TOOLS: [&str; 8] = ["read_file", "list_dir", "glob", "grep", "repo_map", "lsp", "web_search", "web_fetch"];
 /// The judge may also run commands (tests, builds), which go through the normal permission check.
-const JUDGE_TOOLS: [&str; 9] = ["read_file", "list_dir", "glob", "grep", "shell", "shell_output", "shell_stop", "web_search", "web_fetch"];
+const JUDGE_TOOLS: [&str; 10] = ["read_file", "list_dir", "glob", "grep", "repo_map", "shell", "shell_output", "shell_stop", "web_search", "web_fetch"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
@@ -40,6 +44,8 @@ pub enum Decision {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
     Submit(String),
+    Collaborate(Box<Collaboration>),
+    CollabControl { run: String, member: Option<usize> },
     /// Work on a task until an independent judge confirms it is finished.
     Goal(String),
     /// The same, with how many times the judge may send the work back (None = the setting).
@@ -159,6 +165,8 @@ pub enum Command {
     ReloadProviders,
     /// Reload declarative permission rules (`~/.lscode/permissions.json` + project rules) immediately.
     ReloadRules,
+    /// Reload installed personal & project plugins immediately and refresh plugin slash commands.
+    ReloadPlugins,
     /// Reload 3-tier persistent memory (`project`, `personal`, `USER.md`) into the system prompt immediately.
     ReloadMemory,
     /// `/init`: analyze the workspace and generate/update `AGENTS.md` (or `LSCODE.md`).
@@ -184,7 +192,7 @@ fn default_true() -> bool {
 
 /// What starts a turn of the model's own work, at somebody's word.
 pub fn starts_work(c: &Command) -> bool {
-    matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::RepeatSet { start_now: true, .. } | Command::Deploy { .. } | Command::Race { .. } | Command::EditMessage { resend: true, .. } | Command::Init)
+    matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::RepeatSet { start_now: true, .. } | Command::Deploy { .. } | Command::Race { .. } | Command::Collaborate(_) | Command::EditMessage { resend: true, .. } | Command::Init)
 }
 
 /// Said to a model that works with nobody there. A task written weeks ago ("restart the crew if it
@@ -303,9 +311,50 @@ pub struct Totals {
     /// Size of the conversation as of the last request, in tokens.
     pub context_tokens: u64,
     pub context_window: u64,
+    /// Native CLIs manage their own history. Only the local conversation can be estimated.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cli_context_estimate: bool,
     /// Estimated per-category token breakdown of the active context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breakdown: Option<ContextBreakdown>,
+}
+
+impl Totals {
+    fn estimate_cli_context(&mut self, messages: &[Msg]) {
+        self.context_tokens = compact::tokens_of_all(messages);
+        self.breakdown = Some(ContextBreakdown { conversation: self.context_tokens, ..Default::default() });
+    }
+
+    /// Older saved chats used the total of every request in a CLI turn as the
+    /// current context, even when that total happened to fit inside the window.
+    fn select_context(&mut self, model: &str, window: u64, messages: &[Msg]) {
+        self.context_window = window;
+        let was_cli = self.cli_context_estimate;
+        self.cli_context_estimate = crate::subscriptions::uses_cli(model);
+        if self.cli_context_estimate {
+            self.estimate_cli_context(messages);
+        } else if was_cli {
+            self.context_tokens = compact::tokens_of_all(messages);
+            self.breakdown = None;
+        }
+    }
+
+    fn record_request(&mut self, u: &Usage, main: bool, messages: &[Msg]) {
+        self.requests += 1;
+        self.input_tokens += u.input_tokens;
+        self.output_tokens += u.output_tokens;
+        self.cached_tokens += u.cached_tokens;
+        self.value_usd += u.value_usd();
+        self.wallet_usd += u.charge_usd;
+        if main {
+            if self.cli_context_estimate {
+                // Both input and output can span many internal requests.
+                self.estimate_cli_context(messages);
+            } else if u.input_tokens > 0 {
+                self.context_tokens = u.input_tokens + u.output_tokens;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -683,9 +732,22 @@ struct JitInstrState {
 #[derive(Default)]
 struct BgSave {
     in_flight: bool,
+    generation: u64,
     last_session: String,
     last_stamp: Option<std::time::SystemTime>,
     last_err: Option<String>,
+}
+
+impl BgSave {
+    fn begin(&mut self) -> u64 {
+        self.in_flight = true;
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn current(&self, generation: u64) -> bool {
+        self.in_flight && self.generation == generation
+    }
 }
 
 /// Speculatively pre-warmed context compaction summary computed on a background task before the
@@ -706,6 +768,9 @@ struct BgCompactSlot {
 }
 
 struct Engine {
+    collab_controls: collaboration::Controls,
+    collab_active: Option<collaboration::Active>,
+    collab_checkpoint: Option<collaboration::Checkpoint>,
     api: Api,
     cwd: PathBuf,
     remote: RemoteConfig,
@@ -754,6 +819,8 @@ struct Engine {
     prompt_in_repo: bool,
     /// Snapshotted per session/refresh so `main_tools()` never hits `channels.json` on disk every LLM step.
     has_outbound_channels: bool,
+    /// Snapshotted per session/refresh so backend/CLI repos don't carry `design_check` schema clutter.
+    has_ui_files: bool,
     /// Tracks JIT nested/scoped instruction files loaded during this session without mutating the system prompt.
     jit_instr: Mutex<JitInstrState>,
     /// Unchanged-file `read_file` deduplication cache for the active conversation context.
@@ -811,6 +878,9 @@ struct Engine {
     repeat_delay: Duration,
     /// Images the model asked to see during the current round of tool calls: (name, data address).
     pending_images: Vec<(String, String)>,
+    /// Set by `run_tool` whenever a tool call was explicitly rejected (user Deny, permission rule Deny,
+    /// Plan/Review refuse, or blocking pre-tool hook/plugin) so `run_loop` stops retrying rejected commands.
+    last_tool_rejected: bool,
     /// The name the user gave the session, or else the first thing they asked. Used to list it.
     title: String,
     /// The user chose the title, so it is never replaced by a message.
@@ -839,6 +909,15 @@ struct Engine {
     tell_edits: Option<mpsc::UnboundedSender<(String, tools::FileEdit)>>,
     /// Native session IDs for connected subscription CLIs (claude, gemini, agy) for `--resume` continuity.
     external_sessions: HashMap<String, String>,
+    /// Per-turn observation metrics for accurate skill telemetry & autonomous maintenance proposals.
+    turn_skills: Vec<String>,
+    turn_prompt: String,
+    turn_tool_calls: usize,
+    turn_tool_errors: u64,
+    turn_verify_retries: u64,
+    turn_edited_files: Vec<String>,
+    turn_verify_cmds: Vec<String>,
+    turn_last_error: Option<String>,
 }
 
 /// The model to start with: the user's saved choice, else what the server suggests.
@@ -862,11 +941,20 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
     // also updates immediately so the UI reacts with zero lag even mid-stream. Everything else goes on to it.
     let jobs = crate::background::Jobs::default();
     let repeat: Arc<Mutex<RepeatSlot>> = Arc::new(Mutex::new(RepeatSlot::default()));
+    let collab_controls = collaboration::Controls::default();
     {
+        let control = collab_controls.clone();
         let (jobs, repeat, events) = (jobs.clone(), repeat.clone(), evt_tx.clone());
         tokio::spawn(async move {
             while let Some(c) = asked.recv().await {
                 match c {
+                    Command::CollabControl { run, member } => {
+                        control.stop(&run, member);
+                        // Wake an idle round promptly so removing a member also reaches disk.
+                        if control.multi_round() && to_engine.send(Command::CollabControl { run, member }).is_err() {
+                            break;
+                        }
+                    }
                     Command::Jobs(arg) => {
                         let (jobs, events) = (jobs.clone(), events.clone());
                         tokio::spawn(async move {
@@ -882,6 +970,10 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
                         let max_runs = max_runs.filter(|&n| n > 0);
                         let (seq, was_active, st) = {
                             let mut slot = repeat.lock().unwrap();
+                            if control.multi_round() {
+                                let _ = events.send(Event::Notice("Finish the current collaboration before starting Repeat prompt.".to_string()));
+                                continue;
+                            }
                             slot.seq += 1;
                             let was = slot.state.is_some();
                             let prev_runs = slot.state.as_ref().map(|r| r.runs).unwrap_or(0);
@@ -932,9 +1024,13 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
     let project_instr = instruction_bundle.as_pair();
     let jit_loaded = instruction_bundle.loaded_paths.clone();
     let has_outbound_channels = crate::channels::has_ai_outbound_configured();
+    let has_ui_files = workspace_has_ui_files(&cfg.cwd);
     let rules = crate::rules::RuleSet::load(&cfg.cwd);
     let plugins = crate::plugins::PluginRuntime::load(&cfg.cwd);
     let mut engine = Engine {
+        collab_controls,
+        collab_active: None,
+        collab_checkpoint: None,
         api: cfg.api.for_proxy(cfg.settings.proxy_mode),
         cwd: cfg.cwd,
         remote: cfg.remote,
@@ -964,6 +1060,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         project_instr,
         prompt_in_repo,
         has_outbound_channels,
+        has_ui_files,
         jit_instr: Mutex::new(JitInstrState { loaded_paths: jit_loaded, loaded_sources: Vec::new() }),
         read_cache: Mutex::new(HashMap::new()),
         not_free_told: None,
@@ -996,6 +1093,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         repeat_due: None,
         repeat_delay: REPEAT_DELAY,
         pending_images: Vec::new(),
+        last_tool_rejected: false,
         title: String::new(),
         named: false,
         mcp: McpManager::default(),
@@ -1016,9 +1114,17 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         extra_mcp: extras.mcp,
         tell_edits: extras.edits,
         external_sessions: HashMap::new(),
+        turn_skills: Vec::new(),
+        turn_prompt: String::new(),
+        turn_tool_calls: 0,
+        turn_tool_errors: 0,
+        turn_verify_retries: 0,
+        turn_edited_files: Vec::new(),
+        turn_verify_cmds: Vec::new(),
+        turn_last_error: None,
     };
     engine.fix_effort();
-    engine.totals.context_window = engine.model_info().map(|m| m.context_length).unwrap_or(0);
+    engine.refresh_context_window();
     tokio::spawn(async move { engine.run().await });
     Ok((EngineHandle { wire: Wire::Local { commands: cmd_tx, cancel: cancel_slot } }, evt_rx))
 }
@@ -1260,6 +1366,246 @@ fn plain_io(e: &std::io::Error) -> &'static str {
     }
 }
 
+/// Structured project verification plan separating fast static/compile checks from executable tests.
+#[derive(Debug, Clone, Default)]
+pub struct VerificationPlan {
+    pub static_check: Option<(String, &'static str)>,
+    pub test_cmd: Option<(String, &'static str)>,
+}
+
+/// Fast shallow scan to check whether the workspace contains frontend UI files (so non-frontend
+/// backend/CLI projects don't carry unused `design_check` tool schema noise).
+fn workspace_has_ui_files(cwd: &std::path::Path) -> bool {
+    const UI_EXTS: &[&str] = &["html", "htm", "css", "scss", "sass", "less", "tsx", "jsx", "vue", "svelte", "astro"];
+    const SUBS: &[&str] = &["", "src", "app", "web", "client", "frontend", "pages", "components", "public", "ui", "src/app", "src/ui"];
+    for sub in SUBS {
+        let dir = if sub.is_empty() { cwd.to_path_buf() } else { cwd.join(sub) };
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten().take(80) {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    if UI_EXTS.iter().any(|u| ext.eq_ignore_ascii_case(u)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_python_test_cmd(cwd: &std::path::Path) -> (String, &'static str) {
+    let venv_pytest = if cfg!(windows) {
+        cwd.join(".venv").join("Scripts").join("pytest.exe")
+    } else {
+        cwd.join(".venv").join("bin").join("pytest")
+    };
+    if venv_pytest.is_file() {
+        return (format!("\"{}\"", venv_pytest.display()), "Python pytest");
+    }
+    if cwd.join("uv.lock").is_file() {
+        return ("uv run pytest".to_string(), "Python pytest");
+    }
+    let has_pytest_cfg = cwd.join("pytest.ini").is_file()
+        || cwd.join("conftest.py").is_file()
+        || std::fs::read_to_string(cwd.join("pyproject.toml"))
+            .map(|s| s.contains("pytest"))
+            .unwrap_or(false);
+    if has_pytest_cfg || cwd.join("pyproject.toml").is_file() || cwd.join("setup.py").is_file() {
+        return ("pytest".to_string(), "Python pytest");
+    }
+    ("python -m unittest discover".to_string(), "Python unittest")
+}
+
+fn detect_verification_plan_single(cwd: &std::path::Path) -> VerificationPlan {
+    if cwd.join("Cargo.toml").is_file() {
+        return VerificationPlan {
+            static_check: Some(("cargo check --all-targets".to_string(), "Rust check")),
+            test_cmd: Some(("cargo test".to_string(), "Rust test")),
+        };
+    }
+    if cwd.join("package.json").is_file() {
+        if let Ok(raw) = std::fs::read_to_string(cwd.join("package.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let runner = if cwd.join("pnpm-lock.yaml").is_file() {
+                    "pnpm"
+                } else if cwd.join("bun.lock").is_file() || cwd.join("bun.lockb").is_file() {
+                    "bun run"
+                } else if cwd.join("yarn.lock").is_file() {
+                    "yarn"
+                } else {
+                    "npm run"
+                };
+                let mut plan = VerificationPlan::default();
+                if let Some(scripts) = v.get("scripts").and_then(Value::as_object) {
+                    for name in ["typecheck", "type-check", "check", "tsc", "lint"] {
+                        if scripts.contains_key(name) {
+                            let label = if name == "lint" { "JS/TS lint" } else { "JS/TS check" };
+                            plan.static_check = Some((format!("{runner} {name}"), label));
+                            break;
+                        }
+                    }
+                    for name in ["test", "test:unit", "vitest", "jest"] {
+                        if let Some(body) = scripts.get(name).and_then(Value::as_str) {
+                            // Ignore npm init's stub `echo "Error: no test specified" && exit 1`.
+                            if !body.to_ascii_lowercase().contains("no test specified") {
+                                plan.test_cmd = Some((format!("{runner} {name}"), "JS/TS test"));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if plan.static_check.is_none()
+                    && cwd.join("tsconfig.json").is_file()
+                    && (cwd.join("node_modules/.bin/tsc").is_file()
+                        || cwd.join("node_modules/.bin/tsc.cmd").is_file()
+                        || cwd.join("node_modules/typescript/package.json").is_file())
+                {
+                    plan.static_check = Some(("npx --no-install tsc --noEmit".to_string(), "TypeScript check"));
+                }
+                if plan.static_check.is_some() || plan.test_cmd.is_some() {
+                    return plan;
+                }
+            }
+        }
+    }
+    let has_py_tests = cwd.join("tests").is_dir()
+        || std::fs::read_dir(cwd)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                (n.starts_with("test_") || n.ends_with("_test.py")) && n.ends_with(".py")
+            });
+    if cwd.join("pyproject.toml").is_file() || cwd.join("pytest.ini").is_file() || cwd.join("setup.py").is_file() || has_py_tests {
+        let static_check = if cwd.join("ruff.toml").is_file() || cwd.join(".ruff.toml").is_file() {
+            Some(("ruff check .".to_string(), "Python ruff"))
+        } else {
+            None
+        };
+        return VerificationPlan {
+            static_check,
+            test_cmd: Some(detect_python_test_cmd(cwd)),
+        };
+    }
+    if cwd.join("go.mod").is_file() {
+        return VerificationPlan {
+            static_check: Some(("go vet ./...".to_string(), "Go vet")),
+            test_cmd: Some(("go test ./...".to_string(), "Go test")),
+        };
+    }
+    if cwd.join("pom.xml").is_file() {
+        return VerificationPlan {
+            static_check: None,
+            test_cmd: Some(("mvn -q test".to_string(), "Maven test")),
+        };
+    }
+    if cwd.join("gradlew").is_file() || cwd.join("gradlew.bat").is_file() || cwd.join("build.gradle").is_file() || cwd.join("build.gradle.kts").is_file() {
+        let cmd = if cwd.join("gradlew.bat").is_file() && cfg!(windows) {
+            ".\\gradlew.bat test".to_string()
+        } else if cwd.join("gradlew").is_file() {
+            "./gradlew test".to_string()
+        } else {
+            "gradle test".to_string()
+        };
+        return VerificationPlan {
+            static_check: None,
+            test_cmd: Some((cmd, "Gradle test")),
+        };
+    }
+    if std::fs::read_dir(cwd)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.ends_with(".csproj") || n.ends_with(".sln")
+        })
+    {
+        return VerificationPlan {
+            static_check: None,
+            test_cmd: Some(("dotnet test".to_string(), ".NET test")),
+        };
+    }
+    if let Some(jf) = ["justfile", "Justfile"].iter().map(|n| cwd.join(n)).find(|p| p.is_file()) {
+        let txt = std::fs::read_to_string(&jf).unwrap_or_default();
+        let has_recipe = |name: &str| {
+            txt.lines().any(|l| {
+                let t = l.trim_start();
+                t.strip_prefix(name).is_some_and(|rest| rest.starts_with(':') || rest.starts_with(' '))
+            })
+        };
+        let plan = VerificationPlan {
+            static_check: has_recipe("check").then(|| ("just check".to_string(), "Just check")),
+            test_cmd: has_recipe("test").then(|| ("just test".to_string(), "Just test")),
+        };
+        if plan.static_check.is_some() || plan.test_cmd.is_some() {
+            return plan;
+        }
+    }
+    if cwd.join("Makefile").is_file() {
+        let txt = std::fs::read_to_string(cwd.join("Makefile")).unwrap_or_default();
+        let has_target = |name: &str| {
+            txt.lines().any(|l| {
+                !l.starts_with('\t')
+                    && !l.starts_with(' ')
+                    && l.strip_prefix(name).is_some_and(|rest| rest.starts_with(':'))
+            })
+        };
+        let plan = VerificationPlan {
+            static_check: has_target("check").then(|| ("make check".to_string(), "Make check")),
+            test_cmd: has_target("test").then(|| ("make test".to_string(), "Make test")),
+        };
+        if plan.static_check.is_some() || plan.test_cmd.is_some() {
+            return plan;
+        }
+    }
+    VerificationPlan::default()
+}
+
+/// Detects both the fast static/compile verifier AND the executable test suite for the workspace,
+/// with a 1-level monorepo fallback when root delegates to a single recognizable sub-project.
+pub fn detect_verification_plan(cwd: &std::path::Path) -> VerificationPlan {
+    let direct = detect_verification_plan_single(cwd);
+    if direct.static_check.is_some() || direct.test_cmd.is_some() {
+        return direct;
+    }
+    let mut sub_hits: Vec<(String, VerificationPlan)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(cwd) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() { continue; }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | "vendor" | "__pycache__") {
+                continue;
+            }
+            let sp = detect_verification_plan_single(&p);
+            if sp.static_check.is_some() || sp.test_cmd.is_some() {
+                sub_hits.push((name, sp));
+            }
+        }
+    }
+    if sub_hits.len() == 1 {
+        let (dir, sp) = sub_hits.remove(0);
+        let wrap = |c: (String, &'static str)| {
+            if cfg!(windows) {
+                (format!("Push-Location \"{dir}\"; try {{ {} }} finally {{ Pop-Location }}", c.0), c.1)
+            } else {
+                (format!("cd \"{dir}\" && {}", c.0), c.1)
+            }
+        };
+        return VerificationPlan {
+            static_check: sp.static_check.map(wrap),
+            test_cmd: sp.test_cmd.map(wrap),
+        };
+    }
+    VerificationPlan::default()
+}
+
 /// Auto-detects the fastest standard verification command for the current project (`check`, `test`,
 /// `lint`, `build`, or `typecheck`) from workspace manifests so `/check` and `/test` work out of the box.
 pub fn detect_check_command(cwd: &std::path::Path, kind: &str) -> Option<(String, &'static str)> {
@@ -1292,7 +1638,10 @@ pub fn detect_check_command(cwd: &std::path::Path, kind: &str) -> Option<(String
                         _ => &["typecheck", "type-check", "check", "test", "lint", "build"],
                     };
                     for name in prefs {
-                        if scripts.contains_key(*name) {
+                        if let Some(body) = scripts.get(*name).and_then(Value::as_str) {
+                            if matches!(*name, "test" | "test:unit") && body.to_ascii_lowercase().contains("no test specified") {
+                                continue;
+                            }
                             let label = match *name {
                                 "test" | "test:unit" => "JS/TS test",
                                 "lint" => "JS/TS lint",
@@ -1309,7 +1658,7 @@ pub fn detect_check_command(cwd: &std::path::Path, kind: &str) -> Option<(String
     if cwd.join("pyproject.toml").is_file() || cwd.join("pytest.ini").is_file() || cwd.join("setup.py").is_file() {
         return Some(match kind {
             "lint" => ("ruff check .".to_string(), "Python ruff"),
-            _ => ("pytest".to_string(), "Python pytest"),
+            _ => detect_python_test_cmd(cwd),
         });
     }
     if cwd.join("go.mod").is_file() {
@@ -1331,7 +1680,11 @@ pub fn detect_check_command(cwd: &std::path::Path, kind: &str) -> Option<(String
             _ => ("make check".to_string(), "Make check"),
         });
     }
-    None
+    let plan = detect_verification_plan(cwd);
+    match kind {
+        "test" => plan.test_cmd.or(plan.static_check),
+        _ => plan.static_check.or(plan.test_cmd),
+    }
 }
 
 /// Names a command file of the user's cannot take: the built-in commands of the terminal and the
@@ -1562,11 +1915,19 @@ struct Research {
     usages: Vec<Usage>,
 }
 
+/// Outcome of recording a tool call in [`DoomLoopGuard`].
+enum LoopAction {
+    None,
+    Steer(String),
+    Abort(String),
+}
+
 /// Detects tool-call doom loops (identical repeated calls or repeated failing loops) and returns a
-/// deterministic steering hint before the model burns tokens or stalls indefinitely.
+/// deterministic steering hint first — or a hard abort if the model ignores the warning and keeps looping.
 #[derive(Default)]
 struct DoomLoopGuard {
     recent: VecDeque<(String, bool)>,
+    interventions: HashMap<String, u32>,
 }
 
 impl DoomLoopGuard {
@@ -1576,6 +1937,13 @@ impl DoomLoopGuard {
     }
 
     fn record(&mut self, name: &str, args: &str, ok: bool) -> Option<String> {
+        match self.record_action(name, args, ok) {
+            LoopAction::None => None,
+            LoopAction::Steer(s) | LoopAction::Abort(s) => Some(s),
+        }
+    }
+
+    fn record_action(&mut self, name: &str, args: &str, ok: bool) -> LoopAction {
         let s = Self::sig(name, args);
         self.recent.push_back((s.clone(), ok));
         while self.recent.len() > 10 {
@@ -1585,7 +1953,14 @@ impl DoomLoopGuard {
         let consec = self.recent.iter().rev().take_while(|(k, _)| k == &s).count();
         if consec >= 3 {
             self.recent.clear();
-            return Some(format!(
+            let n = self.interventions.entry(s).or_insert(0);
+            *n += 1;
+            if *n >= 2 {
+                return LoopAction::Abort(format!(
+                    "Stopped after repeated identical `{name}` calls despite loop-guard warning."
+                ));
+            }
+            return LoopAction::Steer(format!(
                 "[Loop guard] You called `{name}` with identical arguments {consec} times in a row. Stop repeating the same call — inspect the output you already received, try a different tool/strategy, or ask the user for clarification."
             ));
         }
@@ -1593,15 +1968,54 @@ impl DoomLoopGuard {
         let fail_count = self.recent.iter().filter(|(k, passed)| k == &s && !*passed).count();
         if fail_count >= 4 {
             self.recent.clear();
-            return Some(format!(
+            let n = self.interventions.entry(s).or_insert(0);
+            *n += 1;
+            if *n >= 2 {
+                return LoopAction::Abort(format!(
+                    "Stopped after `{name}` kept failing repeatedly with identical arguments."
+                ));
+            }
+            return LoopAction::Steer(format!(
                 "[Loop guard] `{name}` has failed {fail_count} times with the same arguments. Do not retry the exact same call — diagnose the root error or change approach."
             ));
         }
-        None
+        LoopAction::None
     }
 }
 
+/// Canonical rejection key for a tool call. For `shell`, keys on the normalized command string so
+/// tweaking `description` or `timeout_ms` cannot bypass a prior user/policy rejection.
+fn rejected_call_key(name: &str, args: &str) -> String {
+    if name == "shell" {
+        if let Ok(v) = serde_json::from_str::<Value>(args) {
+            if let Some(cmd) = v.get("command").and_then(Value::as_str) {
+                let norm = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                let trimmed = norm.trim_end_matches(';').trim();
+                return format!("shell::{trimmed}");
+            }
+        }
+    }
+    DoomLoopGuard::sig(name, args)
+}
+
+fn brief_rejected_target(name: &str, args: &str) -> String {
+    if name == "shell" {
+        if let Ok(v) = serde_json::from_str::<Value>(args) {
+            if let Some(cmd) = v.get("command").and_then(Value::as_str) {
+                return tools::clip(cmd.trim(), 72);
+            }
+        }
+    }
+    tools::clip(args.trim(), 72)
+}
+
 struct ResearchJob {
+    /// Collaboration participants stay inside the workspace and cannot grant permissions.
+    collaboration: bool,
+    /// Brief-only participants never get tools, even if a backend returns an unsolicited call.
+    brief_only: bool,
+    /// An explicit assignment allows narrow edits in a private checkout only.
+    writer: Option<collab_writers::WriteScope>,
     api: Api,
     cwd: PathBuf,
     features: Features,
@@ -1627,12 +2041,45 @@ struct ResearchJob {
     rules: crate::rules::RuleSet,
 }
 
-/// A read-only subagent: its own conversation, the looking-only tools, and a report at the end.
+/// An isolated conversation, read-only unless the planner provided a private worktree.
 async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
-    let defs: Vec<ToolDef> = tools::definitions(&job.features, job.proxy).into_iter().filter(|t| RESEARCH_TOOLS.contains(&t.name.as_str())).collect();
+    if job.writer.is_some() && crate::subscriptions::uses_cli(&job.model) {
+        return Research { ok: false, text: "This CLI cannot enforce a file assignment. No writer was started.".into(), usages: Vec::new() };
+    }
+    let allowed = if job.brief_only {
+        &[][..]
+    } else if job.writer.is_some() {
+        collab_writers::TOOLS
+    } else if job.collaboration {
+        collab_writers::READ_TOOLS
+    } else {
+        &RESEARCH_TOOLS[..]
+    };
+    let mut defs: Vec<ToolDef> = tools::definitions(&job.features, job.proxy).into_iter().filter(|t| allowed.contains(&t.name.as_str())).collect();
+    if allowed.contains(&"lsp") {
+        defs.push(ToolDef {
+            name: "lsp".into(),
+            description: "Code intelligence via LSP (with structural fallback): diagnostics, definition, references, hover, symbols, workspace_symbols, or status.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["diagnostics", "definition", "references", "hover", "symbols", "workspace_symbols", "status"] },
+                    "path": { "type": "string" },
+                    "line": { "type": "integer", "description": "1-based line." },
+                    "character": { "type": "integer", "description": "1-based column." },
+                    "query": { "type": "string" }
+                },
+                "required": ["action"]
+            }),
+        });
+    }
+    let lsp = crate::lsp::LspManager::new();
     let ctx = ToolContext { cwd: job.cwd.clone(), api: job.api.clone(), cancel: job.cancel.clone(), jobs: crate::background::Jobs::default(), proxy: job.proxy, progress: None };
-    let system = job.system.replace("{cwd}", &job.cwd.display().to_string());
-    let mut messages = vec![Msg::User { content: job.prompt.clone() }];
+    let mut system = job.system.replace("{cwd}", &job.cwd.display().to_string());
+    if let Some(scope) = job.writer.as_ref().filter(|_| !job.brief_only) {
+        system.push_str(&scope.instructions());
+    }
+    let mut messages = vec![Msg::User { content: crate::secrets::guard(job.prompt.clone(), !job.collaboration) }];
     let mut usages = Vec::new();
     let mut spent = 0.0;
     let mut loop_guard = DoomLoopGuard::default();
@@ -1644,7 +2091,15 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
         format!("{why}{}", last.map(|t| format!(" What it had found so far:\n\n{t}")).unwrap_or_default())
     };
     for _ in 0..job.max_steps {
-        let done = match chat_retry(&job.api, &job.model, &system, &messages, &defs, job.effort.as_deref(), job.max_tokens, job.temperature, &job.session, &job.task, true, &job.cancel, |_| {}, |_| {}).await {
+        let max_output = if job.collaboration {
+            match collaboration::fit_context(job.context_window, job.max_tokens, &system, &defs, &mut messages) {
+                Ok(limit) => limit,
+                Err(why) => return Research { ok: false, text: stopped_early(&why, &messages), usages },
+            }
+        } else {
+            job.max_tokens
+        };
+        let done = match chat_retry(&job.api, &job.model, &system, &messages, &defs, job.effort.as_deref(), max_output, job.temperature, &job.session, &job.task, true, &job.cancel, |_| {}, |_| {}).await {
             Ok(c) => c,
             Err(ApiError::Cancelled) => return Research { ok: false, text: "Stopped by the user.".into(), usages },
             Err(e) => return Research { ok: false, text: stopped_early(&format!("The subagent failed: {e}"), &messages), usages },
@@ -1658,65 +2113,101 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
             let text = done.text.trim().to_string();
             return Research { ok: !text.is_empty(), text: if text.is_empty() { "The subagent finished without a report.".into() } else { text }, usages };
         }
-        // All research tools are read-only, so multiple calls in one reply run concurrently.
-        let mut prepared: Vec<Result<(String, Value), ToolOutput>> = Vec::with_capacity(calls.len());
-        for call in &calls {
-            if !RESEARCH_TOOLS.contains(&call.name.as_str()) {
-                prepared.push(Err(ToolOutput::err(format!("A research subagent cannot use {}. It can only read, search and look things up.", call.name))));
-            } else {
-                match serde_json::from_str::<Value>(if call.arguments.trim().is_empty() { "{}" } else { &call.arguments }) {
-                    Err(e) => prepared.push(Err(ToolOutput::err(format!("The arguments were not valid JSON ({e}).")))),
-                    Ok(args) => {
-                        let target = args
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .map(|p| tools::display_path(&job.cwd, &tools::resolve(&job.cwd, p)))
-                            .or_else(|| args.get("url").or_else(|| args.get("query")).or_else(|| args.get("pattern")).and_then(Value::as_str).map(str::to_string))
-                            .unwrap_or_default();
-                        if let Some(m) = job.rules.evaluate(&call.name, &target) {
-                            if m.effect == crate::rules::Effect::Deny {
-                                prepared.push(Err(ToolOutput::err(format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary))));
-                                continue;
-                            }
-                        }
-                        match tools::prepare(&call.name, &args, &ctx) {
-                            Err(msg) => prepared.push(Err(ToolOutput::err(msg))),
-                            Ok(p) => {
-                                progress(p.summary);
-                                prepared.push(Ok((call.name.clone(), args)));
-                            }
-                        }
-                    }
-                }
-            }
+        if job.brief_only {
+            return Research { ok: false, text: "This participant requested tools in a brief-only turn. No tool ran.".into(), usages };
         }
-        let outputs: Vec<ToolOutput> = if prepared.len() <= 1 {
-            let mut single = Vec::with_capacity(prepared.len());
-            for item in prepared {
-                single.push(match item {
-                    Ok((name, args)) => tools::execute(&name, &args, &ctx).await,
-                    Err(err) => err,
-                });
+        if job.collaboration && job.budget_usd.is_some_and(|b| collaboration::reached_limit(spent, b)) {
+            return Research { ok: false, text: stopped_early("The assignment reached its spending limit before running tools.", &messages), usages };
+        }
+        // Writers execute edits in order, so later calls see earlier edits in the same reply.
+        let outputs = if let Some(scope) = &job.writer {
+            let mut outputs = Vec::with_capacity(calls.len());
+            for call in &calls {
+                if job.cancel.is_cancelled() {
+                    return Research { ok: false, text: "Stopped by the user.".into(), usages };
+                }
+                outputs.push(scope.execute(call, &ctx, &job.rules, &progress).await);
             }
-            single
+            outputs
+        } else if job.collaboration {
+            join_all(calls.iter().map(|call| collab_writers::read(call, &ctx, &job.rules, &progress))).await
         } else {
-            join_all(prepared.into_iter().map(|item| {
-                let ctx = &ctx;
-                async move {
-                    match item {
-                        Ok((name, args)) => tools::execute(&name, &args, ctx).await,
-                        Err(err) => err,
+            // All research tools are read-only, so multiple calls in one reply run concurrently.
+            let mut prepared: Vec<Result<(String, Value), ToolOutput>> = Vec::with_capacity(calls.len());
+            for call in &calls {
+                if !RESEARCH_TOOLS.contains(&call.name.as_str()) {
+                    prepared.push(Err(ToolOutput::err(format!("A research subagent cannot use {}. It can only read, search and look things up.", call.name))));
+                } else {
+                    match serde_json::from_str::<Value>(if call.arguments.trim().is_empty() { "{}" } else { &call.arguments }) {
+                        Err(e) => prepared.push(Err(ToolOutput::err(format!("The arguments were not valid JSON ({e}).")))),
+                        Ok(args) => {
+                            let target = args
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .map(|p| tools::display_path(&job.cwd, &tools::resolve(&job.cwd, p)))
+                                .or_else(|| args.get("url").or_else(|| args.get("query")).or_else(|| args.get("pattern")).and_then(Value::as_str).map(str::to_string))
+                                .unwrap_or_default();
+                            if let Some(m) = job.rules.evaluate(&call.name, &target) {
+                                if m.effect == crate::rules::Effect::Deny {
+                                    prepared.push(Err(ToolOutput::err(format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary))));
+                                    continue;
+                                }
+                            }
+                            if call.name == "lsp" {
+                                let act = args.get("action").and_then(Value::as_str).unwrap_or("status");
+                                progress(format!("LSP {act}"));
+                                prepared.push(Ok((call.name.clone(), args)));
+                            } else {
+                                match tools::prepare(&call.name, &args, &ctx) {
+                                    Err(msg) => prepared.push(Err(ToolOutput::err(msg))),
+                                    Ok(p) => {
+                                        progress(p.summary);
+                                        prepared.push(Ok((call.name.clone(), args)));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }))
-            .await
+            }
+            if prepared.len() <= 1 {
+                let mut single = Vec::with_capacity(prepared.len());
+                for item in prepared {
+                    single.push(match item {
+                        Ok((name, args)) if name == "lsp" => {
+                            let (ok, content) = lsp.run_tool(&job.cwd, &args).await;
+                            ToolOutput { ok, content }
+                        }
+                        Ok((name, args)) => tools::execute(&name, &args, &ctx).await,
+                        Err(err) => err,
+                    });
+                }
+                single
+            } else {
+                join_all(prepared.into_iter().map(|item| {
+                    let ctx = &ctx;
+                    let lsp = &lsp;
+                    let cwd = &job.cwd;
+                    async move {
+                        match item {
+                            Ok((name, args)) if name == "lsp" => {
+                                let (ok, content) = lsp.run_tool(cwd, &args).await;
+                                ToolOutput { ok, content }
+                            }
+                            Ok((name, args)) => tools::execute(&name, &args, ctx).await,
+                            Err(err) => err,
+                        }
+                    }
+                }))
+                .await
+            }
         };
         let mut loop_alert: Option<String> = None;
         for (call, out) in calls.iter().zip(outputs) {
             if let Some(hint) = loop_guard.record(&call.name, &call.arguments, out.ok) {
                 loop_alert = Some(hint);
             }
-            messages.push(Msg::Tool { tool_call_id: call.id.clone(), name: call.name.clone(), content: crate::secrets::guard(out.content, job.secrets_visible) });
+            messages.push(Msg::Tool { tool_call_id: call.id.clone(), name: call.name.clone(), content: crate::secrets::guard(out.content, job.secrets_visible && !job.collaboration) });
         }
         if let Some(hint) = loop_alert {
             messages.push(Msg::User { content: hint });
@@ -1724,7 +2215,7 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
         if job.cancel.is_cancelled() {
             return Research { ok: false, text: "Stopped by the user.".into(), usages };
         }
-        if job.budget_usd.map(|b| spent >= b).unwrap_or(false) {
+        if job.budget_usd.is_some_and(|b| spent >= b) {
             return Research { ok: false, text: stopped_early("The subagent stopped because the task's budget ran out.", &messages), usages };
         }
         if job.context_window > 0 && context as f64 > job.context_window as f64 * 0.85 {
@@ -1908,10 +2399,69 @@ fn normalize_criterion_key(s: &str) -> String {
         .to_string()
 }
 
-/// Reads the judge's reply. Approval needs all four: the word "pass", every criterion marked met
-/// with concrete evidence, zero duplicate or blank criteria, and at least `expected` distinct
-/// criteria confirmed. Anything less is not an approval.
+fn criterion_tokens(text: &str) -> std::collections::HashSet<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
+        "had", "not", "but", "into", "onto", "when", "then", "than", "also", "must", "should",
+        "will", "can", "all", "any", "each", "every", "its", "their", "our", "your", "been",
+        "being", "does", "did", "only", "still", "make", "sure", "properly", "correctly",
+    ];
+    normalize_criterion_key(text)
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '/')
+        .filter(|tok| tok.len() >= 2 && !STOP.contains(tok))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Scores how well a judge's criterion entry matches an expected goal criterion (0.0 = unrelated,
+/// 1.0 = exact match). Requires real lexical overlap so unrelated criteria are never accepted.
+fn criterion_match_score(expected: &str, judged: &str) -> f64 {
+    let ne = normalize_criterion_key(expected);
+    let nj = normalize_criterion_key(judged);
+    if ne.is_empty() || nj.is_empty() {
+        return 0.0;
+    }
+    if ne == nj {
+        return 1.0;
+    }
+    let shorter = ne.len().min(nj.len());
+    if shorter >= 12 && (ne.contains(&nj) || nj.contains(&ne)) {
+        return 0.92;
+    }
+    let te = criterion_tokens(expected);
+    let tj = criterion_tokens(judged);
+    if te.is_empty() || tj.is_empty() {
+        return 0.0;
+    }
+    let overlap = te.intersection(&tj).count();
+    if overlap == 0 {
+        return 0.0;
+    }
+    let recall = overlap as f64 / te.len() as f64;
+    let union = te.len() + tj.len() - overlap;
+    let jaccard = overlap as f64 / union as f64;
+    let min_overlap = if te.len() == 1 { 1 } else { 2 };
+    if overlap >= min_overlap && (recall >= 0.55 || jaccard >= 0.45) {
+        (recall * 0.65 + jaccard * 0.35).min(0.95)
+    } else {
+        0.0
+    }
+}
+
+/// Reads the judge's reply against an explicit list of required goal criteria.
+/// Approval requires every expected criterion to be 1-to-1 matched to a distinct, confirmed
+/// (`met: true`, non-empty `evidence`) entry — rejecting unrelated/substituted criteria.
+fn parse_verdict_for_criteria(text: &str, expected_criteria: &[String]) -> Option<Verdict> {
+    parse_verdict_inner(text, expected_criteria.len(), expected_criteria)
+}
+
+/// Reads the judge's reply when only the expected criterion count is supplied (legacy/unit tests).
+#[cfg(test)]
 fn parse_verdict(text: &str, expected: usize) -> Option<Verdict> {
+    parse_verdict_inner(text, expected, &[])
+}
+
+fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]) -> Option<Verdict> {
     let raw: RawVerdict = serde_json::from_str(json_slice(text, '{', '}')?).ok()?;
     let unmet: Vec<&JudgedCriterion> = raw.criteria.iter().filter(|c| !c.met).collect();
     let word = raw.verdict.trim().to_lowercase();
@@ -1937,12 +2487,49 @@ fn parse_verdict(text: &str, expected: usize) -> Option<Verdict> {
         }
     }
     let distinct_count = seen.len();
+
+    // When the required goal criteria list is known, perform 1-to-1 greedy matching so the judge
+    // cannot substitute unrelated criteria and call the goal "pass".
+    let mut missing_expected: Vec<String> = Vec::new();
+    if !expected_criteria.is_empty() {
+        let confirmed_indices: Vec<usize> = raw
+            .criteria
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.met && !c.evidence.trim().is_empty() && !normalize_criterion_key(&c.criterion).is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (ei, exp) in expected_criteria.iter().enumerate() {
+            for &ji in &confirmed_indices {
+                let sc = criterion_match_score(exp, &raw.criteria[ji].criterion);
+                if sc > 0.0 {
+                    pairs.push((sc, ei, ji));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut matched_exp = vec![false; expected_criteria.len()];
+        let mut used_judged = std::collections::HashSet::new();
+        for (_, ei, ji) in pairs {
+            if !matched_exp[ei] && used_judged.insert(ji) {
+                matched_exp[ei] = true;
+            }
+        }
+        for (ei, matched) in matched_exp.into_iter().enumerate() {
+            if !matched {
+                missing_expected.push(expected_criteria[ei].trim().to_string());
+            }
+        }
+    }
+
     if word == "pass"
         && unmet.is_empty()
         && unproven.is_empty()
         && blank_count == 0
         && duplicates.is_empty()
         && distinct_count >= expected
+        && missing_expected.is_empty()
     {
         return Some(Verdict { kind: VerdictKind::Pass, feedback: note.clone(), note, achieved, checks });
     }
@@ -1956,6 +2543,11 @@ fn parse_verdict(text: &str, expected: usize) -> Option<Verdict> {
     if word == "pass" && blank_count > 0 {
         lines.push(format!("- {blank_count} criterion entry had a blank name; every criterion must be explicitly named and confirmed."));
     }
+    if word == "pass" && !missing_expected.is_empty() {
+        for miss in &missing_expected {
+            lines.push(format!("- Missing required criterion in judge ruling: {miss} (unrelated criteria do not satisfy required goal criteria)."));
+        }
+    }
     if word == "pass" && distinct_count < expected {
         lines.push(format!("- The judge ruled on {distinct_count} distinct of the {expected} criteria; all of them must be confirmed."));
     }
@@ -1963,7 +2555,15 @@ fn parse_verdict(text: &str, expected: usize) -> Option<Verdict> {
         lines.push(raw.feedback.trim().to_string());
     }
     let mut note = note;
-    if word == "pass" && !duplicates.is_empty() {
+    if word == "pass" && !missing_expected.is_empty() {
+        note = format!(
+            "The judge did not verify {} of the {} required criteria (substituted unrelated criteria instead), which does not count as approval. {note}",
+            missing_expected.len(),
+            expected_criteria.len()
+        )
+        .trim()
+        .to_string();
+    } else if word == "pass" && !duplicates.is_empty() {
         note = format!("The judge duplicated {} criterion entr{} and only confirmed {distinct_count} distinct of {expected} points, which does not count as complete verification. {note}", duplicates.len(), if duplicates.len() == 1 { "y" } else { "ies" }).trim().to_string();
     } else if word == "pass" && blank_count > 0 {
         note = format!("The judge included {blank_count} unnamed criterion entr{}, which does not count as complete verification. {note}", if blank_count == 1 { "y" } else { "ies" }).trim().to_string();
@@ -2154,6 +2754,9 @@ impl Engine {
 
     /// Computes exact per-category estimated token counts across the active session context.
     fn context_breakdown(&self) -> ContextBreakdown {
+        if self.totals.cli_context_estimate {
+            return ContextBreakdown { conversation: compact::tokens_of_all(&self.messages), ..Default::default() };
+        }
         let base_sys = system_prompt_with(&self.cwd, self.mode, &self.prompt_today, self.prompt_git, None);
         let agents_txt = if !self.settings.worker && self.settings.seat.is_none() {
             crate::custom::prompt_section(&self.agents)
@@ -2226,7 +2829,7 @@ impl Engine {
         }
         self.sync_bg_save();
         let sig = (self.messages.len(), self.transcript.lock().unwrap().len());
-        if sig == self.saved_sig {
+        if sig == self.saved_sig && self.collab_checkpoint.is_none() {
             self.saved_at = std::time::Instant::now();
             return;
         }
@@ -2252,6 +2855,7 @@ impl Engine {
             transcript,
             totals: self.totals.clone(),
             goal: self.goal.as_ref().and_then(|g| g.to_save()),
+            collab_checkpoint: self.checkpoint_snapshot(),
             settings: Some(self.session_settings()),
             summary: self.summary.clone(),
             ledger: self.ledger.clone(),
@@ -2260,12 +2864,17 @@ impl Engine {
             parent_session: self.parent_session.clone(),
         };
         self.dirty = false;
-        self.bg_save.lock().unwrap().in_flight = true;
+        let generation = self.bg_save.lock().unwrap().begin();
         let bg_slot = Arc::clone(&self.bg_save);
         let io_lock = Arc::clone(&self.save_io_lock);
         let sessions_dir = crate::history::sessions_dir();
         tokio::task::spawn_blocking(move || {
             let _guard = io_lock.lock().unwrap();
+            // A synchronous save can acquire the lock before this queued writer.
+            // Never replace a newer round or its final cancellation with an older snapshot.
+            if !bg_slot.lock().unwrap().current(generation) {
+                return;
+            }
             let res = crate::history::save_in(&sessions_dir, &saved);
             let new_stamp = crate::history::stamp_in(&sessions_dir, &saved.id);
             let mut bg = bg_slot.lock().unwrap();
@@ -2298,7 +2907,7 @@ impl Engine {
     /// Flushes unsaved state before switching to another conversation or clearing, skipping disk
     /// writes entirely when nothing changed and preserving the original `updated` timestamp.
     fn save_if_dirty(&mut self) {
-        if self.dirty || (!self.messages.is_empty() && self.stamp.is_none()) {
+        if self.dirty || self.bg_save.lock().unwrap().in_flight || (!self.messages.is_empty() && self.stamp.is_none()) {
             self.write_to_disk(false);
         } else {
             // Wait for any in-flight periodic write so the outgoing session file is settled on disk.
@@ -2324,6 +2933,7 @@ impl Engine {
         // Serialize against any in-flight periodic save and absorb its stamp before checking disk.
         let io_lock = Arc::clone(&self.save_io_lock);
         let _io_guard = io_lock.lock().unwrap();
+        self.bg_save.lock().unwrap().in_flight = false;
         self.sync_bg_save();
         // The same conversation can be open twice: resumed in another window while this one still
         // had it. Whoever wrote last owns the saved file; the other carries on as a session of its
@@ -2350,6 +2960,7 @@ impl Engine {
             transcript,
             totals: self.totals.clone(),
             goal: self.goal.as_ref().and_then(|g| g.to_save()),
+            collab_checkpoint: self.checkpoint_snapshot(),
             settings: Some(self.session_settings()),
             summary: self.summary.clone(),
             ledger: self.ledger.clone(),
@@ -2378,7 +2989,7 @@ impl Engine {
     /// waiting behind something that changes the conversation (a /clear, a goal, a rewind): what
     /// was typed after one of those belongs after it. True when at least one message went in.
     fn take_in_messages(&mut self) -> bool {
-        let barrier = |c: &Command| matches!(c, Command::Clear | Command::Rewind(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Resume(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Race { .. } | Command::Deploy { .. });
+        let barrier = |c: &Command| matches!(c, Command::Clear | Command::Rewind(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Resume(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Race { .. } | Command::Collaborate(_) | Command::Deploy { .. });
         let end = self.queued.iter().position(barrier).unwrap_or(self.queued.len());
         let mut taken = Vec::new();
         let mut at = 0;
@@ -2391,6 +3002,12 @@ impl Engine {
             at += 1;
         }
         self.queued = kept;
+        if !taken.is_empty() && let Some(active) = &mut self.collab_active {
+            // The lead sees this new message now. Never give it to the helpers
+            // implicitly, or keep scheduling their original task afterwards.
+            active.redirected = true;
+            self.collab_checkpoint = None;
+        }
         for text in &taken {
             self.emit(Event::UserMessage(text.clone()));
             self.last_user_ask = Some(tools::clip_middle(text, 8_000));
@@ -2437,6 +3054,7 @@ impl Engine {
         // Only flush the outgoing conversation if it actually has unsaved changes; never rewrite
         // a clean session or overwrite its original `updated` timestamp just because we switched away.
         self.save_if_dirty();
+        self.collab_checkpoint = None;
         self.session = saved.id;
         self.stamp = crate::history::stamp(&self.session);
         self.updated = saved.updated;
@@ -2487,9 +3105,10 @@ impl Engine {
         self.allowed_tabs.clear();
         self.allowed_js = false;
         self.task_no = saved.transcript.iter().filter(|e| matches!(e, Event::UserMessage(_))).count() as u64;
-        let window = self.totals.context_window;
         self.totals = saved.totals;
-        self.totals.context_window = window;
+        // A missing CLI may force an older session onto a different model.
+        self.totals.cli_context_estimate |= crate::subscriptions::uses_cli(&saved.model);
+        let interrupted_spend = self.totals.task_usd;
         self.totals.task_usd = 0.0;
         self.transcript.lock().unwrap().clear();
         self.emit(Event::Cleared);
@@ -2540,7 +3159,7 @@ impl Engine {
             self.budget_usd = old.task_budget_usd.filter(|b| b.is_finite() && *b > 0.0);
         }
         self.fix_effort();
-        self.totals.context_window = self.model_info().map(|m| m.context_length).unwrap_or(0);
+        self.refresh_context_window();
         self.emit(Event::Usage(self.totals.clone()));
         if let Some(mut old) = saved.settings {
             // Each conversation keeps its own permission mode, so two projects can be worked on with
@@ -2583,6 +3202,11 @@ impl Engine {
         self.saved_sig = (self.messages.len(), self.transcript.lock().unwrap().len());
         self.dirty = false;
         self.emit(Event::State(self.state()));
+        if self.session == id && crate::history::same_folder(&saved.cwd, &self.cwd)
+            && let Some(data) = saved.collab_checkpoint
+        {
+            self.offer_team_recovery(data, interrupted_spend);
+        }
         if !self.timers.is_empty() {
             let n = self.timers.len();
             let _ = self.events.send(Event::Notice(format!("This session has {} set by the AI, which will wake it here (one that came due while it was closed goes off now). See or cancel with /timers.", if n == 1 { "a timer".to_string() } else { format!("{n} timers") })));
@@ -2594,6 +3218,22 @@ impl Engine {
 
     fn model_info(&self) -> Option<&ModelInfo> {
         self.models.iter().find(|m| m.id == self.model)
+    }
+
+    fn refresh_context_window(&mut self) {
+        let window = self.model_info().map(|m| m.context_length).unwrap_or(0);
+        self.totals.select_context(&self.model, window, &self.messages);
+    }
+
+    fn recount_context(&mut self) {
+        if self.totals.cli_context_estimate {
+            self.totals.estimate_cli_context(&self.messages);
+        } else if self.messages.is_empty() {
+            self.totals.context_tokens = 0;
+            self.totals.breakdown = None;
+        } else {
+            self.totals.context_tokens = compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools());
+        }
     }
 
     fn known(&self, slug: &str) -> bool {
@@ -2625,7 +3265,7 @@ impl Engine {
                 }
             }
             self.fix_effort();
-            self.totals.context_window = self.model_info().map(|m| m.context_length).unwrap_or(0);
+            self.refresh_context_window();
             self.refresh_prompt_env();
             self.skills = skills::discover(&self.cwd, &self.settings);
             self.agents = crate::custom::agents(&self.cwd);
@@ -2701,7 +3341,7 @@ impl Engine {
                     }
                 }
                 self.fix_effort();
-                self.totals.context_window = self.model_info().map(|m| m.context_length).unwrap_or(0);
+                self.refresh_context_window();
                 // Things that live on this computer are reread as well.
                 self.refresh_prompt_env();
                 self.skills = skills::discover(&self.cwd, &self.settings); self.agents = crate::custom::agents(&self.cwd);
@@ -3198,8 +3838,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         });
     }
 
-    /// Tells the screens which skills are on. The user's own commands go in the same list, marked
-    /// "command", since a screen treats both the same way: a name that works after a slash.
+    /// Tells the screens which skills are on. The user's own commands and active plugin commands go
+    /// in the same list, since a screen treats them all as slash-invoked entries.
     fn emit_skills(&self) {
         let mut list: Vec<(String, String, String)> = self.skills.iter().map(|s| (s.name.clone(), s.description.clone(), s.origin.to_string())).collect();
         for c in crate::custom::commands_except(&self.cwd, reserved_commands()) {
@@ -3211,6 +3851,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     None => c.description,
                 };
                 list.push((c.name, about, "command".to_string()));
+            }
+        }
+        let reserved = reserved_commands();
+        for (cmd_name, desc, plugin_id) in self.plugins.active_commands_for_ui() {
+            if !reserved.iter().any(|r| r.eq_ignore_ascii_case(&cmd_name))
+                && !list.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(&cmd_name))
+            {
+                list.push((cmd_name, desc, format!("plugin:{plugin_id}")));
             }
         }
         self.emit(Event::Skills(list));
@@ -3273,7 +3921,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if end != TurnEnd::Cancelled {
             return self.emit(Event::TurnFinished(end));
         }
-        let is_work = |c: &Command| matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Deploy { .. } | Command::Race { .. } | Command::Unproven(_));
+        let is_work = |c: &Command| matches!(c, Command::Submit(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Deploy { .. } | Command::Race { .. } | Command::Collaborate(_) | Command::Unproven(_));
         // What was typed after a /clear belongs to the new conversation and is kept: only the work
         // that was waiting behind the task that was stopped goes with it.
         let before = self.queued.len();
@@ -3393,11 +4041,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             TurnEnd::Failed => "failed",
             TurnEnd::BudgetReached => "budget",
         };
-        if matches!(end, TurnEnd::Done | TurnEnd::Failed) {
-            let ok = matches!(end, TurnEnd::Done);
-            for sk in &self.ledger.skills {
-                crate::skills::record_outcome(sk, ok);
+        if matches!(end, TurnEnd::Done | TurnEnd::Failed) && !self.settings.worker && !self.settings.one_shot {
+            let obs = crate::skills::TurnSkillObservation {
+                ok: matches!(end, TurnEnd::Done),
+                user_prompt: self.turn_prompt.clone(),
+                turn_skills: std::mem::take(&mut self.turn_skills),
+                tool_calls: self.turn_tool_calls,
+                tool_errors: self.turn_tool_errors,
+                verify_retries: self.turn_verify_retries,
+                edited_files: std::mem::take(&mut self.turn_edited_files),
+                verification_cmds: std::mem::take(&mut self.turn_verify_cmds),
+                last_error: self.turn_last_error.take(),
+            };
+            if let Some(note) = crate::skills::record_turn_maintenance(&self.cwd, &obs) {
+                self.emit(Event::Notice(note));
             }
+        }
+        if matches!(end, TurnEnd::Failed) && self.plugins.active_count() > 0 {
+            let plugins = crate::plugins::PluginRuntime::load(&self.cwd);
+            let cwd = self.cwd.clone();
+            let err_note = self.turn_last_error.clone().unwrap_or_else(|| "Task failed.".to_string());
+            tokio::spawn(async move {
+                plugins.run_on_error(&cwd, &err_note, &CancellationToken::new()).await;
+            });
         }
         let summary = self
             .messages
@@ -3440,6 +4106,17 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::Error(format!("Your hooks are not running: {e}. See /hooks.")));
         }
         self.emit_skills();
+        if self.plugins.active_count() > 0 {
+            self.plugins.run_on_session_start(&self.cwd, &self.session, &CancellationToken::new()).await;
+        }
+        let untrusted_plugins = self.plugins.untrusted_project_ids();
+        if !untrusted_plugins.is_empty() && !self.settings.worker && !self.settings.one_shot && self.settings.seat.is_none() {
+            self.emit(Event::Notice(format!(
+                "Project plugin{} found in .lscode/plugins/ awaiting trust: {}. Review and trust via `/plugins` or Settings → Plugins.",
+                if untrusted_plugins.len() == 1 { "" } else { "s" },
+                untrusted_plugins.join(", ")
+            )));
+        }
         self.update_itself();
         // Start MCP servers in the background for interactive sessions so `--continue`, `/model`,
         // and early user input are never blocked for 30-80s waiting on remote or stdio MCP startups.
@@ -3552,12 +4229,25 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             // A scheduled task's saved run belongs to the task: its next run is written over it. Opened
             // by the user it is only looked at. When they carry on in it, what follows is theirs, and is
             // kept as a conversation of its own from here on, so the two never write the same file.
-            if crate::history::is_scheduled(&self.session) && !self.settings.one_shot && matches!(next, Command::Wake { .. } | Command::Submit(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Deploy { .. } | Command::Race { .. }) {
+            if crate::history::is_scheduled(&self.session) && !self.settings.one_shot && matches!(next, Command::Wake { .. } | Command::Submit(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Deploy { .. } | Command::Race { .. } | Command::Collaborate(_)) {
                 self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
                 self.stamp = None;
                 self.emit(Event::Notice("This was a run of a scheduled task. From here on it is a conversation of your own: it is listed with your conversations, and the task's next run does not change it.".to_string()));
                 self.emit(Event::State(self.state()));
             }
+            let (next, collaboration) = match next {
+                Command::Collaborate(mut team) => {
+                    if let Err(reason) = self.validate_collaboration(&team) {
+                        self.emit(Event::TurnStarted);
+                        self.emit(Event::Error(reason));
+                        self.emit(Event::TurnFinished(TurnEnd::Failed));
+                        self.in_task = false;
+                        continue;
+                    }
+                    (Command::Submit(std::mem::take(&mut team.text)), Some(team))
+                }
+                other => (other, None),
+            };
             match next {
                 Command::Wake { message, shown } => {
                     self.emit(Event::Notice(shown.clone()));
@@ -3608,7 +4298,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         None => None,
                     };
                     // Which model does the work is judged from what is really sent, not from "/name".
-                    self.task_model = self.route(own_text.as_deref().or(plugin_cmd_text.as_deref()).unwrap_or(&text), &cancel).await;
+                    let mut original = collaboration.as_ref().map(|_| text.clone());
+                    self.task_model = if collaboration.is_some() { None } else {
+                        self.route(own_text.as_deref().or(plugin_cmd_text.as_deref()).unwrap_or(&text), &cancel).await
+                    };
                     // A skill the user asked for by name (/debug ...) is loaded here and now, and shown as
                     // a step, instead of being left to the model to remember to load.
                     // /review is a task of its own kind: what to review is worked out from what was typed,
@@ -3631,6 +4324,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         Some((name, about, body)) => {
                             self.ledger.loaded_skill(&name);
                             crate::skills::record_use(&name);
+                            if !self.turn_skills.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                                self.turn_skills.push(name.clone());
+                            }
                             let id = format!("skill-{}", self.messages.len());
                             self.emit(Event::ToolStarted { id: id.clone(), summary: format!("Skill {name}"), detail: about, access: Access::Read });
                             self.emit(Event::ToolFinished { id, ok: true, output: format!("Loaded {} lines of instructions. Following them now.", body.lines().count()) });
@@ -3656,11 +4352,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             },
                         },
                     };
-                    let sent = match self.plugins.run_before_prompt(&self.cwd, &sent, &cancel).await {
-                        crate::plugins::BeforePromptDecision::Allow => sent,
-                        crate::plugins::BeforePromptDecision::Append(extra) => format!("{sent}\n\n{extra}"),
-                        crate::plugins::BeforePromptDecision::Replace(rep) => rep,
-                        crate::plugins::BeforePromptDecision::Block(why) => {
+                    let decision = self.plugins.run_before_prompt(&self.cwd, &sent, &cancel).await;
+                    let sent = match collaboration::filtered_prompt(sent, decision, &mut original) {
+                        Ok(sent) => sent,
+                        Err(why) => {
                             self.emit(Event::Error(why));
                             self.end_turn(TurnEnd::Failed);
                             continue;
@@ -3706,10 +4401,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         }
                     }
                     self.last_user_ask = Some(tools::clip_middle(&user_prompt, 8_000));
+                    self.turn_prompt = tools::clip(&user_prompt, 500);
+                    self.turn_tool_calls = 0;
+                    self.turn_tool_errors = 0;
+                    self.turn_verify_retries = 0;
+                    self.turn_edited_files.clear();
+                    self.turn_verify_cmds.clear();
+                    self.turn_last_error = None;
                     self.messages.push(message);
                     let began = std::time::Instant::now();
-                    let end = if crate::subscriptions::uses_cli(&self.model) {
-                        self.run_subscription_turn(&user_prompt, &cancel).await
+                    let end = if let Some(team) = collaboration {
+                        Box::pin(self.collaborate(*team, original.as_deref().unwrap_or_default(), &user_prompt, &cancel)).await
+                    } else if crate::subscriptions::uses_cli(&self.model) {
+                        Box::pin(self.run_subscription_turn(&user_prompt, &cancel)).await
                     } else {
                         self.run_loop(&cancel).await
                     };
@@ -3876,7 +4580,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         }
                     }
                     self.fix_effort();
-                    self.totals.context_window = self.model_info().map(|m| m.context_length).unwrap_or(0);
+                    self.refresh_context_window();
                     let plan = self.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                     self.emit(Event::Refreshed { models: self.models.clone(), plan, remote: self.remote.features.remote, latest_version: self.remote.latest_version.clone(), own: self.remote.features.own_models, local: self.remote.local_models_allowed() });
                     self.emit(Event::State(self.state()));
@@ -3918,6 +4622,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 Command::ReloadRules => {
                     self.rules = crate::rules::RuleSet::load(&self.cwd);
                 }
+                Command::ReloadPlugins => {
+                    self.plugins = crate::plugins::PluginRuntime::load(&self.cwd);
+                    self.emit_skills();
+                }
                 Command::ReloadMemory => {
                     self.memory_text = crate::memory::prompt_section_for(&self.cwd, self.allow_remember());
                 }
@@ -3950,6 +4658,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     fn start_task(&mut self, text: &str) -> CancellationToken {
+        self.collab_checkpoint = None;
         let cancel = self.fresh_cancel();
         self.task_no += 1;
         self.turn_at = crate::history::now();
@@ -4069,7 +4778,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             });
         } else {
             self.messages.truncate(messages_len);
-            self.totals.context_tokens = if self.messages.is_empty() { 0 } else { compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools()) };
+            self.recount_context();
         }
         let mut note = format!("Rewound to before \"{label}\": {restored} file{} restored.", if restored == 1 { "" } else { "s" });
         if summarized {
@@ -4113,7 +4822,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         self.messages = undone.messages;
         self.clear_read_cache();
         self.cancel_bg_compact();
-        self.totals.context_tokens = if self.messages.is_empty() { 0 } else { compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools()) };
+        self.recount_context();
         self.checkpoints.extend(undone.checkpoints);
         self.emit(Event::Notice(format!("Redone: the conversation and {restored} file{} are back as they were before the rewind to \"{}\".", if restored == 1 { "" } else { "s" }, undone.label)));
         if !failed.is_empty() {
@@ -4128,6 +4837,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// persists (or removes the empty session file on disk), and replays the updated transcript so every
     /// connected window, terminal, and daemon replay log stays identically in sync.
     fn finish_history_mutation(&mut self, notice: Option<String>) {
+        self.collab_checkpoint = None;
         // Drop any stray leading tool output if an older malformed session left one behind.
         while matches!(self.messages.first(), Some(Msg::Tool { .. })) {
             self.messages.remove(0);
@@ -4158,23 +4868,18 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 .unwrap_or_default();
         }
 
+        self.recount_context();
         if self.messages.is_empty() && remaining_turns == 0 {
             self.summary = None;
             self.ledger = compact::Ledger::default();
             self.drop_goal();
             self.clear_repeat_slot();
             self.checkpoints.clear();
-            self.totals.context_tokens = 0;
             // Remove the saved file on disk so deleted messages never resurrect on restart.
             let _ = crate::history::delete(&self.session);
             self.stamp = None;
             self.dirty = false;
         } else {
-            self.totals.context_tokens = if self.messages.is_empty() {
-                0
-            } else {
-                compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools())
-            };
             self.dirty = true;
             self.save();
         }
@@ -4465,7 +5170,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         );
         self.messages.push(Msg::User { content: injected });
         self.ledger.note("shell", &args, out.ok);
-        self.totals.context_tokens = compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools());
+        self.recount_context();
         self.emit(Event::Usage(self.totals.clone()));
         self.save();
         self.emit(Event::TurnFinished(TurnEnd::Done));
@@ -4518,15 +5223,16 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         self.emit(Event::Notice(msg));
     }
 
-    /// `/search <query>`: ranked BM25 search across all past saved conversations.
+    /// `/search <query>`: instant indexed BM25+ search across all past saved conversations.
+    /// Supports `"phrases"`, `-exclude`, `file:`, `role:`, `project:`, `model:`, `days:`.
     async fn search_sessions_cmd(&self, query: &str) {
         if query.is_empty() {
-            self.emit(Event::Notice("Use `/search <keywords>` to search across all past conversations (BM25 ranked).".to_string()));
+            self.emit(Event::Notice("Use `/search <keywords>` to search across all past conversations (supports `\"exact phrase\"`, `-exclude`, `file:name`, `role:user|assistant`, `project:name`, `days:7`).".to_string()));
             return;
         }
-        let q = query.to_string();
+        let parsed = crate::history::parse_session_query(query, None, 10, None);
         let sessions_root = crate::history::sessions_dir();
-        let hits = tokio::task::spawn_blocking(move || crate::history::search_bm25_in(&sessions_root, &q, None, 8, None))
+        let hits = tokio::task::spawn_blocking(move || crate::history::search_sessions_advanced(&sessions_root, &parsed))
             .await
             .unwrap_or_default();
         if hits.is_empty() {
@@ -4535,7 +5241,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         let mut lines = vec![format!("Past sessions matching \"{query}\" ({} hit{}):", hits.len(), if hits.len() == 1 { "" } else { "s" })];
         for h in &hits {
-            lines.push(format!("  {}  {}  ({})", h.id, h.title, crate::history::ago(h.updated)));
+            lines.push(format!("  {}  {}  ({}, {})", h.id, h.title, crate::history::ago(h.updated), crate::history::short_folder(&h.cwd, 32)));
             if let Some(sn) = h.snippets.first() {
                 lines.push(format!("    {sn}"));
             }
@@ -4739,7 +5445,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 
     /// Commands that only change settings; safe at any moment. Work that arrives mid-task waits its turn.
     fn apply(&mut self, c: Command) {
+        // A model switch during collaboration takes effect at the next turn.
+        if self.collab_active.is_some() && matches!(&c, Command::SetModel(_) | Command::SetEffort(_) | Command::SetBudget(_)) {
+            self.queued.push_back(c);
+            return;
+        }
         match c {
+            Command::CollabControl { run, member } => {
+                self.collab_controls.stop(&run, member);
+                if self.collab_checkpoint.as_ref().is_some_and(|cp| cp.changed_by_stop(&run, member)) {
+                    self.save_metadata();
+                }
+            }
+            c @ Command::Collaborate(_) => self.queued.push_back(c),
             Command::SetModel(m) => {
                 // A model of the user's own that was added after this session read its list
                 // (from another window, or for a crew robot): the list is read again first, so
@@ -4755,7 +5473,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 crate::local::on_model_switched(&prev, &self.model);
                 self.task_model = None;
                 self.fix_effort();
-                self.totals.context_window = self.model_info().map(|m| m.context_length).unwrap_or(0);
+                self.refresh_context_window();
                 self.emit(Event::State(self.state()));
                 self.emit(Event::Usage(self.totals.clone()));
                 // Saved at once without bumping `updated`: choosing a model on a past session persists
@@ -4831,6 +5549,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 // Keep any unsaved changes from the outgoing conversation without touching clean
                 // sessions or overwriting their original `updated` timestamp.
                 self.save_if_dirty();
+                self.collab_checkpoint = None;
                 self.messages.clear();
                 self.transcript.lock().unwrap().clear();
                 self.title.clear();
@@ -4859,7 +5578,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.refresh_prompt_env();
                 self.wakes = 0;
                 self.task_no = 0;
-                self.totals.context_tokens = 0;
+                self.recount_context();
                 self.totals.task_usd = 0.0;
                 self.allow_edits = false;
                 self.allowed_commands.clear();
@@ -4976,6 +5695,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             Command::ReloadRules => {
                 self.rules = crate::rules::RuleSet::load(&self.cwd);
             }
+            Command::ReloadPlugins => {
+                self.plugins = crate::plugins::PluginRuntime::load(&self.cwd);
+                self.emit_skills();
+            }
             Command::ReloadMemory => {
                 self.memory_text = crate::memory::prompt_section_for(&self.cwd, self.allow_remember());
             }
@@ -4997,17 +5720,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// Counts a request's tokens and cost. `main` is false for side conversations (subagents, the
     /// judge), whose size says nothing about how full the main conversation is.
     fn add_usage(&mut self, u: &Usage, main: bool) {
-        self.totals.requests += 1;
-        self.totals.input_tokens += u.input_tokens;
-        self.totals.output_tokens += u.output_tokens;
-        self.totals.cached_tokens += u.cached_tokens;
-        self.totals.value_usd += u.value_usd();
-        self.totals.wallet_usd += u.charge_usd;
-        self.totals.task_usd += u.value_usd();
-        if main {
-            if u.input_tokens > 0 {
-                self.totals.context_tokens = u.input_tokens + u.output_tokens;
-            } else {
+        self.totals.record_request(u, main, &self.messages);
+        if let Some(active) = self.collab_active.as_mut() {
+            active.add_charge(&mut self.totals.task_usd, u.value_usd());
+        } else {
+            self.totals.task_usd += u.value_usd();
+        }
+        if main && !self.totals.cli_context_estimate {
+            if u.input_tokens == 0 {
                 // Usage-less local or custom servers report 0 prompt tokens; estimate locally so
                 // the context meter and automatic compaction still trigger reliably.
                 self.totals.context_tokens = compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools()) + u.output_tokens;
@@ -5026,6 +5746,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         // A model of the user's own answered. Said once in a session, so nobody looks for its cost
         // in the figure at the foot of the window: that one counts what LessStrict bills.
+        if self.collab_active.is_some() {
+            // A mixed-provider turn has per-participant destinations and cost, not one provider.
+            return;
+        }
         if u.billed_via == "subscription" && !self.own_told {
             self.own_told = true;
             let who = self.model_info().map(|m| m.subscription.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "connected subscription".to_string());
@@ -5042,7 +5766,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     fn over_budget(&self) -> bool {
-        self.budget_usd.map(|b| self.totals.task_usd >= b).unwrap_or(false)
+        self.turn_budget().is_some_and(|b| {
+            if self.collab_active.is_some() { collaboration::reached_limit(self.totals.task_usd, b) } else { self.totals.task_usd >= b }
+        })
     }
 
     /// A request on behalf of this session. `show` streams the reply into the transcript.
@@ -5177,7 +5903,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 parameters: json!({ "type": "object", "properties": { "name": { "type": "string", "description": "The skill's name, or name/part for one part of it." } }, "required": ["name"] }),
             });
         }
-        if self.skills.iter().any(|s| s.name == "frontend-design") {
+        if self.has_ui_files && self.skills.iter().any(|s| s.name == "frontend-design") {
             defs.push(ToolDef {
                 name: "design_check".into(),
                 description: "Audit UI code (HTML/CSS/JSX/TSX/Vue/Svelte/Astro) for contrast, focus outlines, alt/aria labels, mobile overflow, and design-scale drift. With url, also measures live phone & desktop viewports in a real browser and saves screenshots. Run before finishing UI work.".into(),
@@ -5209,13 +5935,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             });
             defs.push(ToolDef {
                 name: "skill_manage".into(),
-                description: "Manage & self-improve reusable SKILL.md workflows (list/create/update/patch/delete/audit/consolidate/prune_stale) in ~/.lscode/skills/ or .lscode/skills/. Run `audit` periodically to spot duplicate, stale, or high-failure skills and `consolidate` to merge overlaps.".into(),
+                description: "Manage & self-improve reusable SKILL.md workflows (list/create/update/patch/delete/audit/consolidate/prune_stale/proposals/approve_proposal/dismiss_proposal/snapshots/rollback) in ~/.lscode/skills/ or .lscode/skills/. Pre-mutation snapshots are saved automatically.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "create", "update", "patch", "delete", "audit", "consolidate", "prune_stale"] },
-                        "name": { "type": "string", "description": "Skill slug (or target skill to keep for consolidate)." },
+                        "action": { "type": "string", "enum": ["list", "create", "update", "patch", "delete", "audit", "consolidate", "prune_stale", "proposals", "approve_proposal", "dismiss_proposal", "snapshots", "rollback"] },
+                        "name": { "type": "string", "description": "Skill slug (or target skill to keep for consolidate / rollback)." },
                         "merge": { "type": "string", "description": "Duplicate skill slug to fold into `name` and remove (for action=consolidate)." },
+                        "proposal_id": { "type": "string", "description": "Proposal ID for approve_proposal / dismiss_proposal." },
+                        "snapshot_id": { "type": "string", "description": "Optional snapshot ID for rollback (defaults to latest)." },
                         "scope": { "type": "string", "enum": ["personal", "project"], "description": "Default personal." },
                         "description": { "type": "string", "description": "When to use (create/update)." },
                         "body": { "type": "string", "description": "Markdown instructions (create/update)." },
@@ -5229,12 +5957,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if !self.settings.worker && !is_robot {
             defs.push(ToolDef {
                 name: "session_search".into(),
-                description: "BM25 full-text search across past LS Code sessions. Pass `query` to search or `session_id` to read an excerpt.".into(),
+                description: "Indexed BM25+ search across past LS Code sessions (supports \"exact phrase\", -exclude, file:, role:, project:, model:, days:). Pass `query` to search or `session_id` (+ optional `around_query`) to read a match-anchored excerpt.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "query": { "type": "string" },
                         "session_id": { "type": "string" },
+                        "around_query": { "type": "string", "description": "Optional search keywords to center the session_id excerpt around matching turns." },
+                        "role": { "type": "string", "enum": ["user", "assistant", "tool"] },
+                        "file": { "type": "string", "description": "Filter sessions touching a file path substring." },
                         "project_only": { "type": "boolean" },
                         "limit": { "type": "integer", "description": "1-15, default 6." },
                         "max_age_days": { "type": "integer" }
@@ -5333,12 +6064,21 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             ];
             defs.retain(|t| !REVIEW_DENIED.contains(&t.name.as_str()) && (!t.name.starts_with("plugin__") || self.plugins.is_read_only_tool(&t.name)));
         }
+        if self.collab_active.is_some() {
+            defs.retain(|d| !matches!(d.name.as_str(), "task" | "delegate" | "crew"));
+            if let Some(tool) = self.team_consultation_tool() {
+                defs.push(tool);
+            }
+        }
         defs
     }
 
-    /// The model/tool loop for the main conversation, until the model stops calling tools.
-    /// Runs one interactive turn via a connected official subscription CLI (Claude Code, Gemini CLI,
-    /// or Antigravity CLI), streaming tokens, thinking, and tool calls natively into LS Code.
+    /// Runs one interactive turn via a connected official subscription CLI (Claude Code, ChatGPT Codex,
+    /// Google Antigravity, Kimi Code, Gemini CLI, GitHub Copilot, or OpenCode) wrapped in LS Code's
+    /// live `SubscriptionBridge` so the model has full access to LS Code's saved SSH servers, saved
+    /// databases, browser, messaging channels, 3-tier memory, BM25+ conversation search, skills,
+    /// configured MCP servers, runtime plugins, live interactive Ask prompts, checkpoints, and
+    /// mandatory build/test completion checks.
     async fn run_subscription_turn(&mut self, prompt: &str, cancel: &CancellationToken) -> TurnEnd {
         let Some(kind) = crate::subscriptions::kind_of_model(&self.model) else {
             self.emit(Event::Error(crate::subscriptions::gone(&self.model)));
@@ -5346,74 +6086,375 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         };
         // Persist immediately at turn start just like run_loop so the prompt survives an abrupt close.
         self.save();
-        let resume_id = self.external_sessions.get(kind.id()).cloned();
-        let mut full_prompt = if resume_id.is_none() && self.messages.len() > 1 {
-            crate::subscriptions::prior_context_prompt(&self.messages[..self.messages.len() - 1], prompt)
-        } else {
-            prompt.to_string()
-        };
-        if self.settings.short_replies && self.settings.seat.is_none() {
-            full_prompt.push_str("\n\n[Reply style: Short replies enabled. Do the work thoroughly, then keep your final reply as short and easy for a human to scan as possible (1-4 brief lines or tight bullets; plain language, no long recap unless asked).]");
-        }
-        if let Some(seat) = &self.settings.seat {
-            full_prompt.push_str(&crate::crew::cli_board_bridge_prompt(seat, self.mode));
-        }
-        let (events, transcript) = (&self.events, &self.transcript);
-        // A crew robot's words wait until its board blocks have run (see `forward_sub_event`).
-        let seat_active = self.settings.seat.is_some();
-        let (mut buffered_text, mut flushed) = (String::new(), Vec::new());
-        let outcome = crate::subscriptions::run_turn(
-            &self.model,
-            &full_prompt,
-            &self.cwd,
-            self.mode,
-            self.effort.as_deref(),
-            resume_id.as_deref(),
-            false,
-            cancel,
-            |ev| forward_sub_event(ev, seat_active, &mut buffered_text, &mut flushed, events, transcript),
-        )
-        .await;
-        // A turn that did not end well runs no board block, as before: what a robot said and was
-        // not shown yet is shown as it was said.
-        if outcome.is_err() && !buffered_text.is_empty() {
-            tell(events, transcript, Event::Text(std::mem::take(&mut buffered_text)));
+
+        // Keep configured LS Code MCP servers fresh before building the live bridge tool catalog.
+        if self.mcp.refresh().await {
+            self.emit(Event::Mcp(self.mcp.info()));
         }
 
-        match outcome {
-            Ok(mut res) => {
-                if let Some(sid) = res.session_id.filter(|s| !s.is_empty()) {
-                    self.external_sessions.insert(kind.id().to_string(), sid);
+        let caps = crate::subscriptions::detected_cli_caps(kind);
+        let full_harness = crate::sub_bridge::uses_full_harness(kind);
+        let native_mcp = crate::sub_bridge::supports_native_mcp(kind, &caps);
+
+        let main_defs = self.main_tools();
+        let mcp_ro: HashSet<String> = main_defs
+            .iter()
+            .filter(|t| t.name.starts_with("mcp__") && self.mcp.says_read_only(&t.name))
+            .map(|t| t.name.clone())
+            .collect();
+        let plugin_ro: HashSet<String> = main_defs
+            .iter()
+            .filter(|t| t.name.starts_with("plugin__") && self.plugins.is_read_only_tool(&t.name))
+            .map(|t| t.name.clone())
+            .collect();
+        let bridge_tools = crate::sub_bridge::build_bridge_tools(&main_defs, full_harness, &mcp_ro, &plugin_ro);
+
+        let mcp_summary: Vec<String> = self
+            .mcp
+            .info()
+            .into_iter()
+            .filter_map(|m| match m.state {
+                Ok(tools) if !tools.is_empty() => {
+                    Some(format!("{} ({} tool{})", m.name, tools.len(), if tools.len() == 1 { "" } else { "s" }))
                 }
-                if let Some(seat) = &self.settings.seat {
-                    res.text = finish_robot_reply(buffered_text, flushed, |said| crate::crew::apply_board_blocks(seat, said), events, transcript);
-                }
-                if !res.text.is_empty() {
-                    self.messages.push(Msg::Assistant {
-                        content: res.text,
-                        tool_calls: Vec::new(),
-                        reasoning_details: Vec::new(),
-                    });
-                }
-                if res.context_window > 0 {
-                    self.totals.context_window = res.context_window;
-                }
-                self.add_usage(&res.usage, true);
-                if res.permission_denials > 0 {
-                    let n = res.permission_denials;
-                    self.emit(Event::Notice(format!(
-                        "{} skipped {n} edit/command action{} in {} mode. Switch LS Code to Auto-edit or Full access to allow file edits and commands.",
-                        kind.name(),
-                        if n == 1 { "" } else { "s" },
-                        self.mode.label()
-                    )));
-                }
-                TurnEnd::Done
-            }
-            Err(ApiError::Cancelled) => TurnEnd::Cancelled,
+                _ => None,
+            })
+            .collect();
+        let plugin_summary: Vec<String> = self
+            .plugins
+            .plugins
+            .iter()
+            .filter(|p| p.active && !p.manifest.tools.is_empty())
+            .map(|p| format!("{} ({} tool{})", p.manifest.id, p.manifest.tools.len(), if p.manifest.tools.len() == 1 { "" } else { "s" }))
+            .collect();
+        let skills_summary: Vec<(String, String)> = self
+            .skills
+            .iter()
+            .map(|s| (s.name.clone(), s.description.clone()))
+            .collect();
+        let tool_names: Vec<String> = bridge_tools.iter().map(|t| t.name.clone()).collect();
+        let system_context = crate::sub_bridge::build_subscription_context(&crate::sub_bridge::SubscriptionContextInput {
+            kind,
+            cwd: &self.cwd,
+            mode: self.mode,
+            full_harness,
+            native_mcp,
+            short_replies: self.settings.short_replies,
+            tool_names: &tool_names,
+            mcp_summary: &mcp_summary,
+            plugin_summary: &plugin_summary,
+            skills_summary: &skills_summary,
+            project_instructions: (!self.instruction_bundle.combined.is_empty()).then_some(self.instruction_bundle.combined.as_str()),
+            has_outbound_channels: self.has_outbound_channels,
+            is_robot: self.settings.seat.is_some(),
+        });
+
+        let mut bridge = match crate::sub_bridge::start_bridge(bridge_tools, cancel.clone()).await {
+            Ok(b) => Some(b),
             Err(e) => {
-                self.emit(Event::Error(e.display_for(&self.model)));
-                TurnEnd::Failed
+                self.emit(Event::Notice(format!("Could not start local LS Code tool bridge ({e}); running subscription CLI directly.")));
+                None
+            }
+        };
+        let bridge_env = bridge.as_ref().map(|b| crate::sub_bridge::BridgeEnv {
+            url: b.url.clone(),
+            token: b.token.clone(),
+            lscode_bin: crate::sub_bridge::current_lscode_binary(),
+            full_harness,
+            tool_names: b.tool_names(),
+            system_context,
+        });
+
+        // A native collaboration has its own temporary conversation. Its reports
+        // and drafts must not be reloaded by the next ordinary turn or a checkpoint.
+        let private_turn = self.collab_active.is_some();
+        if private_turn {
+            self.external_sessions.remove(kind.id());
+        }
+        let mut temporary_session = None;
+        let mut next_prompt = {
+            let resume_id = self.external_sessions.get(kind.id()).cloned();
+            let mut p = if resume_id.is_none() && self.messages.len() > 1 {
+                crate::subscriptions::prior_context_prompt(&self.messages[..self.messages.len() - 1], prompt)
+            } else {
+                prompt.to_string()
+            };
+            if self.settings.short_replies && self.settings.seat.is_none() {
+                p.push_str("\n\n[Reply style: Short replies enabled. Do the work thoroughly, then keep your final reply as short and easy for a human to scan as possible (1-4 brief lines or tight bullets; plain language, no long recap unless asked).]");
+            }
+            if let Some(seat) = &self.settings.seat {
+                p.push_str(&crate::crew::cli_board_bridge_prompt(seat, self.mode));
+            }
+            p
+        };
+
+        let seat_active = self.settings.seat.is_some();
+        let mut bridge_seq: usize = 0;
+        let mut edited_code_files = self.collab_files();
+        let mut edited_code_at = (!edited_code_files.is_empty()).then_some(0usize);
+        let mut static_verified_at: Option<usize> = None;
+        let mut tests_verified_at: Option<usize> = None;
+        let mut verify_retries: u32 = 0;
+
+        loop {
+            if self.collab_active.is_some() && self.over_budget() {return TurnEnd::BudgetReached;}
+            let reviewing_draft = self.awaiting_review();
+            let resume_id = if private_turn { temporary_session.clone() } else { self.external_sessions.get(kind.id()).cloned() };
+            let (mut buffered_text, mut flushed) = (String::new(), Vec::new());
+            let (sub_ev_tx, mut sub_ev_rx) = mpsc::unbounded_channel::<crate::subscriptions::SubEvent>();
+
+            let model_c = self.model.clone();
+            let prompt_c = next_prompt.clone();
+            let cwd_c = self.cwd.clone();
+            let mode_c = self.mode;
+            let effort_c = self.turn_effort();
+            let bridge_env_c = bridge_env.clone();
+            let cancel_c = cancel.clone();
+
+            let mut cli_handle = tokio::spawn(async move {
+                crate::subscriptions::run_turn_bridged(
+                    &model_c,
+                    &prompt_c,
+                    &cwd_c,
+                    mode_c,
+                    effort_c.as_deref(),
+                    resume_id.as_deref(),
+                    false,
+                    bridge_env_c.as_ref(),
+                    &cancel_c,
+                    move |ev| {
+                        let _ = sub_ev_tx.send(ev);
+                    },
+                )
+                .await
+            });
+
+            let outcome: Result<crate::subscriptions::SubTurnResult, ApiError> = loop {
+                tokio::select! {
+                    Some(ev) = sub_ev_rx.recv() => {
+                        forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
+                        // Native tools and streamed answers can run for a long
+                        // time without making another LS Code bridge call.
+                        self.save_periodic();
+                    }
+                    Some(call) = async {
+                        match bridge.as_mut() {
+                            Some(b) => b.calls_rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                            self.pump();
+                            self.save_periodic();
+                            bridge_seq += 1;
+                            let tc = ToolCall {
+                                id: format!("sub-bridge-{bridge_seq}"),
+                                name: call.name.clone(),
+                                arguments: call.arguments.to_string(),
+                            };
+                            let ctx = ToolContext {
+                                cwd: self.cwd.clone(),
+                                api: self.api.clone(),
+                                cancel: cancel.clone(),
+                                jobs: self.jobs.clone(),
+                                proxy: self.settings.proxy_mode,
+                                progress: None,
+                            };
+                            let out = self.run_tool(&tc, &ctx, cancel, None).await;
+                            self.turn_tool_calls += 1;
+                            if !out.ok {
+                                self.turn_tool_errors += 1;
+                                self.turn_last_error = Some(tools::clip(&out.content, 200));
+                            }
+                            if matches!(tc.name.as_str(), "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "shell") {
+                                self.ledger.note(&tc.name, &call.arguments, out.ok);
+                                if tc.name == "shell" {
+                                    if let Some(cmd) = call.arguments.get("command").and_then(Value::as_str) {
+                                        let vkind = classify_verification_shell_cmd(cmd);
+                                        if out.ok {
+                                            match vkind {
+                                                VerifyKind::TestRun => {
+                                                    tests_verified_at = Some(bridge_seq);
+                                                    static_verified_at = Some(bridge_seq);
+                                                    self.turn_verify_cmds.push(tools::clip(cmd.trim(), 120));
+                                                }
+                                                VerifyKind::StaticCheck => {
+                                                    static_verified_at = Some(bridge_seq);
+                                                    self.turn_verify_cmds.push(tools::clip(cmd.trim(), 120));
+                                                }
+                                                VerifyKind::None => {}
+                                            }
+                                        }
+                                    }
+                                } else if out.ok {
+                                    let paths: Vec<PathBuf> = if tc.name == "multi_edit" {
+                                        tools::multi_edit_paths(&call.arguments, &self.cwd)
+                                    } else if tc.name == "apply_patch" {
+                                        tools::apply_patch_paths(&call.arguments, &self.cwd).0
+                                    } else {
+                                        call.arguments
+                                            .get("path")
+                                            .and_then(Value::as_str)
+                                            .map(|p| vec![tools::resolve(&self.cwd, p)])
+                                            .unwrap_or_default()
+                                    };
+                                    for p in paths {
+                                        let rel = tools::display_path(&self.cwd, &p);
+                                        if !self.turn_edited_files.contains(&rel) {
+                                            self.turn_edited_files.push(rel);
+                                        }
+                                        if is_code_file(&p) {
+                                            edited_code_at = Some(bridge_seq);
+                                            if !edited_code_files.contains(&p) {
+                                                edited_code_files.push(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let guarded = crate::secrets::guard(out.content, !self.settings.secrets_hidden);
+                            let _ = call.reply.send((out.ok, guarded));
+                    }
+                    joined = &mut cli_handle => {
+                        while let Ok(ev) = sub_ev_rx.try_recv() {
+                            forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
+                        }
+                        break match joined {
+                            Ok(r) => r,
+                            Err(e) => Err(ApiError::Network(format!("{} task aborted unexpectedly: {e}", kind.name()))),
+                        };
+                    }
+                }
+            };
+
+            // A turn that did not end well runs no board block, as before: what a robot said and was
+            // not shown yet is shown as it was said.
+            if outcome.is_err() && !buffered_text.is_empty() {
+                tell(&self.events, &self.transcript, Event::Text(std::mem::take(&mut buffered_text)));
+            }
+
+            match outcome {
+                Ok(mut res) => {
+                    if let Some(sid) = res.session_id.filter(|s| !s.is_empty()) {
+                        if private_turn {
+                            temporary_session = Some(sid);
+                        } else {
+                            self.external_sessions.insert(kind.id().to_string(), sid);
+                        }
+                    }
+                    if let Some(seat) = &self.settings.seat {
+                        res.text = finish_robot_reply(std::mem::take(&mut buffered_text), flushed, |said| crate::crew::apply_board_blocks(seat, said), &self.events, &self.transcript);
+                    }
+                    if res.context_window > 0 {
+                        self.totals.context_window = res.context_window;
+                    }
+                    if res.permission_denials > 0 {
+                        let n = res.permission_denials;
+                        self.emit(Event::Notice(format!(
+                            "{} skipped {n} edit/command action{} in {} mode. Switch LS Code to Auto-edit or Full access to allow file edits and commands.",
+                            kind.name(),
+                            if n == 1 { "" } else { "s" },
+                            self.mode.label()
+                        )));
+                    }
+
+                    // Collect code edits performed via the CLI's native file tools too (Codex, Agy, Kimi, OpenCode).
+                    if res.saw_file_edit {
+                        bridge_seq += 1;
+                        for raw_p in &res.edited_paths {
+                            let full = tools::resolve(&self.cwd, raw_p);
+                            let rel = tools::display_path(&self.cwd, &full);
+                            if !self.turn_edited_files.contains(&rel) {
+                                self.turn_edited_files.push(rel);
+                            }
+                            if is_code_file(&full) {
+                                edited_code_at = Some(bridge_seq);
+                                if !edited_code_files.contains(&full) {
+                                    edited_code_files.push(full);
+                                }
+                            }
+                        }
+                    }
+
+                    if !reviewing_draft && !res.text.is_empty() {
+                        self.messages.push(Msg::Assistant { content: res.text.clone(), tool_calls: Vec::new(), reasoning_details: Vec::new() });
+                    }
+                    self.add_usage(&res.usage, true);
+                    // Mandatory completion check parity with `run_loop`: verify build & executable tests
+                    // whenever code files were edited in this subscription turn.
+                    if !self.settings.verify_on_finish_off
+                        && self.mode != PermissionMode::Plan
+                        && !self.reviewing
+                        && self.settings.seat.is_none()
+                    {
+                        if let Some(edit_seq) = edited_code_at {
+                            let has_fresh_static = static_verified_at.is_some_and(|v| v >= edit_seq) || tests_verified_at.is_some_and(|v| v >= edit_seq);
+                            let has_fresh_tests = tests_verified_at.is_some_and(|v| v >= edit_seq);
+                            let plan = detect_verification_plan(&self.cwd);
+                            let still_needs_verify = (!has_fresh_tests && plan.test_cmd.is_some())
+                                || (!has_fresh_static && plan.static_check.is_some());
+                            if still_needs_verify {
+                                if let Some(v_outcome) = self
+                                    .run_mandatory_completion_check(&edited_code_files, &plan, has_fresh_static, has_fresh_tests, verify_retries, cancel)
+                                    .await
+                                {
+                                    match v_outcome {
+                                        VerifyOutcome::Passed(pass_note) => {
+                                            if !pass_note.is_empty() {
+                                                self.emit(Event::Notice(pass_note));
+                                            }
+                                        }
+                                        VerifyOutcome::NudgeModel(feedback) => {
+                                            verify_retries += 1;
+                                            self.turn_verify_retries += 1;
+                                            next_prompt = feedback;
+                                            continue;
+                                        }
+                                        VerifyOutcome::Failed { summary, feedback } => {
+                                            verify_retries += 1;
+                                            self.turn_verify_retries += 1;
+                                            self.turn_last_error = Some(summary.clone());
+                                            if verify_retries >= 2 {
+                                                self.emit(Event::Error(format!(
+                                                    "Mandatory verification failed {verify_retries} times after code edits: {summary}"
+                                                )));
+                                                return TurnEnd::Failed;
+                                            }
+                                            next_prompt = feedback;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if reviewing_draft {
+                        let feedback = Box::pin(self.review_draft(&res.text)).await;
+                        self.consume_review();
+                        if cancel.is_cancelled() {return TurnEnd::Cancelled;}
+                        if let Some(note) = feedback.filter(|_| !self.over_budget()) {
+                            next_prompt = format!("{prompt}\n\nProvisional answer:\n{}\n{note}", tools::clip_middle(&res.text, 4500));
+                            continue;
+                        }
+                        if !buffered_text.is_empty() { self.emit(Event::Text(buffered_text)); }
+                        if !res.text.is_empty() {
+                            self.messages.push(Msg::Assistant { content: res.text, tool_calls: Vec::new(), reasoning_details: Vec::new() });
+                            self.totals.estimate_cli_context(&self.messages);
+                            self.emit(Event::Usage(self.totals.clone()));
+                        }
+                    }
+                    return TurnEnd::Done;
+                }
+                Err(ApiError::Cancelled) => return TurnEnd::Cancelled,
+                Err(e) => {
+                    let msg = e.display_for(&self.model);
+                    self.turn_last_error = Some(tools::clip(&msg, 200));
+                    if self.plugins.active_count() > 0 {
+                        self.plugins.run_on_error(&self.cwd, &msg, cancel).await;
+                    }
+                    self.emit(Event::Error(msg));
+                    return TurnEnd::Failed;
+                }
             }
         }
     }
@@ -5433,15 +6474,18 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // it set its task list during this task (an older list says nothing about this one).
         let (mut nudged, mut listed) = (0u32, false);
         let mut loop_guard = DoomLoopGuard::default();
-        let mut step_counter = 0usize;
-        let mut edited_code_at: Option<usize> = None;
-        let mut verified_ok_at: Option<usize> = None;
-        let mut edited_code_files: Vec<PathBuf> = Vec::new();
+        let mut rejected_calls: HashMap<String, u32> = HashMap::new();
+        let mut total_rejected = 0u32;
+        let mut tool_seq = 0usize;
+        let mut edited_code_files = self.collab_files();
+        let mut edited_code_at = (!edited_code_files.is_empty()).then_some(0usize);
+        let mut static_verified_at: Option<usize> = None;
+        let mut tests_verified_at: Option<usize> = None;
+        let mut last_verify_cmd_failed: Option<(usize, String)> = None;
         let mut verify_retries = 0u32;
         // The conversation is on disk from its first message, before the first reply has come.
         self.save();
         loop {
-            step_counter += 1;
             // A mode, model, proxy or other setting changed while the task runs applies from here on,
             // and what the user typed meanwhile reaches the AI now, not after the task.
             self.pump();
@@ -5455,8 +6499,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             // so closing the window, an update or a crash in the middle of a long task loses nothing.
             self.save_periodic();
             self.sync_jobs();
-            if let Some(budget) = self.budget_usd {
-                if self.totals.task_usd >= budget {
+            if let Some(budget) = self.turn_budget() {
+                if self.over_budget() {
                     self.emit(Event::Notice(format!("This task reached its budget of ${budget:.2}. Send a message to continue, or change the limit with /budget.")));
                     return TurnEnd::BudgetReached;
                 }
@@ -5490,7 +6534,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let used = self.totals.context_tokens;
             // Pre-warm background context compaction once the session nears `compact_at%` so hitting
             // the compaction threshold splices instantly instead of stalling the user's loop.
-            self.maybe_start_bg_compact(window, used, at);
+            // A speculative request can spend money in parallel with the lead.
+            // With a shared team cap, account for compaction synchronously.
+            if self.collab_active.is_none() || self.turn_budget().is_none() {
+                self.maybe_start_bg_compact(window, used, at);
+            }
             if window > 0 && !self.settings.compact_off && used * 100 < window * at && used * 100 >= window * at.saturating_sub(10) && !self.warned_full {
                 self.warned_full = true;
                 self.emit(Event::Notice(format!(
@@ -5529,9 +6577,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             // Auto routing may have handed this task to the fast model; the effort setting belongs to the main one.
             let (model, effort) = match &self.task_model {
                 Some(m) => (m.clone(), None),
-                None => (self.model.clone(), lighter.clone().unwrap_or_else(|| self.effort.clone())),
+                None => (self.model.clone(), lighter.clone().unwrap_or_else(|| self.turn_effort())),
             };
-            let completion = match self.request(&system, &model, &self.messages, &defs, effort.as_deref(), true, true, cancel).await {
+            if self.collab_active.is_some() && self.over_budget() {
+                return TurnEnd::BudgetReached;
+            }
+            let hold_draft = self.awaiting_review();
+            let completion = match self.request(&system, &model, &self.collab_messages(), &defs, effort.as_deref(), !hold_draft, true, cancel).await {
                 Ok(c) => c,
                 Err(ApiError::Cancelled) => return TurnEnd::Cancelled,
                 Err(e) if e.code() == "context_length_exceeded" && refitted < 2 => {
@@ -5570,7 +6622,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if completion.text.trim().is_empty() && completion.tool_calls.is_empty() && completion.finish_reason == "length" && thought_out < 2 {
                 thought_out += 1;
                 self.add_usage(&completion.usage, true);
-                let step_down = if self.task_model.is_none() { self.lighter_effort(lighter.as_ref().and_then(|l| l.as_deref()).or(self.effort.as_deref())) } else { None };
+                let step_down = if self.task_model.is_none() && self.collab_active.is_none() { self.lighter_effort(lighter.as_ref().and_then(|l| l.as_deref()).or(self.effort.as_deref())) } else { None };
                 let at = match &step_down {
                     Some((id, name)) => {
                         lighter = Some(Some(id.clone()));
@@ -5592,17 +6644,27 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
             self.add_usage(&completion.usage, true);
             if completion.text.trim().is_empty() && completion.tool_calls.is_empty() {
-                // Still nothing after asking again. Say so, rather than ending as if the work were done.
-                self.emit(Event::Notice(if completion.finish_reason == "length" {
-                    "The model keeps using its whole reply for thinking without writing an answer, so the task stopped here without finishing. Pick a lower effort level with /effort or another model with /model, then send \"continue\".".to_string()
+                // Still nothing after asking again. Fail the turn explicitly rather than reporting Done.
+                self.emit(Event::Error(if completion.finish_reason == "length" {
+                    "The model kept using its whole reply for thinking without writing an answer, so the task failed without finishing. Pick a lower effort level with /effort or another model with /model, then send \"continue\".".to_string()
                 } else {
-                    "The model sent empty replies several times in a row, so the task stopped here without finishing. Send \"continue\" to carry on, or pick another model with /model.".to_string()
+                    "The model sent empty replies several times in a row, so the task failed without finishing. Send \"continue\" to carry on, or pick another model with /model.".to_string()
                 }));
-                return TurnEnd::Done;
+                return TurnEnd::Failed;
+            }
+            if self.collab_active.is_some() && !completion.tool_calls.is_empty() && self.over_budget() {
+                self.emit(Event::Notice("The team reached its spending limit before running the requested tools.".into()));
+                return TurnEnd::BudgetReached;
             }
             let (calls, bad_call_errs) = sanitize_tool_calls(&completion.tool_calls, &completion.finish_reason);
+            // A draft can still trigger a completion check, a follow-up or a
+            // request to finish work. Review only an answer ready to return.
+            let candidate = hold_draft && calls.is_empty() && completion.finish_reason != "length";
             listed |= calls.iter().any(|c| c.name == "todo");
-            self.messages.push(Msg::Assistant { content: completion.text.clone(), tool_calls: calls.clone(), reasoning_details: completion.reasoning_details });
+            if !candidate {
+                if hold_draft && !completion.text.is_empty() { self.emit(Event::Text(completion.text.clone())); }
+                self.messages.push(Msg::Assistant { content: completion.text.clone(), tool_calls: calls.clone(), reasoning_details: completion.reasoning_details });
+            }
 
             if calls.is_empty() {
                 if completion.finish_reason == "length" {
@@ -5622,13 +6684,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 if nudged < 2 && self.mode != PermissionMode::Plan {
                     let announced = announces_more(&completion.text);
                     let waits_for_user = completion.text.contains('?');
-                    let open_step = listed && nudged == 0 && !waits_for_user && self.ledger.tasks.iter().any(|(_, s)| s == "doing");
+                    let open_step = listed && nudged == 0 && !waits_for_user && self.ledger.tasks.iter().any(|(_, s)| s == "doing" || s == "pending");
                     if announced || open_step {
                         nudged += 1;
                         let (why, shown) = if announced {
                             ("It said what you would do next but did not do it.", "The AI said what it would do next and then stopped. LS Code told it to carry on.")
                         } else {
-                            ("Your task list still has a step marked as doing.", "The AI stopped with a step of its task list still in progress. LS Code asked it to carry on, or to say that it is finished.")
+                            ("Your task list still has unfinished steps (pending or doing).", "The AI stopped with unfinished steps still on its task list. LS Code asked it to carry on, or to confirm all requirements are complete.")
                         };
                         self.emit(Event::Notice(shown.to_string()));
                         self.messages.push(Msg::User { content: format!("(LS Code: your reply ended without a tool call, and that ends your turn. {why} If there is work left that you can do without the user, do it now by calling your tools, and keep the task list up to date. If the work is finished, or you need the user first, say so in one short line and stop.)") });
@@ -5642,43 +6704,104 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     continue;
                 }
                 // Mandatory executable completion check: when code was modified in this turn without
-                // a subsequent passing check, verify via live LSP diagnostics + project check command
-                // before accepting completion.
+                // a subsequent passing check (both static/compile AND executable test suite when present),
+                // verify via live LSP diagnostics + project checks before accepting completion.
                 if !self.settings.verify_on_finish_off
                     && self.mode != PermissionMode::Plan
                     && !self.reviewing
                     && self.settings.seat.is_none()
-                    && verify_retries < 2
-                    && edited_code_at.is_some_and(|e| verified_ok_at.is_none_or(|v| v < e))
                 {
-                    if let Some(outcome) = self.run_mandatory_completion_check(&edited_code_files, verify_retries, cancel).await {
-                        match outcome {
-                            Ok(pass_note) => {
-                                if !pass_note.is_empty() {
-                                    self.emit(Event::Notice(pass_note));
+                    if let Some(edit_seq) = edited_code_at {
+                        let has_fresh_static = static_verified_at.is_some_and(|v| v >= edit_seq) || tests_verified_at.is_some_and(|v| v >= edit_seq);
+                        let has_fresh_tests = tests_verified_at.is_some_and(|v| v >= edit_seq);
+                        let plan = detect_verification_plan(&self.cwd);
+                        let still_needs_verify = (!has_fresh_tests && plan.test_cmd.is_some())
+                            || (!has_fresh_static && plan.static_check.is_some())
+                            || (plan.static_check.is_none() && plan.test_cmd.is_none() && !has_fresh_static)
+                            || last_verify_cmd_failed.as_ref().is_some_and(|(fs, _)| *fs >= edit_seq);
+                        if still_needs_verify {
+                            let check_outcome = match self.run_mandatory_completion_check(&edited_code_files, &plan, has_fresh_static, has_fresh_tests, verify_retries, cancel).await {
+                                Some(o) => Some(o),
+                                None => {
+                                    if let Some((fail_seq, ref fail_summary)) = last_verify_cmd_failed {
+                                        if fail_seq >= edit_seq {
+                                            Some(VerifyOutcome::Failed {
+                                                summary: fail_summary.clone(),
+                                                feedback: format!(
+                                                    "[Mandatory completion check] Your last verification command failed ({fail_summary}) and has not passed since. Fix the failure and re-run verification before finishing."
+                                                ),
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
                                 }
-                            }
-                            Err(feedback) => {
-                                verify_retries += 1;
-                                let msg = Msg::User { content: feedback };
-                                self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
-                                self.messages.push(msg);
-                                continue;
+                            };
+                            if let Some(outcome) = check_outcome {
+                                match outcome {
+                                    VerifyOutcome::Passed(pass_note) => {
+                                        if !pass_note.is_empty() {
+                                            self.emit(Event::Notice(pass_note));
+                                        }
+                                    }
+                                    VerifyOutcome::NudgeModel(feedback) => {
+                                        verify_retries += 1;
+                                        self.turn_verify_retries += 1;
+                                        let msg = Msg::User { content: feedback };
+                                        self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
+                                        self.messages.push(msg);
+                                        continue;
+                                    }
+                                    VerifyOutcome::Failed { summary, feedback } => {
+                                        verify_retries += 1;
+                                        self.turn_verify_retries += 1;
+                                        self.turn_last_error = Some(summary.clone());
+                                        if verify_retries >= 2 {
+                                            self.emit(Event::Error(format!(
+                                                "Mandatory verification failed {verify_retries} times after code edits: {summary}"
+                                            )));
+                                            return TurnEnd::Failed;
+                                        }
+                                        let msg = Msg::User { content: feedback };
+                                        self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
+                                        self.messages.push(msg);
+                                        continue;
+                                    }
+                                }
                             }
                         }
                     }
+                }
+                if candidate {
+                    let feedback = Box::pin(self.review_draft(&completion.text)).await;
+                    self.consume_review();
+                    if cancel.is_cancelled() {return TurnEnd::Cancelled;}
+                    if let Some(note) = feedback.filter(|_| !self.over_budget()) {
+                        self.append_feedback(&completion.text, &note);
+                        continue;
+                    }
+                    if !completion.text.is_empty() { self.emit(Event::Text(completion.text.clone())); }
+                    self.messages.push(Msg::Assistant { content: completion.text, tool_calls: Vec::new(), reasoning_details: Vec::new() });
                 }
                 return TurnEnd::Done;
             }
 
             // Pre-fill error results for any truncated/malformed JSON tool calls so subagents/delegates/tools
             // never receive broken JSON and the model gets an actionable recovery hint.
-            let mut research = self.run_subagents(&calls, cancel).await;
-            for (i, out) in self.run_delegates(&calls, cancel).await.into_iter().enumerate() {
-                if out.is_some() {
-                    research[i] = out;
+            let mut research = if self.collab_active.is_some() {
+                // Reject attempts at recursive delegation even if a provider emitted a hidden tool.
+                (0..calls.len()).map(|_| None).collect()
+            } else {
+                let mut outputs = self.run_subagents(&calls, cancel).await;
+                for (i, out) in self.run_delegates(&calls, cancel).await.into_iter().enumerate() {
+                    if out.is_some() {
+                        outputs[i] = out;
+                    }
                 }
-            }
+                outputs
+            };
             for (i, bad) in bad_call_errs.into_iter().enumerate() {
                 if let Some(err_msg) = bad {
                     if research[i].is_none() {
@@ -5692,8 +6815,23 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let mut stopped = false;
             let mut added_tokens = 0u64;
             let mut loop_alert: Option<String> = None;
+            let mut abort_error: Option<String> = None;
             let mut i = 0;
             while i < calls.len() {
+                // A consult_team call can spend the remaining budget midway
+                // through a batch. Close every outstanding tool call without
+                // executing it or leaving an orphaned call in the transcript.
+                if self.collab_active.is_some() && self.over_budget() {
+                    for call in &calls[i..] {
+                        let msg = Msg::Tool {
+                            tool_call_id: call.id.clone(), name: call.name.clone(),
+                            content: "Not run because the collaboration budget was reached.".into(),
+                        };
+                        added_tokens += compact::tokens_of_msg(&msg);
+                        self.messages.push(msg);
+                    }
+                    break;
+                }
                 // Batch contiguous read-only calls concurrently: built-in RESEARCH_TOOLS, `lsp`, `session_search`,
                 // and already-permitted read-only `mcp__*` calls (never bypassing interactive `Ask` gates!).
                 let can_batch = |c: &ToolCall| -> bool {
@@ -5736,8 +6874,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             stopped = true;
                         }
                         for (call, output) in calls[i..j].iter().zip(outputs) {
-                            if let Some(hint) = loop_guard.record(&call.name, &call.arguments, output.ok) {
-                                loop_alert = Some(hint);
+                            tool_seq += 1;
+                            match loop_guard.record_action(&call.name, &call.arguments, output.ok) {
+                                LoopAction::None => {}
+                                LoopAction::Steer(hint) => loop_alert = Some(hint),
+                                LoopAction::Abort(reason) => abort_error = Some(reason),
                             }
                             let msg = Msg::Tool { tool_call_id: call.id.clone(), name: call.name.clone(), content: crate::secrets::guard(output.content, !self.settings.secrets_hidden) };
                             added_tokens += compact::tokens_of_msg(&msg);
@@ -5748,49 +6889,123 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     }
                 }
                 let call = &calls[i];
+                tool_seq += 1;
+                let rej_key = rejected_call_key(&call.name, &call.arguments);
+                let mut already_rejected = false;
                 let output = if let Some(out) = research[i].take() {
                     out
                 } else if stopped || cancel.is_cancelled() {
                     // Every call needs an answer in the history, even the ones that never ran.
                     stopped = true;
                     ToolOutput::err("Not run: the user stopped the task.")
+                } else if rejected_calls.contains_key(&rej_key) {
+                    // Never re-prompt or retry a command/tool that was already rejected in this turn.
+                    already_rejected = true;
+                    let target = brief_rejected_target(&call.name, &call.arguments);
+                    let why = format!("Blocked: `{}` ({target}) was already rejected in this turn and will not be retried.", call.name);
+                    self.emit(Event::ToolStarted {
+                        id: call.id.clone(),
+                        summary: format!("Blocked repeated rejected {}", call.name),
+                        detail: None,
+                        access: if call.name == "shell" { Access::Shell } else { Access::Read },
+                    });
+                    self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: "Already rejected in this turn.".to_string() });
+                    *rejected_calls.entry(rej_key.clone()).or_insert(0) += 1;
+                    total_rejected += 1;
+                    abort_error = Some(format!("Stopped because the AI retried a rejected `{}` call ({target}).", call.name));
+                    ToolOutput::err(why)
                 } else {
                     // The mode may have been changed since the last step; this one follows it.
                     self.pump();
                     // A command can run for a long time; what led up to it is saved periodically.
                     self.save_periodic();
                     let ctx = ToolContext { cwd: self.cwd.clone(), api: self.api.clone(), cancel: cancel.clone(), jobs: self.jobs.clone(), proxy: self.settings.proxy_mode, progress: None };
-                    self.run_tool(call, &ctx, cancel, None).await
+                    let out = self.run_tool(call, &ctx, cancel, None).await;
+                    if self.last_tool_rejected {
+                        *rejected_calls.entry(rej_key.clone()).or_insert(0) += 1;
+                        total_rejected += 1;
+                        if total_rejected >= 3 {
+                            let target = brief_rejected_target(&call.name, &call.arguments);
+                            abort_error = Some(format!("Stopped after {total_rejected} rejected tool calls in one turn (last: `{}` {target}).", call.name));
+                        }
+                    }
+                    out
                 };
                 if cancel.is_cancelled() {
                     stopped = true;
                 }
-                if let Some(hint) = loop_guard.record(&call.name, &call.arguments, output.ok) {
-                    loop_alert = Some(hint);
+                if !already_rejected {
+                    self.turn_tool_calls += 1;
+                    if !output.ok {
+                        self.turn_tool_errors += 1;
+                        self.turn_last_error = Some(tools::clip(&output.content, 200));
+                    }
+                    match loop_guard.record_action(&call.name, &call.arguments, output.ok) {
+                        LoopAction::None => {}
+                        LoopAction::Steer(hint) => loop_alert = Some(hint),
+                        LoopAction::Abort(reason) => abort_error = Some(reason),
+                    }
                 }
                 // LS Code keeps its own record of what was changed and run; a summary can forget, this cannot.
                 if matches!(call.name.as_str(), "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "shell") {
                     if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
                         self.ledger.note(&call.name, &args, output.ok);
-                        if output.ok {
-                            if call.name == "shell" {
-                                if let Some(cmd) = args.get("command").and_then(Value::as_str) {
-                                    if is_verification_shell_cmd(cmd) {
-                                        verified_ok_at = Some(step_counter);
-                                    }
-                                }
-                            } else {
-                                let touched: Vec<PathBuf> = match call.name.as_str() {
-                                    "multi_edit" => tools::multi_edit_paths(&args, &self.cwd),
-                                    "apply_patch" => tools::apply_patch_paths(&args, &self.cwd).1,
-                                    _ => args.get("path").and_then(Value::as_str).map(|p| tools::resolve(&self.cwd, p)).into_iter().collect(),
-                                };
-                                for p in touched {
-                                    if is_code_file(&p) {
-                                        edited_code_at = Some(step_counter);
-                                        if !edited_code_files.contains(&p) {
-                                            edited_code_files.push(p);
+                        if call.name == "shell" {
+                            if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+                                match classify_verification_shell_cmd(cmd) {
+                                    VerifyKind::TestRun => {
+                                        if output.ok {
+                                            tests_verified_at = Some(tool_seq);
+                                            static_verified_at = Some(tool_seq);
+                                            last_verify_cmd_failed = None;
+                                            let c_trim = tools::clip(cmd.trim(), 120);
+                                            if !self.turn_verify_cmds.contains(&c_trim) {
+                                                self.turn_verify_cmds.push(c_trim);
+                                            }
+                                        } else if !self.last_tool_rejected {
+                                            last_verify_cmd_failed = Some((
+                                                tool_seq,
+                                                format!("`{cmd}` failed: {}", tools::clip_tail_heavy(&output.content, 300)),
+                                            ));
                                         }
+                                    }
+                                    VerifyKind::StaticCheck => {
+                                        if output.ok {
+                                            static_verified_at = Some(tool_seq);
+                                            last_verify_cmd_failed = None;
+                                            let c_trim = tools::clip(cmd.trim(), 120);
+                                            if !self.turn_verify_cmds.contains(&c_trim) {
+                                                self.turn_verify_cmds.push(c_trim);
+                                            }
+                                        } else if !self.last_tool_rejected {
+                                            last_verify_cmd_failed = Some((
+                                                tool_seq,
+                                                format!("`{cmd}` failed: {}", tools::clip_tail_heavy(&output.content, 300)),
+                                            ));
+                                        }
+                                    }
+                                    VerifyKind::None => {}
+                                }
+                            }
+                        } else if output.ok {
+                            let touched: Vec<PathBuf> = match call.name.as_str() {
+                                "multi_edit" => tools::multi_edit_paths(&args, &self.cwd),
+                                "apply_patch" => tools::apply_patch_paths(&args, &self.cwd).0,
+                                _ => args.get("path").and_then(Value::as_str).map(|p| tools::resolve(&self.cwd, p)).into_iter().collect(),
+                            };
+                            for p in touched {
+                                let rel = tools::display_path(&self.cwd, &p);
+                                if !self.turn_edited_files.contains(&rel) {
+                                    self.turn_edited_files.push(rel);
+                                }
+                                if is_code_file(&p) {
+                                    edited_code_at = Some(tool_seq);
+                                    // Any subsequent code edit invalidates earlier verification runs.
+                                    static_verified_at = None;
+                                    tests_verified_at = None;
+                                    last_verify_cmd_failed = None;
+                                    if !edited_code_files.contains(&p) {
+                                        edited_code_files.push(p);
                                     }
                                 }
                             }
@@ -5801,6 +7016,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 added_tokens += compact::tokens_of_msg(&msg);
                 self.messages.push(msg);
                 i += 1;
+            }
+            if let Some(reason) = abort_error {
+                if added_tokens > 0 {
+                    self.totals.context_tokens = self.totals.context_tokens.saturating_add(added_tokens);
+                }
+                self.emit(Event::Error(reason));
+                return TurnEnd::Failed;
             }
             if let Some(hint) = loop_alert {
                 self.emit(Event::Notice("Loop guard stepped in after repeated identical tool calls.".to_string()));
@@ -5872,6 +7094,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 i,
                 id,
                 ResearchJob {
+                    collaboration: false,
+                    brief_only: false,
+                    writer: None,
                     api: self.api.clone(),
                     cwd: self.cwd.clone(),
                     features: self.remote.features.clone(),
@@ -6454,8 +7679,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     BatchTask::SessionSearch(args) => {
                         let out = if let Some(sid) = args.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                             let sid_owned = sid.to_string();
+                            let around = args.get("around_query").or_else(|| args.get("query")).and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                             let sr = sessions_root.clone();
-                            match tokio::task::spawn_blocking(move || crate::history::read_session_excerpt_in(&sr, &sid_owned, 10_000))
+                            match tokio::task::spawn_blocking(move || crate::history::read_session_excerpt_around_in(&sr, &sid_owned, around.as_deref(), 10_000))
                                 .await
                                 .unwrap_or_else(|e| Err(format!("Could not read session: {e}")))
                             {
@@ -6464,19 +7690,24 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             }
                         } else {
                             let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                            if query.is_empty() {
+                            let role = args.get("role").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                            let file = args.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                            if query.is_empty() && role.is_none() && file.is_none() {
                                 ToolOutput::err("Pass `query` to search past conversations or `session_id` to inspect one.")
                             } else {
                                 let project_only = args.get("project_only").and_then(Value::as_bool).unwrap_or(false);
                                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(6) as usize;
                                 let max_age = args.get("max_age_days").and_then(Value::as_u64);
                                 let cwd_filter = project_only.then_some(self.cwd.clone());
+                                let mut parsed = crate::history::parse_session_query(&query, cwd_filter.as_deref(), limit, max_age);
+                                if parsed.role_filter.is_none() { parsed.role_filter = role; }
+                                if parsed.file_filter.is_none() { parsed.file_filter = file; }
                                 let q2 = query.clone();
                                 let sr = sessions_root.clone();
                                 let mem_cwd = self.cwd.clone();
                                 let (hits, mem_hits) = tokio::task::spawn_blocking(move || {
-                                    let sh = crate::history::search_bm25_in(&sr, &q2, cwd_filter.as_deref(), limit, max_age);
-                                    let mh = crate::memory::search_ranked(&mem_cwd, &q2, None, None, 4);
+                                    let sh = crate::history::search_sessions_advanced(&sr, &parsed);
+                                    let mh = if q2.is_empty() { Vec::new() } else { crate::memory::search_ranked(&mem_cwd, &q2, None, None, 4) };
                                     (sh, mh)
                                 })
                                 .await
@@ -6493,7 +7724,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                                 s.push_str(&format!("  > {sn}\n"));
                                             }
                                         }
-                                        s.push_str("\nCall session_search with `session_id` to inspect a specific session in detail.");
+                                        s.push_str("\nCall session_search with `session_id` (and optional `around_query`) to inspect a specific session in detail.");
                                     } else {
                                         s.push_str(&format!("No past sessions matched \"{query}\"."));
                                     }
@@ -6543,6 +7774,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// Checks, asks if needed, and runs one tool call. `who` labels calls made by someone other than
     /// the main agent (the judge), so the transcript shows whose action it is.
     async fn run_tool(&mut self, call: &ToolCall, ctx: &ToolContext, cancel: &CancellationToken, who: Option<&str>) -> ToolOutput {
+        self.last_tool_rejected = false;
+        // Connected CLIs can also send several bridge calls in one response.
+        if self.collab_active.is_some() && self.over_budget() {
+            return ToolOutput::err("The collaboration budget was reached.");
+        }
+        if self.collab_active.is_some() && matches!(call.name.as_str(), "task" | "delegate" | "crew") {
+            self.last_tool_rejected = true;
+            return ToolOutput::err("Use the selected team without launching any more agents.");
+        }
         let label = |s: &str| match who {
             Some(w) => format!("{w}: {s}"),
             None => s.to_string(),
@@ -6561,11 +7801,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 crate::plugins::BeforeToolDecision::Allow => {}
                 crate::plugins::BeforeToolDecision::Modify(next) => args = next,
                 crate::plugins::BeforeToolDecision::Block(why) => {
+                    self.last_tool_rejected = true;
                     self.emit(Event::ToolStarted { id: call.id.clone(), summary: label(&tools::rough_summary(&call.name, &args, &self.cwd)), detail: None, access: Access::Read });
                     self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: why.clone() });
                     return ToolOutput::err(why);
                 }
             }
+        }
+        if who.is_none() && call.name == "consult_team" {
+            self.emit(Event::ToolStarted { id: call.id.clone(), summary: "Consulting a team member".into(), detail: None, access: Access::Read });
+            let out = Box::pin(self.consult_team(args)).await;
+            let output = if out.ok { "Received the team member's check.".into() } else { out.content.clone() };
+            self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output });
+            return out;
         }
         if who.is_none() && (call.name == "skill" || call.name == "skill_manage" || call.name == "lsp" || call.name == "session_search" || call.name == "design_check" || call.name == "remember" || call.name == "deploy_site" || call.name == "view_image" || call.name == "ask_user" || call.name == "todo" || call.name == "timer" || call.name == "schedule" || call.name == "board" || call.name == "crew" || call.name == "db_query" || call.name == "server_exec" || call.name == "browser" || call.name == "channel_contacts" || call.name == "channel_send" || call.name.starts_with("mcp__") || call.name.starts_with("plugin__")) {
             let mut ext_out = self.run_extension(call, &args, cancel).await;
@@ -6642,6 +7890,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         let rule_match = deny_match.or(ask_match).or(if all_allowed { first_allow } else { None });
         if let Some(m) = rule_match.as_ref().filter(|m| m.effect == crate::rules::Effect::Deny) {
+            self.last_tool_rejected = true;
             let why = format!("Blocked by {} permission rule ({}){}.", m.source, m.rule_summary, m.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default());
             self.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: prepared.access.clone() });
             self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: why.clone() });
@@ -6689,12 +7938,21 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         match gate {
             Gate::Allow => {}
             Gate::Refuse(msg) => {
+                self.last_tool_rejected = true;
                 self.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: prepared.access.clone() });
                 let shown = if self.reviewing && self.mode != PermissionMode::Plan { "Not done: a review changes no files." } else { "Not allowed in plan mode." };
                 self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: shown.to_string() });
                 return ToolOutput::err(msg);
             }
             Gate::Ask => {
+                if who.is_none() && self.plugins.active_count() > 0 {
+                    if let Some(why) = self.plugins.run_on_permission(&self.cwd, &call.name, &summary, cancel).await {
+                        self.last_tool_rejected = true;
+                        self.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: prepared.access.clone() });
+                        self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: why.clone() });
+                        return ToolOutput::err(why);
+                    }
+                }
                 let id = self.next_permission_id;
                 self.next_permission_id += 1;
                 let asked = match &danger {
@@ -6706,6 +7964,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 let decision = self.wait_gate(id, cancel).await;
                 match decision {
                     Decision::Deny => {
+                        self.last_tool_rejected = true;
                         self.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: prepared.access.clone() });
                         self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: "You said no.".to_string() });
                         return ToolOutput::err("The user did not allow this. Do not try it again in another way; ask them what they would like instead, or continue without it.");
@@ -6756,6 +8015,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if matches!(prepared.access, Access::Shell) && !h.before_shell.is_empty() {
                 let shell_cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
                 if let Err(why) = crate::hooks::before_shell(h, &self.cwd, shell_cmd, cancel).await {
+                    self.last_tool_rejected = true;
                     self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: why.clone() });
                     return ToolOutput::err(why);
                 }
@@ -6769,6 +8029,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 };
                 for tp in &target_paths {
                     if let Err(why) = crate::hooks::before_edit(h, &self.cwd, tp, cancel).await {
+                        self.last_tool_rejected = true;
                         self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: why.clone() });
                         return ToolOutput::err(why);
                     }
@@ -6827,6 +8088,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             for diags in diag_results.into_iter().flatten() {
                 out.content.push_str(&diags);
             }
+            if who.is_none() && self.plugins.active_count() > 0 && !edited_paths.is_empty() {
+                self.plugins.run_on_file_edit(&self.cwd, &call.name, &edited_paths, cancel).await;
+            }
         }
         if who.is_none() && self.plugins.active_count() > 0 {
             if let Some(note) = self.plugins.run_after_tool(&self.cwd, &call.name, &args, out.ok, &out.content, cancel).await {
@@ -6880,6 +8144,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if out.ok {
                 self.ledger.loaded_skill(name);
                 crate::skills::record_use(base);
+                if !base.is_empty() && !self.turn_skills.iter().any(|s| s.eq_ignore_ascii_case(base)) {
+                    self.turn_skills.push(base.to_string());
+                }
             }
             let shown = if out.ok { format!("Loaded {} lines of instructions. Following them now.", out.content.lines().count()) } else { out.content.clone() };
             self.emit(Event::ToolStarted { id: call.id.clone(), summary: format!("Skill {}", name.trim()), detail: about, access: Access::Read });
@@ -6901,8 +8168,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 let summary = format!("Read past session {}", tools::clip(sid, 24));
                 self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: None, access: Access::Read });
                 let sid_owned = sid.to_string();
+                let around = args.get("around_query").or_else(|| args.get("query")).and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                 let sessions_root = crate::history::sessions_dir();
-                let res = tokio::task::spawn_blocking(move || crate::history::read_session_excerpt_in(&sessions_root, &sid_owned, 10_000))
+                let res = tokio::task::spawn_blocking(move || crate::history::read_session_excerpt_around_in(&sessions_root, &sid_owned, around.as_deref(), 10_000))
                     .await
                     .unwrap_or_else(|e| Err(format!("Could not read session: {e}")));
                 let out = match res {
@@ -6913,9 +8181,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return out;
             }
             let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
+            let role = args.get("role").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let file = args.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let summary = format!("Search past sessions: {}", tools::clip(query, 60));
             self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: None, access: Access::Read });
-            if query.is_empty() {
+            if query.is_empty() && role.is_none() && file.is_none() {
                 let out = ToolOutput::err("Pass `query` to search past conversations or `session_id` to inspect one.");
                 self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: out.content.clone() });
                 return out;
@@ -6924,12 +8194,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(6) as usize;
             let max_age = args.get("max_age_days").and_then(Value::as_u64);
             let cwd_filter = project_only.then_some(self.cwd.clone());
+            let mut parsed = crate::history::parse_session_query(query, cwd_filter.as_deref(), limit, max_age);
+            if parsed.role_filter.is_none() { parsed.role_filter = role; }
+            if parsed.file_filter.is_none() { parsed.file_filter = file; }
             let q_owned = query.to_string();
             let sessions_root = crate::history::sessions_dir();
             let mem_cwd = self.cwd.clone();
             let (hits, mem_hits) = tokio::task::spawn_blocking(move || {
-                let sh = crate::history::search_bm25_in(&sessions_root, &q_owned, cwd_filter.as_deref(), limit, max_age);
-                let mh = crate::memory::search_ranked(&mem_cwd, &q_owned, None, None, 4);
+                let sh = crate::history::search_sessions_advanced(&sessions_root, &parsed);
+                let mh = if q_owned.is_empty() { Vec::new() } else { crate::memory::search_ranked(&mem_cwd, &q_owned, None, None, 4) };
                 (sh, mh)
             })
             .await
@@ -6946,7 +8219,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             s.push_str(&format!("  > {sn}\n"));
                         }
                     }
-                    s.push_str("\nCall session_search with `session_id` to inspect a specific session in detail.");
+                    s.push_str("\nCall session_search with `session_id` (and optional `around_query`) to inspect a specific session in detail.");
                 } else {
                     s.push_str(&format!("No past sessions matched \"{query}\"."));
                 }
@@ -6994,6 +8267,30 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 let report = crate::skills::audit_skills(&self.cwd);
                 return finish(self, "Audit skills".to_string(), Access::Read, ToolOutput::ok(report.format_report()));
             }
+            if action == "proposals" {
+                let props = crate::skills::list_proposals(false);
+                if props.is_empty() {
+                    return finish(self, "List skill proposals".to_string(), Access::Read, ToolOutput::ok("No pending skill maintenance proposals."));
+                }
+                let lines: Vec<String> = props
+                    .iter()
+                    .map(|p| format!("- [{}] {:?} `{}`: {} — {}", p.id, p.kind, p.skill_name, p.title, p.reason))
+                    .collect();
+                return finish(self, "List skill proposals".to_string(), Access::Read, ToolOutput::ok(lines.join("\n")));
+            }
+            if action == "snapshots" {
+                let filter = args.get("name").and_then(Value::as_str);
+                let snaps = crate::skills::list_snapshots(filter);
+                if snaps.is_empty() {
+                    return finish(self, "List skill snapshots".to_string(), Access::Read, ToolOutput::ok("No skill backup snapshots found."));
+                }
+                let lines: Vec<String> = snaps
+                    .iter()
+                    .take(25)
+                    .map(|s| format!("- [{}] `{}` ({}, {} bytes, op={})", s.id, s.skill_name, s.scope, s.bytes, s.op))
+                    .collect();
+                return finish(self, "List skill snapshots".to_string(), Access::Read, ToolOutput::ok(lines.join("\n")));
+            }
             if action == "prune_stale" {
                 let res = crate::skills::prune_orphan_stats(&self.cwd)
                     .map(|n| format!("Pruned {n} orphaned skill telemetry entr{}.", if n == 1 { "y" } else { "ies" }));
@@ -7003,15 +8300,28 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 };
                 return finish(self, "Prune skill stats".to_string(), Access::Read, out);
             }
+            if action == "dismiss_proposal" {
+                let pid = args.get("proposal_id").or_else(|| args.get("id")).and_then(Value::as_str).unwrap_or("");
+                let out = match crate::skills::dismiss_proposal(pid) {
+                    Ok(m) => ToolOutput::ok(m),
+                    Err(e) => ToolOutput::err(e),
+                };
+                return finish(self, format!("Dismiss skill proposal {pid}"), Access::Read, out);
+            }
             let name = args.get("name").and_then(Value::as_str).unwrap_or("").trim();
             let scope = args.get("scope").and_then(Value::as_str).unwrap_or("personal");
-            let summary = format!("Skill {action} {name}");
+            let summary = if action == "approve_proposal" {
+                let pid = args.get("proposal_id").or_else(|| args.get("id")).and_then(Value::as_str).unwrap_or("");
+                format!("Approve skill proposal {pid}")
+            } else {
+                format!("Skill {action} {name}")
+            };
             let access = Access::Write { inside_project: scope == "project" };
             if self.mode == PermissionMode::Plan {
                 return finish(self, summary, access, ToolOutput::err("Not allowed in plan mode."));
             }
             // Personal skills live outside the workspace (`~/.lscode/skills`), so Ask/AutoEdit always confirm before mutating them.
-            let needs_ask = if scope == "project" {
+            let needs_ask = if scope == "project" && action != "approve_proposal" && action != "rollback" {
                 matches!(self.mode, PermissionMode::Ask) && !self.allow_edits
             } else {
                 !matches!(self.mode, PermissionMode::Full)
@@ -7040,7 +8350,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     crate::skills::consolidate_skills(&self.cwd, name, merge)
                 }
                 "delete" => crate::skills::delete_skill(&self.cwd, name).map(|n| format!("Deleted skill \"{n}\".")),
-                other => Err(format!("Unknown skill_manage action \"{other}\". Use: list, create, update, patch, delete, audit, consolidate, prune_stale.")),
+                "approve_proposal" => {
+                    let pid = args.get("proposal_id").or_else(|| args.get("id")).and_then(Value::as_str).unwrap_or("");
+                    crate::skills::approve_proposal(&self.cwd, pid)
+                }
+                "rollback" => {
+                    let snap = args.get("snapshot_id").and_then(Value::as_str);
+                    crate::skills::rollback_skill(&self.cwd, name, snap)
+                }
+                other => Err(format!("Unknown skill_manage action \"{other}\". Use: list, create, update, patch, delete, audit, consolidate, prune_stale, proposals, approve_proposal, dismiss_proposal, snapshots, rollback.")),
             };
             let out = match result {
                 Ok(msg) => {
@@ -7292,6 +8610,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // Declarative permission rules apply to MCP tools too (explicit deny always blocks).
         let mcp_rule = self.rules.evaluate(&call.name, &call.name);
         if let Some(m) = mcp_rule.as_ref().filter(|m| m.effect == crate::rules::Effect::Deny) {
+            self.last_tool_rejected = true;
             return finish(self, summary, Access::Mcp, ToolOutput::err(format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary)));
         }
         // Plan mode changes nothing. A tool its server describes as only looking (reading documentation,
@@ -7299,6 +8618,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // the user is asked each time; every other tool is refused.
         let planning = self.mode == PermissionMode::Plan;
         if planning && !self.mcp.says_read_only(&call.name) {
+            self.last_tool_rejected = true;
             return finish(self, summary, Access::Mcp, ToolOutput::err("Not done: plan mode is on, and this tool from an MCP server may change things. Describe what you would do instead."));
         }
         // "Don't ask again" is remembered for this server, at this address, and this tool of it: not for
@@ -7313,6 +8633,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::PermissionNeeded { id, summary: summary.clone(), detail: Some(detail), access: Access::Mcp, call: Some(call.id.clone()).filter(|c| !c.is_empty()), guarded: false });
             match self.wait_gate(id, cancel).await {
                 Decision::Deny => {
+                    self.last_tool_rejected = true;
                     self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: None, access: Access::Mcp });
                     self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: "You said no.".to_string() });
                     return ToolOutput::err("The user did not allow this. Do not try it again in another way; ask them what they would like instead, or continue without it.");
@@ -8153,6 +9474,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // The finish line is written by someone who has seen the project, so it does not ask for things that are not there.
         let found = research(
             ResearchJob {
+                collaboration: false,
+                brief_only: false,
+                writer: None,
                 api: self.api.clone(),
                 cwd: self.cwd.clone(),
                 features: self.remote.features.clone(),
@@ -8489,7 +9813,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let text = done.text.clone();
             messages.push(Msg::Assistant { content: done.text, tool_calls: done.tool_calls, reasoning_details: done.reasoning_details });
             if calls.is_empty() {
-                if let Some(v) = parse_verdict(&text, criteria.len()) {
+                if let Some(v) = parse_verdict_for_criteria(&text, criteria) {
                     if v.kind != VerdictKind::Pass || looked {
                         return Ok(v);
                     }
@@ -8688,14 +10012,17 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 
     /// Runs mandatory executable completion checks when code files were edited in this turn:
     /// 1. Live LSP error diagnostics on edited files (always safe & free).
-    /// 2. Auto-detected project build/typecheck/test command (executed directly in Full/allowed mode,
-    ///    or nudged once via `shell` in Ask/AutoEdit mode so permission gates are never bypassed).
+    /// 2. Auto-detected fast static/type check (when not yet freshly verified).
+    /// 3. Auto-detected executable test suite (so `cargo check` or `tsc` alone never skips behavioral tests!).
     async fn run_mandatory_completion_check(
         &mut self,
         edited_files: &[PathBuf],
+        plan: &VerificationPlan,
+        has_fresh_static: bool,
+        has_fresh_tests: bool,
         retry_idx: u32,
         cancel: &CancellationToken,
-    ) -> Option<Result<String, String>> {
+    ) -> Option<VerifyOutcome> {
         let edited_rels: Vec<String> = edited_files.iter().map(|p| tools::display_path(&self.cwd, p)).collect();
         // 1. Live LSP error diagnostics across edited files.
         let lsp_errors: Vec<String> = self
@@ -8708,91 +10035,116 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             .map(|d| format!("- {}:{} [error] {}", d.path, d.line, d.message))
             .collect();
 
-        let detected = detect_check_command(&self.cwd, "check");
-        if lsp_errors.is_empty() && detected.is_none() {
-            return None;
-        }
         if !lsp_errors.is_empty() {
-            self.emit(Event::Notice(format!(
-                "Mandatory completion check caught {} LSP error{} — returning to the AI to fix.",
+            let summary = format!(
+                "LSP reported {} error{} in edited files",
                 lsp_errors.len(),
                 if lsp_errors.len() == 1 { "" } else { "s" }
-            )));
-            return Some(Err(format!(
-                "[Mandatory completion check] LSP reported {} error{} in edited files:\n{}\n\nFix every error and verify before finishing.",
-                lsp_errors.len(),
-                if lsp_errors.len() == 1 { "" } else { "s" },
-                lsp_errors.join("\n")
-            )));
+            );
+            self.emit(Event::Notice(format!("Mandatory completion check caught {summary} — returning to the AI to fix.")));
+            return Some(VerifyOutcome::Failed {
+                summary,
+                feedback: format!(
+                    "[Mandatory completion check] LSP reported {} error{} in edited files:\n{}\n\nFix every error and verify before finishing.",
+                    lsp_errors.len(),
+                    if lsp_errors.len() == 1 { "" } else { "s" },
+                    lsp_errors.join("\n")
+                ),
+            });
         }
 
-        let (cmd, label) = detected?;
-        let rule_match = self.rules.evaluate("shell", &cmd);
-        if rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Deny) {
-            return None;
-        }
-        let guarded = guard_holds(self.settings.guard_off, self.mode) && crate::guard::command(&cmd, &self.cwd).is_some();
-        let can_auto_run = !guarded
-            && (self.mode == PermissionMode::Full
-                || rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow)
-                || command_key(&cmd).is_some_and(|k| self.allowed_commands.contains(&k)));
-
-        if !can_auto_run {
-            // Respect Ask / AutoEdit mode: never run an unapproved shell command behind the user's back.
-            // Nudge the model once so it runs the check through the normal permissioned `shell` tool.
-            if retry_idx == 0 {
-                self.emit(Event::Notice(format!("Mandatory completion check: asking the AI to verify edited code with `{cmd}`.")));
-                return Some(Err(format!(
-                    "[Mandatory completion check] You modified code ({}) without running a verification check afterward. Run `{cmd}` (or targeted tests covering every requirement) via the shell tool and fix any errors before finishing.",
-                    edited_rels.join(", ")
-                )));
+        // Build ordered verification steps still needed after the last code edit.
+        let mut steps: Vec<(String, &'static str)> = Vec::new();
+        if !has_fresh_static && !has_fresh_tests {
+            if let Some(ref sc) = plan.static_check {
+                steps.push(sc.clone());
             }
+        }
+        if !has_fresh_tests {
+            if let Some(ref tc) = plan.test_cmd {
+                if !steps.iter().any(|(c, _)| c == &tc.0) {
+                    steps.push(tc.clone());
+                }
+            }
+        }
+        if steps.is_empty() {
             return None;
         }
 
-        // Execute the detected check command directly with a bounded 90s timeout and hooks respected.
-        if let Ok(ref h) = crate::hooks::Hooks::load() {
-            if !h.before_shell.is_empty() && crate::hooks::before_shell(h, &self.cwd, &cmd, cancel).await.is_err() {
+        let mut passed_notes: Vec<String> = Vec::new();
+        for (idx, (cmd, label)) in steps.into_iter().enumerate() {
+            let rule_match = self.rules.evaluate("shell", &cmd);
+            if rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Deny) {
+                continue;
+            }
+            let guarded = guard_holds(self.settings.guard_off, self.mode) && crate::guard::command(&cmd, &self.cwd).is_some();
+            let can_auto_run = !guarded
+                && (self.mode == PermissionMode::Full
+                    || rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow)
+                    || command_key(&cmd).is_some_and(|k| self.allowed_commands.contains(&k)));
+
+            if !can_auto_run {
+                if retry_idx == 0 {
+                    self.emit(Event::Notice(format!("Mandatory completion check: asking the AI to verify edited code with `{cmd}`.")));
+                    return Some(VerifyOutcome::NudgeModel(format!(
+                        "[Mandatory completion check] You modified code ({}) without running `{cmd}` afterward. Run `{cmd}` (and targeted behavioral tests covering every requirement) via the shell tool and fix any errors before finishing.",
+                        edited_rels.join(", ")
+                    )));
+                }
                 return None;
             }
+
+            if let Ok(ref h) = crate::hooks::Hooks::load() {
+                if !h.before_shell.is_empty() && crate::hooks::before_shell(h, &self.cwd, &cmd, cancel).await.is_err() {
+                    continue;
+                }
+            }
+            let step_id = format!("verify-{}-{idx}", self.totals.requests);
+            let summary = format!("Verify ({label}): {}", tools::clip(&cmd, 72));
+            self.emit(Event::ToolStarted {
+                id: step_id.clone(),
+                summary,
+                detail: Some(format!("# Running mandatory completion check\n{cmd}")),
+                access: Access::Shell,
+            });
+            let ctx = ToolContext {
+                cwd: self.cwd.clone(),
+                api: self.api.clone(),
+                cancel: cancel.clone(),
+                jobs: self.jobs.clone(),
+                proxy: self.settings.proxy_mode,
+                progress: None,
+            };
+            let out = tools::execute(
+                "shell",
+                &json!({
+                    "command": cmd,
+                    "description": format!("Running mandatory {label} verification"),
+                    "timeout_ms": 90_000
+                }),
+                &ctx,
+            )
+            .await;
+            let shown = tools::clip_tail_heavy(&out.content, 4_000);
+            self.emit(Event::ToolFinished { id: step_id, ok: out.ok, output: shown });
+            if !out.ok {
+                self.emit(Event::Notice(format!("Mandatory completion check failed ({label}) — returning errors to the AI.")));
+                return Some(VerifyOutcome::Failed {
+                    summary: format!("`{cmd}` ({label}) failed: {}", tools::clip_tail_heavy(&out.content, 400)),
+                    feedback: format!(
+                        "[Mandatory completion check] `{cmd}` failed after your edits to {}:\n\n{}\n\nFix the failure and re-verify before finishing.",
+                        edited_rels.join(", "),
+                        tools::clip_tail_heavy(&out.content, 6_000)
+                    ),
+                });
+            }
+            passed_notes.push(format!("{label}: `{cmd}`"));
         }
-        let step_id = format!("verify-{}", self.totals.requests);
-        let summary = format!("Verify ({label}): {}", tools::clip(&cmd, 72));
-        self.emit(Event::ToolStarted {
-            id: step_id.clone(),
-            summary,
-            detail: Some(format!("# Running mandatory completion check\n{cmd}")),
-            access: Access::Shell,
-        });
-        let ctx = ToolContext {
-            cwd: self.cwd.clone(),
-            api: self.api.clone(),
-            cancel: cancel.clone(),
-            jobs: self.jobs.clone(),
-            proxy: self.settings.proxy_mode,
-            progress: None,
-        };
-        let out = tools::execute(
-            "shell",
-            &json!({
-                "command": cmd,
-                "description": format!("Running mandatory {label} verification"),
-                "timeout_ms": 90_000
-            }),
-            &ctx,
-        )
-        .await;
-        let shown = tools::clip_middle(&out.content, 4_000);
-        self.emit(Event::ToolFinished { id: step_id, ok: out.ok, output: shown });
-        if out.ok {
-            Some(Ok(format!("Mandatory completion check passed ({label}: `{cmd}`).")))
+
+        if passed_notes.is_empty() {
+            None
         } else {
-            self.emit(Event::Notice(format!("Mandatory completion check failed ({label}) — returning errors to the AI.")));
-            Some(Err(format!(
-                "[Mandatory completion check] `{cmd}` failed after your edits to {}:\n\n{}\n\nFix the failure and re-verify before finishing.",
-                edited_rels.join(", "),
-                tools::clip_middle(&out.content, 6_000)
-            )))
+            Some(VerifyOutcome::Passed(format!("Mandatory completion check passed ({}).", passed_notes.join(" + "))))
         }
     }
 
@@ -8928,6 +10280,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let kept = tail.len();
         self.summary = Some(summary);
         self.messages = std::iter::once(Msg::User { content: text }).chain(tail).collect();
+        if let Some(active) = &mut self.collab_active {
+            active.reset_passes();
+        }
         for cp in self.checkpoints.iter_mut() {
             cp.summarized = true;
         }
@@ -8973,7 +10328,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let bd = self.context_breakdown();
         let est_total = bd.system + bd.instructions + bd.skills + bd.builtin_tools + bd.mcp_tools + bd.conversation;
         let shown_tokens = if self.totals.context_tokens > 0 { self.totals.context_tokens } else { est_total };
-        let at = if window > 0 {
+        let at = if self.totals.cli_context_estimate {
+            let capacity = if window > 0 { format!(" Model capacity is {} tokens.", tools::thousands(window)) } else { String::new() };
+            format!("Local chat estimate: ~{} tokens.{capacity}", tools::thousands(bd.conversation))
+        } else if window > 0 {
             format!(
                 "Context: ~{} / {} tokens ({}%); auto-compact at {}%{}.",
                 tools::thousands(shown_tokens),
@@ -8985,7 +10343,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         } else {
             format!("Context: ~{} tokens estimated.", tools::thousands(shown_tokens))
         };
-        let breakdown = format!(
+        let breakdown = if self.totals.cli_context_estimate {
+            "The connected CLI manages its own context. Its current usage is unavailable.".to_string()
+        } else { format!(
             "Token breakdown (estimated):\n  - System & memory: ~{}\n  - Project instructions: ~{} ({} active — see /instructions)\n  - Skills index: ~{}\n  - Built-in tools: ~{}\n  - MCP tools & guidance: ~{}\n  - Conversation & tool outputs: ~{}",
             tools::thousands(bd.system),
             tools::thousands(bd.instructions),
@@ -8994,9 +10354,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             tools::thousands(bd.builtin_tools),
             tools::thousands(bd.mcp_tools),
             tools::thousands(bd.conversation),
-        );
+        ) };
         let mut s = match &self.summary {
             Some(sum) => format!("{at}\n\n{breakdown}\n\nThe summary of the older part of this session:\n\n{sum}"),
+            None if self.totals.cli_context_estimate => format!("{at}\n\n{breakdown}\n\nLS Code has no summary for this chat."),
             None => format!("{at}\n\n{breakdown}\n\nNothing has been summarized in this session: the model still has all of it word for word. /compact summarizes the older part now; say what to keep in full, for example /compact keep the database design."),
         };
         if !self.ledger.is_empty() {
@@ -9107,6 +10468,12 @@ fn hash_msgs_prefix(msgs: &[Msg], prev_summary: Option<&str>) -> (u64, u64) {
     (h.finish(), sh.finish())
 }
 
+enum VerifyOutcome {
+    Passed(String),
+    NudgeModel(String),
+    Failed { summary: String, feedback: String },
+}
+
 fn is_code_file(p: &std::path::Path) -> bool {
     let Some(ext) = p.extension().and_then(|e| e.to_str()) else { return false };
     matches!(
@@ -9117,20 +10484,207 @@ fn is_code_file(p: &std::path::Path) -> bool {
     )
 }
 
-fn is_verification_shell_cmd(cmd: &str) -> bool {
+fn normalize_exec_basename(tok: &str) -> String {
+    let trimmed = tok.trim_matches(|c| c == '"' || c == '\'' || c == '(' || c == ')');
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+        if let Some(stripped) = base.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    base
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyKind {
+    None,
+    StaticCheck,
+    TestRun,
+}
+
+fn classify_segment_verification(seg: &str) -> VerifyKind {
+    // Strip pipeline tail (`| tee`, `| head`, `| Select-Object`, etc.) to inspect the actual producer command,
+    // while masked exit codes (`|| true`, `|| :`) are rejected by `classify_verification_shell_cmd`.
+    let producer = seg.split('|').next().unwrap_or(seg).trim();
+    let mut raw_tokens: Vec<&str> = producer.split_whitespace().collect();
+    // Strip leading PowerShell `&`, env assignments (`FOO=bar`), `env`, `npx`, `bunx`, `uv run`, `poetry run`, `timeout`, `cmd /c`, etc.
+    loop {
+        let Some(first) = raw_tokens.first().copied() else {
+            return VerifyKind::None;
+        };
+        let stripped = first.trim_matches(|c| c == '"' || c == '\'');
+        if first == "&" || (stripped.contains('=') && !stripped.starts_with('-') && !stripped.contains('/') && !stripped.contains('\\')) {
+            raw_tokens.remove(0);
+            continue;
+        }
+        let low = normalize_exec_basename(stripped);
+        if matches!(low.as_str(), "env" | "npx" | "bunx" | "pnpx" | "time" | "nice" | "ionice" | "xvfb-run" | "sudo" | "cross-env") {
+            raw_tokens.remove(0);
+            while raw_tokens.first().is_some_and(|t| t.starts_with('-')) {
+                raw_tokens.remove(0);
+            }
+            continue;
+        }
+        if low == "timeout" && raw_tokens.len() >= 3 {
+            raw_tokens.remove(0);
+            if raw_tokens.first().is_some_and(|t| t.starts_with('-')) {
+                raw_tokens.remove(0);
+            }
+            if !raw_tokens.is_empty() {
+                raw_tokens.remove(0);
+            }
+            continue;
+        }
+        if matches!(low.as_str(), "uv" | "poetry" | "pipenv" | "pdm" | "hatch")
+            && raw_tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("run"))
+        {
+            raw_tokens.drain(0..2);
+            continue;
+        }
+        if low == "bundle" && raw_tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("exec")) {
+            raw_tokens.drain(0..2);
+            continue;
+        }
+        if matches!(low.as_str(), "cmd" | "cmd.exe") && raw_tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("/c")) {
+            raw_tokens.drain(0..2);
+            continue;
+        }
+        break;
+    }
+    if raw_tokens.is_empty() {
+        return VerifyKind::None;
+    }
+    if raw_tokens.iter().skip(1).any(|t| {
+        let tl = t.to_ascii_lowercase();
+        *t == "-V" || matches!(tl.as_str(), "--version" | "--help" | "-h" | "--showconfig" | "--collect-only" | "--co")
+    }) {
+        return VerifyKind::None;
+    }
+    let exec = normalize_exec_basename(raw_tokens[0]);
+    let rest: Vec<String> = raw_tokens[1..]
+        .iter()
+        .map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase())
+        .collect();
+    let sub1 = rest.first().map(String::as_str).unwrap_or("");
+    let sub2 = rest.get(1).map(String::as_str).unwrap_or("");
+
+    match exec.as_str() {
+        "cargo" => {
+            let sub = if sub1.starts_with('+') { sub2 } else { sub1 };
+            match sub {
+                "test" => VerifyKind::TestRun,
+                "check" | "clippy" | "build" => VerifyKind::StaticCheck,
+                _ => VerifyKind::None,
+            }
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let target = if sub1 == "run" { sub2 } else { sub1 };
+            if matches!(target, "test" | "t" | "test:unit" | "vitest" | "jest" | "verify") {
+                VerifyKind::TestRun
+            } else if matches!(target, "build" | "typecheck" | "type-check" | "check" | "lint") {
+                VerifyKind::StaticCheck
+            } else {
+                VerifyKind::None
+            }
+        }
+        "vitest" | "jest" | "pytest" => VerifyKind::TestRun,
+        "tsc" | "mypy" | "pyright" | "eslint" | "oxlint" | "flake8" => VerifyKind::StaticCheck,
+        "biome" | "ruff" => if matches!(sub1, "check" | "lint" | "ci") { VerifyKind::StaticCheck } else { VerifyKind::None },
+        "go" => match sub1 {
+            "test" => VerifyKind::TestRun,
+            "vet" | "build" => VerifyKind::StaticCheck,
+            _ => VerifyKind::None,
+        },
+        "python" | "python3" | "py" => {
+            if sub1 == "-m" {
+                if matches!(sub2, "pytest" | "unittest") {
+                    VerifyKind::TestRun
+                } else if matches!(sub2, "py_compile" | "mypy" | "compileall") {
+                    VerifyKind::StaticCheck
+                } else {
+                    VerifyKind::None
+                }
+            } else {
+                VerifyKind::None
+            }
+        }
+        "node" => {
+            if rest.iter().any(|t| t == "--test") {
+                VerifyKind::TestRun
+            } else if rest.iter().any(|t| t == "--check" || t == "-c") {
+                VerifyKind::StaticCheck
+            } else {
+                VerifyKind::None
+            }
+        }
+        "dotnet" => match sub1 {
+            "test" => VerifyKind::TestRun,
+            "build" => VerifyKind::StaticCheck,
+            _ => VerifyKind::None,
+        },
+        "mvn" | "mvnw" => match sub1 {
+            "test" | "verify" => VerifyKind::TestRun,
+            "compile" | "check" => VerifyKind::StaticCheck,
+            _ => VerifyKind::None,
+        },
+        "gradle" | "gradlew" => match sub1 {
+            "test" | "check" | "verify" => VerifyKind::TestRun,
+            "build" => VerifyKind::StaticCheck,
+            _ => VerifyKind::None,
+        },
+        "just" | "make" => match sub1 {
+            "test" => VerifyKind::TestRun,
+            "check" | "lint" | "build" => VerifyKind::StaticCheck,
+            _ => VerifyKind::None,
+        },
+        _ => VerifyKind::None,
+    }
+}
+
+/// Classifies a shell command into `TestRun` (executable behavioral test suite), `StaticCheck`
+/// (compiler/typecheck/lint), or `None` (ordinary shell command, config read, or masked failure).
+fn classify_verification_shell_cmd(cmd: &str) -> VerifyKind {
     let low = cmd.to_ascii_lowercase();
-    [
-        "cargo check", "cargo test", "cargo clippy", "cargo build",
-        "npm test", "npm run test", "npm run build", "npm run typecheck", "npm run type-check", "npm run check", "npm run lint",
-        "pnpm test", "pnpm build", "pnpm typecheck", "pnpm check", "pnpm lint",
-        "yarn test", "yarn build", "yarn typecheck", "yarn check", "yarn lint",
-        "bun test", "bun run test", "bun run build", "bun run check",
-        "vitest", "jest", "pytest", "python -m unittest", "python -m py_compile", "ruff check", "mypy", "pyright",
-        "go test", "go vet", "go build", "tsc", "eslint", "node --check",
-        "dotnet test", "dotnet build", "mvn test", "gradle test", "gradlew test",
-    ]
-    .iter()
-    .any(|kw| low.contains(kw))
+    if low.contains("|| true")
+        || low.contains("|| :")
+        || low.contains("|| echo")
+        || low.contains("|| exit 0")
+        || low.trim_end().ends_with("; true")
+        || low.trim_end().ends_with("; exit 0")
+    {
+        return VerifyKind::None;
+    }
+    let mut normalized = String::with_capacity(cmd.len());
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '&' && chars[i + 1] == '&' {
+            normalized.push('\n');
+            i += 2;
+        } else if chars[i] == ';' || chars[i] == '\r' || chars[i] == '\n' {
+            normalized.push('\n');
+            i += 1;
+        } else {
+            normalized.push(chars[i]);
+            i += 1;
+        }
+    }
+    let mut best = VerifyKind::None;
+    for seg in normalized.split('\n') {
+        match classify_segment_verification(seg) {
+            VerifyKind::TestRun => return VerifyKind::TestRun,
+            VerifyKind::StaticCheck => best = VerifyKind::StaticCheck,
+            VerifyKind::None => {}
+        }
+    }
+    best
+}
+
+/// Strictly checks whether a shell command actually invokes a real build, typecheck, lint, or test
+/// verifier (never false-matching file names like `tsconfig.json` or masked failures like `|| true`).
+#[cfg(test)]
+fn is_verification_shell_cmd(cmd: &str) -> bool {
+    classify_verification_shell_cmd(cmd) != VerifyKind::None
 }
 
 /// Identifies synthetic `Msg::User` / `Msg::Images` entries injected by LS Code itself (compaction
@@ -9260,6 +10814,56 @@ fn map_user_turns(transcript: &[Event], messages: &[Msg], has_summary: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_context_keeps_cumulative_usage_out_of_the_local_estimate() {
+        let messages = vec![
+            Msg::User { content: "Check the results".into() },
+            Msg::Assistant { content: "The checks passed.".into(), tool_calls: vec![], reasoning_details: vec![] },
+        ];
+        let usage = Usage {
+            input_tokens: 31_000_000,
+            output_tokens: 99_000,
+            cached_tokens: 30_000_000,
+            charge_usd: 0.25,
+            plan_usage_usd: 0.5,
+            ..Default::default()
+        };
+        let mut t = Totals::default();
+        t.select_context("sub:codex/default", 272_000, &messages[..1]);
+        t.record_request(&usage, true, &messages);
+        let estimate = compact::tokens_of_all(&messages);
+        assert!(t.cli_context_estimate);
+        assert_eq!(t.context_tokens, estimate);
+        assert_eq!(t.breakdown.as_ref().unwrap().conversation, estimate);
+        assert_eq!((t.requests, t.input_tokens, t.output_tokens, t.cached_tokens), (1, 31_000_000, 99_000, 30_000_000));
+        assert_eq!((t.value_usd, t.wallet_usd), (0.75, 0.25));
+        t.record_request(&usage, false, &[]);
+        assert_eq!(t.input_tokens, 62_000_000);
+        assert_eq!(t.context_tokens, estimate, "side jobs leave the lead context alone");
+        t.record_request(&Usage { input_tokens: 2000, output_tokens: 800, ..Default::default() }, true, &messages);
+        assert_eq!(t.context_tokens, estimate, "smaller cumulative totals are still not occupancy");
+    }
+
+    #[test]
+    fn cli_context_repairs_legacy_totals_and_switches_back_to_api_usage() {
+        let legacy = Totals { context_tokens: 31_000_000, input_tokens: 31_000_000, ..Default::default() };
+        let saved = serde_json::to_value(legacy).unwrap();
+        assert!(saved.get("cli_context_estimate").is_none());
+        let mut t: Totals = serde_json::from_value(saved).unwrap();
+        let messages = [Msg::User { content: "Resume".into() }];
+        t.select_context("sub:claude/sonnet", 200_000, &messages);
+        assert_eq!(t.context_tokens, compact::tokens_of_all(&messages));
+        assert_eq!(t.input_tokens, 31_000_000);
+        assert_eq!(serde_json::to_value(&t).unwrap()["cli_context_estimate"], true);
+        t.select_context("sub:zai/glm-4.7", 128_000, &messages);
+        assert!(!t.cli_context_estimate);
+        t.record_request(&Usage { input_tokens: 900, output_tokens: 16, ..Default::default() }, true, &messages);
+        assert_eq!(t.context_tokens, 916);
+        t.select_context("sub:codex/default", 272_000, &[]);
+        assert_eq!(t.context_tokens, 0);
+        assert_eq!(t.context_window, 272_000);
+    }
 
     #[test]
     fn side_jobs_stay_on_a_free_model() {
@@ -9692,6 +11296,7 @@ mod tests {
             transcript: vec![Event::UserMessage(title.to_string()), Event::Text("Done.".to_string())],
             totals: Totals::default(),
             goal: None,
+            collab_checkpoint: None,
             settings: Some(Settings::default()),
             summary: None,
             ledger: compact::Ledger::default(),
@@ -10858,5 +12463,436 @@ mod tests {
         assert_ne!(hash_msgs_prefix(&m1, None), hash_msgs_prefix(&m1, Some("prior summary")));
         m2[0] = Msg::User { content: "hello!".into() };
         assert_ne!(hash_msgs_prefix(&m1, None), hash_msgs_prefix(&m2, None));
+    }
+
+    #[test]
+    fn verification_cmd_rejects_tsconfig_reads_and_masked_failures() {
+        // Reading tsconfig.json or config files must NEVER count as verification!
+        for bad in [
+            "cat tsconfig.json",
+            "Get-Content tsconfig.json",
+            "type tsconfig.json",
+            "ls -la tsconfig.json",
+            "head -n 20 pytest.ini",
+            "cat jest.config.js",
+            "cat .eslintrc.json",
+            "echo \"cargo test\"",
+            "tsc --version",
+            "tsc --showConfig",
+            "pytest --help",
+            "cargo test || true",
+            "npm test || :",
+            "pytest || echo ignored",
+            "cargo check; true",
+            "python -c \"print('pytest')\"",
+            "node -e \"console.log('tsconfig.json')\"",
+        ] {
+            assert!(!is_verification_shell_cmd(bad), "must NOT count as verification: {bad}");
+        }
+        // Genuine build/typecheck/lint/test commands must count.
+        for good in [
+            "cargo test --locked",
+            "cargo check --all-targets",
+            "cargo clippy",
+            "npx tsc --noEmit",
+            "./node_modules/.bin/tsc --noEmit",
+            "npm test",
+            "npm run typecheck",
+            "pnpm run check",
+            "pytest -v tests/",
+            "python3 -m unittest discover",
+            "python -m py_compile app.py",
+            "go test -v ./...",
+            "node --check index.js",
+            "vitest run",
+            "eslint src/",
+            "ruff check .",
+        ] {
+            assert!(is_verification_shell_cmd(good), "must count as verification: {good}");
+        }
+    }
+
+    #[test]
+    fn judge_rejects_unrelated_substituted_criteria() {
+        let required = vec![
+            "GET /items supports cursor pagination and returns next_cursor".to_string(),
+            "GET /items?limit=0 returns HTTP 400 with validation error".to_string(),
+        ];
+
+        // 1. Two completely unrelated criteria marked met with evidence MUST FAIL!
+        let unrelated = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"Project compiles cleanly","met":true,"evidence":"ran cargo check"},
+            {"criterion":"README documentation exists","met":true,"evidence":"read README.md"}
+        ]}"#;
+        let v1 = parse_verdict_for_criteria(unrelated, &required).unwrap();
+        assert_eq!(v1.kind, VerdictKind::Fail, "unrelated criteria must fail: {v1:?}");
+        assert!(v1.feedback.contains("Missing required criterion"), "{v1:?}");
+
+        // 2. One matching + one unrelated substitution MUST FAIL!
+        let half = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items supports cursor pagination and returns next_cursor","met":true,"evidence":"tested cursor"},
+            {"criterion":"Code is formatted nicely","met":true,"evidence":"checked style"}
+        ]}"#;
+        let v2 = parse_verdict_for_criteria(half, &required).unwrap();
+        assert_eq!(v2.kind, VerdictKind::Fail, "partial unrelated substitution must fail: {v2:?}");
+        assert!(v2.feedback.contains("limit=0"), "{v2:?}");
+
+        // 3. Matching (even slightly rephrased) criteria with evidence PASS cleanly!
+        let valid = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items supports cursor pagination returning next_cursor","met":true,"evidence":"curl /items returned next_cursor"},
+            {"criterion":"GET /items?limit=0 returns HTTP 400 validation error","met":true,"evidence":"curl /items?limit=0 returned 400"}
+        ]}"#;
+        let v3 = parse_verdict_for_criteria(valid, &required).unwrap();
+        assert_eq!(v3.kind, VerdictKind::Pass, "matching confirmed criteria must pass: {v3:?}");
+    }
+
+    async fn spawn_scripted_llm(responses: Vec<String>) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_c = Arc::clone(&count);
+        let resps = Arc::new(responses);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let c = Arc::clone(&count_c);
+                let r = Arc::clone(&resps);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut raw = Vec::new();
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..he]);
+                            let cl: usize = hdr.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).unwrap_or(0);
+                            if raw.len() >= he + 4 + cl { break; }
+                        }
+                    }
+                    let idx = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let sse = r.get(idx).or_else(|| r.last()).cloned().unwrap_or_default();
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, count)
+    }
+
+    fn sse_text(text: &str) -> String {
+        let chunk = json!({
+            "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 5 }
+        });
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    fn sse_tools(calls: Vec<(&str, &str, Value)>) -> String {
+        let tc: Vec<Value> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (id, name, args))| {
+                json!({
+                    "index": idx,
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": serde_json::to_string(&args).unwrap() }
+                })
+            })
+            .collect();
+        let chunk = json!({
+            "choices": [{ "delta": { "tool_calls": tc }, "finish_reason": "tool_calls" }],
+            "usage": { "prompt_tokens": 15, "completion_tokens": 10 }
+        });
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn four_empty_model_responses_fail_instead_of_done() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-empty-fail-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        struct HomeGuard;
+        impl Drop for HomeGuard {
+            fn drop(&mut self) { crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None); }
+        }
+        let _g = HomeGuard;
+
+        let empty = sse_text("");
+        let (addr, calls) = spawn_scripted_llm(vec![empty.clone(), empty.clone(), empty.clone(), empty]).await;
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(format!("http://127.0.0.1:{}", addr.port()), Some("tok".into())),
+            cwd: proj.clone(),
+            settings: Settings { permission_mode: PermissionMode::Full, proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, mcp_off: vec!["*".into()], ..Settings::default() },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        handle.send(Command::Submit("Say hello".into()));
+        let mut errors = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    Event::Error(e) => errors.push(e),
+                    Event::TurnFinished(end) => return Some(end),
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out")
+        .expect("expected TurnFinished");
+        assert_eq!(end, TurnEnd::Failed, "4 empty responses must return TurnEnd::Failed, not Done");
+        assert!(!errors.is_empty(), "must emit an Event::Error on 4 empty responses");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn verification_failing_twice_and_pre_edit_tests_never_return_done() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-verify-fail2-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"vfail_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(proj.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        std::fs::write(proj.join("tsconfig.json"), "{}\n").unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        struct HomeGuard;
+        impl Drop for HomeGuard {
+            fn drop(&mut self) { crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None); }
+        }
+        let _g = HomeGuard;
+
+        // Turn 1: runs `cargo check --all-targets` BEFORE breaking `src/lib.rs` in the SAME assistant batch,
+        //         plus reads `tsconfig.json` via shell afterward — NEITHER may count as verification of the broken edit!
+        // Turn 2: claims "Done 1" -> mandatory verify fails #1 -> nudges model
+        // Turn 3: claims "Done 2" (still broken) -> mandatory verify fails #2 -> MUST return TurnEnd::Failed + Error!
+        let read_tsconfig = if cfg!(windows) { "type tsconfig.json" } else { "cat tsconfig.json" };
+        let (addr, _) = spawn_scripted_llm(vec![
+            sse_tools(vec![
+                ("c1", "shell", json!({ "command": "cargo check --all-targets" })),
+                ("c2", "write_file", json!({ "path": "src/lib.rs", "content": "pub fn ok() -> i32 { \"broken\" }\n" })),
+                ("c3", "shell", json!({ "command": read_tsconfig })),
+            ]),
+            sse_text("Done 1"),
+            sse_text("Done 2"),
+        ])
+        .await;
+
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(format!("http://127.0.0.1:{}", addr.port()), Some("tok".into())),
+            cwd: proj.clone(),
+            settings: Settings {
+                permission_mode: PermissionMode::Full,
+                proxy_mode: crate::settings::ProxyMode::Off,
+                sounds_off: true,
+                mcp_off: vec!["*".into()],
+                verify_on_finish_off: false,
+                ..Settings::default()
+            },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        handle.send(Command::Submit("Update src/lib.rs".into()));
+        let mut verify_runs = 0usize;
+        let mut errors = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(90), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    Event::ToolStarted { ref id, .. } if id.starts_with("verify-") => verify_runs += 1,
+                    Event::Error(e) => errors.push(e),
+                    Event::TurnFinished(end) => return Some(end),
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out")
+        .expect("expected TurnFinished");
+
+        assert_eq!(verify_runs, 2, "pre-edit cargo check and reading tsconfig.json must NOT skip post-edit verification");
+        assert_eq!(end, TurnEnd::Failed, "two failed verifications must return TurnEnd::Failed, never Done");
+        assert!(errors.iter().any(|e| e.contains("Mandatory verification failed 2 times")), "expected explicit verification error: {errors:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_shell_command_never_retried_repeatedly() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-rej-shell-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        struct HomeGuard;
+        impl Drop for HomeGuard {
+            fn drop(&mut self) { crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None); }
+        }
+        let _g = HomeGuard;
+
+        // Stubborn scripted model keeps trying the exact rejected shell command 6+ times (even varying description).
+        let (addr, llm_calls) = spawn_scripted_llm(vec![
+            sse_tools(vec![("s1", "shell", json!({ "command": "echo forbidden_op", "description": "try 1" }))]),
+            sse_tools(vec![("s2", "shell", json!({ "command": "echo   forbidden_op", "description": "try 2" }))]),
+            sse_tools(vec![("s3", "shell", json!({ "command": "echo forbidden_op", "description": "try 3" }))]),
+            sse_tools(vec![("s4", "shell", json!({ "command": "echo forbidden_op", "description": "try 4" }))]),
+            sse_tools(vec![("s5", "shell", json!({ "command": "echo forbidden_op", "description": "try 5" }))]),
+            sse_tools(vec![("s6", "shell", json!({ "command": "echo forbidden_op", "description": "try 6" }))]),
+        ])
+        .await;
+
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(format!("http://127.0.0.1:{}", addr.port()), Some("tok".into())),
+            cwd: proj.clone(),
+            settings: Settings {
+                permission_mode: PermissionMode::Ask,
+                proxy_mode: crate::settings::ProxyMode::Off,
+                sounds_off: true,
+                mcp_off: vec!["*".into()],
+                ..Settings::default()
+            },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        handle.send(Command::Submit("Run the forbidden command".into()));
+        let mut perm_prompts = 0usize;
+        let mut errors = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    Event::PermissionNeeded { id, .. } => {
+                        perm_prompts += 1;
+                        handle.send(Command::Permission { id, decision: Decision::Deny });
+                    }
+                    Event::Error(e) => errors.push(e),
+                    Event::TurnFinished(end) => return Some(end),
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out")
+        .expect("expected TurnFinished");
+
+        assert_eq!(perm_prompts, 1, "must never re-prompt user for an already-rejected shell command");
+        assert_eq!(llm_calls.load(std::sync::atomic::Ordering::SeqCst), 2, "must abort immediately on first retry (never retry 6 times)");
+        assert_eq!(end, TurnEnd::Failed, "retrying a rejected shell command must fail cleanly");
+        assert!(errors.iter().any(|e| e.contains("retried a rejected")), "expected explicit rejection abort error: {errors:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave6_static_check_alone_never_bypasses_executable_tests_and_repo_map_lsp_fallback_work() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-w6-verify-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"w6_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn add_numbers(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds_correctly() { assert_eq!(add_numbers(2, 3), 5); }\n}\n",
+        ).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        struct HomeGuard;
+        impl Drop for HomeGuard { fn drop(&mut self) { crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None); } }
+        let _g = HomeGuard;
+
+        // 1. Classify static check vs executable test suite strictly.
+        assert_eq!(classify_verification_shell_cmd("cargo check --all-targets"), VerifyKind::StaticCheck);
+        assert_eq!(classify_verification_shell_cmd("npx tsc --noEmit"), VerifyKind::StaticCheck);
+        assert_eq!(classify_verification_shell_cmd("cargo test"), VerifyKind::TestRun);
+        assert_eq!(classify_verification_shell_cmd("pytest -q"), VerifyKind::TestRun);
+        assert_eq!(classify_verification_shell_cmd("npm test"), VerifyKind::TestRun);
+        assert_eq!(classify_verification_shell_cmd("cargo test || true"), VerifyKind::None);
+
+        // 2. `repo_map` returns an instant architectural outline with function signatures.
+        let ctx = ToolContext { cwd: proj.clone(), api: Api::new_with_base("http://127.0.0.1:1".into(), None), cancel: CancellationToken::new(), jobs: crate::background::Jobs::default(), proxy: crate::settings::ProxyMode::Off, progress: None };
+        let map_out = tools::execute("repo_map", &json!({}), &ctx).await;
+        assert!(map_out.ok && map_out.content.contains("add_numbers"), "repo_map must list add_numbers: {}", map_out.content);
+
+        // 3. Zero-binary LSP structural fallback resolves `references` cleanly without external LSP servers.
+        let lsp = crate::lsp::LspManager::new();
+        let (ok_ref, ref_txt) = lsp.run_tool(&proj, &json!({ "action": "references", "path": "src/lib.rs", "line": 1, "character": 8 })).await;
+        assert!(ok_ref && ref_txt.contains("adds_correctly") || ref_txt.contains("add_numbers"), "{ref_txt}");
+
+        // 4. End-to-end: model breaks runtime behavior (still compiles!), runs ONLY `cargo check --all-targets`,
+        //    and claims "Done". LSCode MUST STILL run `cargo test`, catch the failing assertion, and let the model fix it!
+        let (addr, _) = spawn_scripted_llm(vec![
+            sse_tools(vec![
+                ("e1", "edit_file", json!({ "path": "src/lib.rs", "old_string": "a + b", "new_string": "a - b" })),
+                ("c1", "shell", json!({ "command": "cargo check --all-targets" })),
+            ]),
+            sse_text("All done, cargo check passed!"),
+            // After mandatory `cargo test` fails and returns the failing assertion, model fixes the bug:
+            sse_tools(vec![
+                ("e2", "edit_file", json!({ "path": "src/lib.rs", "old_string": "a - b", "new_string": "a + b" })),
+            ]),
+            sse_text("Fixed the sign bug so tests pass."),
+        ]).await;
+
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(format!("http://127.0.0.1:{}", addr.port()), Some("tok".into())),
+            cwd: proj.clone(),
+            settings: Settings {
+                permission_mode: PermissionMode::Full,
+                proxy_mode: crate::settings::ProxyMode::Off,
+                sounds_off: true,
+                mcp_off: vec!["*".into()],
+                verify_on_finish_off: false,
+                ..Settings::default()
+            },
+            remote,
+            models: vec![test_model_info("test-model")],
+        }).unwrap();
+
+        handle.send(Command::Submit("Check add_numbers".into()));
+        let mut saw_failed_cargo_test = false;
+        let mut saw_passed_cargo_test = false;
+        let end = tokio::time::timeout(Duration::from_secs(90), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    Event::ToolFinished { ref id, ok, ref output } if id.starts_with("verify-") => {
+                        if !ok && output.contains("adds_correctly") { saw_failed_cargo_test = true; }
+                        if ok && output.contains("1 passed") { saw_passed_cargo_test = true; }
+                    }
+                    Event::TurnFinished(end) => return Some(end),
+                    _ => {}
+                }
+            }
+            None
+        }).await.expect("timed out").expect("TurnFinished");
+
+        assert!(saw_failed_cargo_test, "cargo check alone must NOT bypass mandatory cargo test catching the broken runtime assertion");
+        assert!(saw_passed_cargo_test, "second pass should verify cargo test passes cleanly");
+        assert_eq!(end, TurnEnd::Done);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

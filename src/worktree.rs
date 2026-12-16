@@ -6,6 +6,7 @@
 //! only when it is wanted.
 
 use crate::proc::Quiet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -19,8 +20,10 @@ pub struct Tree {
     root: PathBuf,
     /// Where the worker starts: the same folder inside the copy that LS Code was started in.
     pub cwd: PathBuf,
-    /// The commit the copy was made from.
+    /// The original commit, or the tree built from a scoped worker's exact input files.
     base: String,
+    /// Project-relative byte snapshots, only for scoped collaborative writers.
+    pub(crate) originals: Option<BTreeMap<String, Option<Vec<u8>>>>,
 }
 
 pub struct Changes {
@@ -62,7 +65,7 @@ pub struct Base {
 }
 
 impl Base {
-    pub async fn prepare(cwd: &Path) -> Result<Base, String> {
+    async fn head(cwd: &Path) -> Result<Base, String> {
         const NEED: &str = "This needs the project to be a git repository with at least one commit, so each worker can have its own copy. Run `git init`, commit once, and try again.";
         // One `git rev-parse` retrieves toplevel, relative prefix, and HEAD SHA together.
         let raw = git_bytes(cwd, &["rev-parse", "--show-toplevel", "--show-prefix", "--verify", "HEAD"]).await.map_err(|_| NEED.to_string())?;
@@ -74,11 +77,18 @@ impl Base {
         if repo_str.is_empty() || head.is_empty() {
             return Err(NEED.to_string());
         }
-        let repo = PathBuf::from(repo_str);
+        Ok(Base { repo: PathBuf::from(repo_str), prefix: PathBuf::from(prefix_str), base: head.to_owned() })
+    }
+
+    pub async fn prepare(cwd: &Path) -> Result<Base, String> {
+        let mut snap = Self::head(cwd).await?;
         // A commit holding the uncommitted changes too, made without touching the working folder.
-        let stash = git(&repo, &["stash", "create"]).await.unwrap_or_default();
-        let base = if stash.is_empty() { head.to_string() } else { stash };
-        Ok(Base { repo, prefix: PathBuf::from(prefix_str), base })
+        if let Ok(stash) = git(&snap.repo, &["stash", "create"]).await {
+            if !stash.is_empty() {
+                snap.base = stash;
+            }
+        }
+        Ok(snap)
     }
 }
 
@@ -92,20 +102,142 @@ impl Tree {
 
     /// Creates a detached worktree from a pre-computed [`Base`] snapshot (avoids repeating `rev-parse` and `stash create` per worker).
     pub async fn create_from(snap: &Base) -> Result<Tree, String> {
+        Self::checkout(snap, false).await
+    }
+
+    async fn checkout(snap: &Base, sparse: bool) -> Result<Tree, String> {
         let root = home_dir().join("worktrees").join(uuid::Uuid::new_v4().simple().to_string()[..10].to_string());
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
         }
-        git(&snap.repo, &["worktree", "add", "--detach", &root.display().to_string(), &snap.base]).await.map_err(|e| format!("Could not make a copy of the project: {e}"))?;
+        let dest = root.display().to_string();
+        let mut args = vec!["worktree", "add", "--detach"];
+        if sparse {
+            args.push("--no-checkout");
+        }
+        args.extend([dest.as_str(), snap.base.as_str()]);
+        git(&snap.repo, &args).await.map_err(|e| format!("Could not make a copy of the project: {e}"))?;
         let cwd = if snap.prefix.as_os_str().is_empty() { root.clone() } else { root.join(&snap.prefix) };
-        Ok(Tree { repo: snap.repo.clone(), root, cwd, base: snap.base.clone() })
+        Ok(Tree { repo: snap.repo.clone(), root, cwd, base: snap.base.clone(), originals: None })
+    }
+
+    /// An empty, detached checkout with its own index. Only the caller's vetted input files
+    /// are materialized. Never stash, stage or reset anything in the user's checkout.
+    pub(crate) async fn scoped(cwd: &Path, originals: BTreeMap<String, Option<Vec<u8>>>) -> Result<Self, String> {
+        let snap = Base::head(cwd).await?;
+        let mut tree = Self::checkout(&snap, true).await?;
+        let setup = async {
+            git(&tree.root, &["read-tree", "--empty"]).await?;
+            tokio::fs::create_dir_all(&tree.cwd).await.map_err(|e| e.to_string())?;
+            let mut add = vec!["--literal-pathspecs", "add", "-f", "--"];
+            for (file, bytes) in &originals {
+                let Some(bytes) = bytes else { continue };
+                let dest = tree.cwd.join(file);
+                if !crate::tools::inside(&tree.cwd, &dest) {
+                    return Err(format!("Outside the checkout: {file}"));
+                }
+                if let Some(dir) = dest.parent() {
+                    tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
+                }
+                tokio::fs::write(&dest, bytes).await.map_err(|e| e.to_string())?;
+                add.push(file);
+            }
+            if add.len() > 4 {
+                git(&tree.cwd, &add).await?;
+            }
+            git(&tree.root, &["write-tree"]).await
+        }.await;
+        match setup {
+            Ok(base) => {
+                tree.base = base;
+                tree.originals = Some(originals);
+                Ok(tree)
+            }
+            Err(err) => {
+                match tree.remove_scoped().await {
+                    Ok(()) => Err(err),
+                    Err(why) => Err(format!("{err} {why}")),
+                }
+            }
+        }
+    }
+
+    /// Explicitly named files do not go through a directory walk. Check Git's actual
+    /// ignore rules (including nested and global excludes) before exposing them.
+    pub(crate) async fn check_visible(cwd: &Path, files: &[String]) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        if !in_repo(cwd) {
+            // A project can have a .gitignore before its first git init.
+            for file in files {
+                let path = cwd.join(file);
+                for dir in path.ancestors().skip(1).take_while(|p| p.starts_with(cwd)) {
+                    let config = dir.join(".gitignore");
+                    if !config.is_file() {
+                        continue;
+                    }
+                    let (ignore, err) = ignore::gitignore::Gitignore::new(&config);
+                    if err.is_some() || ignore.matched_path_or_any_parents(&path, path.is_dir()).is_ignore() {
+                        return Err("This path is ignored or its visibility could not be confirmed.".into());
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let ignored = tokio::process::Command::new("git").quiet()
+            .args(["check-ignore", "--no-index", "--"]).args(files)
+            .current_dir(cwd).stdin(Stdio::null()).output().await.map_err(|e| e.to_string())?;
+        if ignored.status.code() != Some(1) {
+            return Err("The assignment includes an ignored path or Git could not check it.".into());
+        }
+        Ok(())
+    }
+
+    /// Check the real repository, including ignored paths that do not exist yet. Errors
+    /// (e.g. an assignment inside a submodule) also disqualify an isolated write.
+    pub(crate) async fn check_assignment(cwd: &Path, files: &[String]) -> Result<(), String> {
+        Self::check_visible(cwd, files).await?;
+        let mut args = vec!["--literal-pathspecs", "ls-files", "--deleted", "--unmerged", "--"];
+        args.extend(files.iter().map(String::as_str));
+        if !git_bytes(cwd, &args).await?.is_empty() {
+            return Err("The assignment contains deleted or unmerged files.".into());
+        }
+        let mut deleted = vec!["--literal-pathspecs", "diff", "--cached", "--name-only", "--diff-filter=D", "--no-renames", "HEAD", "--"];
+        deleted.extend(files.iter().map(String::as_str));
+        if !git_bytes(cwd, &deleted).await?.is_empty() {
+            return Err("The assignment contains a staged deletion.".into());
+        }
+        Ok(())
     }
 
     /// Everything the worker changed, as a patch against the starting point.
     pub async fn changes(&self) -> Result<Changes, String> {
-        git(&self.root, &["add", "-A"]).await?;
+        if let Some(originals) = &self.originals {
+            // Before staging, make sure an unexpected file is never added to the
+            // repository's shared object store, even in a private worktree.
+            let paths = git_bytes(&self.root, &["ls-files", "--cached", "--others", "-z"]).await?;
+            for entry in paths.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+                let path = std::str::from_utf8(entry).map_err(|_| "Unexpected file in the worktree.")?;
+                let full = self.root.join(path);
+                if !originals.keys().any(|f| self.cwd.join(f) == full) {
+                    return Err(format!("The worker created an unassigned file: {path}."));
+                }
+            }
+            let mut args = vec!["--literal-pathspecs", "add", "-f", "--"];
+            args.extend(originals.keys().filter(|f| self.cwd.join(f).is_file()).map(String::as_str));
+            if args.len() > 4 {
+                git(&self.cwd, &args).await?;
+            }
+        } else {
+            git(&self.root, &["add", "-A"]).await?;
+        }
         // Run `--numstat --no-renames -z` and `--binary` concurrently; `--numstat` already yields all file paths.
-        let patch_args = ["diff", "--cached", "--binary", self.base.as_str()];
+        let mut patch_args = vec!["diff", "--cached", "--binary"];
+        if self.originals.is_some() {
+            patch_args.extend(["--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/"]);
+        }
+        patch_args.push(self.base.as_str());
         let stat_args = ["diff", "--cached", "--numstat", "--no-renames", "-z", self.base.as_str()];
         let (patch, numstat) = tokio::join!(
             git_bytes(&self.root, &patch_args),
@@ -150,18 +282,49 @@ impl Tree {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|_| "Git is not installed, or not on the PATH.".to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
+        let mut stdin = child.stdin.take().ok_or("Could not open the git apply input stream.")?;
+        let write = async move {
             use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(&changes.patch).await;
-            drop(stdin);
-        }
-        let out = child.wait_with_output().await.map_err(|e| format!("Could not run git apply: {e}"))?;
+            stdin.write_all(&changes.patch).await
+        };
+        // Drain diagnostics while sending the patch so a large failure cannot fill
+        // the stderr pipe and deadlock a writer.
+        let (sent, result) = tokio::join!(write, child.wait_with_output());
+        let out = result.map_err(|e| format!("Could not run git apply: {e}"))?;
         if out.status.success() {
-            Ok(())
+            sent.map_err(|e| format!("Could not send the complete patch to git apply: {e}"))
         } else {
             let err = String::from_utf8_lossy(&out.stderr);
             Err(format!("The changes do not fit the project as it is now ({}).", err.lines().next().unwrap_or("git could not apply them")))
         }
+    }
+
+    /// A collaborative turn must never prune other worktrees. Check the destination
+    /// again after the worker has run, and let Git remove just this checkout.
+    pub(crate) async fn remove_scoped(&self) -> Result<(), String> {
+        let parent = home_dir().join("worktrees");
+        let root = self.root.display().to_string();
+        let mut why = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            let safe = self.root.parent() == Some(parent.as_path())
+                && self.root.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.len() == 10 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && match (std::fs::canonicalize(&parent), std::fs::canonicalize(&self.root)) {
+                    (Ok(dir), Ok(actual)) => actual == dir.join(self.root.file_name().unwrap()),
+                    _ => false,
+                };
+            if !safe {
+                return Err(format!("Could not confirm the worker checkout location at {root}. No manual cleanup was attempted."));
+            }
+            match git(&self.repo, &["worktree", "remove", "--force", &root]).await {
+                Ok(_) if !self.root.exists() => return Ok(()),
+                Ok(_) => why = "Some files are still in use.".into(),
+                Err(e) => why = e,
+            }
+        }
+        Err(format!("Could not remove worker checkout {root}: {why}"))
     }
 
     /// Throws the copy away.

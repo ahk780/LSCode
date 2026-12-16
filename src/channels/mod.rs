@@ -1979,10 +1979,51 @@ pub async fn notify_all(status: &str, folder: &str, summary: &str) -> Vec<String
     webhooks::notify_all(status, folder, summary).await
 }
 
-/// Sends a system alert (from Crew or Schedules) to alert-enabled connected channels & subscribed webhooks.
+/// Sends a system alert (from Crew, Schedules, or Workflows) to alert-enabled connected channels & subscribed webhooks.
 pub async fn tell(text: &str) {
-    let kind = if text.starts_with("Scheduled task") { "schedule" } else { "crew" };
+    let kind = if text.starts_with("Scheduled task") {
+        "schedule"
+    } else if text.starts_with("Workflow ") {
+        "workflow"
+    } else {
+        "crew"
+    };
     tell_kind(kind, text).await;
+}
+
+/// Routes a schedule/workflow run result to explicit per-job/workflow channel targets (filtered by
+/// `Always`/`Success`/`Failure`), falling back to broadcast `tell_kind` when no explicit targets are configured.
+pub async fn deliver_targets(
+    targets: &[crate::schedule::DeliveryTarget],
+    ok: bool,
+    fallback_kind: &str,
+    text: &str,
+) {
+    if targets.is_empty() {
+        tell_kind(fallback_kind, text).await;
+        return;
+    }
+    for t in targets {
+        let should_send = match t.on {
+            crate::schedule::DeliveryOn::Always => true,
+            crate::schedule::DeliveryOn::Success => ok,
+            crate::schedule::DeliveryOn::Failure => !ok,
+        };
+        if !should_send {
+            continue;
+        }
+        let ch = t.channel.trim().to_ascii_lowercase();
+        let dest = t.target.trim();
+        if ch.is_empty() {
+            continue;
+        }
+        if ch == "all" || ch == "alerts" {
+            tell_kind(fallback_kind, text).await;
+        } else {
+            let resolved = if dest.is_empty() { "default" } else { dest };
+            let _ = deliver_raw(&ch, resolved, text).await;
+        }
+    }
 }
 
 /// Picks the best recipient target for Crew & Schedule alerts (`send_alerts`) on a channel.

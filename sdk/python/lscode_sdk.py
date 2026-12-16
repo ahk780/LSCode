@@ -1,20 +1,26 @@
-"""Zero-dependency Python SDK for LS Code (`lscode serve`).
+"""Zero-dependency Python SDK & embeddable process runner for LS Code (`lscode serve`).
 
-Uses only the Python standard library (`urllib.request`, `json`, `hmac`, `hashlib`).
-Supports REST, streaming Server-Sent Events (SSE), BM25 memory, skills audit/consolidation,
-plugins management, HMAC webhook workflows, and JSON-RPC 2.0.
+Uses only the Python standard library (`urllib.request`, `subprocess`, `asyncio`, `json`, `hmac`, `hashlib`).
+Provides:
+- `LSCodeClient` (synchronous client with full REST, SSE `Last-Event-ID` resume, and JSON-RPC 2.0 single & batch)
+- `AsyncLSCodeClient` (asyncio client using `asyncio.to_thread` with zero external dependencies)
+- `LSCodeServer` & `connect_or_spawn()` (managed `lscode serve --print-json` context manager supporting `with` and `async with`)
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import os
+import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
 
 
 class LSCodeApiError(RuntimeError):
@@ -22,6 +28,28 @@ class LSCodeApiError(RuntimeError):
         super().__init__(f"HTTP {status}: {message}")
         self.status = status
         self.body = body
+
+
+class HealthResponse(TypedDict, total=False):
+    ok: bool
+    service: str
+    version: str
+    uptime_secs: int
+    cwd: str
+    active_sessions: int
+    plugins_active: int
+    workflows_enabled: int
+
+
+class MemoryHit(TypedDict, total=False):
+    scope: str
+    number: int
+    text: str
+    tags: List[str]
+    importance: int
+    score: float
+    access_count: int
+    updated_at: int
 
 
 @dataclass
@@ -32,7 +60,7 @@ class SSEEvent:
 
 
 class LSCodeClient:
-    """Embeddable client for a running `lscode serve` instance."""
+    """Embeddable synchronous client for a running `lscode serve` instance."""
 
     def __init__(
         self,
@@ -56,7 +84,7 @@ class LSCodeClient:
         self,
         method: str,
         path: str,
-        body: Optional[Dict[str, Any]] = None,
+        body: Optional[Union[Dict[str, Any], List[Any]]] = None,
         timeout: Optional[float] = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
@@ -67,7 +95,10 @@ class LSCodeClient:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8", errors="replace")
+            try:
+                raw = err.read().decode("utf-8", errors="replace")
+            finally:
+                err.close()
             try:
                 parsed = json.loads(raw) if raw else None
             except json.JSONDecodeError:
@@ -77,11 +108,35 @@ class LSCodeClient:
 
     # ---- Health & Discovery ----
 
-    def health(self) -> Dict[str, Any]:
+    def health(self) -> HealthResponse:
         return self._request("GET", "/v1/health")
 
     def openapi(self) -> Dict[str, Any]:
         return self._request("GET", "/v1/openapi.json")
+
+    # ---- Models, Config & Rules ----
+
+    def list_models(self) -> Dict[str, Any]:
+        return self._request("GET", "/v1/models")
+
+    def get_config(self) -> Dict[str, Any]:
+        return self._request("GET", "/v1/config")
+
+    def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        return self._request("PATCH", "/v1/config", patch)
+
+    def list_rules(self, cwd: Optional[str] = None) -> Dict[str, Any]:
+        qs = f"?cwd={urllib.parse.quote(cwd, safe='')}" if cwd else ""
+        return self._request("GET", f"/v1/rules{qs}")
+
+    def add_rule(self, effect: str, tool: str, pattern: str, note: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"effect": effect, "tool": tool, "pattern": pattern}
+        if note:
+            body["note"] = note
+        return self._request("POST", "/v1/rules", body)
+
+    def remove_rule(self, index: int) -> Dict[str, Any]:
+        return self._request("DELETE", f"/v1/rules/{index}")
 
     # ---- Sessions ----
 
@@ -109,8 +164,61 @@ class LSCodeClient:
     def get_session(self, session_id: str) -> Dict[str, Any]:
         return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
 
+    def update_session(self, session_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+        return self._request("PATCH", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}", patch)
+
     def close_session(self, session_id: str) -> Dict[str, Any]:
         return self._request("DELETE", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
+
+    def get_session_messages(self, session_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/messages")
+
+    def get_session_diff(self, session_id: str, staged: bool = False) -> Dict[str, Any]:
+        qs = "?staged=true" if staged else ""
+        return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/diff{qs}")
+
+    def get_session_checkpoints(self, session_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/checkpoints")
+
+    def rewind_session(self, session_id: str, checkpoint: int) -> Dict[str, Any]:
+        return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/rewind", {"checkpoint": checkpoint})
+
+    def undo_session(self, session_id: str, steps: int = 1) -> Dict[str, Any]:
+        return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/undo", {"steps": steps})
+
+    def redo_session(self, session_id: str) -> Dict[str, Any]:
+        return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/redo", {})
+
+    def compact_session(self, session_id: str, focus: str = "") -> Dict[str, Any]:
+        return self._request("POST", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/compact", {"focus": focus})
+
+    def search_sessions(
+        self,
+        query: str,
+        project_only: bool = False,
+        role: Optional[str] = None,
+        file: Optional[str] = None,
+        max_age_days: Optional[int] = None,
+        limit: int = 10,
+        cwd: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"query": query, "project_only": project_only, "limit": limit}
+        if role:
+            body["role"] = role
+        if file:
+            body["file"] = file
+        if max_age_days is not None:
+            body["max_age_days"] = max_age_days
+        if cwd:
+            body["cwd"] = cwd
+        return self._request("POST", "/v1/sessions/search", body)
+
+    def get_session_excerpt(self, session_id: str, query: Optional[str] = None, max_chars: int = 10000) -> Dict[str, Any]:
+        params: Dict[str, str] = {"max_chars": str(max_chars)}
+        if query:
+            params["query"] = query
+        qs = urllib.parse.urlencode(params)
+        return self._request("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/excerpt?{qs}")
 
     def send_message(self, session_id: str, content: str) -> Dict[str, Any]:
         return self._request(
@@ -119,12 +227,7 @@ class LSCodeClient:
             {"content": content, "wait": False},
         )
 
-    def send_and_wait(
-        self,
-        session_id: str,
-        content: str,
-        timeout_secs: int = 300,
-    ) -> Dict[str, Any]:
+    def send_and_wait(self, session_id: str, content: str, timeout_secs: int = 300) -> Dict[str, Any]:
         return self._request(
             "POST",
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/messages",
@@ -153,12 +256,21 @@ class LSCodeClient:
             {},
         )
 
-    def stream_events(self, session_id: str) -> Iterator[SSEEvent]:
-        """Yields live SSEEvent frames from `/v1/sessions/<id>/events`."""
-        url = f"{self.base_url}/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events"
+    def stream_events(
+        self,
+        session_id: str,
+        last_event_id: Optional[Union[str, int]] = None,
+        after: Optional[Union[str, int]] = None,
+    ) -> Iterator[SSEEvent]:
+        """Yields live SSEEvent frames from `/v1/sessions/<id>/events` with gapless Last-Event-ID replay."""
+        resume = last_event_id if last_event_id is not None else after
+        qs = f"?after={urllib.parse.quote(str(resume), safe='')}" if resume is not None else ""
+        url = f"{self.base_url}/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events{qs}"
         hdrs: Dict[str, str] = {}
         if self.token:
             hdrs["Authorization"] = f"Bearer {self.token}"
+        if resume is not None:
+            hdrs["Last-Event-ID"] = str(resume)
         req = urllib.request.Request(url, headers=hdrs, method="GET")
         with urllib.request.urlopen(req, timeout=None) as resp:
             ev_id = ""
@@ -186,6 +298,23 @@ class LSCodeClient:
                     ev_type = line[6:].strip()
                 elif line.startswith("data:"):
                     data_lines.append(line[5:].strip())
+
+    # ---- Schedules ----
+
+    def list_schedules(self) -> Dict[str, Any]:
+        return self._request("GET", "/v1/schedules")
+
+    def create_schedule(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        return self._request("POST", "/v1/schedules", spec)
+
+    def toggle_schedule(self, schedule_id: str, enabled: bool) -> Dict[str, Any]:
+        return self._request("PATCH", f"/v1/schedules/{urllib.parse.quote(schedule_id, safe='')}", {"enabled": enabled})
+
+    def delete_schedule(self, schedule_id: str) -> Dict[str, Any]:
+        return self._request("DELETE", f"/v1/schedules/{urllib.parse.quote(schedule_id, safe='')}")
+
+    def run_schedule(self, schedule_id: str) -> Dict[str, Any]:
+        return self._request("POST", f"/v1/schedules/{urllib.parse.quote(schedule_id, safe='')}/run", {})
 
     # ---- BM25 Indexed Memory ----
 
@@ -229,7 +358,7 @@ class LSCodeClient:
             body["cwd"] = cwd
         return self._request("POST", "/v1/memory/search", body)
 
-    # ---- Skills & Self-Improvement ----
+    # ---- Skills & Autonomous Maintenance ----
 
     def list_skills(self, cwd: Optional[str] = None) -> Dict[str, Any]:
         qs = f"?cwd={urllib.parse.quote(cwd, safe='')}" if cwd else ""
@@ -244,11 +373,59 @@ class LSCodeClient:
             body["cwd"] = cwd
         return self._request("POST", "/v1/skills/consolidate", body)
 
+    def prune_skills(self, cwd: Optional[str] = None) -> Dict[str, Any]:
+        return self._request("POST", "/v1/skills/prune", {"cwd": cwd} if cwd else {})
+
+    def list_skill_snapshots(self, name: Optional[str] = None) -> Dict[str, Any]:
+        qs = f"?name={urllib.parse.quote(name, safe='')}" if name else ""
+        return self._request("GET", f"/v1/skills/snapshots{qs}")
+
+    def rollback_skill(self, name: str, snapshot_id: Optional[str] = None, cwd: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"name": name}
+        if snapshot_id:
+            body["snapshot_id"] = snapshot_id
+        if cwd:
+            body["cwd"] = cwd
+        return self._request("POST", "/v1/skills/rollback", body)
+
+    def list_skill_proposals(self, include_resolved: bool = False) -> Dict[str, Any]:
+        qs = "?all=true" if include_resolved else ""
+        return self._request("GET", f"/v1/skills/proposals{qs}")
+
+    def approve_skill_proposal(self, proposal_id: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"action": "approve"}
+        if cwd:
+            body["cwd"] = cwd
+        return self._request("POST", f"/v1/skills/proposals/{urllib.parse.quote(proposal_id, safe='')}", body)
+
+    def dismiss_skill_proposal(self, proposal_id: str) -> Dict[str, Any]:
+        return self._request("POST", f"/v1/skills/proposals/{urllib.parse.quote(proposal_id, safe='')}", {"action": "dismiss"})
+
     # ---- Plugins ----
 
     def list_plugins(self, cwd: Optional[str] = None) -> Dict[str, Any]:
         qs = f"?cwd={urllib.parse.quote(cwd, safe='')}" if cwd else ""
         return self._request("GET", f"/v1/plugins{qs}")
+
+    def create_plugin(self, plugin_id: str, scope: str = "personal", description: str = "", cwd: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"id": plugin_id, "scope": scope, "description": description}
+        if cwd:
+            body["cwd"] = cwd
+        return self._request("POST", "/v1/plugins", body)
+
+    def install_plugin(self, folder: str, scope: str = "personal", cwd: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"folder": folder, "scope": scope}
+        if cwd:
+            body["cwd"] = cwd
+        return self._request("POST", "/v1/plugins", body)
+
+    def remove_plugin(self, plugin_id: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+        qs = f"?cwd={urllib.parse.quote(cwd, safe='')}" if cwd else ""
+        return self._request("DELETE", f"/v1/plugins/{urllib.parse.quote(plugin_id, safe='')}{qs}")
+
+    def test_plugin(self, plugin_id: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+        qs = f"?cwd={urllib.parse.quote(cwd, safe='')}" if cwd else ""
+        return self._request("POST", f"/v1/plugins/{urllib.parse.quote(plugin_id, safe='')}/test{qs}", {})
 
     def toggle_plugin(self, plugin_id: str, enabled: bool) -> Dict[str, Any]:
         return self._request(
@@ -267,7 +444,7 @@ class LSCodeClient:
             body,
         )
 
-    # ---- Webhook Workflows ----
+    # ---- Webhook & Scheduled Workflows ----
 
     def list_workflows(self) -> Dict[str, Any]:
         return self._request("GET", "/v1/workflows")
@@ -275,10 +452,33 @@ class LSCodeClient:
     def create_workflow(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         return self._request("POST", "/v1/workflows", spec)
 
+    def toggle_workflow(self, id_or_slug: str, enabled: bool) -> Dict[str, Any]:
+        return self._request("POST", f"/v1/workflows/{urllib.parse.quote(id_or_slug, safe='')}/toggle", {"enabled": enabled})
+
+    def trigger_workflow(
+        self,
+        id_or_slug: str,
+        event: str = "manual",
+        payload: Optional[Dict[str, Any]] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/workflows/{urllib.parse.quote(id_or_slug, safe='')}/trigger",
+            {"event": event, "payload": payload or {}, "dry_run": dry_run},
+        )
+
+    def rotate_workflow_secret(self, id_or_slug: str, secret: Optional[str] = None) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/workflows/{urllib.parse.quote(id_or_slug, safe='')}/rotate-secret",
+            {"secret": secret} if secret else {},
+        )
+
     def delete_workflow(self, id_or_slug: str) -> Dict[str, Any]:
         return self._request("DELETE", f"/v1/workflows/{urllib.parse.quote(id_or_slug, safe='')}")
 
-    # ---- JSON-RPC 2.0 ----
+    # ---- JSON-RPC 2.0 (Single & Batch) ----
 
     def rpc(self, method: str, params: Optional[Dict[str, Any]] = None, req_id: int = 1) -> Any:
         res = self._request(
@@ -291,8 +491,234 @@ class LSCodeClient:
             raise LSCodeApiError(500, err.get("message", "JSON-RPC error"), err)
         return res.get("result") if isinstance(res, dict) else res
 
+    def rpc_batch(self, calls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        payload = [
+            {
+                "jsonrpc": "2.0",
+                "id": c.get("id", idx + 1),
+                "method": c["method"],
+                "params": c.get("params", {}),
+            }
+            for idx, c in enumerate(calls)
+        ]
+        return self._request("POST", "/v1/rpc", payload)
+
     @staticmethod
     def sign_webhook_body(secret: str, body: bytes) -> str:
         """Computes the `sha256=<hex>` header value for `X-LSCode-Signature-256`."""
         digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
         return f"sha256={digest}"
+
+
+class AsyncLSCodeClient:
+    """Asyncio wrapper around `LSCodeClient` using only Python stdlib (`asyncio.to_thread`)."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:4096", token: str = "", timeout: float = 60.0) -> None:
+        self._sync = LSCodeClient(base_url=base_url, token=token, timeout=timeout)
+        self.base_url = self._sync.base_url
+        self.token = self._sync.token
+
+    async def health(self) -> HealthResponse:
+        return await asyncio.to_thread(self._sync.health)
+
+    async def openapi(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.openapi)
+
+    async def create_session(self, **kwargs: Any) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.create_session, **kwargs)
+
+    async def get_session(self, session_id: str) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.get_session, session_id)
+
+    async def close_session(self, session_id: str) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.close_session, session_id)
+
+    async def send_message(self, session_id: str, content: str) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.send_message, session_id, content)
+
+    async def send_and_wait(self, session_id: str, content: str, timeout_secs: int = 300) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.send_and_wait, session_id, content, timeout_secs)
+
+    async def search_sessions(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.search_sessions, *args, **kwargs)
+
+    async def list_schedules(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.list_schedules)
+
+    async def create_schedule(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.create_schedule, spec)
+
+    async def list_plugins(self, cwd: Optional[str] = None) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.list_plugins, cwd)
+
+    async def list_workflows(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.list_workflows)
+
+    async def trigger_workflow(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._sync.trigger_workflow, *args, **kwargs)
+
+    async def rpc(self, method: str, params: Optional[Dict[str, Any]] = None, req_id: int = 1) -> Any:
+        return await asyncio.to_thread(self._sync.rpc, method, params, req_id)
+
+    async def rpc_batch(self, calls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self._sync.rpc_batch, calls)
+
+    async def stream_events(
+        self,
+        session_id: str,
+        last_event_id: Optional[Union[str, int]] = None,
+    ) -> AsyncIterator[SSEEvent]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Optional[Union[SSEEvent, BaseException]]] = asyncio.Queue()
+
+        def _pump() -> None:
+            try:
+                for ev in self._sync.stream_events(session_id, last_event_id=last_event_id):
+                    loop.call_soon_threadsafe(queue.put_nowait, ev)
+            except BaseException as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        task = asyncio.create_task(asyncio.to_thread(_pump))
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            task.cancel()
+
+
+class LSCodeServer:
+    """Managed `lscode serve --print-json` child process supporting `with` and `async with`."""
+
+    def __init__(
+        self,
+        binary: Optional[str] = None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        cwd: Optional[str] = None,
+        token: Optional[str] = None,
+        no_auth: bool = False,
+        env: Optional[Dict[str, str]] = None,
+        startup_timeout: float = 15.0,
+    ) -> None:
+        self.binary = binary or os.environ.get("LSCODE_BIN", "lscode")
+        self.host = host
+        self.port = port
+        self.cwd = cwd
+        self.token = token or ""
+        self.no_auth = no_auth
+        self.env = env
+        self.startup_timeout = startup_timeout
+        self.url: str = ""
+        self.version: str = ""
+        self.process: Optional[subprocess.Popen[str]] = None
+        self.client: Optional[LSCodeClient] = None
+        self.async_client: Optional[AsyncLSCodeClient] = None
+
+    def start(self) -> "LSCodeServer":
+        args = [self.binary, "serve", "--host", self.host, "--port", str(self.port), "--print-json"]
+        if self.cwd:
+            args.extend(["--cwd", self.cwd])
+        if self.no_auth:
+            args.append("--no-auth")
+        elif self.token:
+            args.extend(["--token", self.token])
+
+        proc_env = os.environ.copy()
+        if self.env:
+            proc_env.update(self.env)
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            env=proc_env,
+            creationflags=creationflags,
+        )
+        assert self.process.stdout is not None
+        deadline = time.monotonic() + self.startup_timeout
+        while time.monotonic() < deadline:
+            line = self.process.stdout.readline()
+            if not line:
+                if self.process.poll() is not None:
+                    err = self.process.stderr.read() if self.process.stderr else ""
+                    raise RuntimeError(f"`{self.binary} serve` exited early ({self.process.returncode}): {err.strip()}")
+                time.sleep(0.02)
+                continue
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                info = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if info.get("ok") and info.get("url"):
+                self.url = str(info["url"])
+                self.port = int(info.get("port", self.port))
+                self.version = str(info.get("version", ""))
+                if isinstance(info.get("token"), str):
+                    self.token = info["token"]
+                self.client = LSCodeClient(base_url=self.url, token=self.token)
+                self.async_client = AsyncLSCodeClient(base_url=self.url, token=self.token)
+                return self
+        self.close()
+        raise TimeoutError(f"Timed out waiting for `{self.binary} serve` readiness after {self.startup_timeout}s.")
+
+    def close(self) -> None:
+        proc = self.process
+        self.process = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        finally:
+            for stream in (proc.stdout, proc.stderr, proc.stdin):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def __enter__(self) -> "LSCodeServer":
+        return self.start()
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> "LSCodeServer":
+        return await asyncio.to_thread(self.start)
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        await asyncio.to_thread(self.close)
+
+
+def connect_or_spawn(
+    base_url: Optional[str] = None,
+    token: Optional[str] = None,
+    **server_kwargs: Any,
+) -> Union[LSCodeClient, LSCodeServer]:
+    """Returns a live `LSCodeClient` if `base_url` is reachable, or a started `LSCodeServer` otherwise."""
+    if base_url:
+        c = LSCodeClient(base_url=base_url, token=token or "", timeout=3.0)
+        try:
+            if c.health().get("ok"):
+                return LSCodeClient(base_url=base_url, token=token or "")
+        except Exception:
+            pass
+    return LSCodeServer(token=token, **server_kwargs).start()

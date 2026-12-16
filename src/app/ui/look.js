@@ -74,8 +74,8 @@ window.afterLoad = () => { syncEmpty(); foldAllUsers(); };
 // ---------- Settings: sections, and a list to move between them ----------
 S.settingsPage = "Work";
 // The sections in the order a person looks for them, under the short names the list shows.
-const PAGE_ORDER = ["Work", "rules", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "custom", "mcp", "memory", "servers", "dbs", "schedules", "hooks", "remote", "proxy", "About"];
-const PAGE_NAMES = { Work: "General", rules: "Permission rules", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", custom: "Commands & agents", mcp: "MCP servers", schedules: "Scheduled tasks", remote: "Remote control" };
+const PAGE_ORDER = ["Work", "rules", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "plugins", "custom", "mcp", "memory", "servers", "dbs", "schedules", "workflows", "hooks", "remote", "proxy", "About"];
+const PAGE_NAMES = { Work: "General", rules: "Permission rules", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", plugins: "Plugins", custom: "Commands & agents", mcp: "MCP servers", schedules: "Scheduled tasks", workflows: "Workflows", remote: "Remote control" };
 const PAGE_ICONS = {
   Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13"/>',
   Sounds: '<path d="M3 6.5v3h2.5L9 12.5v-9L5.5 6.5zM11.5 6a3 3 0 0 1 0 4"/>',
@@ -85,6 +85,7 @@ const PAGE_ICONS = {
   team: '<circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c0-2.2 1.8-3.6 4-3.6s4 1.4 4 3.6"/><circle cx="11.5" cy="6.2" r="1.7"/><path d="M11.5 9.5c1.6 0 3 1 3 2.8"/>',
   subscriptions: '<path d="M9.5 2 4 8.8h4.2L6.5 14 12 7.2H7.8z"/>',
   skills: '<path d="M8 2l1.8 3.7 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4L2.2 6.3l4-.6z"/>',
+  plugins: '<path d="M6.5 2.5h3v2.5h2.5v3h-1.8a1.5 1.5 0 0 0 0 3h1.8v2.5h-9v-11h3.5z"/>',
   custom: '<path d="M3 4.5L6.5 8 3 11.5M8 11.5h5"/>',
   providers: '<circle cx="5.2" cy="10.8" r="2.7"/><path d="M7.2 8.8 13 3M10.6 5.4l1.9 1.9M12 4l1.5 1.5"/>',
   local: '<rect x="2" y="2.5" width="12" height="8" rx="1.5"/><path d="M5.5 13.5h5M8 10.5v3"/>',
@@ -93,6 +94,7 @@ const PAGE_ICONS = {
   servers: '<rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/>',
   dbs: '<ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4"/>',
   schedules: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>',
+  workflows: '<path d="M3 4h4v3H3zM9 9h4v3H9zM7 5.5h3v3.5"/>',
   hooks: '<path d="M6 2.5v6a3 3 0 0 0 6 0M6 2.5h0M4 4.5l2-2 2 2"/>',
   remote: '<rect x="4.5" y="1.5" width="7" height="13" rx="1.5"/><path d="M7.5 12h1"/>',
   proxy: '<circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 2 2 10 0 12M8 2c-2 2-2 10 0 12"/>',

@@ -18,18 +18,37 @@ fn text<'a>(msg: &'a Value, key: &str) -> &'a str {
 pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool, in_service: bool) -> Value {
     match what {
         "skills" => {
-            let counts = crate::skills::usage_counts();
-            json!(crate::skills::discover_all(cwd).iter().map(|k| json!({
-                "name": k.name,
-                "about": k.description,
-                "origin": k.origin,
-                "on": crate::skills::is_on(k, settings),
-                "builtin": k.builtin.is_some(),
-                "path": if k.dir.as_os_str().is_empty() { String::new() } else { k.dir.join("SKILL.md").display().to_string() },
-                "parts": crate::skills::parts_of(k),
-                "tokens": crate::skills::approx_prompt_tokens(k),
-                "uses": counts.get(&k.name.to_ascii_lowercase()).copied().unwrap_or(0),
-            })).collect::<Vec<_>>())
+            let telemetry = crate::skills::load_telemetry();
+            let list: Vec<Value> = crate::skills::discover_all(cwd)
+                .iter()
+                .map(|k| {
+                    let t = telemetry.get(&k.name.to_ascii_lowercase());
+                    json!({
+                        "name": k.name,
+                        "about": k.description,
+                        "origin": k.origin,
+                        "on": crate::skills::is_on(k, settings),
+                        "builtin": k.builtin.is_some(),
+                        "path": if k.dir.as_os_str().is_empty() { String::new() } else { k.dir.join("SKILL.md").display().to_string() },
+                        "parts": crate::skills::parts_of(k),
+                        "tokens": crate::skills::approx_prompt_tokens(k),
+                        "uses": t.map(|x| x.uses).unwrap_or(0),
+                        "successes": t.map(|x| x.successes).unwrap_or(0),
+                        "failures": t.map(|x| x.failures).unwrap_or(0),
+                        "tool_errors": t.map(|x| x.tool_errors).unwrap_or(0),
+                        "last_error": t.map(|x| x.last_error.as_str()).unwrap_or(""),
+                    })
+                })
+                .collect();
+            let proposals = crate::skills::list_proposals(false);
+            let snapshots: Vec<_> = crate::skills::list_snapshots(None).into_iter().take(20).collect();
+            let audit = crate::skills::audit_skills(cwd);
+            json!({
+                "skills": list,
+                "proposals": proposals,
+                "snapshots": snapshots,
+                "audit": audit,
+            })
         }
         "mcp" => {
             let (saved, error) = match crate::mcp::McpConfig::read() {
@@ -80,7 +99,40 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
             let separate: Vec<&str> = ["playwright", "chrome-devtools"].into_iter().filter(|n| saved.servers.get(*n).is_some_and(|s| !settings.mcp_is_off(n, s.disabled))).collect();
             json!({ "extensions": crate::browser::own_extensions(), "profile": crate::browser::own_profile().display().to_string(), "separate": separate })
         }
-        "schedules" => json!(crate::schedule::load().iter().enumerate().map(|(i, j)| json!({ "n": i + 1, "when": crate::schedule::describe_when(&j.when), "folder": j.folder, "task": j.task, "mode": j.mode.label(), "last": j.last_result, "ran": j.last_run, "running": j.running, "run": crate::schedule::saved_run(j) })).collect::<Vec<_>>()),
+        "schedules" => {
+            let now = crate::history::now();
+            json!(crate::schedule::load().iter().enumerate().map(|(i, j)| {
+                let off = crate::schedule::resolve_tz_offset(j.timezone.as_deref());
+                let next_runs: Vec<String> = crate::schedule::next_fire_times(&j.when, now, j.timezone.as_deref(), 3)
+                    .into_iter()
+                    .filter_map(|ts| {
+                        use chrono::TimeZone;
+                        off.timestamp_opt(ts as i64, 0).single().map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                    })
+                    .collect();
+                json!({
+                    "n": i + 1,
+                    "id": j.id,
+                    "name": j.name,
+                    "when": crate::schedule::describe_when(&j.when),
+                    "folder": j.folder,
+                    "task": j.task,
+                    "mode": j.mode.label(),
+                    "enabled": j.enabled,
+                    "timezone": j.timezone,
+                    "max_retries": j.max_retries,
+                    "deliver_to": j.deliver_to,
+                    "on_success": j.on_success,
+                    "on_failure": j.on_failure,
+                    "next_runs": next_runs,
+                    "recent_runs": j.recent_runs,
+                    "last": j.last_result,
+                    "ran": j.last_run,
+                    "running": j.running,
+                    "run": crate::schedule::saved_run(j),
+                })
+            }).collect::<Vec<_>>())
+        }
         "hooks" => match crate::hooks::Hooks::load() {
             Ok(h) => json!({
                 "path": crate::hooks::Hooks::path().display().to_string(),
@@ -561,13 +613,38 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             if task.is_empty() {
                 return Err("Say what the task is.".to_string());
             }
-            let words: Vec<&str> = when.split_whitespace().collect();
-            let (timing, used) = crate::schedule::parse_when(&words)?;
-            if used != words.len() {
-                return Err("Give the time as: every 2h, every 30m, daily 09:00, weekdays 9:30, once 18:30 or once 2026-12-01 18:30.".to_string());
-            }
-            let job = crate::schedule::add(timing, cwd, task, mode)?;
+            let tz = msg.get("timezone").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let timing = if let Some(cron_expr) = msg.get("cron").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let exp = crate::schedule::expand_cron_macro(cron_expr).to_string();
+                crate::schedule::parse_cron_expr(&exp)?;
+                crate::schedule::When::Cron { expr: exp, tz: tz.clone() }
+            } else {
+                let words: Vec<&str> = when.split_whitespace().collect();
+                let (t, used) = crate::schedule::parse_when(&words)?;
+                if used != words.len() {
+                    return Err("Give the time as: every 2h, daily 09:00, weekdays 9:30, once 18:30, in 30m, @daily, or cron \"0 9 * * 1-5\".".to_string());
+                }
+                t
+            };
+            let opts = crate::schedule::JobOptions {
+                name: text(msg, "name").to_string(),
+                timezone: tz,
+                max_retries: msg.get("max_retries").and_then(Value::as_u64).unwrap_or(0) as u32,
+                retry_backoff_secs: msg.get("retry_backoff_secs").and_then(Value::as_u64).unwrap_or(30),
+                deliver_to: msg.get("deliver_to").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
+                on_success: msg.get("on_success").and_then(|v| serde_json::from_value(v.clone()).ok()),
+                on_failure: msg.get("on_failure").and_then(|v| serde_json::from_value(v.clone()).ok()),
+                ..Default::default()
+            };
+            let job = crate::schedule::add_with_options(timing, cwd, task, mode, opts)?;
             Ok(format!("Scheduled {}: it runs in {} with the {} mode. {}", crate::schedule::describe_when(&job.when), cwd.display(), mode.label(), crate::schedule::caution(mode)))
+        }
+        "schedule_toggle" => {
+            let target = msg.get("id").and_then(Value::as_str).map(str::to_string)
+                .unwrap_or_else(|| msg["n"].as_u64().unwrap_or(0).to_string());
+            let enabled = msg["enabled"].as_bool().unwrap_or(true);
+            let job = crate::schedule::set_enabled(&target, enabled)?;
+            Ok(format!("{} scheduled task {}.", if enabled { "Resumed" } else { "Paused" }, job.id))
         }
         "schedule_remove" => crate::schedule::remove(msg["n"].as_u64().unwrap_or(0) as usize).map(|j| format!("Removed: {}", crate::tools::clip(&j.task, 80))),
         "schedule_run" => crate::schedule::run_now(msg["n"].as_u64().unwrap_or(0) as usize).map(|j| format!("Starting now, in the background: {}", crate::tools::clip(&j.task, 80))),
@@ -656,10 +733,53 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             let p = crate::plugins::create_scaffold(cwd, scope, id, desc)?;
             Ok(format!("Created plugin \"{id}\" at {}.", p.display()))
         }
+        "plugin_install" => {
+            let folder = text(msg, "folder");
+            let scope = if msg["project"].as_bool().unwrap_or(false) { "project" } else { "personal" };
+            let loaded = crate::plugins::install_from_folder(cwd, Path::new(folder), scope)?;
+            Ok(format!("Installed plugin \"{}\" ({}).", loaded.manifest.id, loaded.origin))
+        }
+        "plugin_test" => {
+            let id = text(msg, "id");
+            let rep = crate::plugins::test_plugin(cwd, id)?;
+            let ok = rep["ok"].as_bool().unwrap_or(false);
+            let issues = rep["issues"].as_array().map(|a| a.len()).unwrap_or(0);
+            if ok {
+                Ok(format!("Plugin \"{id}\" validated cleanly ({} hooks, {} tools, {} commands).", rep["hooks"].as_u64().unwrap_or(0), rep["tools"].as_u64().unwrap_or(0), rep["commands"].as_u64().unwrap_or(0)))
+            } else {
+                Err(format!("Plugin \"{id}\" found {issues} issue(s): {}", rep["issues"]))
+            }
+        }
         "plugin_remove" => {
             let id = text(msg, "id");
             let removed = crate::plugins::remove_plugin(cwd, id)?;
             Ok(format!("Removed plugin \"{removed}\"."))
+        }
+        "skill_audit" => {
+            let rep = crate::skills::audit_skills(cwd);
+            Ok(rep.format_report())
+        }
+        "skill_prune" => {
+            let n = crate::skills::prune_orphan_stats(cwd)?;
+            Ok(format!("Pruned {n} orphaned skill telemetry entr{}.", if n == 1 { "y" } else { "ies" }))
+        }
+        "skill_consolidate" => {
+            let keep = text(msg, "keep");
+            let merge = text(msg, "merge");
+            crate::skills::consolidate_skills(cwd, keep, merge)
+        }
+        "skill_proposal_approve" => {
+            let id = text(msg, "id");
+            crate::skills::approve_proposal(cwd, id)
+        }
+        "skill_proposal_dismiss" => {
+            let id = text(msg, "id");
+            crate::skills::dismiss_proposal(id)
+        }
+        "skill_rollback" => {
+            let sk_name = text(msg, "name");
+            let snap = msg.get("snapshot_id").and_then(Value::as_str);
+            crate::skills::rollback_skill(cwd, sk_name, snap)
         }
         "workflow_add" => {
             let slug = text(msg, "slug").to_string();
@@ -673,6 +793,18 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             let prompt_template = text(msg, "prompt_template").to_string();
             let cooldown_secs = msg.get("cooldown_secs").and_then(Value::as_u64).unwrap_or(0);
             let notify = msg.get("notify").and_then(Value::as_bool).unwrap_or(true);
+            let timezone = msg.get("timezone").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let schedule = if let Some(s) = msg.get("schedule").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let words: Vec<&str> = s.split_whitespace().collect();
+                let (w, _) = crate::schedule::parse_when(&words)?;
+                Some(w)
+            } else {
+                None
+            };
+            let max_retries = msg.get("max_retries").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let conditions = msg.get("conditions").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            let on_success = msg.get("on_success").and_then(|v| serde_json::from_value(v.clone()).ok());
+            let on_failure = msg.get("on_failure").and_then(|v| serde_json::from_value(v.clone()).ok());
             let (wf, secret) = crate::workflows::add(crate::workflows::NewWorkflow {
                 slug,
                 name,
@@ -684,6 +816,13 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
                 cooldown_secs,
                 notify,
                 secret: None,
+                schedule,
+                timezone,
+                conditions,
+                max_retries,
+                on_success,
+                on_failure,
+                ..Default::default()
             })?;
             Ok(format!("Created workflow \"{}\" -> /v1/webhooks/{}. Signing secret: {secret}", wf.name, wf.slug))
         }
@@ -692,6 +831,23 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
             let enabled = msg["enabled"].as_bool().unwrap_or(true);
             let wf = crate::workflows::set_enabled(target, enabled)?;
             Ok(format!("Workflow \"{}\" {}.", wf.slug, if enabled { "enabled" } else { "disabled" }))
+        }
+        "workflow_trigger" => {
+            let target = text(msg, "target");
+            let ev = msg.get("event").and_then(Value::as_str).unwrap_or("manual");
+            let payload = msg.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let dry_run = msg.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            let out = crate::workflows::trigger_manual(target, ev, &payload, dry_run, None);
+            if out.accepted {
+                Ok(format!("{}{}", out.message, if out.prompt_preview.is_empty() { String::new() } else { format!(" Preview: {}", crate::tools::clip(&out.prompt_preview, 140)) }))
+            } else {
+                Err(out.message)
+            }
+        }
+        "workflow_rotate_secret" => {
+            let target = text(msg, "target");
+            let (wf, secret) = crate::workflows::rotate_secret(target, None)?;
+            Ok(format!("Rotated secret for \"{}\": {secret}", wf.slug))
         }
         "workflow_remove" => {
             let target = text(msg, "target");

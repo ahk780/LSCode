@@ -185,6 +185,17 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
             parameters: json!({ "type": "object", "properties": { "path": { "type": "string", "description": "Folder to list (default: the project folder)." } } }),
         },
         ToolDef {
+            name: "repo_map".into(),
+            description: "Fast one-shot architectural overview of an unfamiliar repository: returns detected build/test manifests, .gitignore-filtered directory layout, and top structural symbols (functions, classes, structs, traits, exports) per key source file. Call this FIRST when orienting in a new codebase.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Subfolder to map (default: project root)." },
+                    "max_files": { "type": "integer", "description": "Max source files to include symbols for (default 45, up to 120)." }
+                }
+            }),
+        },
+        ToolDef {
             name: "glob".into(),
             description: "Find files by name pattern, e.g. \"**/*.rs\" or \"src/**/*.{ts,tsx}\". Files ignored by .gitignore are skipped. Newest files first.".into(),
             parameters: json!({
@@ -688,9 +699,26 @@ fn apply_edit(original: &str, old: &str, new: &str, replace_all: bool) -> Result
             text.replace(old_n.as_ref(), new_n.as_ref())
         } else {
             let rest = &text[first + old_n.len()..];
-            if let Some(second) = rest.find(old_n.as_ref()) {
-                let extra = rest[second + old_n.len()..].matches(old_n.as_ref()).count();
-                return Err(format!("old_string appears {} times in the file. Add more surrounding lines to make it unique, or set replace_all to true.", 2 + extra));
+            if rest.contains(old_n.as_ref()) {
+                let mut match_lines: Vec<usize> = Vec::new();
+                let mut offset = 0usize;
+                while let Some(pos) = text[offset..].find(old_n.as_ref()) {
+                    let abs = offset + pos;
+                    let line_no = text[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                    match_lines.push(line_no);
+                    offset = abs + old_n.len().max(1);
+                }
+                let shown: String = match_lines
+                    .iter()
+                    .take(8)
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let suffix = if match_lines.len() > 8 { ", ..." } else { "" };
+                return Err(format!(
+                    "old_string appears {} times in the file (lines {shown}{suffix}). Add more surrounding lines to make it unique, or set replace_all to true.",
+                    match_lines.len()
+                ));
             }
             let mut out = String::with_capacity(text.len() - old_n.len() + new_n.len());
             out.push_str(&text[..first]);
@@ -809,6 +837,10 @@ pub fn prepare(name: &str, args: &Value, ctx: &ToolContext) -> Result<Prepared, 
         "list_dir" => {
             let p = resolve(cwd, arg_opt_str(args, "path").unwrap_or("."));
             Ok(Prepared { summary: format!("List {}", display_path(cwd, &p)), detail: None, access: Access::Read })
+        }
+        "repo_map" => {
+            let p = resolve(cwd, arg_opt_str(args, "path").unwrap_or("."));
+            Ok(Prepared { summary: format!("Map repository {}", display_path(cwd, &p)), detail: None, access: Access::Read })
         }
         "glob" => Ok(Prepared { summary: format!("Find files {}", arg_str(args, "pattern")?), detail: None, access: Access::Read }),
         "grep" => Ok(Prepared { summary: format!("Search for {}", clip(arg_str(args, "pattern")?, 60)), detail: None, access: Access::Read }),
@@ -1059,6 +1091,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutput 
             let (args, ctx) = (args.clone(), ctx.clone());
             tokio::task::spawn_blocking(move || list_dir(&args, &ctx)).await.unwrap_or_else(|e| Err(format!("Listing stopped unexpectedly: {e}")))
         }
+        "repo_map" => {
+            let (args, ctx) = (args.clone(), ctx.clone());
+            tokio::task::spawn_blocking(move || repo_map(&args, &ctx)).await.unwrap_or_else(|e| Err(format!("Repository map stopped unexpectedly: {e}")))
+        }
         "glob" => {
             let (args, ctx) = (args.clone(), ctx.clone());
             tokio::task::spawn_blocking(move || glob(&args, &ctx)).await.unwrap_or_else(|e| Err(format!("The search stopped unexpectedly: {e}")))
@@ -1087,10 +1123,22 @@ fn read_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     if p.is_dir() {
         return Err(format!("{} is a folder. Use list_dir.", display_path(&ctx.cwd, &p)));
     }
-    let file = std::fs::File::open(&p).map_err(|e| format!("Could not read {}: {}", p.display(), io_reason(&e)))?;
+    let file = std::fs::File::open(&p).map_err(|e| {
+        let mut msg = format!("Could not read {}: {}", p.display(), io_reason(&e));
+        if e.kind() == std::io::ErrorKind::NotFound {
+            let suggestions = suggest_similar_paths(&ctx.cwd, &p, 5);
+            if !suggestions.is_empty() {
+                msg.push_str(&format!("\nDid you mean one of:\n- {}", suggestions.join("\n- ")));
+            }
+        }
+        msg
+    })?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    render_file_slice(args, &p, file_len, BufReader::with_capacity(16 * 1024, file))
+}
+
+fn render_file_slice(args: &Value, p: &Path, file_len: u64, mut reader: impl BufRead) -> Result<String, String> {
     let skip_tail_count = file_len > 8 * 1024 * 1024;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
     {
         let peek = reader.fill_buf().map_err(|e| format!("Could not read {}: {}", p.display(), io_reason(&e)))?;
         if peek.is_empty() {
@@ -1599,20 +1647,61 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
             }
         }
         let mut search_from = cursor.min(file_lines.len());
+        let mut anchor_pos: Option<usize> = None;
         if !hunk.anchor.is_empty() {
-            if let Some(pos) = file_lines.iter().enumerate().skip(search_from).find(|(_, l)| l.trim() == hunk.anchor || l.contains(&hunk.anchor)).map(|(i, _)| i) {
-                search_from = pos;
-            } else if let Some(pos) = file_lines.iter().enumerate().find(|(_, l)| l.trim() == hunk.anchor || l.contains(&hunk.anchor)).map(|(i, _)| i) {
-                search_from = pos;
+            let find_anchor_hits = |start: usize, exact: bool| -> Vec<usize> {
+                file_lines
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .filter(|(_, l)| if exact { l.trim() == hunk.anchor } else { l.contains(&hunk.anchor) })
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            // Prefer exact trimmed matches from cursor forward, then exact anywhere, then substring matches.
+            let mut hits = find_anchor_hits(search_from, true);
+            if hits.is_empty() && search_from > 0 {
+                hits = find_anchor_hits(0, true);
             }
+            if hits.is_empty() {
+                hits = find_anchor_hits(search_from, false);
+            }
+            if hits.is_empty() && search_from > 0 {
+                hits = find_anchor_hits(0, false);
+            }
+            if hits.is_empty() {
+                let current_text = file_lines.join("\n");
+                let hint = closest_match_hint(&current_text, &hunk.anchor).unwrap_or_default();
+                return Err(format!(
+                    "{shown_path} (hunk #{}): patch anchor `{}` was not found in the file.{hint}",
+                    h_idx + 1,
+                    hunk.anchor
+                ));
+            }
+            if old_lines.is_empty() && hits.len() > 1 {
+                let lnos = hits.iter().take(6).map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "{shown_path} (hunk #{}): patch anchor `{}` matched {} places in the file (lines {lnos}) — include surrounding context lines or a more specific anchor.",
+                    h_idx + 1,
+                    hunk.anchor,
+                    hits.len()
+                ));
+            }
+            anchor_pos = Some(hits[0]);
+            search_from = hits[0];
         }
         if old_lines.is_empty() {
             let insert_at = if hunk.eof {
                 file_lines.len()
-            } else if !hunk.anchor.is_empty() && search_from < file_lines.len() {
-                search_from + 1
+            } else if let Some(pos) = anchor_pos {
+                pos + 1
+            } else if file_lines.is_empty() {
+                0
             } else {
-                search_from
+                return Err(format!(
+                    "{shown_path} (hunk #{}): pure insertion into a non-empty file requires surrounding context lines, a matching `@@ <anchor>`, or `*** End of File`.",
+                    h_idx + 1
+                ));
             };
             let added_len = new_lines.len();
             file_lines.splice(insert_at..insert_at, new_lines);
@@ -1940,22 +2029,85 @@ fn apply_patch(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     Ok(format!("Applied patch ({} operation{}): {}.", staged.report_items.len(), if staged.report_items.len() == 1 { "" } else { "s" }, staged.report_items.join(", ")))
 }
 
+/// Apply participant restrictions to each result before reading or disclosing it.
+/// Checking just the directory passed to grep would miss rules on files beneath it.
+type ReadFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+pub(crate) async fn filtered_read(name: &str, args: &Value, ctx: &ToolContext, allowed: ReadFilter) -> ToolOutput {
+    let (name, args, ctx) = (name.to_owned(), args.clone(), ctx.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        let root = resolve(&ctx.cwd, arg_opt_str(&args, "path").unwrap_or("."));
+        if !allowed(&root) {
+            return Err("This path is unavailable to this participant.".to_string());
+        }
+        match name.as_str() {
+            "read_file" => {
+                // Redact the entire document first. Slicing before redaction can
+                // expose the middle of a multi-line key without its delimiters.
+                if !root.is_file() || is_binary_ext(&root) {
+                    return Err("Choose an ordinary project text file.".into());
+                }
+                const LIMIT: u64 = 5_000_000;
+                let mut text = String::new();
+                std::fs::File::open(&root).and_then(|f| f.take(LIMIT + 1).read_to_string(&mut text))
+                    .map_err(|_| "Could not read this file as text.")?;
+                if text.len() as u64 > LIMIT || text.contains('\0') {
+                    return Err("This file is too large or contains binary data.".into());
+                }
+                let redacted = crate::secrets::guard(text, false);
+                render_file_slice(&args, &root, redacted.len() as u64, redacted.as_bytes())
+            }
+            "list_dir" => list_dir_filtered(&args, &ctx, Some(allowed)),
+            "glob" => glob_filtered(&args, &ctx, Some(allowed)),
+            "grep" => grep_filtered(&args, &ctx, Some(allowed)),
+            "repo_map" => repo_map_in(&ctx.cwd, &args, &ctx.cancel, Some(allowed)),
+            _ => Err("Only project reads are available.".into()),
+        }
+    }).await;
+    match result {
+        Ok(Ok(text)) => ToolOutput::ok(text),
+        Ok(Err(e)) => ToolOutput::err(e),
+        Err(e) => ToolOutput::err(format!("Project read stopped: {e}")),
+    }
+}
+
 fn list_dir(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    list_dir_filtered(args, ctx, None)
+}
+
+fn list_dir_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -> Result<String, String> {
     let p = resolve(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
-    let rd = std::fs::read_dir(&p).map_err(|e| format!("Could not list {}: {}", display_path(&ctx.cwd, &p), io_reason(&e)))?;
     let mut dirs = Vec::new();
     let mut files = Vec::new();
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let is_dir = match e.file_type() {
-            Ok(t) if t.is_dir() => true,
-            Ok(t) if t.is_symlink() => std::fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false),
-            _ => false,
-        };
-        if is_dir {
-            dirs.push(format!("{name}/"));
-        } else {
-            files.push(name);
+    if let Some(accept) = allowed {
+        if !p.is_dir() {
+            return Err("Choose a project folder to list.".into());
+        }
+        for entry in WalkBuilder::new(&p).require_git(false).max_depth(Some(1)).build().flatten().skip(1) {
+            if !accept(entry.path()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_some_and(|t| t.is_dir()) {
+                dirs.push(format!("{name}/"));
+            } else {
+                files.push(name);
+            }
+        }
+    } else {
+        let rd = std::fs::read_dir(&p).map_err(|e| format!("Could not list {}: {}", display_path(&ctx.cwd, &p), io_reason(&e)))?;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_dir = match e.file_type() {
+                Ok(t) if t.is_dir() => true,
+                Ok(t) if t.is_symlink() => std::fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false),
+                _ => false,
+            };
+            if is_dir {
+                dirs.push(format!("{name}/"));
+            } else {
+                files.push(name);
+            }
         }
     }
     dirs.sort_by_key(|s| s.to_lowercase());
@@ -1983,9 +2135,12 @@ fn list_dir(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     Ok(out)
 }
 
-fn walk_builder(root: &Path) -> WalkBuilder {
+fn walk_builder(root: &Path, allowed: Option<ReadFilter>) -> WalkBuilder {
     let mut b = WalkBuilder::new(root);
-    b.hidden(false).filter_entry(|e| {
+    b.require_git(allowed.is_none()).hidden(false).filter_entry(move |e| {
+        if allowed.as_ref().is_some_and(|accept| !accept(e.path())) {
+            return false;
+        }
         if e.depth() == 0 {
             return true;
         }
@@ -1999,7 +2154,7 @@ fn walk_builder(root: &Path) -> WalkBuilder {
 }
 
 /// Known binary file extensions skipped in `grep` before paying an `fs::read` syscall.
-fn is_binary_ext(path: &Path) -> bool {
+pub(crate) fn is_binary_ext(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
     matches!(
         ext.to_ascii_lowercase().as_str(),
@@ -2014,6 +2169,10 @@ fn is_binary_ext(path: &Path) -> bool {
 }
 
 fn glob(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    glob_filtered(args, ctx, None)
+}
+
+fn glob_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -> Result<String, String> {
     let pattern = arg_str(args, "pattern")?;
     let root = resolve(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
     if !root.exists() {
@@ -2039,7 +2198,7 @@ fn glob(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         }
     }
     const MAX_GLOB_SCAN_HITS: usize = 4_000;
-    walk_builder(&root).build_parallel().run(|| {
+    walk_builder(&root, allowed).build_parallel().run(|| {
         let matcher = matcher.clone();
         let cancelled = cancelled.clone();
         let hit_count = hit_count.clone();
@@ -2083,7 +2242,12 @@ fn glob(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     if hits.is_empty() {
         return Ok("No files match.".to_string());
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    hits.sort_by(|a, b| {
+        path_priority(&a.1)
+            .cmp(&path_priority(&b.1))
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let extra = hits.len().saturating_sub(200);
     let mut out = hits.into_iter().take(200).map(|h| h.1).collect::<Vec<_>>().join("\n");
     if capped.load(Ordering::Relaxed) {
@@ -2095,6 +2259,13 @@ fn glob(args: &Value, ctx: &ToolContext) -> Result<String, String> {
 }
 
 fn grep(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    grep_filtered(args, ctx, None)
+}
+
+fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -> Result<String, String> {
+    // Redact before adding "path:line:" prefixes, which would obscure assignment
+    // patterns such as API_KEY=... from the usual tool-output guard.
+    let scoped = allowed.is_some();
     let raw_pattern = arg_str(args, "pattern")?;
     let literal = args.get("literal").and_then(Value::as_bool).unwrap_or(false);
     let files_only = args.get("files_only").and_then(Value::as_bool).unwrap_or(false);
@@ -2150,6 +2321,7 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String, String> {
             }
         }
         let text = String::from_utf8_lossy(&bytes);
+        let text = if scoped { std::borrow::Cow::Owned(crate::secrets::redact(&text).0) } else { text };
         if files_only {
             return Ok(if re.is_match(&text) { shown } else { "No matches.".to_string() });
         }
@@ -2212,7 +2384,7 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let cwd = ctx.cwd.clone();
     let cancel = ctx.cancel.clone();
-    walk_builder(&root).build_parallel().run(|| {
+    walk_builder(&root, allowed).build_parallel().run(|| {
         let re = re.clone();
         let bytes_re = bytes_re.clone();
         let filter = filter.clone();
@@ -2258,6 +2430,7 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String, String> {
                 }
             }
             let text = String::from_utf8_lossy(&bytes);
+            let text = if scoped { std::borrow::Cow::Owned(crate::secrets::redact(&text).0) } else { text };
             let mut shown: Option<String> = None;
             let mut file_hits: Vec<(String, bool)> = Vec::new();
             if files_only {
@@ -2772,6 +2945,206 @@ pub fn clip_middle(s: &str, max: usize) -> String {
     format!("{}\n... ({} characters left out) ...\n{}", &s[..head_end], n - max, &s[tail_start..])
 }
 
+/// Tail-biased clipping (`1/3` head + `2/3` tail) for test suites & compiler outputs whose failing
+/// assertions and summary appear at the end of stdout/stderr.
+pub fn clip_tail_heavy(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    if s.is_ascii() {
+        let n = s.len();
+        let head_len = max / 3;
+        let tail_len = max.saturating_sub(head_len);
+        return format!("{}\n... ({} characters left out) ...\n{}", &s[..head_len], n - max, &s[n - tail_len..]);
+    }
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let head_chars = max / 3;
+    let tail_chars = max.saturating_sub(head_chars);
+    let head_end = s.char_indices().nth(head_chars).map(|(i, _)| i).unwrap_or(s.len());
+    let tail_start = s.char_indices().rev().nth(tail_chars.saturating_sub(1)).map(|(i, _)| i).unwrap_or(s.len());
+    format!("{}\n... ({} characters left out) ...\n{}", &s[..head_end], n - max, &s[tail_start..])
+}
+
+fn path_priority(rel: &str) -> u8 {
+    let low = rel.replace('\\', "/").to_ascii_lowercase();
+    if low.starts_with("src/") || low.starts_with("lib/") || low.starts_with("app/") || low.starts_with("pkg/") || low.starts_with("cmd/") || low.starts_with("internal/") {
+        0
+    } else if low.starts_with("test") || low.contains("/test") || low.ends_with("_test.go") || low.ends_with("_test.rs") || low.contains(".test.") || low.contains(".spec.") {
+        1
+    } else if low.contains("fixture") || low.contains("snapshot") || low.contains("generated") || low.ends_with(".lock") || low.ends_with("-lock.json") {
+        3
+    } else {
+        2
+    }
+}
+
+fn suggest_similar_paths(cwd: &Path, missing: &Path, limit: usize) -> Vec<String> {
+    let want_name = missing.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let want_stem = missing.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if want_name.is_empty() && want_stem.is_empty() {
+        return Vec::new();
+    }
+    let walker = ignore::WalkBuilder::new(cwd)
+        .hidden(false)
+        .max_depth(Some(8))
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | "__pycache__" | ".venv")
+        })
+        .build();
+    let mut scored: Vec<(u32, String)> = Vec::new();
+    let mut scanned = 0usize;
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        scanned += 1;
+        if scanned > 3_000 {
+            break;
+        }
+        let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let fstem = entry.path().file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let score = if fname == want_name {
+            100
+        } else if !want_stem.is_empty() && fstem == want_stem {
+            85
+        } else if !want_name.is_empty() && (fname.contains(&want_name) || want_name.contains(&fname)) {
+            65
+        } else if !want_stem.is_empty() && want_stem.len() >= 3 && (fstem.contains(&want_stem) || want_stem.contains(&fstem)) {
+            45
+        } else {
+            0
+        };
+        if score > 0 {
+            scored.push((score, display_path(cwd, entry.path())));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
+pub fn repo_map_standalone(cwd: &Path, args: &Value) -> ToolOutput {
+    let cancel = CancellationToken::new();
+    match repo_map_in(cwd, args, &cancel, None) {
+        Ok(s) => ToolOutput::ok(s),
+        Err(e) => ToolOutput::err(e),
+    }
+}
+
+fn repo_map(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    repo_map_in(&ctx.cwd, args, &ctx.cancel, None)
+}
+
+fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Option<ReadFilter>) -> Result<String, String> {
+    let root = resolve(cwd, arg_opt_str(args, "path").unwrap_or("."));
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder.", display_path(cwd, &root)));
+    }
+    let max_files = (arg_u64(args, "max_files").unwrap_or(45) as usize).clamp(5, 120);
+    let walker = ignore::WalkBuilder::new(&root)
+        .require_git(allowed.is_none())
+        .hidden(false)
+        .max_depth(Some(7))
+        .filter_entry(move |e| {
+            if allowed.as_ref().is_some_and(|accept| !accept(e.path())) {
+                return false;
+            }
+            let n = e.file_name().to_string_lossy();
+            !matches!(
+                n.as_ref(),
+                ".git" | "node_modules" | "target" | ".next" | ".nuxt" | "dist" | "build" | "__pycache__" | ".venv" | "venv" | ".mypy_cache" | ".pytest_cache" | "coverage" | ".turbo" | ".cache"
+            )
+        })
+        .build();
+
+    let mut manifests: Vec<String> = Vec::new();
+    let mut all_files: Vec<(u8, String, PathBuf)> = Vec::new();
+    let mut dirs_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut total_files = 0usize;
+
+    for entry in walker.flatten() {
+        if cancel.is_cancelled() {
+            return Err("Stopped.".to_string());
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        total_files += 1;
+        if total_files > 4_000 {
+            break;
+        }
+        let rel = display_path(cwd, entry.path()).replace('\\', "/");
+        if let Some(parent) = rel.rsplit_once('/').map(|(d, _)| d) {
+            if dirs_seen.len() < 40 {
+                dirs_seen.insert(parent.to_string());
+            }
+        }
+        let fname = entry.file_name().to_string_lossy();
+        if matches!(
+            fname.as_ref(),
+            "Cargo.toml" | "package.json" | "tsconfig.json" | "pyproject.toml" | "pytest.ini" | "setup.py" | "go.mod"
+                | "pom.xml" | "build.gradle" | "build.gradle.kts" | "Makefile" | "CMakeLists.txt" | "AGENTS.md" | "CLAUDE.md" | "LSCODE.md"
+        ) && manifests.len() < 20
+        {
+            manifests.push(rel.clone());
+        }
+        let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_src = matches!(
+            ext.as_str(),
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart"
+        );
+        if is_src {
+            all_files.push((path_priority(&rel), rel, entry.path().to_path_buf()));
+        }
+    }
+
+    manifests.sort();
+    all_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out = format!("Repository map for {} ({total_files}{} files, {} source files)\n", display_path(cwd, &root), if total_files > 4_000 { "+" } else { "" }, all_files.len());
+    if !manifests.is_empty() {
+        out.push_str(&format!("\nManifests & instructions:\n- {}\n", manifests.join("\n- ")));
+    }
+    if !dirs_seen.is_empty() {
+        let top_dirs: Vec<&String> = dirs_seen.iter().take(25).collect();
+        out.push_str(&format!("\nKey directories:\n  {}\n", top_dirs.into_iter().cloned().collect::<Vec<_>>().join(", ")));
+    }
+    out.push_str("\nSource files & key symbols:\n");
+    let mut chars_used = out.len();
+    for (_, rel, full) in all_files.iter().take(max_files) {
+        let meta_len = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+        let syms = if meta_len <= 256 * 1024 {
+            let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            std::fs::read_to_string(&full)
+                .ok()
+                .map(|txt| crate::lsp::extract_symbols_from_text(&ext, &txt))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let line = if syms.is_empty() {
+            format!("- {rel}\n")
+        } else {
+            let preview: Vec<String> = syms.iter().take(10).map(|s| format!("{} {}:{}", s.kind, s.name, s.line)).collect();
+            let extra = if syms.len() > 10 { format!(" (+{})", syms.len() - 10) } else { String::new() };
+            format!("- {rel}: {}{extra}\n", preview.join(", "))
+        };
+        if chars_used + line.len() > 14_000 {
+            out.push_str("... (map truncated for token budget — pass `path` to zoom into a subfolder)\n");
+            break;
+        }
+        chars_used += line.len();
+        out.push_str(&line);
+    }
+    if all_files.len() > max_files {
+        out.push_str(&format!("... and {} more source files (pass `path` or use `glob`/`grep` to inspect).\n", all_files.len() - max_files));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3137,6 +3510,55 @@ mod tests {
         let multi_body = std::fs::read_to_string(dir.join("src/multi.rs")).unwrap();
         assert!(multi_body.contains("10") && multi_body.contains("20"), "{multi_body}");
         assert!(!dir.join("src/obsolete.rs").exists(), "deleted file must be gone");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_missing_ambiguous_and_unanchored_insertions() {
+        let dir = std::env::temp_dir().join(format!("lscode-patch-anchor-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let original = "fn alpha() -> i32 {\n    1\n}\n\nfn beta() -> i32 {\n    2\n}\n";
+        std::fs::write(dir.join("src/lib.rs"), original).unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            api: crate::api::Api::new(None).unwrap(),
+            cancel: CancellationToken::new(),
+            jobs: crate::background::Jobs::default(),
+            proxy: crate::settings::ProxyMode::Off,
+            progress: None,
+        };
+
+        // 1. Missing anchor on pure insertion must FAIL and leave file untouched (never insert at line 1!).
+        let missing_pure = "*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn does_not_exist()\n+    let bad = 99;\n*** End Patch";
+        let out1 = execute("apply_patch", &json!({ "patch": missing_pure }), &ctx).await;
+        assert!(!out1.ok && out1.content.contains("not found"), "missing anchor must fail: {}", out1.content);
+        assert_eq!(std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(), original);
+
+        // 2. Missing anchor on context edit must ALSO fail (never silently edit another function!).
+        let missing_ctx = "*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn nonexistent()\n-    1\n+    99\n*** End Patch";
+        let out2 = execute("apply_patch", &json!({ "patch": missing_ctx }), &ctx).await;
+        assert!(!out2.ok && out2.content.contains("not found"), "missing anchor with context must fail: {}", out2.content);
+        assert_eq!(std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(), original);
+
+        // 3. Pure insertion into non-empty file with NO anchor, NO context, NO EOF must fail!
+        let unanchored = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n+// orphan line\n*** End Patch";
+        let out3 = execute("apply_patch", &json!({ "patch": unanchored }), &ctx).await;
+        assert!(!out3.ok && out3.content.contains("pure insertion"), "unanchored insertion must fail: {}", out3.content);
+        assert_eq!(std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(), original);
+
+        // 4. Ambiguous anchor matching 2 lines (`-> i32 {`) for pure insertion must fail!
+        let ambiguous = "*** Begin Patch\n*** Update File: src/lib.rs\n@@ -> i32 {\n+    let dup = 0;\n*** End Patch";
+        let out4 = execute("apply_patch", &json!({ "patch": ambiguous }), &ctx).await;
+        assert!(!out4.ok && out4.content.contains("matched 2 places"), "ambiguous anchor must fail: {}", out4.content);
+        assert_eq!(std::fs::read_to_string(dir.join("src/lib.rs")).unwrap(), original);
+
+        // 5. Valid unique anchor pure insertion places the line right after the anchor!
+        let valid = "*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn beta() -> i32 {\n+    // right inside beta\n*** End Patch";
+        let out5 = execute("apply_patch", &json!({ "patch": valid }), &ctx).await;
+        assert!(out5.ok, "valid unique anchor must succeed: {}", out5.content);
+        let updated = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+        assert!(updated.contains("fn beta() -> i32 {\n    // right inside beta\n    2\n"), "{updated}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

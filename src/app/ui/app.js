@@ -395,7 +395,7 @@ const Kept = {
 function recovered() {
   const kept = Kept.read();
   const input = $("input");
-  if (kept.draft && !input.value) { input.value = kept.draft; grow(); }
+  if (!window.collaboration?.recover(kept) && kept.draft && !input.value) { input.value = kept.draft; grow(); }
   // The Crew and Channels pages are drawn by scripts that load after this one.
   const crew = () => { if (window.crewPage) window.crewPage.show(true); else setTimeout(crew, 200); };
   if (kept.crew) crew();
@@ -424,6 +424,21 @@ const short = (p) => { const parts = String(p).split(/[\\/]/).filter(Boolean); r
 // While a conversation is built out of sight nothing is measured and nothing is scrolled: asking
 // where the end is after every line is what made a long one slow to open and scroll past the eye.
 const atBottom = () => { if (S.loading) return true; const s = $("scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 60; };
+// Inspecting a team pauses automatic scrolling even if the entire chat still
+// fits on screen. A layout or focus scroll must not re-arm it on the next frame.
+let viewedTeam = null;
+function viewTeamInChat(card) {
+  viewedTeam = card;
+  card.classList.add("is-viewing");
+  S.stick = false;
+  $("to-bottom").hidden = false;
+}
+function resumeFollowing() {
+  viewedTeam?.classList.remove("is-viewing");
+  viewedTeam = null;
+  S.stick = true;
+  $("to-bottom").hidden = true;
+}
 let followRaf = 0;
 let autoScrollUntil = 0;
 function followNow() {
@@ -634,9 +649,18 @@ function setStatus(text) { $("status-text").textContent = text; }
 function setBusy(on) {
   S.busy = on;
   $("status").hidden = !on;
-  $("input").placeholder = on ? "Write to the AI while it works; it takes your message in at its next step" : "Describe a task and press Enter";
+  drawPlaceholder();
   if (on) { S.started = Date.now(); setStatus("Thinking"); tick(); }
   drawSend();
+}
+function drawPlaceholder() {
+  if (window.collaboration?.hasQueued()) {
+    $("input").placeholder = "Team message queued. You can draft another message here.";
+    return;
+  }
+  $("input").placeholder = S.busy
+    ? window.collaboration?.hasTeam() ? "Queue a follow-up for the team after this turn" : "Write to the AI while it works; it takes your message in at its next step"
+    : "Describe a task and press Enter";
 }
 // One button: it sends, and while the AI works and nothing is written it stops the task instead.
 function stopsNow() { return S.busy && !$("input").value.trim() && !S.attached.length; }
@@ -644,7 +668,8 @@ function drawSend() {
   const b = $("send"), stopping = stopsNow();
   b.classList.toggle("stopping", stopping);
   b.setAttribute("aria-label", stopping ? "Stop" : "Send");
-  b.title = stopping ? "Stop the task (Esc, then Esc)" : S.busy ? "Send to the AI while it works (Enter)" : "Send (Enter)";
+  b.title = stopping ? "Stop the task (Esc, then Esc)" : S.busy && window.collaboration?.hasTeam()
+    ? "Queue for the team (Enter)" : S.busy ? "Send to the AI while it works (Enter)" : "Send (Enter)";
 }
 function tick() {
   // One clock, however many tasks a conversation that is opened again says it has started.
@@ -739,9 +764,8 @@ function endLoad() {
   const stayed = main.classList.contains("holding") && !full;
   $("welcome").hidden = full;
   if (window.afterLoad) window.afterLoad();
-  S.stick = true;
+  resumeFollowing();
   s.scrollTop = s.scrollHeight;
-  $("to-bottom").hidden = true;
   main.classList.remove("swapping", "holding", "slow");
   clearTimeout(Load.arrived);
   if (!stayed) {
@@ -769,8 +793,10 @@ function onEvent(ev) {
   switch (kind) {
     // A task began in the conversation on screen. Not held back until its state has arrived: a
     // conversation opened while it works says it has started before it says which one it is.
-    case "TurnStarted": setBusy(true); break;
+    case "TurnStarted": window.collaboration?.dismissRecovery(); setBusy(true); break;
+    case "Collaboration": window.collaboration.event(v); break;
     case "UserMessage":
+      if (!S.replaying) window.collaboration?.accepted(v);
       if (!S.replaying && S.own[0] === v) { S.own.shift(); document.querySelectorAll(".msg-user.queued").forEach((m) => { if ((m.dataset.raw ?? m.firstChild?.textContent) === v) { m.classList.remove("queued"); m.querySelector(".when")?.remove(); } }); }
       else { endStream(); userMessage(v, false); }
       if (v && !String(v).trim().startsWith("/")) S.lastUserPrompt = String(v).trim();
@@ -869,6 +895,7 @@ function onEvent(ev) {
       if (S.opening && !S.opening.fresh) endLoad();
       break;
     case "TurnFinished":
+      window.collaboration?.turnFinished(v);
       if ($("attention").classList.contains("calm")) $("attention").hidden = true;
       setBusy(false); endStream(); endThinking();
       S.question = null; S.permission = null; drawSheet();
@@ -886,6 +913,7 @@ function onEvent(ev) {
       if (v.repeat && v.repeat.prompt) S.lastRepeatPrompt = v.repeat.prompt;
       if (v.settings) S.settings = { ...S.settings, ...v.settings };
       if (v.cwd) S.cwd = v.cwd;
+      window.collaboration?.sessionChanged();
       drawTop();
       if (!$("settings").hidden) drawSettingsIfChanged();
       if (window.drawActivity) window.drawActivity();
@@ -899,6 +927,7 @@ function onEvent(ev) {
       if (window.drawRepeatBar) window.drawRepeatBar();
       break;
     case "Cleared":
+      window.collaboration?.reset();
       // Either a new conversation, or a saved one that follows at once. Which of the two is known
       // a moment later, so the page is drawn then: an empty one is not flashed in between.
       // Its task list is its own: the one on screen goes, and comes back when its conversation does.
@@ -1051,6 +1080,10 @@ function loadPinnedModels() {
 }
 function savePinnedModels(set) {
   try { localStorage.setItem("lscode:pinned_models", JSON.stringify([...set])); } catch (_) {}
+  // A pin can change in the collaborator or crew picker while the chat menu is closed.
+  const menu = $("model-select").querySelector(".menu");
+  delete menu.dataset.sig;
+  menu.dataset.dirty = "1";
 }
 const EFFORT_HINTS = {
   default: "Balanced speed & depth",
@@ -1142,6 +1175,7 @@ function drawTop() {
   const model = S.models.find((m) => m.id === st.model);
   $("model-name").textContent = model ? model.name || model.id : st.model || "Choose a model";
   drawModelButtonEffort(model, st);
+  window.collaboration?.syncLead();
   drawWelcomeSetup();
   // The task list that stays in the panel is only the open conversation's own.
   if (S.planFor && st.session && S.planFor !== st.session) drawPlanOf(st.session);
@@ -1171,10 +1205,52 @@ function drawModelMenu(menu, st) {
   menu.dataset.sig = sig;
   menu.textContent = "";
 
+  const { counts } = buildModelPicker(menu, {
+    current: st.model, chat: true,
+    onPick: (m) => { post({ t: "model", id: m.id }); closeMenus(); },
+  });
+
+  const effortHost = el("div", "menu-effort");
+  effortHost.hidden = true;
+  effortHost.addEventListener("click", (e) => e.stopPropagation());
+  menu.appendChild(effortHost);
+
+  if (S.boot && !S.boot.signedIn) {
+    const cloudBtn = el("button", "menu-cloud-cta");
+    cloudBtn.type = "button";
+    cloudBtn.append(el("span", "n", "Sign in to LessStrict"), el("span", "d", "Unlock hosted cloud models & free offers →"));
+    cloudBtn.addEventListener("click", () => { closeMenus(); openSignIn(true); });
+    menu.appendChild(cloudBtn);
+  }
+
+  const foot = el("div", "menu-more-row");
+  const makeFootBtn = (label, count, svg, page, extraCls) => {
+    const b = el("button", "menu-more-btn" + (extraCls ? ` ${extraCls}` : ""));
+    b.type = "button";
+    const ic = el("span", "menu-foot-ico");
+    ic.innerHTML = svg;
+    b.append(ic, el("span", "", label));
+    if (count > 0) b.appendChild(el("span", "menu-foot-n", String(count)));
+    b.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage(page); });
+    return b;
+  };
+  foot.append(
+    makeFootBtn("Subscriptions", counts.sub, '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 1.8L3.6 9h4.2L6.8 14.2 12.4 7H8.2z"/></svg>', "subscriptions", ""),
+    makeFootBtn("Local", counts.local, '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="7.6" rx="1.5"/><path d="M5.5 13h5M8 10.6V13"/></svg>', "local", ""),
+    makeFootBtn("API keys", counts.byok, '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.6" cy="8" r="2.8"/><path d="M8.4 8h5.4M11.6 8v2.2M13.6 8v1.6"/></svg>', "providers", "menu-more")
+  );
+  menu.appendChild(foot);
+}
+// Shared model browser. The caller owns the selection, so adding a collaborator
+// cannot change the chat model, effort, or connection settings.
+function buildModelPicker(menu, { current = null, chat = false, onPick, decorate, initial = {} }) {
+  const all = S.models;
+  const pinned = loadPinnedModels();
+  menu.replaceChildren();
   const counts = { cloud: 0, sub: 0, local: 0, team: 0, byok: 0 };
   for (const m of all) counts[modelSource(m)]++;
-  let activeTab = "all";
-  let typedQuery = "";
+  let activeTab = initial.tab || "all";
+  let typedQuery = initial.query || "";
 
   const headBox = el("div", "menu-find");
   headBox.addEventListener("click", (e) => e.stopPropagation());
@@ -1183,6 +1259,7 @@ function drawModelMenu(menu, st) {
   searchIco.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.6 10.6L14 14"/></svg>';
   const find = el("input", "field menu-search-input");
   find.type = "search";
+  find.value = typedQuery;
   find.placeholder = all.length ? `Search ${all.length} models, providers, or capabilities…` : "No models connected yet";
   find.setAttribute("aria-label", "Find a model");
   find.autocomplete = "off";
@@ -1211,11 +1288,12 @@ function drawModelMenu(menu, st) {
   const CHECK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
 
   const renderRow = (m) => {
-    const isCurrent = m.id === st.model;
+    const isCurrent = m.id === current;
     const isPinned = pinned.has(m.id);
     const brand = modelBrand(m);
     const row = el("div", "m-row" + (isCurrent ? " on" : "") + (isPinned ? " pinned" : ""));
 
+    row.dataset.model = m.id;
     const pick = el("button", "m-pick");
     pick.type = "button";
     if (isCurrent) pick.setAttribute("aria-current", "true");
@@ -1265,25 +1343,33 @@ function drawModelMenu(menu, st) {
     ck.setAttribute("aria-hidden", "true");
     if (isCurrent) ck.innerHTML = CHECK_SVG;
     pick.appendChild(ck);
-    pick.addEventListener("click", () => { post({ t: "model", id: m.id }); closeMenus(); });
+    pick.addEventListener("click", (e) => {
+      e.stopPropagation();
+      onPick(m);
+    });
 
     const pin = el("button", "m-pin" + (isPinned ? " on" : ""));
     pin.type = "button";
     pin.title = isPinned ? "Unpin model" : "Pin to top";
     pin.setAttribute("aria-label", isPinned ? `Unpin ${m.name || m.id}` : `Pin ${m.name || m.id}`);
+    pin.setAttribute("aria-pressed", String(isPinned));
     pin.innerHTML = STAR_SVG;
     pin.addEventListener("click", (e) => {
       e.stopPropagation();
       if (pinned.has(m.id)) pinned.delete(m.id);
       else pinned.add(m.id);
       savePinnedModels(pinned);
-      delete menu.dataset.sig;
       renderTabs();
       fill();
+      if (e.detail === 0) {
+        const moved = [...list.children].find((item) => item.dataset.model === m.id);
+        (moved?.querySelector(".m-pin") || find).focus();
+      }
       if (window.onCrewModelsRefreshed) window.onCrewModelsRefreshed();
     });
 
     row.append(pick, pin);
+    if (decorate) decorate(row, m);
     return row;
   };
 
@@ -1310,12 +1396,15 @@ function drawModelMenu(menu, st) {
       b.type = "button";
       b.setAttribute("role", "tab");
       b.setAttribute("aria-selected", String(activeTab === d.id));
+      b.dataset.source = d.id;
       b.append(el("span", "", d.label), el("span", "menu-tab-n", String(d.n)));
       b.addEventListener("click", (e) => {
         e.stopPropagation();
         activeTab = d.id;
         renderTabs();
         fill();
+        list.scrollTop = 0;
+        tabsRow.querySelector(".menu-tab.on")?.focus({ preventScroll: true });
       });
       tabsRow.appendChild(b);
     }
@@ -1361,16 +1450,18 @@ function drawModelMenu(menu, st) {
           h.appendChild(el("span", "", "· subscription"));
         } else if (m.local) {
           h.appendChild(el("span", "", "· on device"));
-          const ej = el("button", "menu-group-btn", "Unload GPU");
-          ej.type = "button";
-          ej.title = "Unload loaded local models to free GPU & RAM";
-          ej.addEventListener("click", (e) => {
-            e.stopPropagation();
-            if (S.busy) return toast("Wait for the current task to finish before unloading local models.");
-            closeMenus();
-            post({ t: "do", what: "local_unload" });
-          });
-          h.appendChild(ej);
+          if (chat) {
+            const ej = el("button", "menu-group-btn", "Unload GPU");
+            ej.type = "button";
+            ej.title = "Unload loaded local models to free GPU & RAM";
+            ej.addEventListener("click", (e) => {
+              e.stopPropagation();
+              if (S.busy) return toast("Wait for the current task to finish before unloading local models.");
+              closeMenus();
+              post({ t: "do", what: "local_unload" });
+            });
+            h.appendChild(ej);
+          }
         } else if (m.team_provider) {
           h.appendChild(el("span", "", `· ${m.team_name || "team"}`));
         } else if (m.provider) {
@@ -1383,20 +1474,21 @@ function drawModelMenu(menu, st) {
       for (const item of bucket.items) list.appendChild(renderRow(item));
     }
     if (!list.childNodes.length) {
-      list.appendChild(el("div", "menu-none", all.length ? "No models match your filter." : "No models connected yet — connect a source below."));
+      list.appendChild(el("div", "menu-none", all.length ? "No models match your filter." : chat ? "No models connected yet — connect a source below." : "Connect a model in Settings to add a helper."));
     }
   };
 
-  find.addEventListener("input", () => { typedQuery = find.value; fill(); });
+  find.addEventListener("input", () => { typedQuery = find.value; fill(); list.scrollTop = 0; });
   find.addEventListener("keydown", (e) => {
-    const first = list.querySelector("button.m-pick");
+    if (e.isComposing) return;
+    const first = list.querySelector("button.m-pick:not(:disabled)");
     if (e.key === "Enter" && first) { e.preventDefault(); first.click(); }
     if (e.key === "ArrowDown" && first) { e.preventDefault(); first.focus(); }
   });
   list.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const items = [...list.querySelectorAll("button.m-pick")];
+    const items = [...list.querySelectorAll("button.m-pick:not(:disabled)")];
     const at = items.indexOf(document.activeElement);
     const next = items[at + (e.key === "ArrowDown" ? 1 : -1)];
     if (next) next.focus(); else if (e.key === "ArrowUp") find.focus();
@@ -1406,40 +1498,15 @@ function drawModelMenu(menu, st) {
   renderTabs();
   fill();
 
-  const effortHost = el("div", "menu-effort");
-  effortHost.hidden = true;
-  effortHost.addEventListener("click", (e) => e.stopPropagation());
-  menu.appendChild(effortHost);
-
-  if (S.boot && !S.boot.signedIn) {
-    const cloudBtn = el("button", "menu-cloud-cta");
-    cloudBtn.type = "button";
-    cloudBtn.append(el("span", "n", "Sign in to LessStrict"), el("span", "d", "Unlock hosted cloud models & free offers →"));
-    cloudBtn.addEventListener("click", () => { closeMenus(); openSignIn(true); });
-    menu.appendChild(cloudBtn);
-  }
-
-  const foot = el("div", "menu-more-row");
-  const makeFootBtn = (label, count, svg, page, extraCls) => {
-    const b = el("button", "menu-more-btn" + (extraCls ? ` ${extraCls}` : ""));
-    b.type = "button";
-    const ic = el("span", "menu-foot-ico");
-    ic.innerHTML = svg;
-    b.append(ic, el("span", "", label));
-    if (count > 0) b.appendChild(el("span", "menu-foot-n", String(count)));
-    b.addEventListener("click", () => { closeMenus(); $("open-settings").click(); if (typeof showSettingsPage === "function") showSettingsPage(page); });
-    return b;
-  };
-  foot.append(
-    makeFootBtn("Subscriptions", counts.sub, '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 1.8L3.6 9h4.2L6.8 14.2 12.4 7H8.2z"/></svg>', "subscriptions", ""),
-    makeFootBtn("Local", counts.local, '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="7.6" rx="1.5"/><path d="M5.5 13h5M8 10.6V13"/></svg>', "local", ""),
-    makeFootBtn("API keys", counts.byok, '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.6" cy="8" r="2.8"/><path d="M8.4 8h5.4M11.6 8v2.2M13.6 8v1.6"/></svg>', "providers", "menu-more")
-  );
-  menu.appendChild(foot);
+  return { counts, find, activeTab: () => activeTab };
 }
+
 function drawUsage() {
   const t = S.totals;
   const u = $("usage");
+  u.title = t?.cli_context_estimate
+    ? "Estimated local chat size compared with model capacity. The connected CLI manages its own context. Click for usage details."
+    : "Click for token breakdown and one-click Compact";
   if (!t) {
     u.textContent = "";
     u.style.setProperty("--pct", 0);
@@ -1448,12 +1515,13 @@ function drawUsage() {
   }
   const parts = [];
   const pct = t.context_window ? Math.min(100, Math.round((t.context_tokens * 100) / t.context_window)) : 0;
-  if (t.context_window) parts.push(`${pct}% of context`);
+  if (t.cli_context_estimate) parts.push(`Local chat est. ${t.context_tokens.toLocaleString()} tokens`);
+  else if (t.context_window) parts.push(`${pct}% of context`);
   const usd = Number(t.value_usd) || 0;
   parts.push(`$${usd.toFixed(usd < 1 ? 3 : 2)}`);
   u.textContent = parts.join(" · ");
   u.style.setProperty("--pct", pct);
-  u.classList.toggle("high", pct >= 70);
+  u.classList.toggle("high", !t.cli_context_estimate && pct >= 70);
 }
 function drawSessions() {
   const box = $("sessions");
@@ -1633,9 +1701,14 @@ function drawSettingsNow() {
 // ---------- Sending ----------
 function submit() {
   const input = $("input");
-  const rawTyped = input.value.trim();
+  const draftText = input.value;
+  const rawTyped = draftText.trim();
   let text = rawTyped;
   if (!text && !S.attached.length) return;
+  // Check the actual roster before changing the draft or detaching files. Ordinary messages,
+  // including pasted @names, can never create a collaboration on their own.
+  const collaboration = S.question && !S.permission ? null : window.collaboration?.prepare(rawTyped);
+  if (collaboration === false) return;
   if (rawTyped && Array.isArray(S.sent)) {
     if (S.sent[S.sent.length - 1] !== rawTyped) S.sent.push(rawTyped);
     if (S.sent.length > 200) S.sent.shift();
@@ -1652,7 +1725,7 @@ function submit() {
   Kept.set("draft", "");
   grow();
   drawSend();
-  S.stick = true;
+  resumeFollowing();
   if (S.question && !S.permission) return answer(text);
   if (S.goalMode && window.sendGoal) return window.sendGoal(text);
   // Inline `!command` shell execution directly from chat input (zero LLM tokens; output enters context).
@@ -1761,8 +1834,19 @@ function submit() {
       if (window.setShortReplies) window.setShortReplies(next);
       return;
     }
+    if (name === "plugins" || name === "workflows") {
+      if (typeof openSettingsPage === "function") { openSettingsPage(name); return; }
+      if ($("open-settings")) { S.settingsPage = name; $("open-settings").click(); return; }
+    }
     if (window.trySkill && window.trySkill(name, rest)) return;
     return toast(`/${name} is a terminal command. Here you have /diff, /undo, /check, /test, /context, /goal, /repeat, /short, /review, /fork, /jump, /resume, /init, /instructions, /race, /search, /stats, /lsp, /rules, /redo, /export, /compact, /unload, /clear, /jobs, /timers, /sites, /summary and your own commands (type / to see them all).`, 7000);
+  }
+  if (collaboration) {
+    // The engine validates this exact team before acknowledging the user turn.
+    // Wait for its UserMessage so rejected work leaves no ghost chat bubble.
+    window.collaboration.sent(text, draftText, S.justAttached);
+    post({ t: "cmd", cmd: { Collaborate: { ...collaboration, text } } });
+    return;
   }
   userMessage(text, S.busy);
   S.own.push(text);
@@ -1789,6 +1873,7 @@ function grow() {
   drawSend();
 }
 function drawAttached() {
+  window.collaboration?.remember();
   let box = document.querySelector(".attached");
   if (!S.attached.length) { if (box) box.remove(); return; }
   if (!box) { box = el("div", "attached"); $("composer").insertBefore(box, document.querySelector(".input-box")); }
@@ -1936,6 +2021,7 @@ window.ls = {
           S.boot.can_create_team = !!m.data.can_create_team;
           S.boot.can_share_team_providers = !!m.data.can_share_team_providers;
           if (m.data.teams_url) S.boot.teams_url = m.data.teams_url;
+          window.collaboration?.sessionChanged();
           drawTop();
           const mm = $("model-select").querySelector(".menu");
           if (S.state) {
@@ -1972,6 +2058,7 @@ window.ls = {
         break;
       }
       case "reset":
+        window.collaboration?.reset();
         // Another session takes the screen. What it holds follows, and is shown when it is all here.
         if (window.clearStudioFind) window.clearStudioFind(true);
         beginLoad(null, true);
@@ -2045,13 +2132,13 @@ $("folder").addEventListener("click", () => { if (S.busy) return toast("Stop the
 $("open-settings").addEventListener("click", () => { $("settings").hidden = false; drawSettings(); });
 $("close-settings").addEventListener("click", () => ($("settings").hidden = true));
 $("attention-close").addEventListener("click", () => ($("attention").hidden = true));
-$("to-bottom").addEventListener("click", () => { S.stick = true; $("to-bottom").hidden = true; follow(); });
+$("to-bottom").addEventListener("click", () => { resumeFollowing(); follow(); });
 let scrollRaf = 0;
 $("scroll").addEventListener("scroll", () => {
   if (scrollRaf) return;
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0;
-    if (S.loading || performance.now() < autoScrollUntil) return;
+    if (S.loading || viewedTeam || performance.now() < autoScrollUntil) return;
     S.stick = atBottom();
     $("to-bottom").hidden = S.stick;
   });

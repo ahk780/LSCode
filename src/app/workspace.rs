@@ -783,43 +783,43 @@ pub fn open_in_os(cwd: &Path, rel: &str) -> Result<String, String> {
     Ok(format!("Opened {display}"))
 }
 
-/// Full-text search across saved conversations (titles, folders, and message contents), with optional
-/// cancellation token so superseded sidebar keystrokes abort immediately.
+/// Instant indexed BM25+ full-text search across saved conversations (titles, folders, files,
+/// summaries, and archived message history), with cancellation token so superseded sidebar
+/// keystrokes abort immediately.
 pub fn search_sessions_cancellable(query: &str, limit: usize, cancel: Option<(&AtomicU64, u64)>) -> Value {
-    let q = query.trim().to_lowercase();
+    let q = query.trim();
     if q.is_empty() {
         return json!({ "query": "", "hits": [] });
     }
-    let limit = limit.clamp(1, 40);
-    let sessions = crate::history::conversations();
-    let mut hits = Vec::new();
-    for info in sessions.iter().take(200) {
-        if let Some((counter, seq)) = cancel {
-            if counter.load(Ordering::Relaxed) != seq {
-                return json!({ "query": query.trim(), "hits": [], "cancelled": true });
-            }
-        }
-        let title_match = info.title.to_lowercase().contains(&q);
-        let cwd_match = info.cwd.to_lowercase().contains(&q);
-        let snippet = if !title_match && !cwd_match {
-            crate::history::find_snippet(&info.id, &q)
-        } else {
-            None
-        };
-        if title_match || cwd_match || snippet.is_some() {
-            hits.push(json!({
-                "id": info.id,
-                "title": info.title,
-                "cwd": info.cwd,
-                "updated": info.updated,
-                "snippet": snippet,
-            }));
-            if hits.len() >= limit {
-                break;
-            }
+    if let Some((counter, seq)) = cancel {
+        if counter.load(Ordering::Relaxed) != seq {
+            return json!({ "query": q, "hits": [], "cancelled": true });
         }
     }
-    json!({ "query": query.trim(), "hits": hits })
+    let limit = limit.clamp(1, 40);
+    let parsed = crate::history::parse_session_query(q, None, limit, None);
+    let sessions_root = crate::history::sessions_dir();
+    let bm25_hits = crate::history::search_sessions_advanced(&sessions_root, &parsed);
+    if let Some((counter, seq)) = cancel {
+        if counter.load(Ordering::Relaxed) != seq {
+            return json!({ "query": q, "hits": [], "cancelled": true });
+        }
+    }
+    let hits: Vec<Value> = bm25_hits
+        .into_iter()
+        .map(|h| {
+            json!({
+                "id": h.id,
+                "title": h.title,
+                "cwd": h.cwd,
+                "updated": h.updated,
+                "score": h.score,
+                "snippet": h.snippets.first().cloned(),
+                "snippets": h.snippets,
+            })
+        })
+        .collect();
+    json!({ "query": q, "hits": hits })
 }
 
 /// Full-text search across saved conversations (titles, folders, and message contents).

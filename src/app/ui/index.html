@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="finish.css">
 <link rel="stylesheet" href="side.css">
 <link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="collaboration.css">
 <link rel="stylesheet" href="studio.css">
 <link rel="stylesheet" href="media.css">
 <link rel="stylesheet" href="channels.css">
@@ -104,7 +105,7 @@
             <button class="idea" data-text="Run the project's test suite, diagnose every failure or warning, and fix the root causes."><span class="idea-k">Verify</span><span class="idea-t">Run &amp; fix tests</span></button>
             <button class="idea" data-text="Open my site in the browser, walk through the core user flows like a real visitor, and report anything broken or rough."><span class="idea-k">Browser</span><span class="idea-t">Test my site live</span></button>
           </div>
-          <div class="welcome-keys" aria-hidden="true"><span><kbd>Ctrl K</kbd> Commands</span><span><kbd>@</kbd> Mention files</span><span><kbd>/</kbd> Skills &amp; tools</span><span><kbd>Ctrl Shift D</kbd> Diffs &amp; files</span></div>
+          <div class="welcome-keys" aria-hidden="true"><span><kbd>Ctrl K</kbd> Commands</span><span><kbd>@</kbd> Models &amp; files</span><span><kbd>/</kbd> Skills &amp; tools</span><span><kbd>Ctrl Shift D</kbd> Diffs &amp; files</span></div>
         </div>
       </div>
       <button id="to-bottom" class="to-bottom" hidden aria-label="Go to the newest message"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v9M4 8.5l4 4 4-4"/></svg></button>
@@ -112,7 +113,7 @@
       <div id="sheet" class="sheet" hidden></div>
 
       <footer id="composer">
-        <div id="mention-pop" class="mention-pop" hidden role="listbox" aria-label="Mention project files"></div>
+        <div id="mention-pop" class="mention-pop" hidden role="listbox" aria-label="Models, files and context"></div>
         <div id="plan" class="plan" hidden aria-label="Task list"></div>
         <div id="activity" class="activity" hidden></div>
         <div id="status" class="status" hidden><i class="spinner"></i><span id="status-text">Working</span><span id="status-time" class="muted"></span></div>
@@ -131,6 +132,7 @@
           <button id="repeat-edit" class="repeat-act" type="button">Edit</button>
           <button id="repeat-off" class="repeat-act danger" type="button" aria-label="Turn off repeat prompt" title="Turn off automatic repeat">Turn off</button>
         </div>
+        <div id="collab-bar" hidden role="group" aria-label="Collaboration models"></div>
         <div class="input-box">
           <textarea id="input" rows="1" placeholder="Describe a task and press Enter" aria-label="Message"></textarea>
           <div class="input-tools">
@@ -154,6 +156,11 @@
                 </div>
                 <div class="tools-section" data-section="modes">
                   <div class="tools-heading">Modes &amp; automation</div>
+                  <button id="tools-collaborate" class="tools-item" type="button" role="menuitem" aria-haspopup="dialog">
+                    <span class="tools-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3" cy="4" r="2"/><circle cx="3" cy="12" r="2"/><circle cx="13" cy="8" r="2"/><path d="M5 4c3 0 3 4 6 4M5 12c3 0 3-4 6-4"/></svg></span>
+                    <span class="tools-meta"><span class="n">Collaborate</span><span class="d">Choose a team for this chat or one message</span></span>
+                    <span class="tools-right"><kbd>@</kbd></span>
+                  </button>
                   <button id="goal-toggle" class="tools-item" type="button" role="menuitemcheckbox" aria-pressed="false" aria-checked="false">
                     <span class="tools-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><circle cx="8" cy="8" r="2.3"/></svg></span>
                     <span class="tools-meta"><span class="n">Goal mode</span><span class="d">Work until a judge confirms it is done</span></span>
@@ -176,7 +183,7 @@
                 <div class="tools-section" data-section="quick">
                   <div class="tools-heading">Quick insert</div>
                   <div class="tools-chips-row">
-                    <button id="tools-mention" class="tools-chip-btn" type="button" role="menuitem"><kbd>@</kbd><span>File</span></button>
+                    <button id="tools-mention" class="tools-chip-btn" type="button" role="menuitem"><kbd>@</kbd><span>Models &amp; files</span></button>
                     <button id="tools-slash" class="tools-chip-btn" type="button" role="menuitem"><kbd>/</kbd><span>Commands</span></button>
                     <button id="tools-review" class="tools-chip-btn" type="button" role="menuitem"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><span>Review diff</span></button>
                   </div>
@@ -247,6 +254,7 @@
 <script src="crew.js"></script>
 <script src="channels.js"></script>
 <script src="marketplace.js"></script>
+<script src="collaboration.js"></script>
 <script src="studio.js"></script>
 <script src="media.js"></script>
 </body>

@@ -9,20 +9,48 @@
 //! per-workflow cooldowns, renders `{{payload.*}}` prompt templates with secret redaction, and
 //! executes an autonomous LS Code session in the configured project folder.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::daemon::Sessions;
+use crate::schedule::{ChainAction, DeliveryTarget, When};
 use crate::settings::{PermissionMode, home_dir};
 
 const MAX_WORKFLOWS: usize = 50;
 const MAX_RUN_HISTORY: usize = 20;
 const MAX_SEEN_DELIVERIES: usize = 512;
+const MAX_CHAIN_DEPTH: u8 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionOp {
+    Eq,
+    Ne,
+    Contains,
+    NotContains,
+    Regex,
+    Exists,
+    Gt,
+    Lt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Condition {
+    pub path: String,
+    pub op: ConditionOp,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+fn default_retry_backoff() -> u64 {
+    30
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -80,6 +108,30 @@ pub struct Workflow {
     pub cooldown_secs: u64,
     #[serde(default = "default_true")]
     pub notify: bool,
+    #[serde(default)]
+    pub schedule: Option<When>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub output_conditions: Vec<Condition>,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_backoff")]
+    pub retry_backoff_secs: u64,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub deliver_to: Vec<DeliveryTarget>,
+    #[serde(default)]
+    pub on_success: Option<ChainAction>,
+    #[serde(default)]
+    pub on_failure: Option<ChainAction>,
+    #[serde(default)]
+    pub last_scheduled_at: Option<u64>,
     pub created: u64,
     #[serde(default)]
     pub run_count: u64,
@@ -241,15 +293,57 @@ pub struct NewWorkflow {
     pub cooldown_secs: u64,
     pub notify: bool,
     pub secret: Option<String>,
+    pub schedule: Option<When>,
+    pub timezone: Option<String>,
+    pub conditions: Vec<Condition>,
+    pub output_conditions: Vec<Condition>,
+    pub max_retries: u32,
+    pub retry_backoff_secs: u64,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub deliver_to: Vec<DeliveryTarget>,
+    pub on_success: Option<ChainAction>,
+    pub on_failure: Option<ChainAction>,
 }
 
-/// Adds a new webhook workflow and persists its signing secret securely.
+impl Default for NewWorkflow {
+    fn default() -> Self {
+        Self {
+            slug: String::new(),
+            name: String::new(),
+            source: WebhookSource::Custom,
+            events: Vec::new(),
+            folder: PathBuf::from("."),
+            prompt_template: String::new(),
+            mode: PermissionMode::AutoEdit,
+            cooldown_secs: 0,
+            notify: true,
+            secret: None,
+            schedule: None,
+            timezone: None,
+            conditions: Vec::new(),
+            output_conditions: Vec::new(),
+            max_retries: 0,
+            retry_backoff_secs: 30,
+            model: None,
+            effort: None,
+            deliver_to: Vec::new(),
+            on_success: None,
+            on_failure: None,
+        }
+    }
+}
+
+/// Adds a new webhook/scheduled workflow and persists its signing secret securely.
 /// Returns `(workflow, signing_secret)` so the caller can show the secret once on creation.
 pub fn add(input: NewWorkflow) -> Result<(Workflow, String), String> {
     let slug = valid_slug(&input.slug)?;
     let prompt_template = input.prompt_template.trim().to_string();
     if prompt_template.is_empty() {
         return Err("Prompt template must not be empty.".to_string());
+    }
+    if let Some(When::Cron { ref expr, .. }) = input.schedule {
+        crate::schedule::parse_cron_expr(expr)?;
     }
     let name = if input.name.trim().is_empty() { slug.clone() } else { input.name.trim().to_string() };
     let secret = input
@@ -278,6 +372,18 @@ pub fn add(input: NewWorkflow) -> Result<(Workflow, String), String> {
         enabled: true,
         cooldown_secs: input.cooldown_secs,
         notify: input.notify,
+        schedule: input.schedule,
+        timezone: input.timezone.filter(|s| !s.trim().is_empty()),
+        conditions: input.conditions,
+        output_conditions: input.output_conditions,
+        max_retries: input.max_retries.min(5),
+        retry_backoff_secs: if input.retry_backoff_secs == 0 { default_retry_backoff() } else { input.retry_backoff_secs.clamp(5, 3600) },
+        model: input.model.filter(|s| !s.trim().is_empty()),
+        effort: input.effort.filter(|s| !s.trim().is_empty()),
+        deliver_to: input.deliver_to,
+        on_success: input.on_success,
+        on_failure: input.on_failure,
+        last_scheduled_at: None,
         created: crate::history::now(),
         run_count: 0,
         last_run: None,
@@ -522,17 +628,85 @@ fn event_matches(filters: &[String], event: &str) -> bool {
     })
 }
 
+fn deliveries_path() -> PathBuf {
+    home_dir().join("workflow-deliveries.json")
+}
+
 fn check_and_record_delivery(slug: &str, delivery_id: &str) -> bool {
     let key = format!("{slug}:{delivery_id}");
+    let p = deliveries_path();
     let mut seen = SEEN_DELIVERIES.lock().unwrap();
-    if seen.iter().any(|k| k == &key) {
+    // Hydrate persisted ring on first check (or when home_dir switched in tests).
+    let disk: Vec<String> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if disk.iter().any(|k| k == &key) || seen.iter().any(|k| k == &key) {
         return false; // duplicate!
+    }
+    if seen.is_empty() && !disk.is_empty() {
+        for k in disk {
+            seen.push_back(k);
+        }
     }
     seen.push_back(key);
     while seen.len() > MAX_SEEN_DELIVERIES {
         seen.pop_front();
     }
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let vec_out: Vec<&String> = seen.iter().collect();
+    if let Ok(body) = serde_json::to_string(&vec_out) {
+        let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, &body).is_ok() {
+            if std::fs::rename(&tmp, &p).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::write(&p, &body);
+            }
+        }
+    }
     true
+}
+
+/// Evaluates declarative JSON-path conditions against `root` (payload or output JSON).
+/// Returns `Ok(())` when every condition passes, or `Err(reason)` naming the first failed condition.
+pub fn eval_conditions(conditions: &[Condition], root: &Value) -> Result<(), String> {
+    for c in conditions {
+        let clean_path = c.path.trim().strip_prefix("payload.").unwrap_or(c.path.trim());
+        let actual = json_path_value(root, clean_path);
+        let expected = c.value.as_deref().unwrap_or("");
+        let passed = match c.op {
+            ConditionOp::Exists => actual.as_deref().is_some_and(|s| !s.is_empty()),
+            ConditionOp::Eq => actual.as_deref() == Some(expected),
+            ConditionOp::Ne => actual.as_deref() != Some(expected),
+            ConditionOp::Contains => actual.as_deref().is_some_and(|s| s.to_ascii_lowercase().contains(&expected.to_ascii_lowercase())),
+            ConditionOp::NotContains => actual.as_deref().map(|s| !s.to_ascii_lowercase().contains(&expected.to_ascii_lowercase())).unwrap_or(true),
+            ConditionOp::Regex => {
+                actual.as_deref().is_some_and(|s| regex::Regex::new(expected).map(|re| re.is_match(s)).unwrap_or(false))
+            }
+            ConditionOp::Gt => {
+                let a = actual.as_deref().and_then(|s| s.parse::<f64>().ok());
+                let b = expected.parse::<f64>().ok();
+                matches!((a, b), (Some(av), Some(bv)) if av > bv)
+            }
+            ConditionOp::Lt => {
+                let a = actual.as_deref().and_then(|s| s.parse::<f64>().ok());
+                let b = expected.parse::<f64>().ok();
+                matches!((a, b), (Some(av), Some(bv)) if av < bv)
+            }
+        };
+        if !passed {
+            return Err(format!(
+                "Condition `{}` {:?} {:?} did not match (got {:?}).",
+                c.path,
+                c.op,
+                c.value.as_deref().unwrap_or(""),
+                actual.as_deref().unwrap_or("<missing>")
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn json_path_value<'a>(root: &'a Value, dot_path: &str) -> Option<String> {
@@ -661,6 +835,16 @@ pub fn handle_webhook_delivery(
             prompt_preview: String::new(),
         };
     }
+    if let Err(why) = eval_conditions(&wf.conditions, &payload) {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 202,
+            message: format!("Skipped by condition: {why}"),
+            event,
+            delivery_id,
+            prompt_preview: String::new(),
+        };
+    }
     if !dry_run && !check_and_record_delivery(&wf.slug, &delivery_id) {
         return DispatchOutcome {
             accepted: false,
@@ -691,49 +875,7 @@ pub fn handle_webhook_delivery(
     let prompt = render_template(&wf.prompt_template, &wf.name, wf.source, &event, &delivery_id, &payload);
     let preview = crate::tools::clip(&prompt, 300);
     if !dry_run {
-        if let Some(sess) = sessions {
-            let wf_clone = wf.clone();
-            let ev_clone = event.clone();
-            let dlv_clone = delivery_id.clone();
-            let prompt_clone = prompt.clone();
-            tokio::spawn(async move {
-                let folder = PathBuf::from(&wf_clone.folder);
-                let slot = format!("wf_{}", wf_clone.id);
-                let result = crate::schedule::run_headless_task(&sess, &folder, wf_clone.mode, &slot, &prompt_clone).await;
-                let ok = !result.starts_with("Not run:") && !result.starts_with("Did not finish") && !result.starts_with("Stopped");
-                record_run(
-                    &wf_clone.id,
-                    WorkflowRunRecord {
-                        at: crate::history::now(),
-                        event: ev_clone.clone(),
-                        delivery_id: dlv_clone,
-                        status: if ok { "ok".to_string() } else { "error".to_string() },
-                        summary: crate::tools::clip(&result, 400),
-                    },
-                );
-                if wf_clone.notify {
-                    crate::channels::tell(&format!(
-                        "Workflow \"{}\" ({} · {}):\n{}",
-                        wf_clone.name,
-                        wf_clone.source.label(),
-                        ev_clone,
-                        crate::tools::clip(&result, 800)
-                    ))
-                    .await;
-                }
-            });
-        } else {
-            record_run(
-                &wf.id,
-                WorkflowRunRecord {
-                    at: now,
-                    event: event.clone(),
-                    delivery_id: delivery_id.clone(),
-                    status: "queued".to_string(),
-                    summary: preview.clone(),
-                },
-            );
-        }
+        spawn_workflow_execution(wf.clone(), event.clone(), delivery_id.clone(), prompt, sessions, 0);
     }
     DispatchOutcome {
         accepted: true,
@@ -745,28 +887,286 @@ pub fn handle_webhook_delivery(
     }
 }
 
+fn spawn_workflow_execution(
+    wf: Workflow,
+    event: String,
+    delivery_id: String,
+    prompt: String,
+    sessions: Option<Sessions>,
+    depth: u8,
+) {
+    let preview = crate::tools::clip(&prompt, 300);
+    let Some(sess) = sessions else {
+        record_run(
+            &wf.id,
+            WorkflowRunRecord {
+                at: crate::history::now(),
+                event,
+                delivery_id,
+                status: "queued".to_string(),
+                summary: preview,
+            },
+        );
+        return;
+    };
+    tokio::spawn(async move {
+        let folder = PathBuf::from(&wf.folder);
+        let slot = format!("wf_{}", wf.id);
+        let max_attempts = wf.max_retries.min(5) + 1;
+        let mut final_out = crate::schedule::HeadlessRunOutcome {
+            ok: false,
+            status: "failed".to_string(),
+            answer: String::new(),
+            errors: Vec::new(),
+            duration_ms: 0,
+        };
+        for attempt in 1..=max_attempts {
+            final_out = crate::schedule::run_headless_task_detailed(
+                &sess,
+                &folder,
+                wf.mode,
+                wf.model.as_deref(),
+                wf.effort.as_deref(),
+                &slot,
+                &prompt,
+            )
+            .await;
+            if final_out.ok || attempt >= max_attempts {
+                break;
+            }
+            let wait = wf.retry_backoff_secs.max(5).saturating_mul(1u64 << (attempt - 1).min(4)).min(900);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+        let mut ok = final_out.ok;
+        if ok && !wf.output_conditions.is_empty() {
+            let out_doc = json!({
+                "answer": final_out.answer,
+                "status": final_out.status,
+                "ok": final_out.ok,
+                "errors": final_out.errors,
+            });
+            if eval_conditions(&wf.output_conditions, &out_doc).is_err() {
+                ok = false;
+            }
+        }
+        record_run(
+            &wf.id,
+            WorkflowRunRecord {
+                at: crate::history::now(),
+                event: event.clone(),
+                delivery_id,
+                status: if ok { "ok".to_string() } else { "error".to_string() },
+                summary: crate::tools::clip(&final_out.answer, 400),
+            },
+        );
+        if wf.notify || !wf.deliver_to.is_empty() {
+            let text = format!(
+                "Workflow \"{}\" ({} · {}):\n{}",
+                wf.name,
+                wf.source.label(),
+                event,
+                crate::tools::clip(&final_out.answer, 800)
+            );
+            crate::channels::deliver_targets(&wf.deliver_to, ok, "workflow", &text).await;
+        }
+        let chain = if ok { wf.on_success.as_ref() } else { wf.on_failure.as_ref() };
+        if let Some(act) = chain {
+            execute_chain_action(act, &wf.name, ok, &final_out.answer, Some(sess), depth + 1).await;
+        }
+    });
+}
+
+/// Manually triggers a workflow by ID or slug (optionally in `dry_run` mode) — used by the
+/// Developer API, CLI, Desktop GUI, TUI, and workflow chaining.
+pub fn trigger_manual(
+    id_or_slug: &str,
+    event: &str,
+    payload: &Value,
+    dry_run: bool,
+    sessions: Option<Sessions>,
+) -> DispatchOutcome {
+    trigger_manual_depth(id_or_slug, event, payload, dry_run, sessions, 0)
+}
+
+fn trigger_manual_depth(
+    id_or_slug: &str,
+    event: &str,
+    payload: &Value,
+    dry_run: bool,
+    sessions: Option<Sessions>,
+    depth: u8,
+) -> DispatchOutcome {
+    let q = id_or_slug.trim();
+    let list = load();
+    let Some(wf) = list.into_iter().find(|w| w.id == q || w.slug.eq_ignore_ascii_case(q)) else {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 404,
+            message: format!("Unknown workflow \"{q}\"."),
+            event: event.to_string(),
+            delivery_id: String::new(),
+            prompt_preview: String::new(),
+        };
+    };
+    let ev = if event.trim().is_empty() { "manual" } else { event.trim() };
+    let delivery_id = format!("man_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    if let Err(why) = eval_conditions(&wf.conditions, payload) {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 202,
+            message: format!("Skipped by condition: {why}"),
+            event: ev.to_string(),
+            delivery_id,
+            prompt_preview: String::new(),
+        };
+    }
+    let prompt = render_template(&wf.prompt_template, &wf.name, wf.source, ev, &delivery_id, payload);
+    let preview = crate::tools::clip(&prompt, 300);
+    if !dry_run {
+        spawn_workflow_execution(wf.clone(), ev.to_string(), delivery_id.clone(), prompt, sessions, depth);
+    }
+    DispatchOutcome {
+        accepted: true,
+        status_code: 202,
+        message: if dry_run {
+            format!("Dry-run passed for workflow \"{}\" (event \"{ev}\").", wf.name)
+        } else {
+            format!("Workflow \"{}\" triggered manually (event \"{ev}\").", wf.name)
+        },
+        event: ev.to_string(),
+        delivery_id,
+        prompt_preview: preview,
+    }
+}
+
+/// Executes an `on_success` / `on_failure` chain action: triggers another workflow (with cycle
+/// depth limit) and/or files a new work item directly onto a Crew's board and wakes the scheduler.
+pub async fn execute_chain_action(
+    action: &ChainAction,
+    origin_label: &str,
+    ok: bool,
+    summary: &str,
+    sessions: Option<Sessions>,
+    depth: u8,
+) {
+    if depth >= MAX_CHAIN_DEPTH {
+        return;
+    }
+    if let Some(ref target_wf) = action.trigger_workflow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let payload = json!({
+            "origin": origin_label,
+            "ok": ok,
+            "status": if ok { "ok" } else { "error" },
+            "summary": crate::tools::clip(summary, 2_000),
+        });
+        let _ = trigger_manual_depth(target_wf, if ok { "chain.success" } else { "chain.failure" }, &payload, false, sessions, depth);
+    }
+    if let Some(ref crew_ref) = action.crew_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(store) = crate::crew::find(crew_ref) {
+            let cid = store.crew.id.clone();
+            let now = crate::history::now();
+            let raw_title = action
+                .title_template
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Automation handoff");
+            let title = raw_title
+                .replace("{{origin}}", origin_label)
+                .replace("{{status}}", if ok { "ok" } else { "error" });
+            let key = format!("auto-{}-{now}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+            let mut fields = BTreeMap::new();
+            fields.insert("origin".to_string(), origin_label.to_string());
+            fields.insert("status".to_string(), if ok { "ok".to_string() } else { "error".to_string() });
+            let stage = action.crew_stage.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let note = crate::tools::clip(summary.trim(), 580);
+            if crate::crew::change(&cid, |st| st.add("", &title, &key, fields, &note, stage, now)).is_ok() {
+                crate::crew::wake_scheduler();
+            }
+        }
+    }
+}
+
+/// Polls enabled workflows that have a cron/periodic `schedule` inside the background daemon.
+pub async fn run_scheduled(sessions: Sessions) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let now = crate::history::now();
+        let list = load();
+        for wf in list {
+            if !wf.enabled {
+                continue;
+            }
+            let Some(ref sched) = wf.schedule else { continue };
+            if !crate::schedule::when_due(sched, wf.created, wf.last_scheduled_at, wf.timezone.as_deref(), now) {
+                continue;
+            }
+            let Some(_at_work) = crate::daemon::begin_work() else { continue };
+            // Mark scheduled firing immediately to prevent duplicate triggers on the next tick.
+            {
+                let _g = WORKFLOW_LOCK.lock().unwrap();
+                let mut cur = load();
+                if let Some(w) = cur.iter_mut().find(|x| x.id == wf.id) {
+                    w.last_scheduled_at = Some(now);
+                    let _ = save(&cur);
+                }
+            }
+            let payload = json!({ "scheduled_at": now, "workflow": wf.slug });
+            let delivery_id = format!("cron_{now}");
+            let prompt = render_template(&wf.prompt_template, &wf.name, wf.source, "schedule", &delivery_id, &payload);
+            spawn_workflow_execution(wf, "schedule".to_string(), delivery_id, prompt, Some(sessions.clone()), 0);
+        }
+    }
+}
+
 pub fn view(_cwd: &Path) -> Value {
+    let now = crate::history::now();
     let list = load();
     json!({
-        "workflows": list.iter().map(|w| json!({
-            "id": w.id,
-            "slug": w.slug,
-            "name": w.name,
-            "source": w.source.label(),
-            "events": w.events,
-            "folder": w.folder,
-            "prompt_template": w.prompt_template,
-            "mode": w.mode.label(),
-            "enabled": w.enabled,
-            "cooldown_secs": w.cooldown_secs,
-            "notify": w.notify,
-            "run_count": w.run_count,
-            "last_run": w.last_run,
-            "last_status": w.last_status,
-            "last_result": w.last_result,
-            "recent_runs": w.recent_runs,
-            "endpoint": format!("/v1/webhooks/{}", w.slug),
-        })).collect::<Vec<_>>()
+        "workflows": list.iter().map(|w| {
+            let next_runs: Vec<String> = w.schedule.as_ref().map(|s| {
+                let off = crate::schedule::resolve_tz_offset(w.timezone.as_deref());
+                crate::schedule::next_fire_times(s, now, w.timezone.as_deref(), 3)
+                    .into_iter()
+                    .filter_map(|ts| {
+                        use chrono::TimeZone;
+                        off.timestamp_opt(ts as i64, 0).single().map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                    })
+                    .collect()
+            }).unwrap_or_default();
+            json!({
+                "id": w.id,
+                "slug": w.slug,
+                "name": w.name,
+                "source": w.source.label(),
+                "events": w.events,
+                "folder": w.folder,
+                "prompt_template": w.prompt_template,
+                "mode": w.mode.label(),
+                "enabled": w.enabled,
+                "cooldown_secs": w.cooldown_secs,
+                "notify": w.notify,
+                "schedule": w.schedule,
+                "schedule_label": w.schedule.as_ref().map(crate::schedule::describe_when),
+                "timezone": w.timezone,
+                "next_runs": next_runs,
+                "conditions": w.conditions,
+                "output_conditions": w.output_conditions,
+                "max_retries": w.max_retries,
+                "retry_backoff_secs": w.retry_backoff_secs,
+                "model": w.model,
+                "effort": w.effort,
+                "deliver_to": w.deliver_to,
+                "on_success": w.on_success,
+                "on_failure": w.on_failure,
+                "run_count": w.run_count,
+                "last_run": w.last_run,
+                "last_status": w.last_status,
+                "last_result": w.last_result,
+                "recent_runs": w.recent_runs,
+                "endpoint": format!("/v1/webhooks/{}", w.slug),
+            })
+        }).collect::<Vec<_>>()
     })
 }
 
@@ -802,6 +1202,7 @@ mod tests {
             cooldown_secs: 0,
             notify: false,
             secret: None,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(wf.slug, "pr-review");
@@ -847,6 +1248,56 @@ mod tests {
         let mut sh = HashMap::new();
         sh.insert("stripe-signature".into(), format!("t={now},v1={stripe_sig}"));
         assert!(verify_signature(WebhookSource::Stripe, "whsec_stripe_demo", &sh, stripe_body).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn wave6_conditions_persistent_dedup_and_crew_board_handoff() {
+        let root = std::env::temp_dir().join(format!("lscode-wf-w6-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _guard = HomeGuard;
+
+        // 1. Declarative payload conditions (`eq`, `contains`, `regex`, `gt`, `exists`).
+        let payload = json!({ "branch": "main", "severity": 9, "title": "Auth regression #404" });
+        assert!(eval_conditions(&[
+            Condition { path: "payload.branch".into(), op: ConditionOp::Eq, value: Some("main".into()) },
+            Condition { path: "severity".into(), op: ConditionOp::Gt, value: Some("5".into()) },
+            Condition { path: "title".into(), op: ConditionOp::Regex, value: Some("#\\d+".into()) },
+            Condition { path: "title".into(), op: ConditionOp::Exists, value: None },
+        ], &payload).is_ok());
+        assert!(eval_conditions(&[
+            Condition { path: "branch".into(), op: ConditionOp::Eq, value: Some("staging".into()) },
+        ], &payload).is_err());
+
+        // 2. Persistent delivery dedup writes `workflow-deliveries.json` to disk.
+        assert!(check_and_record_delivery("demo-wf", "persisted-id-1"));
+        assert!(home.join("workflow-deliveries.json").is_file());
+        assert!(!check_and_record_delivery("demo-wf", "persisted-id-1"));
+
+        // 3. ChainAction Crew board handoff files a real item directly onto a Crew's board.
+        let spec: crate::crew::Spec = serde_json::from_value(json!({
+            "name": "Triage Crew",
+            "mission": "Triage alerts",
+            "stages": [{ "name": "inbox", "about": "New alerts" }, { "name": "done", "about": "Resolved" }],
+            "robots": [{ "name": "Triager", "takes": "inbox", "gives": ["done"], "job": "Triage incoming CI alerts and summarize root cause.", "writes": false }]
+        })).unwrap();
+        let store = crate::crew::create(&spec, &proj).unwrap();
+        let chain = ChainAction {
+            trigger_workflow: None,
+            crew_id: Some(store.crew.id.clone()),
+            crew_stage: Some("inbox".into()),
+            title_template: Some("Alert from {{origin}} ({{status}})".into()),
+        };
+        execute_chain_action(&chain, "CI Monitor", false, "Build #77 failed on main", None, 0).await;
+        let reloaded = crate::crew::load(&store.crew.id).unwrap();
+        assert_eq!(reloaded.items.len(), 1);
+        assert_eq!(reloaded.items[0].title, "Alert from CI Monitor (error)");
+        assert_eq!(reloaded.items[0].stage, "inbox");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -86,7 +86,9 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "subscriptions", about: "Connect Claude Code, Antigravity, Kimi Code, Codex, Gemini, Z.AI, Copilot, or OpenCode", group: "Settings & setup", in_root: false },
     SlashCommand { name: "providers", about: "Add models from OpenAI, Anthropic, Google and others with your own API key", group: "Settings & setup", in_root: false },
     SlashCommand { name: "local", about: "Detect, search, download, and run local AI models on your computer", group: "Settings & setup", in_root: false },
-    SlashCommand { name: "skills", about: "Show and toggle the skills available here", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "skills", about: "Manage skills, health audits, proposals, consolidation & snapshots", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "plugins", about: "Manage runtime plugins: hooks, custom tools, slash commands & project trust", group: "Settings & setup", in_root: false },
+    SlashCommand { name: "workflows", about: "Manage HMAC webhook & cron-triggered automated workflows", group: "Settings & setup", in_root: false },
     SlashCommand { name: "mcp", about: "Add and manage MCP servers (extra tools)", group: "Settings & setup", in_root: false },
     SlashCommand { name: "agents", about: "Your own agents: helpers with their own instructions", group: "Settings & setup", in_root: false },
     SlashCommand { name: "commands", about: "Your own commands: prompts you send by name", group: "Settings & setup", in_root: false },
@@ -391,6 +393,8 @@ pub struct App {
     checkpoints: Vec<CheckpointInfo>,
     mcp: Vec<ServerInfo>,
     skills: Vec<(String, String, String)>,
+    /// Cached footer badge for active/untrusted plugins (updated on startup & ReloadPlugins, zero disk I/O per draw).
+    pub plugin_badge: String,
     /// True while the background service is replaying what happened before this screen attached.
     replaying: bool,
     /// Messages sent from this screen that the engine has not echoed back yet. An echo of one of
@@ -470,7 +474,13 @@ impl App {
                 if COMMANDS.iter().any(|c| c.name == name) {
                     continue;
                 }
-                let kind = if origin == "command" { "Your command" } else { "Skill" };
+                let kind = if origin == "command" {
+                    "Your command"
+                } else if origin.starts_with("plugin:") {
+                    "Plugin command"
+                } else {
+                    "Skill"
+                };
                 let about = if about.trim().is_empty() { kind.to_string() } else { format!("{kind}: {}", about.trim()) };
                 items.push(MenuItem { name: name.clone(), about, group: "Skills & custom" });
             }
@@ -493,7 +503,13 @@ impl App {
             if !starts && !name.contains(&typed) {
                 continue;
             }
-            let kind = if origin == "command" { "Your command" } else { "Skill" };
+            let kind = if origin == "command" {
+                "Your command"
+            } else if origin.starts_with("plugin:") {
+                "Plugin command"
+            } else {
+                "Skill"
+            };
             let about = if about.trim().is_empty() { kind.to_string() } else { format!("{kind}: {}", about.trim()) };
             let item = MenuItem { name: name.clone(), about, group: "Skills & custom" };
             if starts { hits.push(item); } else { rest.push(item); }
@@ -1034,7 +1050,10 @@ impl App {
             }
             Event::Checkpoints(c) => self.checkpoints = c,
             Event::Mcp(m) => self.mcp = m,
-            Event::Skills(s) => self.skills = s,
+            Event::Skills(s) => {
+                self.skills = s;
+                self.refresh_plugin_badge();
+            }
             Event::Refreshed { models, plan, remote, latest_version, own, local } => {
                 self.models = models;
                 self.plan = plan;
@@ -1495,7 +1514,7 @@ impl App {
             }
             // With nothing after it, a setup command opens its screen: pick a row, press enter,
             // answer what it asks. The typed forms (/proxy always, /mcp off name ...) still work.
-            "proxy" | "server" | "db" | "mcp" | "skills" | "channel" | "marketplace" | "store" | "provider" | "providers" | "local" if arg.trim().is_empty() => {
+            "proxy" | "server" | "db" | "mcp" | "skills" | "plugins" | "workflows" | "channel" | "marketplace" | "store" | "provider" | "providers" | "local" if arg.trim().is_empty() => {
                 let page = match name {
                     "provider" | "providers" => "providers",
                     "local" => "local",
@@ -1507,6 +1526,8 @@ impl App {
                 };
                 self.open_settings(page, "");
             }
+            "plugins" => self.run_plugins_cmd(arg),
+            "workflows" => self.run_workflows_cmd(arg),
             "local" => self.run_local(arg),
             "subscription" | "subscriptions" | "subs" => self.run_subscriptions(arg),
             "proxy" => self.run_proxy(arg),
@@ -1517,22 +1538,7 @@ impl App {
             "server" => self.run_server(arg),
             "db" => self.run_db(arg),
             "mcp" => self.run_mcp(arg),
-            "skills" => {
-                if self.skills.is_empty() {
-                    return self.push(Kind::Notice(
-                        "No skills yet. A skill is a folder with a SKILL.md file that starts with a name and a description; the model loads it when a task matches.\n  This project:   .lscode/skills/<name>/SKILL.md\n  All projects:   ~/.lscode/skills/<name>/SKILL.md\nSkills in .claude/skills are picked up too. Restart lscode after adding one.".to_string(),
-                    ));
-                }
-                let counts = crate::skills::usage_counts();
-                let mut s = String::from("Skills (the AI loads one when a task matches; you can also run one yourself with /<name>)\n");
-                for (name, about, origin) in &self.skills {
-                    let used = counts.get(&name.to_ascii_lowercase()).copied().unwrap_or(0);
-                    let u = if used > 0 { format!("  ·  {used}×") } else { String::new() };
-                    s.push_str(&format!("  /{name:<20} {origin:<9} {}{u}\n", crate::tools::clip(about, 82)));
-                }
-                s.push_str("\nMake your own: .lscode/skills/<name>/SKILL.md for this project, ~/.lscode/skills/<name>/SKILL.md for every project (try /skill-creator). One with a built-in skill's name replaces it.");
-                self.push(Kind::Notice(s));
-            }
+            "skills" => self.run_skills_cmd(arg),
             "rename" => {
                 if !arg.trim().is_empty() {
                     return self.handle.send(Command::Rename(arg.trim().to_string()));
@@ -2057,11 +2063,11 @@ impl App {
                 s.push_str("\nTo make one, save a file .lscode/commands/<name>.md in the project (or ~/.lscode/commands/ for every project). Its text is the prompt; $ARGUMENTS stands for what you type after the name, $1 and $2 for single words.\nCommands written for other tools in .claude/commands and .opencode/commands are read too. /refresh picks up new files.");
                 self.push(Kind::Notice(s));
             }
-            other if self.skills.iter().any(|(n, _, origin)| n == other && origin == "command") => {
+            other if self.skills.iter().any(|(n, _, origin)| n == other && (origin == "command" || origin.starts_with("plugin:"))) => {
                 if self.busy {
                     return self.flash("Wait for the current task to finish first");
                 }
-                // The engine puts the command's saved text in; the conversation shows what was typed.
+                // The engine puts the custom/plugin command's expanded text in; the conversation shows what was typed.
                 let text = if arg.trim().is_empty() { format!("/{other}") } else { format!("/{other} {}", arg.trim()) };
                 self.push(Kind::User(text.clone()));
                 self.own_messages.push_back(text.clone());
@@ -2230,6 +2236,18 @@ impl App {
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
+            ["pause", n] | ["resume", n] => {
+                let enable = words[0] == "resume";
+                match schedule::set_enabled(n, enable) {
+                    Ok(j) => self.push(Kind::Notice(format!(
+                        "{} scheduled task {}: {}",
+                        if enable { "Resumed" } else { "Paused" },
+                        j.id,
+                        crate::tools::clip(&j.task, 100)
+                    ))),
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
             // A task's latest run, opened to be read. Carrying on in it makes it a conversation of the user's own.
             ["open", n] => match n.parse::<usize>().map_err(|_| "Give the number of the task, as /schedule lists it.".to_string()).and_then(schedule::run_of) {
                 Ok(run) if self.busy => {
@@ -2240,6 +2258,199 @@ impl App {
                 Err(e) => self.push(Kind::Error(e)),
             },
             _ => self.push(Kind::Error("I did not understand that. Type /schedule to see what it can do.".to_string())),
+        }
+    }
+
+    fn refresh_plugin_badge(&mut self) {
+        let all = crate::plugins::discover_all(&self.cwd);
+        let active = all.iter().filter(|p| p.active).count();
+        let untrusted = all.iter().filter(|p| p.origin == "project" && !p.trusted).count();
+        self.plugin_badge = if active == 0 && untrusted == 0 {
+            String::new()
+        } else if untrusted > 0 {
+            format!("{active} plugins ({untrusted} untrusted)")
+        } else {
+            format!("{active} plugin{}", if active == 1 { "" } else { "s" })
+        };
+    }
+
+    fn run_plugins_cmd(&mut self, arg: &str) {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        match words.as_slice() {
+            [] | ["list"] => {
+                let all = crate::plugins::discover_all(&self.cwd);
+                if all.is_empty() {
+                    return self.push(Kind::Notice("No runtime plugins installed. Create one with `/plugins create <id>` or open Settings → Plugins.".to_string()));
+                }
+                let mut lines = vec![format!("Runtime Plugins ({}):", all.len())];
+                for p in &all {
+                    let st = if p.active { "active" } else if !p.trusted { "untrusted" } else { "disabled" };
+                    lines.push(format!("  {} v{} [{} · {}] — {} hooks, {} tools, {} cmds", p.manifest.id, p.manifest.version, p.origin, st, p.manifest.hooks.len(), p.manifest.tools.len(), p.manifest.commands.len()));
+                }
+                lines.push("\nUse `/plugins` (no args) for interactive controls, or `/plugins enable|disable|trust|untrust|test|create|remove <id>`.".to_string());
+                self.push(Kind::Notice(lines.join("\n")));
+            }
+            ["enable", id] | ["disable", id] => {
+                let on = words[0] == "enable";
+                match crate::plugins::set_enabled(id, on) {
+                    Ok(()) => {
+                        self.handle.send(Command::ReloadPlugins);
+                        self.refresh_plugin_badge();
+                        self.push(Kind::Notice(format!("{} plugin `{id}`.", if on { "Enabled" } else { "Disabled" })));
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            ["trust", id] | ["untrust", id] => {
+                let trust = words[0] == "trust";
+                match crate::plugins::trust_project_plugin(&self.cwd, id, trust) {
+                    Ok(msg) => {
+                        self.handle.send(Command::ReloadPlugins);
+                        self.refresh_plugin_badge();
+                        self.push(Kind::Notice(msg));
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            ["test", id] => match crate::plugins::test_plugin(&self.cwd, id) {
+                Ok(rep) => self.push(Kind::Notice(serde_json::to_string_pretty(&rep).unwrap_or_default())),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["create", id, rest @ ..] => {
+                let scope = if rest.contains(&"--project") { "project" } else { "personal" };
+                match crate::plugins::create_scaffold(&self.cwd, scope, id, "") {
+                    Ok(p) => {
+                        self.handle.send(Command::ReloadPlugins);
+                        self.refresh_plugin_badge();
+                        self.push(Kind::Notice(format!("Created starter plugin `{id}` at {}.", p.display())));
+                    }
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+            }
+            ["remove", id] => match crate::plugins::remove_plugin(&self.cwd, id) {
+                Ok(r) => {
+                    self.handle.send(Command::ReloadPlugins);
+                    self.refresh_plugin_badge();
+                    self.push(Kind::Notice(format!("Removed plugin `{r}`.")));
+                }
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            _ => self.push(Kind::Error("Usage: /plugins [list|enable|disable|trust|untrust|test|create|remove <id>]".to_string())),
+        }
+    }
+
+    fn run_workflows_cmd(&mut self, arg: &str) {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        match words.as_slice() {
+            [] | ["list"] => {
+                let list = crate::workflows::load();
+                if list.is_empty() {
+                    return self.push(Kind::Notice("No workflows configured. Create one with `lscode workflows add` or Settings → Workflows.".to_string()));
+                }
+                let mut lines = vec![format!("Workflows ({}):", list.len())];
+                for w in &list {
+                    let sched = w.schedule.as_ref().map(|s| format!(" · {}", crate::schedule::describe_when(s))).unwrap_or_default();
+                    lines.push(format!("  {} [{} · {}{sched}] — {} runs", w.slug, w.source.label(), if w.enabled { "on" } else { "off" }, w.run_count));
+                }
+                lines.push("\nUse `/workflows` (no args) for interactive controls, or `/workflows toggle|test|remove <slug>`.".to_string());
+                self.push(Kind::Notice(lines.join("\n")));
+            }
+            ["toggle", slug] => {
+                let cur = crate::workflows::load().into_iter().find(|w| w.slug.eq_ignore_ascii_case(slug) || w.id == *slug);
+                match cur {
+                    Some(w) => match crate::workflows::set_enabled(&w.id, !w.enabled) {
+                        Ok(nw) => self.push(Kind::Notice(format!("Workflow `{}` {}.", nw.slug, if nw.enabled { "enabled" } else { "disabled" }))),
+                        Err(e) => self.push(Kind::Error(e)),
+                    },
+                    None => self.push(Kind::Error(format!("No workflow `{slug}` found."))),
+                }
+            }
+            ["test", slug] => {
+                let out = crate::workflows::trigger_manual(slug, "manual", &serde_json::json!({}), true, None);
+                self.push(Kind::Notice(format!("{}\nPreview: {}", out.message, out.prompt_preview)));
+            }
+            ["remove", slug] => match crate::workflows::remove(slug) {
+                Ok(w) => self.push(Kind::Notice(format!("Removed workflow `{}`.", w.slug))),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            _ => self.push(Kind::Error("Usage: /workflows [list|toggle|test|remove <slug>]".to_string())),
+        }
+    }
+
+    fn run_skills_cmd(&mut self, arg: &str) {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        match words.as_slice() {
+            ["audit"] => {
+                let rep = crate::skills::audit_skills(&self.cwd);
+                self.push(Kind::Notice(rep.format_report()));
+            }
+            ["proposals"] => {
+                let props = crate::skills::list_proposals(false);
+                if props.is_empty() {
+                    return self.push(Kind::Notice("No pending skill maintenance proposals.".to_string()));
+                }
+                let lines: Vec<String> = props
+                    .iter()
+                    .map(|p| format!("  [{}] {:?} `{}` — {}\n      {}", p.id, p.kind, p.skill_name, p.title, p.reason))
+                    .collect();
+                self.push(Kind::Notice(format!("Pending skill proposals:\n{}\n\nApprove with `/skills approve <id>` or dismiss with `/skills dismiss <id>`.", lines.join("\n"))));
+            }
+            ["approve", id] => match crate::skills::approve_proposal(&self.cwd, id) {
+                Ok(msg) => {
+                    self.handle.send(Command::ReloadSkills);
+                    self.push(Kind::Notice(msg));
+                }
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["dismiss", id] => match crate::skills::dismiss_proposal(id) {
+                Ok(msg) => self.push(Kind::Notice(msg)),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["consolidate", keep, merge] => match crate::skills::consolidate_skills(&self.cwd, keep, merge) {
+                Ok(msg) => {
+                    self.handle.send(Command::ReloadSkills);
+                    self.push(Kind::Notice(msg));
+                }
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["prune"] => match crate::skills::prune_orphan_stats(&self.cwd) {
+                Ok(n) => self.push(Kind::Notice(format!("Pruned {n} orphaned skill telemetry entr{}.", if n == 1 { "y" } else { "ies" }))),
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            ["snapshots", rest @ ..] => {
+                let filter = rest.first().copied();
+                let snaps = crate::skills::list_snapshots(filter);
+                if snaps.is_empty() {
+                    return self.push(Kind::Notice("No skill backup snapshots found.".to_string()));
+                }
+                let lines: Vec<String> = snaps.iter().take(20).map(|s| format!("  [{}] `{}` ({}, {} bytes, op={})", s.id, s.skill_name, s.scope, s.bytes, s.op)).collect();
+                self.push(Kind::Notice(format!("Skill backup snapshots:\n{}\n\nRestore with `/skills rollback <name> [snapshot_id]`.", lines.join("\n"))));
+            }
+            ["rollback", name, rest @ ..] => match crate::skills::rollback_skill(&self.cwd, name, rest.first().copied()) {
+                Ok(msg) => {
+                    self.handle.send(Command::ReloadSkills);
+                    self.push(Kind::Notice(msg));
+                }
+                Err(e) => self.push(Kind::Error(e)),
+            },
+            _ => {
+                if self.skills.is_empty() {
+                    return self.push(Kind::Notice(
+                        "No skills yet. A skill is a folder with a SKILL.md file; run `/skills audit` or `/skills proposals` to inspect maintenance.".to_string(),
+                    ));
+                }
+                let telemetry = crate::skills::load_telemetry();
+                let mut s = String::from("Skills (run `/skills audit`, `/skills proposals`, `/skills snapshots`, or `/<name>`)\n");
+                for (name, about, origin) in &self.skills {
+                    let stat = telemetry.get(&name.to_ascii_lowercase());
+                    let u = match stat {
+                        Some(t) if t.uses > 0 => format!("  ·  {}× ({}/{} ok)", t.uses, t.successes, t.successes + t.failures),
+                        _ => String::new(),
+                    };
+                    s.push_str(&format!("  /{name:<20} {origin:<9} {}{u}\n", crate::tools::clip(about, 76)));
+                }
+                self.push(Kind::Notice(s));
+            }
         }
     }
 
@@ -4351,14 +4562,93 @@ impl App {
                 "Settings · Proxy"
             }
             "skills" => {
-                let counts = crate::skills::usage_counts();
-                for s in crate::skills::discover_all(&self.cwd) {
-                    let on = crate::skills::is_on(&s, &self.settings);
-                    let used = counts.get(&s.name.to_ascii_lowercase()).copied().unwrap_or(0);
-                    let u = if used > 0 { format!("  ·  {used}×") } else { String::new() };
-                    items.push(row(&s.name, format!("{}{u}  ·  {}", if on { "on" } else { "off" }, crate::tools::clip(&s.description, 84)), &format!("skill:{}", s.name), on));
+                let pending = crate::skills::list_proposals(false);
+                items.push(sec("Maintenance", "Run health audit", "Check for duplicates, stale skills, bloated files & high failures".to_string(), "skill_audit:", false));
+                items.push(row("Prune orphan stats", "Remove telemetry entries for deleted skills".to_string(), "skill_prune:", false));
+                for p in pending.iter().take(6) {
+                    items.push(row(&format!("Approve: {}", p.title), format!("{:?} · {}", p.kind, crate::tools::clip(&p.reason, 72)), &format!("skill_prop_ok:{}", p.id), true));
                 }
-                "Settings · Skills (choose one to switch it on or off for this session)"
+                let telemetry = crate::skills::load_telemetry();
+                let all_skills = crate::skills::discover_all(&self.cwd);
+                for (idx, s) in all_skills.iter().enumerate() {
+                    let on = crate::skills::is_on(s, &self.settings);
+                    let u = match telemetry.get(&s.name.to_ascii_lowercase()) {
+                        Some(t) if t.uses > 0 => format!("  ·  {}× ({}/{} ok)", t.uses, t.successes, t.successes + t.failures),
+                        _ => String::new(),
+                    };
+                    let hint = format!("{}{u}  ·  {}", if on { "on" } else { "off" }, crate::tools::clip(&s.description, 80));
+                    if idx == 0 {
+                        items.push(sec("Installed skills", &s.name, hint, &format!("skill:{}", s.name), on));
+                    } else {
+                        items.push(row(&s.name, hint, &format!("skill:{}", s.name), on));
+                    }
+                }
+                "Settings · Skills & Maintenance (Enter to toggle or approve)"
+            }
+            "plugins" => {
+                let all = crate::plugins::discover_all(&self.cwd);
+                if all.is_empty() {
+                    items.push(row("No plugins installed", "Create one with `/plugins create <id>` or `lscode plugins create <id>`".to_string(), "noop:", false));
+                } else {
+                    for p in &all {
+                        let st = if p.active { "active" } else if !p.trusted { "untrusted — press Enter to trust" } else { "disabled — press Enter to enable" };
+                        let action = if p.origin == "project" && !p.trusted {
+                            format!("plug_trust:{}", p.manifest.id)
+                        } else {
+                            format!("plug_toggle:{}", p.manifest.id)
+                        };
+                        items.push(row(
+                            &format!("{} ({})", p.manifest.name, p.manifest.id),
+                            format!("[{} · {st}] {} hooks, {} tools, {} cmds", p.origin, p.manifest.hooks.len(), p.manifest.tools.len(), p.manifest.commands.len()),
+                            &action,
+                            p.active,
+                        ));
+                        items.push(row(
+                            &format!("  Validate {}", p.manifest.id),
+                            "Check manifest & executables".to_string(),
+                            &format!("plug_test:{}", p.manifest.id),
+                            false,
+                        ));
+                    }
+                }
+                "Settings · Runtime Plugins (Enter to trust, toggle, or validate)"
+            }
+            "workflows" => {
+                let list = crate::workflows::load();
+                if list.is_empty() {
+                    items.push(row("No workflows yet", "Create via `lscode workflows add` or Settings → Workflows in Desktop".to_string(), "noop:", false));
+                } else {
+                    for w in &list {
+                        let sched = w.schedule.as_ref().map(|s| format!(" · {}", crate::schedule::describe_when(s))).unwrap_or_default();
+                        items.push(row(
+                            &format!("{} ({})", w.name, w.slug),
+                            format!("[{} · {}{sched}] {} runs · Enter to toggle", w.source.label(), if w.enabled { "on" } else { "off" }, w.run_count),
+                            &format!("wf_toggle:{}", w.id),
+                            w.enabled,
+                        ));
+                        items.push(row(
+                            &format!("  Dry-run {}", w.slug),
+                            "Test conditions and rendered prompt preview".to_string(),
+                            &format!("wf_dry:{}", w.slug),
+                            false,
+                        ));
+                    }
+                }
+                "Settings · Webhook & Cron Workflows"
+            }
+            "schedules" => {
+                let jobs = crate::schedule::load();
+                if jobs.is_empty() {
+                    items.push(row("No scheduled tasks yet", "Use `/schedule add daily 09:00 <task>` or `/schedule add cron \"0 9 * * 1-5\" <task>`".to_string(), "noop:", false));
+                } else {
+                    for (i, j) in jobs.iter().enumerate() {
+                        let st = if j.running { "running" } else if j.enabled { "active" } else { "paused" };
+                        let title = if j.name.is_empty() { format!("#{} {}", i + 1, crate::schedule::describe_when(&j.when)) } else { format!("#{} {} ({})", i + 1, j.name, crate::schedule::describe_when(&j.when)) };
+                        items.push(row(&title, format!("[{st}] {} · Enter to pause/resume", crate::tools::clip(&j.task, 70)), &format!("sched_toggle:{}", j.id), j.enabled));
+                        items.push(row(&format!("  Run #{} now", i + 1), format!("Queue immediate background run in {}", j.folder), &format!("sched_run:{}", j.id), false));
+                    }
+                }
+                "Settings · Scheduled Tasks (Cron, Retries & Delivery)"
             }
             "mcp" => {
                 let cfg = mcp::McpConfig::load();
@@ -4452,7 +4742,18 @@ impl App {
                 items.push(row("Your own models", format!("{} connected  ·  OpenAI, Anthropic, Google and others, with your own API key", crate::providers::load().providers.len()), "page:providers", false));
                 items.push(row("Local models", format!("{local_on} enabled  ·  LM Studio, Ollama & GGUF models on your device"), "page:local", false));
                 items.push(row("Marketplace", format!("{mkt_plugins} plugins, {active} MCPs, {skills_on} skills on  ·  MCP Registry, skills.sh & Open Plugins"), "page:marketplace", mkt_plugins > 0));
-                items.push(row("Skills", format!("{skills_on} on, {} off", all_skills.saturating_sub(skills_on)), "page:skills", false));
+                let rt_plugins = crate::plugins::discover_all(&self.cwd);
+                let rt_active = rt_plugins.iter().filter(|p| p.active).count();
+                let rt_untrusted = rt_plugins.iter().filter(|p| p.origin == "project" && !p.trusted).count();
+                let plug_hint = if rt_untrusted > 0 {
+                    format!("{rt_active} active, {rt_untrusted} untrusted  ·  hooks, tools & slash commands")
+                } else {
+                    format!("{rt_active} active  ·  hooks, custom tools & slash commands")
+                };
+                items.push(row("Plugins", plug_hint, "page:plugins", rt_active > 0));
+                let prop_cnt = crate::skills::list_proposals(false).len();
+                let skill_extra = if prop_cnt > 0 { format!(" · {prop_cnt} proposal{}", if prop_cnt == 1 { "" } else { "s" }) } else { String::new() };
+                items.push(row("Skills", format!("{skills_on} on, {} off{skill_extra}", all_skills.saturating_sub(skills_on)), "page:skills", prop_cnt > 0));
                 items.push(row("MCP servers", format!("{active} on  ·  extra tools such as library docs, a browser, GitHub"), "page:mcp", false));
                 items.push(row("Proxy", format!("{proxy}  ·  open sessions keep their own choice"), "page:proxy", false));
                 items.push(row("Remote control", format!("{}{}  ·  shared by every session", onoff(s.remote_enabled), if crate::lock::load().is_some() { "  ·  locked with a passphrase" } else { "" }), "page:remote", s.remote_enabled));
@@ -4472,7 +4773,10 @@ impl App {
                 items.push(row("Sensitive browser steps", format!("{}  ·  passwords, one-time codes, card details, buttons that pay or close an account, files from outside the project given to a site. Full access asks nothing", if s.browser_sensitive_off { "run without asking" } else { "held for your yes" }), "toggle:sensitive", !s.browser_sensitive_off));
 
                 // Group 4: Workspace & automation
-                items.push(sec("Workspace & automation", "Scheduled tasks", "work that starts by itself".to_string(), "run:schedule", false));
+                let sched_cnt = crate::schedule::load().len();
+                let wf_cnt = crate::workflows::load().iter().filter(|w| w.enabled).count();
+                items.push(sec("Workspace & automation", "Scheduled tasks", format!("{sched_cnt} task{}  ·  cron, retries, delivery & chaining", if sched_cnt == 1 { "" } else { "s" }), "page:schedules", sched_cnt > 0));
+                items.push(row("Workflows", format!("{wf_cnt} enabled  ·  HMAC webhook & cron-triggered automations"), "page:workflows", wf_cnt > 0));
                 items.push(row("Crews", "robots that keep working and hand work to each other".to_string(), "run:crew", false));
                 items.push(row("Hooks", "your own commands after edits and tasks".to_string(), "run:hooks", false));
                 items.push(row("Memory", "what LS Code remembers between sessions".to_string(), "run:memory", false));
@@ -4754,6 +5058,77 @@ impl App {
                 }
                 self.save_settings();
                 self.handle.send(Command::ReloadSkills);
+            }
+            ("skill_audit", _) => {
+                let rep = crate::skills::audit_skills(&self.cwd);
+                self.overlay = None;
+                self.push(Kind::Notice(rep.format_report()));
+                return;
+            }
+            ("skill_prune", _) => {
+                match crate::skills::prune_orphan_stats(&self.cwd) {
+                    Ok(n) => self.flash(format!("Pruned {n} orphaned skill telemetry entries")),
+                    Err(e) => self.flash(e),
+                }
+            }
+            ("skill_prop_ok", id) => {
+                match crate::skills::approve_proposal(&self.cwd, id) {
+                    Ok(msg) => {
+                        self.handle.send(Command::ReloadSkills);
+                        self.flash(msg);
+                    }
+                    Err(e) => self.flash(e),
+                }
+            }
+            ("plug_toggle", id) => {
+                let cur = crate::plugins::discover_all(&self.cwd).into_iter().find(|p| p.manifest.id == id);
+                if let Some(p) = cur {
+                    let _ = crate::plugins::set_enabled(id, !p.enabled);
+                    self.handle.send(Command::ReloadPlugins);
+                    self.refresh_plugin_badge();
+                }
+            }
+            ("plug_trust", id) => {
+                match crate::plugins::trust_project_plugin(&self.cwd, id, true) {
+                    Ok(msg) => {
+                        self.handle.send(Command::ReloadPlugins);
+                        self.refresh_plugin_badge();
+                        self.flash(msg);
+                    }
+                    Err(e) => self.flash(e),
+                }
+            }
+            ("plug_test", id) => {
+                self.overlay = None;
+                match crate::plugins::test_plugin(&self.cwd, id) {
+                    Ok(rep) => self.push(Kind::Notice(serde_json::to_string_pretty(&rep).unwrap_or_default())),
+                    Err(e) => self.push(Kind::Error(e)),
+                }
+                return;
+            }
+            ("wf_toggle", id) => {
+                let cur = crate::workflows::load().into_iter().find(|w| w.id == id || w.slug == id);
+                if let Some(w) = cur {
+                    let _ = crate::workflows::set_enabled(&w.id, !w.enabled);
+                }
+            }
+            ("wf_dry", slug) => {
+                self.overlay = None;
+                let out = crate::workflows::trigger_manual(slug, "manual", &serde_json::json!({}), true, None);
+                self.push(Kind::Notice(format!("{}\nPreview: {}", out.message, out.prompt_preview)));
+                return;
+            }
+            ("sched_toggle", id) => {
+                let cur = crate::schedule::load().into_iter().find(|j| j.id == id);
+                if let Some(j) = cur {
+                    let _ = crate::schedule::set_enabled(&j.id, !j.enabled);
+                }
+            }
+            ("sched_run", id) => {
+                match crate::schedule::run_now_by_id(id) {
+                    Ok(j) => self.flash(format!("Queued immediate run for {}", j.id)),
+                    Err(e) => self.flash(e),
+                }
             }
             ("mcp", name) => {
                 let saved_off = mcp::McpConfig::load().servers.get(name).map(|s| s.disabled).unwrap_or(false);
@@ -5989,6 +6364,7 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         checkpoints: Vec::new(),
         mcp: Vec::new(),
         skills: Vec::new(),
+        plugin_badge: String::new(),
         replaying: handle_is_remote,
         own_messages: std::collections::VecDeque::new(),
         user_turns: Vec::new(),

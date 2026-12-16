@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::Either};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -2804,7 +2804,6 @@ struct ManagedLlama {
 }
 
 static MANAGED_LLAMA: LazyLock<Mutex<Option<ManagedLlama>>> = LazyLock::new(|| Mutex::new(None));
-static MANAGED_LLAMA_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ManagedLlamaRecord {
@@ -2946,10 +2945,7 @@ impl From<ManagedStartError> for ApiError {
 }
 
 async fn ensure_managed_llama(model: &LocalModel, ctx: u64, cancel: &CancellationToken) -> Result<String, ManagedStartError> {
-    let _serial = tokio::select! {
-        _ = cancel.cancelled() => return Err(ManagedStartError::Cancelled),
-        g = MANAGED_LLAMA_LOCK.lock() => g,
-    };
+    // chat holds the exclusive local stream permit until the last response byte.
     let gguf = model.path.as_deref().ok_or_else(|| ManagedStartError::Unavailable("Missing GGUF file path for this model.".into()))?;
     if !Path::new(gguf).is_file() {
         return Err(ManagedStartError::Unavailable(format!("Model file not found on disk: {gguf}")));
@@ -3446,6 +3442,26 @@ impl Default for LocalActivity {
 static LOCAL_ACTIVITY: LazyLock<Mutex<LocalActivity>> = LazyLock::new(|| Mutex::new(LocalActivity::default()));
 static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 
+// There is one managed llama-server per process. A different GGUF replaces it,
+// and switching to any external runtime stops it. Protect the entire stream,
+// including startup. External servers can still handle requests concurrently.
+static LOCAL_STREAMS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+type LocalStreamPermit<'a> = Either<tokio::sync::RwLockWriteGuard<'a, ()>, tokio::sync::RwLockReadGuard<'a, ()>>;
+
+async fn reserve_local_stream<'a>(
+    streams: &'a tokio::sync::RwLock<()>,
+    runtime: &RuntimeKind,
+    cancel: &CancellationToken,
+) -> Result<LocalStreamPermit<'a>, ApiError> {
+    let exclusive = *runtime == RuntimeKind::Gguf;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ApiError::Cancelled),
+        permit = streams.write(), if exclusive => Ok(Either::Left(permit)),
+        permit = streams.read(), if !exclusive => Ok(Either::Right(permit)),
+    }
+}
+
 struct LocalActivityGuard;
 
 impl Drop for LocalActivityGuard {
@@ -3489,6 +3505,8 @@ fn ensure_idle_watchdog() {
                 if mins <= 0 {
                     continue;
                 }
+                // Never race a new stream between checking idle time and eviction.
+                let Ok(_permit) = LOCAL_STREAMS.try_write() else { continue };
                 let due: Option<(Option<RuntimeKind>, String)> = {
                     let Ok(mut act) = LOCAL_ACTIVITY.lock() else { continue };
                     if act.in_flight == 0 && act.pending_unload && act.last_done.elapsed() >= Duration::from_secs((mins as u64) * 60) {
@@ -3584,41 +3602,41 @@ pub fn set_unload_on_switch(on: bool) -> Result<String, String> {
 /// Called when an agent turn completes. When auto-unload is set to `0` ("After each turn"),
 /// immediately evicts the local model from GPU/RAM (as long as no other request is in flight).
 pub fn on_turn_finished(model_id: &str) {
-    if !is_local_id(model_id) || idle_unload_mins() != 0 {
-        return;
-    }
-    let busy = LOCAL_ACTIVITY.lock().map(|a| a.in_flight > 0).unwrap_or(false);
-    if busy {
-        return;
-    }
-    clear_pending_unload();
-    let mid = model_id.to_string();
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = unload_model(&mid).await;
-        });
-    } else {
-        stop_managed_server();
+    if is_local_id(model_id) && idle_unload_mins() == 0 {
+        unload_if_idle(model_id);
     }
 }
 
 /// Called when a session switches away from a local model to a cloud/BYO model or another local model.
 /// Frees the previous model's GPU/RAM immediately when `unload_on_switch` is enabled.
 pub fn on_model_switched(prev_model_id: &str, next_model_id: &str) {
-    if !is_local_id(prev_model_id) || prev_model_id == next_model_id || !unload_on_switch_enabled() {
-        return;
+    if is_local_id(prev_model_id) && prev_model_id != next_model_id && unload_on_switch_enabled() {
+        unload_if_idle(prev_model_id);
     }
-    let busy = LOCAL_ACTIVITY.lock().map(|a| a.in_flight > 0).unwrap_or(false);
-    if busy {
-        return;
-    }
-    clear_pending_unload();
-    let mid = prev_model_id.to_string();
+}
+
+fn unload_if_idle(model_id: &str) {
+    let idle_since = match LOCAL_ACTIVITY.lock() {
+        Ok(act) if act.in_flight == 0 => act.last_done,
+        _ => return,
+    };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mid = model_id.to_owned();
         handle.spawn(async move {
+            // Queue each distinct helper's cleanup. A new request may have won
+            // the race to the runtime, in which case its own idle policy applies.
+            let _permit = LOCAL_STREAMS.write().await;
+            {
+                let Ok(mut act) = LOCAL_ACTIVITY.lock() else { return };
+                if act.in_flight != 0 || act.last_done != idle_since {
+                    return;
+                }
+                act.pending_unload = false;
+            }
             let _ = unload_model(&mid).await;
         });
-    } else {
+    } else if let Ok(_permit) = LOCAL_STREAMS.try_write() {
+        clear_pending_unload();
         stop_managed_server();
     }
 }
@@ -3632,6 +3650,7 @@ pub async fn chat(
     events: &mpsc::UnboundedSender<StreamEvent>,
     cancel: &CancellationToken,
 ) -> Result<Completion, ApiError> {
+    let _permit = reserve_local_stream(&LOCAL_STREAMS, &route.model.runtime, cancel).await?;
     let _activity = begin_local_activity(&route.model);
     let client = local_chat_client();
     let (base_url, api_model, runtime_name) = match route.model.runtime {
@@ -4243,6 +4262,45 @@ pub fn view_with_scan(allowed: bool, reason: &str, scan: DiscoveryResult) -> Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn collab_local_gguf_stream_blocks_replacement_and_runtime_switches() {
+        for other in [RuntimeKind::Gguf, RuntimeKind::Ollama, RuntimeKind::LmStudio, RuntimeKind::OpenAiLocal] {
+            let streams = tokio::sync::RwLock::new(());
+            let cancel = CancellationToken::new();
+            let managed = reserve_local_stream(&streams, &RuntimeKind::Gguf, &cancel).await.unwrap();
+            assert!(streams.try_write().is_err(), "idle cleanup must wait for a response");
+            let queued = reserve_local_stream(&streams, &other, &cancel);
+            tokio::pin!(queued);
+            assert!(futures_util::poll!(&mut queued).is_pending(), "{other:?} would replace a live runner");
+            drop(managed);
+            let _next = tokio::time::timeout(Duration::from_secs(1), queued).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn collab_local_external_streams_share_access_and_cancel_waiting_gguf() {
+        let streams = tokio::sync::RwLock::new(());
+        let live = CancellationToken::new();
+        let first = reserve_local_stream(&streams, &RuntimeKind::Ollama, &live).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), reserve_local_stream(&streams, &RuntimeKind::LmStudio, &live))
+            .await
+            .unwrap()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let waiting = reserve_local_stream(&streams, &RuntimeKind::Gguf, &cancel);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        cancel.cancel();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1), waiting).await, Ok(Err(ApiError::Cancelled))));
+        assert!(streams.try_read().is_ok(), "a cancelled writer must leave the fair queue");
+        drop((first, second));
+        assert!(streams.try_write().is_ok());
+        // Pre-cancelled requests must never select a runtime, even when it is free.
+        for kind in [RuntimeKind::OpenAiLocal, RuntimeKind::Gguf] {
+            assert!(matches!(reserve_local_stream(&streams, &kind, &cancel).await, Err(ApiError::Cancelled)));
+        }
+    }
 
     fn test_hw(ram_gb: u64, vram_gb: u64, unified: bool) -> HardwareInfo {
         HardwareInfo {

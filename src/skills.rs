@@ -564,6 +564,9 @@ pub fn save_skill(cwd: &Path, scope: &str, name: &str, description: &str, body: 
     let dir = root.join(slug);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create skill folder: {e}"))?;
     let file = dir.join("SKILL.md");
+    if file.is_file() {
+        let _ = snapshot_skill_file(slug, scope, &file, "save");
+    }
     let escaped_desc = desc.replace('\\', "\\\\").replace('"', "\\\"");
     let content = format!("---\nname: {slug}\ndescription: \"{escaped_desc}\"\n---\n\n{body}\n");
     let tmp = dir.join(format!("SKILL.{}.tmp", uuid::Uuid::new_v4().simple()));
@@ -572,6 +575,7 @@ pub fn save_skill(cwd: &Path, scope: &str, name: &str, description: &str, body: 
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Could not save skill file: {e}"));
     }
+    touch_maintained(slug);
     Ok(file)
 }
 
@@ -598,6 +602,11 @@ pub fn delete_skill(cwd: &Path, name: &str) -> Result<String, String> {
     if !allowed_roots.iter().any(|r| target.starts_with(r) && target != *r) {
         return Err("Refused to delete a folder outside the skills directory.".to_string());
     }
+    let skill_md = target.join("SKILL.md");
+    if skill_md.is_file() {
+        let scope = if skill.origin == "project" { "project" } else { "personal" };
+        let _ = snapshot_skill_file(&skill.name, scope, &skill_md, "delete");
+    }
     std::fs::remove_dir_all(&target).map_err(|e| format!("Could not remove skill folder: {e}"))?;
     Ok(skill.name.clone())
 }
@@ -618,6 +627,12 @@ pub struct SkillTelemetry {
     pub successes: u64,
     #[serde(default)]
     pub failures: u64,
+    #[serde(default)]
+    pub tool_errors: u64,
+    #[serde(default)]
+    pub retries: u64,
+    #[serde(default)]
+    pub last_error: String,
     #[serde(default)]
     pub last_used_at: i64,
     #[serde(default)]
@@ -686,6 +701,7 @@ pub fn record_use(skill_name: &str) {
 
 /// Records the turn outcome (`ok = true` for TurnEnd::Done, `false` for TurnEnd::Failed) for a
 /// skill that was loaded in the session, powering automatic failure-rate detection in `audit_skills`.
+#[allow(dead_code)]
 pub fn record_outcome(skill_name: &str, ok: bool) {
     let base = skill_name.trim().split('/').next().unwrap_or("").trim();
     let key = base.to_ascii_lowercase();
@@ -1058,13 +1074,465 @@ pub fn patch_skill(cwd: &Path, name: &str, old_string: &str, new_string: &str) -
     if had_crlf {
         updated = updated.replace('\n', "\r\n");
     }
+    let scope = if skill.origin == "project" { "project" } else { "personal" };
+    let _ = snapshot_skill_file(&skill.name, scope, &file, "patch");
     let tmp = skill.dir.join(format!("SKILL.{}.tmp", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, &updated).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &file) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Could not update {}: {e}", file.display()));
     }
+    touch_maintained(&skill.name);
     Ok(file)
+}
+
+// ---- Automatic Skill Snapshots, Rollback & Autonomous Maintenance Proposals ----
+
+fn touch_maintained(name: &str) {
+    let key = name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let _guard = SKILL_STATS_LOCK.lock().ok();
+    let mut map = load_telemetry();
+    let entry = map.entry(key).or_default();
+    entry.last_maintained_at = now_epoch_secs();
+    save_telemetry_locked(&map);
+}
+
+/// Records detailed per-turn skill telemetry (only called for skills actually used during that turn).
+pub fn record_outcome_detailed(name: &str, ok: bool, tool_errors: u64, retries: u64, error_note: Option<&str>) {
+    let key = name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let _guard = SKILL_STATS_LOCK.lock().ok();
+    let mut map = load_telemetry();
+    let entry = map.entry(key).or_default();
+    if ok {
+        entry.successes += 1;
+    } else {
+        entry.failures += 1;
+    }
+    entry.tool_errors += tool_errors;
+    entry.retries += retries;
+    if let Some(note) = error_note.filter(|s| !s.trim().is_empty()) {
+        entry.last_error = crate::tools::clip(note.trim(), 240);
+    }
+    entry.last_used_at = now_epoch_secs();
+    save_telemetry_locked(&map);
+}
+
+fn backups_root() -> PathBuf {
+    home_dir().join("skill-backups")
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkillSnapshot {
+    pub id: String,
+    pub skill_name: String,
+    pub scope: String,
+    pub op: String,
+    pub created_at: i64,
+    pub bytes: u64,
+}
+
+fn snapshot_skill_file(skill_name: &str, scope: &str, file: &Path, op: &str) -> Result<SkillSnapshot, String> {
+    let raw = std::fs::read(file).map_err(|e| e.to_string())?;
+    let slug = skill_name.trim().to_ascii_lowercase();
+    let ts = now_epoch_secs();
+    let short_uid = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let id = format!("{ts}-{op}-{short_uid}");
+    let dir = backups_root().join(&slug).join(&id);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("SKILL.md"), &raw).map_err(|e| e.to_string())?;
+    let snap = SkillSnapshot {
+        id: id.clone(),
+        skill_name: skill_name.trim().to_string(),
+        scope: scope.to_string(),
+        op: op.to_string(),
+        created_at: ts,
+        bytes: raw.len() as u64,
+    };
+    let _ = std::fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&snap).unwrap_or_default());
+    // Retain at most 10 newest snapshots per skill.
+    let skill_root = backups_root().join(&slug);
+    if let Ok(rd) = std::fs::read_dir(&skill_root) {
+        let mut dirs: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.path())))
+            .collect();
+        dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old) in dirs.into_iter().skip(10) {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+    Ok(snap)
+}
+
+pub fn list_snapshots(name_filter: Option<&str>) -> Vec<SkillSnapshot> {
+    let root = backups_root();
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let want = name_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    for sk_dir in rd.flatten() {
+        let slug = sk_dir.file_name().to_string_lossy().to_ascii_lowercase();
+        if let Some(ref w) = want {
+            if slug != *w {
+                continue;
+            }
+        }
+        let Ok(snaps) = std::fs::read_dir(sk_dir.path()) else { continue };
+        for s in snaps.flatten() {
+            let meta = s.path().join("meta.json");
+            if let Ok(raw) = std::fs::read_to_string(&meta) {
+                if let Ok(snap) = serde_json::from_str::<SkillSnapshot>(&raw) {
+                    out.push(snap);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    out
+}
+
+pub fn rollback_skill(cwd: &Path, name: &str, snapshot_id: Option<&str>) -> Result<String, String> {
+    let slug = name.trim().to_ascii_lowercase();
+    let snaps = list_snapshots(Some(&slug));
+    let snap = match snapshot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(wanted) => snaps.into_iter().find(|s| s.id == wanted).ok_or_else(|| format!("Snapshot \"{wanted}\" not found for skill \"{name}\"."))?,
+        None => snaps.into_iter().next().ok_or_else(|| format!("No backup snapshots exist for skill \"{name}\"."))?,
+    };
+    let src = backups_root().join(&slug).join(&snap.id).join("SKILL.md");
+    let content = std::fs::read_to_string(&src).map_err(|e| format!("Could not read snapshot {}: {e}", snap.id))?;
+    let (hdr, body) = split(&content);
+    let desc = hdr
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("description:"))
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .unwrap_or_default();
+    let target_scope = if snap.scope == "project" && cwd.is_dir() { "project" } else { "personal" };
+    save_skill(cwd, target_scope, &snap.skill_name, &desc, &body)?;
+    Ok(format!("Rolled back skill \"{}\" to snapshot {} ({}).", snap.skill_name, snap.id, snap.op))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    Create,
+    Refine,
+    Consolidate,
+    Prune,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    Pending,
+    Approved,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkillProposal {
+    pub id: String,
+    pub kind: ProposalKind,
+    pub skill_name: String,
+    #[serde(default)]
+    pub target_skill: Option<String>,
+    #[serde(default)]
+    pub scope: String,
+    pub title: String,
+    pub reason: String,
+    #[serde(default)]
+    pub draft_description: String,
+    #[serde(default)]
+    pub draft_body: String,
+    pub created_at: i64,
+    pub status: ProposalStatus,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct MaintenanceStore {
+    #[serde(default)]
+    turns_since_audit: u64,
+    #[serde(default)]
+    last_audit_at: i64,
+    #[serde(default)]
+    proposals: Vec<SkillProposal>,
+}
+
+static MAINTENANCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn maintenance_path() -> PathBuf {
+    home_dir().join("skill-proposals.json")
+}
+
+fn load_maintenance() -> MaintenanceStore {
+    std::fs::read_to_string(maintenance_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_maintenance_locked(st: &MaintenanceStore) {
+    let p = maintenance_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+    if let Ok(body) = serde_json::to_string_pretty(st) {
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// Summary of one completed agent turn, fed into autonomous skill maintenance & crystallization.
+pub struct TurnSkillObservation {
+    pub ok: bool,
+    pub user_prompt: String,
+    pub turn_skills: Vec<String>,
+    pub tool_calls: usize,
+    pub tool_errors: u64,
+    pub verify_retries: u64,
+    pub edited_files: Vec<String>,
+    pub verification_cmds: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+fn slugify_proposal_name(prompt: &str) -> String {
+    let words: Vec<String> = prompt
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3 && !matches!(*w, "the" | "and" | "for" | "with" | "that" | "this" | "please" | "make" | "sure" | "want" | "need" | "from" | "into"))
+        .take(4)
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() {
+        return "project-workflow".to_string();
+    }
+    let joined = words.join("-");
+    joined.chars().take(48).collect()
+}
+
+/// Runs automatic post-turn skill maintenance:
+/// 1. Attributes per-turn outcomes (including tool errors & retries) strictly to skills used in this turn.
+/// 2. Auto-proposes a `Refine` update when a loaded custom skill correlated with errors/retries/failure.
+/// 3. Auto-crystallizes a reusable `Create` skill proposal after complex novel passing workflows.
+/// 4. Periodically audits skills (every 15 turns or 24h), prunes orphan stats, and proposes consolidations.
+pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option<String> {
+    // 1. Accurate per-turn telemetry attribution.
+    for sk in &obs.turn_skills {
+        record_outcome_detailed(sk, obs.ok, obs.tool_errors, obs.verify_retries, obs.last_error.as_deref());
+    }
+
+    let _guard = MAINTENANCE_LOCK.lock().ok();
+    let mut store = load_maintenance();
+    let now = now_epoch_secs();
+    let mut notices: Vec<String> = Vec::new();
+    let all = discover_all(cwd);
+
+    let has_pending = |props: &[SkillProposal], kind: &ProposalKind, name: &str| {
+        props.iter().any(|p| {
+            p.status == ProposalStatus::Pending
+                && p.kind == *kind
+                && p.skill_name.eq_ignore_ascii_case(name)
+        })
+    };
+
+    // 2. Error-correlated self-healing (`Refine` proposal for custom skills that struggled).
+    if !obs.ok || obs.tool_errors >= 2 || obs.verify_retries >= 1 {
+        for sk_name in &obs.turn_skills {
+            if let Some(sk) = all.iter().find(|s| s.name.eq_ignore_ascii_case(sk_name) && s.builtin.is_none() && s.origin != "built-in") {
+                if !has_pending(&store.proposals, &ProposalKind::Refine, &sk.name) {
+                    let note = obs.last_error.as_deref().unwrap_or("Repeated tool errors or verification retries occurred.");
+                    let scope = if sk.origin == "project" { "project" } else { "personal" };
+                    let addendum = format!(
+                        "\n## Guardrails (auto-learned)\n- Avoid repeating failure pattern observed during task \"{}\": {}\n- Verify edited files with project checks before completing.",
+                        crate::tools::clip(obs.user_prompt.trim(), 90),
+                        crate::tools::clip(note, 180)
+                    );
+                    store.proposals.push(SkillProposal {
+                        id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                        kind: ProposalKind::Refine,
+                        skill_name: sk.name.clone(),
+                        target_skill: None,
+                        scope: scope.to_string(),
+                        title: format!("Refine skill \"{}\"", sk.name),
+                        reason: format!("Skill correlated with {} tool error(s) and {} verification retr(y/ies).", obs.tool_errors, obs.verify_retries),
+                        draft_description: sk.description.clone(),
+                        draft_body: addendum,
+                        created_at: now,
+                        status: ProposalStatus::Pending,
+                    });
+                    notices.push(format!("queued self-healing refinement for skill `{}`", sk.name));
+                }
+            }
+        }
+    }
+
+    // 3. Autonomous procedural crystallization (`Create` proposal for complex novel passing tasks).
+    if obs.ok
+        && obs.turn_skills.is_empty()
+        && obs.tool_calls >= 5
+        && (obs.edited_files.len() >= 2 || !obs.verification_cmds.is_empty())
+        && obs.user_prompt.trim().len() >= 18
+    {
+        let slug = slugify_proposal_name(&obs.user_prompt);
+        let exists = all.iter().any(|s| s.name.eq_ignore_ascii_case(&slug));
+        if !exists && !has_pending(&store.proposals, &ProposalKind::Create, &slug) {
+            let files_md = if obs.edited_files.is_empty() {
+                "- Inspect related source files before editing.".to_string()
+            } else {
+                obs.edited_files.iter().take(8).map(|f| format!("- `{f}`")).collect::<Vec<_>>().join("\n")
+            };
+            let verify_md = if obs.verification_cmds.is_empty() {
+                "- Run the project's build and test suite before finishing.".to_string()
+            } else {
+                obs.verification_cmds.iter().take(4).map(|c| format!("- `{c}`")).collect::<Vec<_>>().join("\n")
+            };
+            let body = format!(
+                "## When to use\nReusable procedure crystallized from a {} tool-step task: {}\n\n## Key Files\n{}\n\n## Verification\n{}\n",
+                obs.tool_calls,
+                crate::tools::clip(obs.user_prompt.trim(), 160),
+                files_md,
+                verify_md
+            );
+            store.proposals.push(SkillProposal {
+                id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                kind: ProposalKind::Create,
+                skill_name: slug.clone(),
+                target_skill: None,
+                scope: "project".to_string(),
+                title: format!("Crystallize reusable skill \"{slug}\""),
+                reason: format!("Completed a {}-step workflow touching {} file(s) with passing verification.", obs.tool_calls, obs.edited_files.len()),
+                draft_description: format!("Reusable workflow for {}", crate::tools::clip(obs.user_prompt.trim(), 120)),
+                draft_body: body,
+                created_at: now,
+                status: ProposalStatus::Pending,
+            });
+            notices.push(format!("drafted new reusable skill `{slug}`"));
+        }
+    }
+
+    // 4. Periodic automatic audit & duplicate consolidation proposals (every 15 turns or 24h).
+    store.turns_since_audit += 1;
+    let due = store.turns_since_audit >= 15 || (now - store.last_audit_at) >= 86_400;
+    if due {
+        store.turns_since_audit = 0;
+        store.last_audit_at = now;
+        let _ = prune_orphan_stats(cwd);
+        let report = audit_skills(cwd);
+        for dup in report.duplicates.iter().filter(|d| d.similarity >= 0.55).take(3) {
+            if !has_pending(&store.proposals, &ProposalKind::Consolidate, &dup.a) {
+                store.proposals.push(SkillProposal {
+                    id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    kind: ProposalKind::Consolidate,
+                    skill_name: dup.a.clone(),
+                    target_skill: Some(dup.b.clone()),
+                    scope: "personal".to_string(),
+                    title: format!("Consolidate \"{}\" + \"{}\"", dup.a, dup.b),
+                    reason: format!("{:.0}% overlapping instructions detected by automatic skill audit.", dup.similarity * 100.0),
+                    draft_description: String::new(),
+                    draft_body: String::new(),
+                    created_at: now,
+                    status: ProposalStatus::Pending,
+                });
+                notices.push(format!("found duplicate skills `{}` / `{}`", dup.a, dup.b));
+            }
+        }
+    }
+
+    // Keep queue bounded cleanly (newest 50 proposals).
+    if store.proposals.len() > 50 {
+        let drop_n = store.proposals.len() - 50;
+        store.proposals.drain(0..drop_n);
+    }
+    save_maintenance_locked(&store);
+
+    if notices.is_empty() {
+        None
+    } else {
+        Some(format!("Skill maintenance: {} (review via `/skills proposals` or Settings → Skills).", notices.join("; ")))
+    }
+}
+
+pub fn list_proposals(include_resolved: bool) -> Vec<SkillProposal> {
+    let _guard = MAINTENANCE_LOCK.lock().ok();
+    let store = load_maintenance();
+    store
+        .proposals
+        .into_iter()
+        .filter(|p| include_resolved || p.status == ProposalStatus::Pending)
+        .rev()
+        .collect()
+}
+
+pub fn approve_proposal(cwd: &Path, id: &str) -> Result<String, String> {
+    let wanted = id.trim();
+    let proposal = {
+        let _guard = MAINTENANCE_LOCK.lock().ok();
+        let store = load_maintenance();
+        store
+            .proposals
+            .into_iter()
+            .find(|p| p.id == wanted && p.status == ProposalStatus::Pending)
+            .ok_or_else(|| format!("Pending skill proposal \"{wanted}\" not found."))?
+    };
+
+    let outcome = match proposal.kind {
+        ProposalKind::Create => {
+            let scope = if proposal.scope == "project" && cwd.is_dir() { "project" } else { "personal" };
+            save_skill(cwd, scope, &proposal.skill_name, &proposal.draft_description, &proposal.draft_body)?;
+            format!("Created skill \"{}\" ({scope}).", proposal.skill_name)
+        }
+        ProposalKind::Refine => {
+            let all = discover_all(cwd);
+            let sk = all
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&proposal.skill_name) && s.builtin.is_none())
+                .ok_or_else(|| format!("Custom skill \"{}\" no longer exists.", proposal.skill_name))?;
+            let raw = std::fs::read_to_string(sk.dir.join("SKILL.md")).map_err(|e| e.to_string())?;
+            let (_, body) = split(&raw);
+            let next_body = format!("{}\n{}", body.trim(), proposal.draft_body.trim());
+            let scope = if sk.origin == "project" { "project" } else { "personal" };
+            save_skill(cwd, scope, &sk.name, &sk.description, &next_body)?;
+            format!("Refined skill \"{}\" (previous version backed up in snapshots).", sk.name)
+        }
+        ProposalKind::Consolidate => {
+            let merge = proposal.target_skill.as_deref().ok_or("Missing merge target on consolidation proposal.")?;
+            consolidate_skills(cwd, &proposal.skill_name, merge)?
+        }
+        ProposalKind::Prune => {
+            delete_skill(cwd, &proposal.skill_name)?;
+            format!("Pruned skill \"{}\" (previous version backed up in snapshots).", proposal.skill_name)
+        }
+    };
+
+    let _guard = MAINTENANCE_LOCK.lock().ok();
+    let mut store = load_maintenance();
+    if let Some(p) = store.proposals.iter_mut().find(|p| p.id == wanted) {
+        p.status = ProposalStatus::Approved;
+    }
+    save_maintenance_locked(&store);
+    Ok(outcome)
+}
+
+pub fn dismiss_proposal(id: &str) -> Result<String, String> {
+    let wanted = id.trim();
+    let _guard = MAINTENANCE_LOCK.lock().ok();
+    let mut store = load_maintenance();
+    let Some(p) = store.proposals.iter_mut().find(|p| p.id == wanted) else {
+        return Err(format!("Skill proposal \"{wanted}\" not found."));
+    };
+    p.status = ProposalStatus::Dismissed;
+    let title = p.title.clone();
+    save_maintenance_locked(&store);
+    Ok(format!("Dismissed proposal \"{title}\"."))
 }
 
 #[cfg(test)]
@@ -1296,5 +1764,81 @@ mod tests {
         assert!(audit_skills(&cwd).orphan_stats.is_empty());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wave6_skill_snapshots_rollback_and_autonomous_maintenance_proposals() {
+        let root = std::env::temp_dir().join(format!("lscode-skills-w6-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let cwd = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        struct Guard;
+        impl Drop for Guard { fn drop(&mut self) { crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None); } }
+        let _g = Guard;
+
+        // 1. Pre-mutation snapshots + rollback restore exact earlier content.
+        save_skill(&cwd, "project", "release-flow", "Initial release flow", "# v1\nStep 1: build\n").unwrap();
+        save_skill(&cwd, "project", "release-flow", "Updated release flow", "# v2\nStep 1: broken\n").unwrap();
+        let snaps = list_snapshots(Some("release-flow"));
+        assert_eq!(snaps.len(), 1, "updating a custom skill must save a pre-mutation backup snapshot");
+        let rb = rollback_skill(&cwd, "release-flow", None).unwrap();
+        assert!(rb.contains("Rolled back"), "{rb}");
+        let restored = read_detail(&cwd, "release-flow", None).unwrap();
+        assert!(restored.body.contains("# v1"), "rollback must restore v1 body: {}", restored.body);
+
+        // 2. Complex novel passing turn crystallizes a reusable `Create` proposal automatically.
+        let obs_create = TurnSkillObservation {
+            ok: true,
+            user_prompt: "Migrate postgres billing schema with zero downtime".into(),
+            turn_skills: Vec::new(),
+            tool_calls: 6,
+            tool_errors: 0,
+            verify_retries: 0,
+            edited_files: vec!["migrations/001.sql".into(), "src/billing.rs".into()],
+            verification_cmds: vec!["cargo test".into()],
+            last_error: None,
+        };
+        let notice = record_turn_maintenance(&cwd, &obs_create);
+        assert!(notice.is_some(), "complex novel turn should draft a skill proposal");
+        let props = list_proposals(false);
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].kind, ProposalKind::Create);
+        let create_id = props[0].id.clone();
+        let create_slug = props[0].skill_name.clone();
+        approve_proposal(&cwd, &create_id).unwrap();
+        assert!(read_detail(&cwd, &create_slug, None).is_ok(), "approving Create proposal must write SKILL.md");
+
+        // 3. Error-correlated turn using a custom skill queues a `Refine` self-healing proposal (and attributes strictly to that skill!).
+        let obs_refine = TurnSkillObservation {
+            ok: false,
+            user_prompt: "Run release flow".into(),
+            turn_skills: vec!["release-flow".into()],
+            tool_calls: 4,
+            tool_errors: 2,
+            verify_retries: 1,
+            edited_files: vec!["Cargo.toml".into()],
+            verification_cmds: Vec::new(),
+            last_error: Some("missing --locked flag on release build".into()),
+        };
+        let refine_note = record_turn_maintenance(&cwd, &obs_refine);
+        assert!(refine_note.as_deref().is_some_and(|n| n.contains("release-flow")), "{refine_note:?}");
+        let pending = list_proposals(false);
+        assert!(pending.iter().any(|p| p.kind == ProposalKind::Refine && p.skill_name == "release-flow"), "{pending:?}");
+        let t_rel = load_telemetry().get("release-flow").cloned().unwrap();
+        assert_eq!(t_rel.failures, 1);
+        assert_eq!(t_rel.tool_errors, 2);
+        assert_eq!(t_rel.retries, 1);
+        let t_other = load_telemetry().get(&create_slug).cloned().unwrap_or_default();
+        assert_eq!((t_other.uses, t_other.failures, t_other.tool_errors, t_other.retries), (0, 0, 0, 0), "unrelated skill must NOT be blamed for another turn's failure");
+
+        // Approve refinement -> appends auto-learned guardrail and backs up pre-refinement snapshot.
+        let ref_id = pending.iter().find(|p| p.kind == ProposalKind::Refine).unwrap().id.clone();
+        approve_proposal(&cwd, &ref_id).unwrap();
+        let after_ref = read_detail(&cwd, "release-flow", None).unwrap();
+        assert!(after_ref.body.contains("Guardrails (auto-learned)"), "{}", after_ref.body);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

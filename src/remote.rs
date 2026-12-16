@@ -251,7 +251,7 @@ async fn connect_once(sessions: &Sessions, state: &SharedRemote) -> Result<(), S
                         if let Some(w) = watching.get_mut(&session_id) {
                             w.viewers.insert(viewer.clone());
                         }
-                        for ev in &history {
+                        for (_, ev) in &history {
                             let _ = out_tx.send(json!({ "t": "event", "session": session_id, "viewer": viewer, "seq": 0, "ev": wrap(ev) }).to_string());
                         }
                         for ev in &current_snaps {

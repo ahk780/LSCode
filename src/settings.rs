@@ -588,6 +588,9 @@ impl Settings {
         if self.mcp_on.iter().any(|n| n == name) {
             return false;
         }
+        if self.mcp_off.iter().any(|n| n == "*") {
+            return true;
+        }
         saved_off
     }
 

@@ -37,6 +37,7 @@ pub struct ServeConfig {
     pub cwd: PathBuf,
     pub token: Option<String>,
     pub no_auth: bool,
+    pub print_json: bool,
 }
 
 #[derive(Clone)]
@@ -135,18 +136,35 @@ pub async fn start_server(
 
 /// CLI entry point for `lscode serve`.
 pub async fn run_cli(cfg: ServeConfig) -> anyhow::Result<()> {
+    let print_json = cfg.print_json;
     let (addr, handle, cancel, token) = start_server(cfg, false).await.map_err(|e| anyhow::anyhow!(e))?;
-    println!("LS Code Developer API server listening on http://{addr}");
-    println!("  OpenAPI 3.1:  http://{addr}/v1/openapi.json");
-    println!("  JSON-RPC 2.0: http://{addr}/v1/rpc");
-    println!("  Webhooks:     http://{addr}/v1/webhooks/<slug>");
-    if let Some(tok) = token {
-        let preview = if tok.len() > 14 { format!("{}…{}", &tok[..8], &tok[tok.len() - 4..]) } else { "****".to_string() };
-        println!("  Auth:         Bearer token ({preview}) — stored in {}", token_path().display());
+    if print_json {
+        use std::io::Write as _;
+        let ready = json!({
+            "ok": true,
+            "url": format!("http://{addr}"),
+            "host": addr.ip().to_string(),
+            "port": addr.port(),
+            "token": token,
+            "openapi": format!("http://{addr}/v1/openapi.json"),
+            "rpc": format!("http://{addr}/v1/rpc"),
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        println!("{ready}");
+        let _ = std::io::stdout().flush();
     } else {
-        println!("  Auth:         disabled (--no-auth, loopback only)");
+        println!("LS Code Developer API server listening on http://{addr}");
+        println!("  OpenAPI 3.1:  http://{addr}/v1/openapi.json");
+        println!("  JSON-RPC 2.0: http://{addr}/v1/rpc");
+        println!("  Webhooks:     http://{addr}/v1/webhooks/<slug>");
+        if let Some(tok) = token {
+            let preview = if tok.len() > 14 { format!("{}…{}", &tok[..8], &tok[tok.len() - 4..]) } else { "****".to_string() };
+            println!("  Auth:         Bearer token ({preview}) — stored in {}", token_path().display());
+        } else {
+            println!("  Auth:         disabled (--no-auth, loopback only)");
+        }
+        println!("Press Ctrl+C to stop.");
     }
-    println!("Press Ctrl+C to stop.");
     let _ = tokio::signal::ctrl_c().await;
     cancel.cancel();
     let _ = handle.await;
@@ -278,7 +296,7 @@ fn status_reason(code: u16) -> &'static str {
 async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-LSCode-Signature-256, X-Hub-Signature-256, Stripe-Signature, Sentry-Hook-Signature\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, X-LSCode-Signature-256, X-Hub-Signature-256, Stripe-Signature, Sentry-Hook-Signature\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nConnection: close\r\n\r\n",
         status,
         status_reason(status),
         payload.len()
@@ -333,13 +351,23 @@ fn event_kind(ev: &Event) -> &'static str {
         Event::ToolProgress { .. } => "tool_progress",
         Event::ToolFinished { .. } => "tool_finished",
         Event::PermissionNeeded { .. } => "permission_needed",
+        Event::PermissionOver { .. } => "permission_over",
+        Event::GoalReview { .. } => "goal_review",
         Event::Question { .. } => "question",
         Event::TurnFinished(_) => "turn_finished",
         Event::Usage(_) => "usage",
         Event::State(_) => "state",
+        Event::Checkpoints(_) => "checkpoints",
+        Event::Mcp(_) => "mcp",
+        Event::Skills(_) => "skills",
+        Event::Cleared => "cleared",
+        Event::Refreshed { .. } => "refreshed",
+        Event::Repeat(_) => "repeat",
+        Event::Judge { .. } => "judge",
+        Event::Attention(_) => "attention",
+        Event::AttentionOver(_) => "attention_over",
         Event::Notice(_) => "notice",
         Event::Error(_) => "error",
-        _ => "event",
     }
 }
 
@@ -347,27 +375,49 @@ async fn stream_session_sse(
     stream: &mut TcpStream,
     state: &ServerState,
     session_id: &str,
+    after_seq: u64,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
     let session = state.sessions.lock().unwrap().get(session_id).cloned();
     let Some(sess) = session else {
         return write_json(stream, 404, &json!({ "error": format!("Session \"{session_id}\" not found.") })).await;
     };
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\n\r\nretry: 2000\n\n";
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await?;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
-    let snapshot: Vec<(u64, Event)> = {
+    // Subscribe & snapshot atomically under the shared lock so reconnects using `Last-Event-ID` or `?after=`
+    // replay every missed event without drops or duplicates.
+    let (initial_snaps, missed_log, replayed_up_to): (Vec<Event>, Vec<(u64, Arc<Event>)>, u64) = {
         let mut sh = sess.shared.lock().unwrap();
         sh.subs.push(tx);
-        sh.current.all().into_iter().enumerate().map(|(i, e)| (i as u64, e)).collect()
+        let snaps = if after_seq == 0 { sh.current.all() } else { Vec::new() };
+        let missed: Vec<(u64, Arc<Event>)> = sh
+            .log
+            .iter()
+            .filter(|(seq, _)| *seq > after_seq)
+            .map(|(seq, ev)| (*seq, Arc::clone(ev)))
+            .collect();
+        let hi = missed.last().map(|(s, _)| *s).unwrap_or(after_seq).max(sh.seq.min(after_seq));
+        (snaps, missed, hi)
     };
-    for (seq, ev) in snapshot {
+    for ev in initial_snaps {
         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-        let frame = format!("id: {seq}\nevent: {}\ndata: {data}\n\n", event_kind(&ev));
+        let frame = format!("id: 0\nevent: {}\ndata: {data}\n\n", event_kind(&ev));
         if stream.write_all(frame.as_bytes()).await.is_err() {
             return Ok(());
+        }
+    }
+    let mut last_sent = replayed_up_to;
+    for (seq, ev) in missed_log {
+        let data = serde_json::to_string(ev.as_ref()).unwrap_or_else(|_| "{}".to_string());
+        let frame = format!("id: {seq}\nevent: {}\ndata: {data}\n\n", event_kind(ev.as_ref()));
+        if stream.write_all(frame.as_bytes()).await.is_err() {
+            return Ok(());
+        }
+        if seq > last_sent {
+            last_sent = seq;
         }
     }
     let _ = stream.flush().await;
@@ -384,6 +434,10 @@ async fn stream_session_sse(
             }
             ev = rx.recv() => {
                 let Some((seq, ev)) = ev else { break };
+                if seq <= last_sent {
+                    continue;
+                }
+                last_sent = seq;
                 let data = serde_json::to_string(ev.as_ref()).unwrap_or_else(|_| "{}".to_string());
                 let frame = format!("id: {seq}\nevent: {}\ndata: {data}\n\n", event_kind(ev.as_ref()));
                 if stream.write_all(frame.as_bytes()).await.is_err() || stream.flush().await.is_err() {
@@ -402,7 +456,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, stop:
     };
 
     if req.method == "OPTIONS" {
-        let head = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-LSCode-Signature-256, X-Hub-Signature-256, Stripe-Signature, Sentry-Hook-Signature\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nConnection: close\r\n\r\n";
+        let head = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, X-LSCode-Signature-256, X-Hub-Signature-256, Stripe-Signature, Sentry-Hook-Signature\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nConnection: close\r\n\r\n";
         stream.write_all(head.as_bytes()).await?;
         return stream.flush().await;
     }
@@ -437,11 +491,17 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, stop:
         return write_json(&mut stream, 401, &json!({ "error": "Unauthorized. Pass Authorization: Bearer <token>." })).await;
     }
 
-    // Live SSE event stream for a session.
+    // Live SSE event stream for a session (honors `Last-Event-ID` header or `?after=<seq>` for gapless replay).
     if req.method == "GET" && req.path.starts_with("/v1/sessions/") && req.path.ends_with("/events") {
         let mid = &req.path["/v1/sessions/".len()..req.path.len() - "/events".len()];
         if !mid.is_empty() && !mid.contains('/') {
-            return stream_session_sse(&mut stream, &state, mid, stop).await;
+            let after_seq = req
+                .headers
+                .get("last-event-id")
+                .or_else(|| req.query.get("after"))
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            return stream_session_sse(&mut stream, &state, mid, after_seq, stop).await;
         }
     }
 
@@ -573,13 +633,29 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             s.shared.lock().unwrap().subs.push(tx);
             s.handle.send(Command::Submit(content.to_string()));
             let mut answer = String::new();
+            let mut clear_on_next_text = false;
             let mut errors: Vec<String> = Vec::new();
             let timeout_secs = body.get("timeout_secs").and_then(Value::as_u64).unwrap_or(300).clamp(5, 1800);
             let res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
                 while let Some((_, ev)) = rx.recv().await {
                     match ev.as_ref() {
-                        Event::Text(t) => answer.push_str(t),
-                        Event::ToolStarted { .. } => answer.clear(),
+                        Event::Text(t) => {
+                            if clear_on_next_text {
+                                answer.clear();
+                                clear_on_next_text = false;
+                            }
+                            answer.push_str(t);
+                        }
+                        Event::ToolStarted { id: tool_id, .. } => {
+                            if tool_id.starts_with("verify-") {
+                                // Automatic post-turn verification must not wipe the model's final answer
+                                // when verification passes; only replace it if a follow-up text reply arrives.
+                                clear_on_next_text = true;
+                            } else {
+                                answer.clear();
+                                clear_on_next_text = false;
+                            }
+                        }
                         Event::Error(e) => errors.push(e.clone()),
                         Event::TurnFinished(end) => return Some(*end),
                         _ => {}
@@ -621,6 +697,163 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             s.handle.send(Command::Permission { id: perm_id, decision });
             (200, json!({ "ok": true, "id": perm_id }))
         }
+        ("POST", "/v1/sessions/search") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+            let project_only = body.get("project_only").and_then(Value::as_bool).unwrap_or(false);
+            let cwd = effective_cwd(state, &req.query, Some(&body));
+            let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let max_age = body.get("max_age_days").and_then(Value::as_u64);
+            let mut parsed = crate::history::parse_session_query(query, project_only.then_some(cwd.as_path()), limit, max_age);
+            if parsed.role_filter.is_none() {
+                parsed.role_filter = body.get("role").and_then(Value::as_str).map(str::to_string);
+            }
+            if parsed.file_filter.is_none() {
+                parsed.file_filter = body.get("file").and_then(Value::as_str).map(str::to_string);
+            }
+            let sessions_root = crate::history::sessions_dir();
+            let hits = tokio::task::spawn_blocking(move || crate::history::search_sessions_advanced(&sessions_root, &parsed))
+                .await
+                .unwrap_or_default();
+            (200, json!({ "hits": hits }))
+        }
+        ("GET", p) if p.starts_with("/v1/sessions/") && p.ends_with("/excerpt") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/excerpt".len()];
+            let around = req.query.get("query").or_else(|| req.query.get("around")).map(String::as_str);
+            let max_chars = req.query.get("max_chars").and_then(|s| s.parse::<usize>().ok()).unwrap_or(10_000).clamp(500, 50_000);
+            match crate::history::read_session_excerpt_around(id, around, max_chars) {
+                Ok(excerpt) => (200, json!({ "session_id": id, "excerpt": excerpt })),
+                Err(e) => (404, json!({ "error": e })),
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/sessions/") && p.ends_with("/messages") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/messages".len()];
+            let live_sess = state.sessions.lock().unwrap().get(id).cloned();
+            if let Some(s) = live_sess {
+                let events: Vec<Value> = {
+                    let sh = s.shared.lock().unwrap();
+                    sh.log.iter().map(|(seq, ev)| json!({ "seq": seq, "kind": event_kind(ev), "event": ev.as_ref() })).collect()
+                };
+                return (200, json!({ "session_id": id, "source": "live", "events": events }));
+            }
+            match crate::history::load(id) {
+                Ok(saved) => (200, json!({ "session_id": id, "source": "saved", "title": saved.title, "cwd": saved.cwd, "messages": saved.messages })),
+                Err(e) => (404, json!({ "error": e })),
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/sessions/") && p.ends_with("/diff") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/diff".len()];
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
+            };
+            let cwd = s.cwd.clone();
+            let staged = req.query.get("staged").is_some_and(|v| v == "true" || v == "1");
+            let diff_txt = tokio::task::spawn_blocking(move || {
+                use crate::proc::Quiet;
+                let mut cmd = std::process::Command::new("git");
+                cmd.current_dir(&cwd).arg("diff");
+                if staged {
+                    cmd.arg("--staged");
+                }
+                cmd.quiet()
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            (200, json!({ "session_id": id, "staged": staged, "diff": diff_txt }))
+        }
+        ("GET", p) if p.starts_with("/v1/sessions/") && p.ends_with("/checkpoints") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/checkpoints".len()];
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
+            };
+            let cps = s.shared.lock().unwrap().current.checkpoints();
+            (200, json!({ "session_id": id, "checkpoints": cps }))
+        }
+        ("PATCH", p) if p.starts_with("/v1/sessions/") && !p["/v1/sessions/".len()..].contains('/') => {
+            let id = &p["/v1/sessions/".len()..];
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
+            };
+            if let Some(m) = body.get("model").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()) {
+                s.handle.send(Command::SetModel(m.to_string()));
+            }
+            if let Some(e) = body.get("effort") {
+                let eff = e.as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+                s.handle.send(Command::SetEffort(eff));
+            }
+            if let Some(mode_s) = body.get("mode").and_then(Value::as_str) {
+                if let Some(mode) = PermissionMode::from_arg(mode_s) {
+                    s.handle.send(Command::SetMode(mode));
+                }
+            }
+            if let Some(b) = body.get("budget_usd") {
+                s.handle.send(Command::SetBudget(b.as_f64().filter(|v| *v > 0.0)));
+            }
+            if let Some(title) = body.get("title").and_then(Value::as_str) {
+                s.handle.send(Command::Rename(title.to_string()));
+            }
+            (200, json!({ "ok": true, "session_id": id }))
+        }
+        ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/rewind") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/rewind".len()];
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let Some(cp) = body.get("checkpoint").or_else(|| body.get("id")).and_then(Value::as_u64) else {
+                return (400, json!({ "error": "Missing `checkpoint` numeric ID." }));
+            };
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
+            };
+            s.handle.send(Command::Rewind(cp));
+            (200, json!({ "ok": true, "session_id": id, "checkpoint": cp }))
+        }
+        ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/undo") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/undo".len()];
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let steps = body.get("steps").and_then(Value::as_u64).map(|n| n as usize);
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
+            };
+            s.handle.send(Command::Undo(steps));
+            (200, json!({ "ok": true, "session_id": id }))
+        }
+        ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/redo") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/redo".len()];
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
+            };
+            s.handle.send(Command::Redo);
+            (200, json!({ "ok": true, "session_id": id }))
+        }
+        ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/compact") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/compact".len()];
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
+            };
+            match body.get("focus").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()) {
+                Some(f) => s.handle.send(Command::CompactWith(f.to_string())),
+                None => s.handle.send(Command::Compact),
+            }
+            (202, json!({ "accepted": true, "session_id": id }))
+        }
         ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/cancel") => {
             let id = &p["/v1/sessions/".len()..p.len() - "/cancel".len()];
             let sess = state.sessions.lock().unwrap().get(id).cloned();
@@ -629,6 +862,161 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             };
             s.handle.cancel();
             (200, json!({ "ok": true, "cancelled": id }))
+        }
+
+        // ---- Models, Config & Permission Rules ----
+        ("GET", "/v1/models") => {
+            let mut models: Vec<crate::api::ModelInfo> = Vec::new();
+            crate::providers::extend(&mut models, true);
+            crate::local::extend(&mut models, true);
+            crate::subscriptions::extend(&mut models);
+            (200, json!({ "models": models }))
+        }
+        ("GET", "/v1/config") => {
+            let s = Settings::load();
+            (
+                200,
+                json!({
+                    "permission_mode": s.permission_mode.label(),
+                    "model_main": s.model_main,
+                    "effort": s.effort,
+                    "task_budget_usd": s.task_budget_usd,
+                    "short_replies": s.short_replies,
+                    "compact_off": s.compact_off,
+                    "verify_on_finish_off": s.verify_on_finish_off,
+                    "guard_off": s.guard_off,
+                }),
+            )
+        }
+        ("PATCH", "/v1/config") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let mut s = Settings::load();
+            if let Some(m) = body.get("permission_mode").and_then(Value::as_str).and_then(PermissionMode::from_arg) {
+                s.permission_mode = m;
+            }
+            if let Some(m) = body.get("model_main").and_then(Value::as_str) {
+                s.model_main = if m.trim().is_empty() { None } else { Some(m.trim().to_string()) };
+            }
+            if let Some(e) = body.get("effort") {
+                s.effort = e.as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            }
+            if let Some(b) = body.get("short_replies").and_then(Value::as_bool) {
+                s.short_replies = b;
+            }
+            if let Some(b) = body.get("compact_off").and_then(Value::as_bool) {
+                s.compact_off = b;
+            }
+            if let Some(b) = body.get("verify_on_finish_off").and_then(Value::as_bool) {
+                s.verify_on_finish_off = b;
+            }
+            if let Err(e) = s.save() {
+                return (500, json!({ "error": e.to_string() }));
+            }
+            (200, json!({ "ok": true }))
+        }
+        ("GET", "/v1/rules") => {
+            let cwd = effective_cwd(state, &req.query, None);
+            let rs = crate::rules::RuleSet::load(&cwd);
+            (200, json!({ "user": rs.user_rules(), "project": rs.project_rules() }))
+        }
+        ("POST", "/v1/rules") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let effect = match body.get("effect").and_then(Value::as_str).unwrap_or("ask").to_ascii_lowercase().as_str() {
+                "allow" => crate::rules::Effect::Allow,
+                "deny" => crate::rules::Effect::Deny,
+                _ => crate::rules::Effect::Ask,
+            };
+            let tool = body.get("tool").and_then(Value::as_str).unwrap_or("*");
+            let pattern = body.get("pattern").and_then(Value::as_str).unwrap_or("*");
+            let note = body.get("note").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            match crate::rules::add_user_rule(effect, tool, pattern, note) {
+                Ok(rule) => (201, json!({ "ok": true, "rule": rule })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/rules/") && !p["/v1/rules/".len()..].contains('/') => {
+            let idx_str = &p["/v1/rules/".len()..];
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                return (400, json!({ "error": "Rule index must be a 1-based integer." }));
+            };
+            match crate::rules::remove_user_rule(idx) {
+                Ok(r) => (200, json!({ "ok": true, "removed": r })),
+                Err(e) => (404, json!({ "error": e })),
+            }
+        }
+
+        // ---- Schedules (Cron, Retries, Delivery & Chaining) ----
+        ("GET", "/v1/schedules") => (200, crate::schedule::view_json()),
+        ("POST", "/v1/schedules") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let folder = effective_cwd(state, &req.query, Some(&body));
+            let task = body.get("task").or_else(|| body.get("prompt")).and_then(Value::as_str).unwrap_or("");
+            let mode = body.get("mode").and_then(Value::as_str).and_then(PermissionMode::from_arg).unwrap_or(PermissionMode::Ask);
+            let when = if let Some(cron_expr) = body.get("cron").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let tz = body.get("timezone").and_then(Value::as_str).map(str::to_string);
+                crate::schedule::When::Cron { expr: crate::schedule::expand_cron_macro(cron_expr).to_string(), tz }
+            } else if let Some(when_str) = body.get("when").and_then(Value::as_str) {
+                let words: Vec<&str> = when_str.split_whitespace().collect();
+                match crate::schedule::parse_when(&words) {
+                    Ok((w, _)) => w,
+                    Err(e) => return (400, json!({ "error": e })),
+                }
+            } else {
+                match serde_json::from_value::<crate::schedule::When>(body.get("when").cloned().unwrap_or(Value::Null)) {
+                    Ok(w) => w,
+                    Err(_) => return (400, json!({ "error": "Provide `when` (e.g. \"daily 09:00\" or \"every 30m\") or `cron` (5-field expression)." })),
+                }
+            };
+            let opts = crate::schedule::JobOptions {
+                name: body.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                timezone: body.get("timezone").and_then(Value::as_str).map(str::to_string),
+                model: body.get("model").and_then(Value::as_str).map(str::to_string),
+                effort: body.get("effort").and_then(Value::as_str).map(str::to_string),
+                max_retries: body.get("max_retries").and_then(Value::as_u64).unwrap_or(0) as u32,
+                retry_backoff_secs: body.get("retry_backoff_secs").and_then(Value::as_u64).unwrap_or(30),
+                deliver_to: body.get("deliver_to").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
+                on_success: body.get("on_success").and_then(|v| serde_json::from_value(v.clone()).ok()),
+                on_failure: body.get("on_failure").and_then(|v| serde_json::from_value(v.clone()).ok()),
+            };
+            match crate::schedule::add_with_options(when, &folder, task, mode, opts) {
+                Ok(job) => (201, json!({ "schedule": job })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
+        ("PATCH", p) if p.starts_with("/v1/schedules/") && !p["/v1/schedules/".len()..].contains('/') => {
+            let id = &p["/v1/schedules/".len()..];
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            match crate::schedule::set_enabled(id, enabled) {
+                Ok(job) => (200, json!({ "ok": true, "schedule": job })),
+                Err(e) => (404, json!({ "error": e })),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/schedules/") && !p["/v1/schedules/".len()..].contains('/') => {
+            let id = &p["/v1/schedules/".len()..];
+            match crate::schedule::remove_by_id(id) {
+                Ok(job) => (200, json!({ "ok": true, "removed": job.id })),
+                Err(e) => (404, json!({ "error": e })),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/schedules/") && p.ends_with("/run") => {
+            let id = &p["/v1/schedules/".len()..p.len() - "/run".len()];
+            match crate::schedule::run_now_by_id(id) {
+                Ok(job) => (202, json!({ "ok": true, "queued": job.id })),
+                Err(e) => (404, json!({ "error": e })),
+            }
         }
 
         // ---- Memory (BM25 Indexed 3-Tier) ----
@@ -742,11 +1130,107 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 Err(e) => (400, json!({ "error": e })),
             }
         }
+        ("POST", "/v1/skills/prune") => {
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let cwd = effective_cwd(state, &req.query, Some(&body));
+            match crate::skills::prune_orphan_stats(&cwd) {
+                Ok(n) => (200, json!({ "ok": true, "pruned": n })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
+        ("GET", "/v1/skills/snapshots") => {
+            let name = req.query.get("name").map(String::as_str);
+            (200, json!({ "snapshots": crate::skills::list_snapshots(name) }))
+        }
+        ("POST", "/v1/skills/rollback") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let cwd = effective_cwd(state, &req.query, Some(&body));
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+            let snap = body.get("snapshot_id").and_then(Value::as_str);
+            match crate::skills::rollback_skill(&cwd, name, snap) {
+                Ok(msg) => (200, json!({ "ok": true, "message": msg })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
+        ("GET", "/v1/skills/proposals") => {
+            let all = req.query.get("all").is_some_and(|v| v == "true" || v == "1");
+            (200, json!({ "proposals": crate::skills::list_proposals(all) }))
+        }
+        ("POST", p) if p.starts_with("/v1/skills/proposals/") && !p["/v1/skills/proposals/".len()..].contains('/') => {
+            let id = &p["/v1/skills/proposals/".len()..];
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let cwd = effective_cwd(state, &req.query, Some(&body));
+            let action = body.get("action").and_then(Value::as_str).unwrap_or("approve").to_ascii_lowercase();
+            let res = if action == "dismiss" {
+                crate::skills::dismiss_proposal(id)
+            } else {
+                crate::skills::approve_proposal(&cwd, id)
+            };
+            match res {
+                Ok(msg) => (200, json!({ "ok": true, "message": msg })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
 
         // ---- Plugins ----
         ("GET", "/v1/plugins") => {
             let cwd = effective_cwd(state, &req.query, None);
             (200, crate::plugins::view(&cwd))
+        }
+        ("POST", "/v1/plugins") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let cwd = effective_cwd(state, &req.query, Some(&body));
+            let scope = body.get("scope").and_then(Value::as_str).unwrap_or("personal");
+            if let Some(folder) = body.get("folder").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                match crate::plugins::install_from_folder(&cwd, Path::new(folder), scope) {
+                    Ok(loaded) => {
+                        for sess in state.sessions.lock().unwrap().values() {
+                            sess.handle.send(Command::ReloadPlugins);
+                        }
+                        (201, json!({ "ok": true, "id": loaded.manifest.id, "origin": loaded.origin, "active": loaded.active }))
+                    }
+                    Err(e) => (400, json!({ "error": e })),
+                }
+            } else {
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                let desc = body.get("description").and_then(Value::as_str).unwrap_or("");
+                match crate::plugins::create_scaffold(&cwd, scope, id, desc) {
+                    Ok(path) => {
+                        for sess in state.sessions.lock().unwrap().values() {
+                            sess.handle.send(Command::ReloadPlugins);
+                        }
+                        (201, json!({ "ok": true, "id": id, "path": path.display().to_string() }))
+                    }
+                    Err(e) => (400, json!({ "error": e })),
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/plugins/") && !p["/v1/plugins/".len()..].contains('/') => {
+            let id = &p["/v1/plugins/".len()..];
+            let cwd = effective_cwd(state, &req.query, None);
+            match crate::plugins::remove_plugin(&cwd, id) {
+                Ok(removed) => {
+                    for sess in state.sessions.lock().unwrap().values() {
+                        sess.handle.send(Command::ReloadPlugins);
+                    }
+                    (200, json!({ "ok": true, "removed": removed }))
+                }
+                Err(e) => (404, json!({ "error": e })),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/plugins/") && p.ends_with("/test") => {
+            let id = &p["/v1/plugins/".len()..p.len() - "/test".len()];
+            let cwd = effective_cwd(state, &req.query, None);
+            match crate::plugins::test_plugin(&cwd, id) {
+                Ok(report) => (200, report),
+                Err(e) => (404, json!({ "error": e })),
+            }
         }
         ("POST", p) if p.starts_with("/v1/plugins/") && p.ends_with("/toggle") => {
             let id = &p["/v1/plugins/".len()..p.len() - "/toggle".len()];
@@ -756,7 +1240,12 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             };
             let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             match crate::plugins::set_enabled(id, enabled) {
-                Ok(()) => (200, json!({ "ok": true, "id": id, "enabled": enabled })),
+                Ok(()) => {
+                    for sess in state.sessions.lock().unwrap().values() {
+                        sess.handle.send(Command::ReloadPlugins);
+                    }
+                    (200, json!({ "ok": true, "id": id, "enabled": enabled }))
+                }
                 Err(e) => (400, json!({ "error": e })),
             }
         }
@@ -769,12 +1258,17 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             let cwd = effective_cwd(state, &req.query, Some(&body));
             let trusted = body.get("trusted").and_then(Value::as_bool).unwrap_or(true);
             match crate::plugins::trust_project_plugin(&cwd, id, trusted) {
-                Ok(msg) => (200, json!({ "ok": true, "message": msg })),
+                Ok(msg) => {
+                    for sess in state.sessions.lock().unwrap().values() {
+                        sess.handle.send(Command::ReloadPlugins);
+                    }
+                    (200, json!({ "ok": true, "message": msg }))
+                }
                 Err(e) => (400, json!({ "error": e })),
             }
         }
 
-        // ---- Webhook Workflows ----
+        // ---- Webhook & Scheduled Workflows ----
         ("GET", "/v1/workflows") => (200, crate::workflows::view(&state.cwd)),
         ("POST", "/v1/workflows") => {
             let body = match parse_json_body(&req.body) {
@@ -795,6 +1289,27 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             let cooldown_secs = body.get("cooldown_secs").and_then(Value::as_u64).unwrap_or(0);
             let notify = body.get("notify").and_then(Value::as_bool).unwrap_or(true);
             let secret = body.get("secret").and_then(Value::as_str).map(str::to_string);
+            let timezone = body.get("timezone").and_then(Value::as_str).map(str::to_string);
+            let schedule = if let Some(cron_s) = body.get("cron").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(crate::schedule::When::Cron { expr: crate::schedule::expand_cron_macro(cron_s).to_string(), tz: timezone.clone() })
+            } else if let Some(sched_s) = body.get("schedule").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let words: Vec<&str> = sched_s.split_whitespace().collect();
+                match crate::schedule::parse_when(&words) {
+                    Ok((w, _)) => Some(w),
+                    Err(e) => return (400, json!({ "error": e })),
+                }
+            } else {
+                body.get("schedule").and_then(|v| serde_json::from_value(v.clone()).ok())
+            };
+            let conditions = body.get("conditions").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            let output_conditions = body.get("output_conditions").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            let max_retries = body.get("max_retries").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let retry_backoff_secs = body.get("retry_backoff_secs").and_then(Value::as_u64).unwrap_or(30);
+            let model = body.get("model").and_then(Value::as_str).map(str::to_string);
+            let effort = body.get("effort").and_then(Value::as_str).map(str::to_string);
+            let deliver_to = body.get("deliver_to").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            let on_success = body.get("on_success").and_then(|v| serde_json::from_value(v.clone()).ok());
+            let on_failure = body.get("on_failure").and_then(|v| serde_json::from_value(v.clone()).ok());
             match crate::workflows::add(crate::workflows::NewWorkflow {
                 slug,
                 name,
@@ -806,9 +1321,48 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 cooldown_secs,
                 notify,
                 secret,
+                schedule,
+                timezone,
+                conditions,
+                output_conditions,
+                max_retries,
+                retry_backoff_secs,
+                model,
+                effort,
+                deliver_to,
+                on_success,
+                on_failure,
             }) {
                 Ok((wf, sec)) => (201, json!({ "workflow": wf, "secret": sec, "endpoint": format!("/v1/webhooks/{}", wf.slug) })),
                 Err(e) => (400, json!({ "error": e })),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/workflows/") && p.ends_with("/toggle") => {
+            let target = &p["/v1/workflows/".len()..p.len() - "/toggle".len()];
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            match crate::workflows::set_enabled(target, enabled) {
+                Ok(wf) => (200, json!({ "ok": true, "workflow": wf })),
+                Err(e) => (404, json!({ "error": e })),
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/workflows/") && p.ends_with("/trigger") => {
+            let target = &p["/v1/workflows/".len()..p.len() - "/trigger".len()];
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let event = body.get("event").and_then(Value::as_str).unwrap_or("manual");
+            let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let dry_run = body.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let sess = (!state.webhook_dry_dispatch && !dry_run).then(|| state.sessions.clone());
+            let out = crate::workflows::trigger_manual(target, event, &payload, dry_run, sess);
+            (out.status_code, json!(out))
+        }
+        ("POST", p) if p.starts_with("/v1/workflows/") && p.ends_with("/rotate-secret") => {
+            let target = &p["/v1/workflows/".len()..p.len() - "/rotate-secret".len()];
+            let body = parse_json_body(&req.body).unwrap_or_else(|_| json!({}));
+            let custom = body.get("secret").and_then(Value::as_str);
+            match crate::workflows::rotate_secret(target, custom) {
+                Ok((wf, next)) => (200, json!({ "ok": true, "slug": wf.slug, "secret": next })),
+                Err(e) => (404, json!({ "error": e })),
             }
         }
         ("DELETE", p) if p.starts_with("/v1/workflows/") && !p["/v1/workflows/".len()..].contains('/') => {
@@ -819,7 +1373,7 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             }
         }
 
-        // ---- JSON-RPC 2.0 ----
+        // ---- JSON-RPC 2.0 (Single & Batch Array) ----
         ("POST", "/v1/rpc") => {
             let body = match parse_json_body(&req.body) {
                 Ok(v) => v,
@@ -830,7 +1384,21 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                     );
                 }
             };
-            (200, handle_jsonrpc(state, &body).await)
+            if let Some(arr) = body.as_array() {
+                if arr.is_empty() {
+                    return (
+                        400,
+                        json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32600, "message": "Empty JSON-RPC batch." } }),
+                    );
+                }
+                let mut responses = Vec::with_capacity(arr.len());
+                for item in arr.iter().take(50) {
+                    responses.push(handle_jsonrpc(state, item).await);
+                }
+                (200, Value::Array(responses))
+            } else {
+                (200, handle_jsonrpc(state, &body).await)
+            }
         }
 
         _ => (404, json!({ "error": format!("No route for {} {}", req.method, req.path) })),
@@ -889,11 +1457,54 @@ async fn handle_jsonrpc(state: &ServerState, req: &Value) -> Value {
             let report = crate::skills::audit_skills(&cwd);
             Ok(json!({ "report": report, "text": report.format_report() }))
         }
+        "skills.consolidate" => {
+            let keep = params.get("keep").and_then(Value::as_str).unwrap_or("");
+            let merge = params.get("merge").and_then(Value::as_str).unwrap_or("");
+            crate::skills::consolidate_skills(&cwd, keep, merge)
+                .map(|m| json!({ "ok": true, "message": m }))
+                .map_err(|e| (-32602, e))
+        }
+        "skills.prune" => crate::skills::prune_orphan_stats(&cwd)
+            .map(|n| json!({ "ok": true, "pruned": n }))
+            .map_err(|e| (-32602, e)),
+        "skills.proposals" => Ok(json!({ "proposals": crate::skills::list_proposals(params.get("all").and_then(Value::as_bool).unwrap_or(false)) })),
         "plugins.list" => Ok(crate::plugins::view(&cwd)),
         "workflows.list" => Ok(crate::workflows::view(&cwd)),
+        "workflows.trigger" => {
+            let slug = params.get("slug").or_else(|| params.get("id")).and_then(Value::as_str).unwrap_or("");
+            let ev = params.get("event").and_then(Value::as_str).unwrap_or("manual");
+            let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let sess = (!state.webhook_dry_dispatch && !dry_run).then(|| state.sessions.clone());
+            Ok(json!(crate::workflows::trigger_manual(slug, ev, &payload, dry_run, sess)))
+        }
+        "schedules.list" => Ok(crate::schedule::view_json()),
         "sessions.list" => {
             let live: Vec<Value> = state.sessions.lock().unwrap().values().map(|s| json!(crate::daemon::info(s))).collect();
             Ok(json!({ "live": live }))
+        }
+        "sessions.search" => {
+            let q = params.get("query").and_then(Value::as_str).unwrap_or("");
+            let project_only = params.get("project_only").and_then(Value::as_bool).unwrap_or(false);
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let max_age = params.get("max_age_days").and_then(Value::as_u64);
+            let parsed = crate::history::parse_session_query(q, project_only.then_some(cwd.as_path()), limit, max_age);
+            let sessions_root = crate::history::sessions_dir();
+            let hits = tokio::task::spawn_blocking(move || crate::history::search_sessions_advanced(&sessions_root, &parsed))
+                .await
+                .unwrap_or_default();
+            Ok(json!({ "hits": hits }))
+        }
+        "config.get" => {
+            let s = Settings::load();
+            Ok(json!({
+                "permission_mode": s.permission_mode.label(),
+                "model_main": s.model_main,
+                "effort": s.effort,
+                "short_replies": s.short_replies,
+                "compact_off": s.compact_off,
+                "verify_on_finish_off": s.verify_on_finish_off,
+            }))
         }
         other => Err((-32601, format!("Unknown JSON-RPC method \"{other}\"."))),
     };
@@ -905,6 +1516,59 @@ async fn handle_jsonrpc(state: &ServerState, req: &Value) -> Value {
 }
 
 pub fn openapi_spec() -> Value {
+    let mut paths = serde_json::Map::new();
+    let entries: &[(&str, Value)] = &[
+        ("/v1/health", json!({ "get": { "summary": "Server health & capability counts", "security": [] } })),
+        ("/v1/openapi.json", json!({ "get": { "summary": "OpenAPI 3.1 schema", "security": [] } })),
+        ("/v1/sessions", json!({ "get": { "summary": "List active and saved sessions" }, "post": { "summary": "Create a live LS Code session" } })),
+        ("/v1/sessions/{id}", json!({ "get": { "summary": "Inspect live session state, usage, and checkpoints" }, "patch": { "summary": "Update model, effort, permission mode, budget, or title" }, "delete": { "summary": "Cancel and close a live session" } })),
+        ("/v1/sessions/search", json!({ "post": { "summary": "Indexed BM25+ full-text search across past sessions" } })),
+        ("/v1/sessions/{id}/excerpt", json!({ "get": { "summary": "Read match-anchored conversation excerpt" } })),
+        ("/v1/sessions/{id}/messages", json!({ "get": { "summary": "List events or messages in a live or saved session" }, "post": { "summary": "Submit a prompt (async or wait=true)" } })),
+        ("/v1/sessions/{id}/diff", json!({ "get": { "summary": "Inspect uncommitted or staged git diff in session workspace" } })),
+        ("/v1/sessions/{id}/checkpoints", json!({ "get": { "summary": "List rewindable task checkpoints" } })),
+        ("/v1/sessions/{id}/rewind", json!({ "post": { "summary": "Rewind session files and context to a checkpoint" } })),
+        ("/v1/sessions/{id}/undo", json!({ "post": { "summary": "Undo latest checkpoint(s)" } })),
+        ("/v1/sessions/{id}/redo", json!({ "post": { "summary": "Redo last undone rewind" } })),
+        ("/v1/sessions/{id}/compact", json!({ "post": { "summary": "Compact conversation context into a summary" } })),
+        ("/v1/sessions/{id}/events", json!({ "get": { "summary": "Server-Sent Events live stream with Last-Event-ID / ?after= gapless replay" } })),
+        ("/v1/sessions/{id}/permissions", json!({ "post": { "summary": "Approve/deny permission or answer a question" } })),
+        ("/v1/sessions/{id}/cancel", json!({ "post": { "summary": "Cancel the active turn" } })),
+        ("/v1/models", json!({ "get": { "summary": "List available local, BYOK, and subscription models" } })),
+        ("/v1/config", json!({ "get": { "summary": "Read LS Code settings" }, "patch": { "summary": "Update LS Code settings" } })),
+        ("/v1/rules", json!({ "get": { "summary": "List declarative permission rules" }, "post": { "summary": "Add a user permission rule" } })),
+        ("/v1/rules/{index}", json!({ "delete": { "summary": "Remove a user permission rule by 1-based index" } })),
+        ("/v1/schedules", json!({ "get": { "summary": "List cron & recurring schedules with upcoming fire times" }, "post": { "summary": "Create a scheduled task (5-field cron, retries, delivery, chaining)" } })),
+        ("/v1/schedules/{id}", json!({ "patch": { "summary": "Enable/pause a scheduled task" }, "delete": { "summary": "Remove a scheduled task" } })),
+        ("/v1/schedules/{id}/run", json!({ "post": { "summary": "Trigger a scheduled task immediately" } })),
+        ("/v1/memory", json!({ "get": { "summary": "List all 3 memory tiers and BM25 index statistics" }, "post": { "summary": "Add, update, forget, or reindex memory facts" } })),
+        ("/v1/memory/search", json!({ "post": { "summary": "BM25 ranked full-text search across persistent memory" } })),
+        ("/v1/skills", json!({ "get": { "summary": "List installed skills and telemetry" } })),
+        ("/v1/skills/audit", json!({ "post": { "summary": "Run automatic skill maintenance audit (duplicates, stale, failures)" } })),
+        ("/v1/skills/consolidate", json!({ "post": { "summary": "Consolidate two overlapping custom skills" } })),
+        ("/v1/skills/prune", json!({ "post": { "summary": "Prune orphaned skill telemetry entries" } })),
+        ("/v1/skills/snapshots", json!({ "get": { "summary": "List automatic pre-mutation skill backup snapshots" } })),
+        ("/v1/skills/rollback", json!({ "post": { "summary": "Rollback a skill to a previous snapshot" } })),
+        ("/v1/skills/proposals", json!({ "get": { "summary": "List autonomous skill crystallization/refinement/consolidation proposals" } })),
+        ("/v1/skills/proposals/{id}", json!({ "post": { "summary": "Approve or dismiss a skill proposal" } })),
+        ("/v1/plugins", json!({ "get": { "summary": "List discovered plugins, hooks, tools, and commands" }, "post": { "summary": "Create a scaffold plugin or install one from a local folder" } })),
+        ("/v1/plugins/{id}", json!({ "delete": { "summary": "Remove an installed plugin" } })),
+        ("/v1/plugins/{id}/test", json!({ "post": { "summary": "Validate a plugin manifest and executables" } })),
+        ("/v1/plugins/{id}/toggle", json!({ "post": { "summary": "Enable or disable a plugin" } })),
+        ("/v1/plugins/{id}/trust", json!({ "post": { "summary": "Trust or untrust a project-scoped plugin" } })),
+        ("/v1/workflows", json!({ "get": { "summary": "List webhook/cron workflows and run history" }, "post": { "summary": "Create a webhook or cron-triggered workflow" } })),
+        ("/v1/workflows/{id}", json!({ "delete": { "summary": "Delete a workflow" } })),
+        ("/v1/workflows/{id}/toggle", json!({ "post": { "summary": "Enable or disable a workflow" } })),
+        ("/v1/workflows/{id}/trigger", json!({ "post": { "summary": "Manually trigger or dry-run a workflow" } })),
+        ("/v1/workflows/{id}/rotate-secret", json!({ "post": { "summary": "Rotate a workflow's HMAC signing secret" } })),
+        ("/v1/webhooks/{slug}", json!({ "post": { "summary": "Inbound HMAC-SHA256 verified webhook trigger", "security": [] } })),
+        ("/v1/channels/teams/events", json!({ "post": { "summary": "Inbound Microsoft Teams Outgoing Webhook (HMAC-verified)", "security": [] } })),
+        ("/v1/channels/gchat/events", json!({ "post": { "summary": "Inbound Google Chat App Webhook (token-verified)", "security": [] } })),
+        ("/v1/rpc", json!({ "post": { "summary": "JSON-RPC 2.0 single & batch endpoint" } })),
+    ];
+    for (k, v) in entries {
+        paths.insert((*k).to_string(), v.clone());
+    }
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -918,42 +1582,7 @@ pub fn openapi_spec() -> Value {
             }
         },
         "security": [{ "bearerAuth": [] }],
-        "paths": {
-            "/v1/health": { "get": { "summary": "Server health & capability counts", "security": [] } },
-            "/v1/openapi.json": { "get": { "summary": "OpenAPI 3.1 schema", "security": [] } },
-            "/v1/sessions": {
-                "get": { "summary": "List active and saved sessions" },
-                "post": { "summary": "Create a live LS Code session" }
-            },
-            "/v1/sessions/{id}": {
-                "get": { "summary": "Inspect live session state, usage, and checkpoints" },
-                "delete": { "summary": "Cancel and close a live session" }
-            },
-            "/v1/sessions/{id}/messages": { "post": { "summary": "Submit a prompt (async or wait=true)" } },
-            "/v1/sessions/{id}/events": { "get": { "summary": "Server-Sent Events live stream of agent events" } },
-            "/v1/sessions/{id}/permissions": { "post": { "summary": "Approve/deny permission or answer a question" } },
-            "/v1/sessions/{id}/cancel": { "post": { "summary": "Cancel the active turn" } },
-            "/v1/memory": {
-                "get": { "summary": "List all 3 memory tiers and BM25 index statistics" },
-                "post": { "summary": "Add, update, forget, or reindex memory facts" }
-            },
-            "/v1/memory/search": { "post": { "summary": "BM25 ranked full-text search across persistent memory" } },
-            "/v1/skills": { "get": { "summary": "List installed skills and telemetry" } },
-            "/v1/skills/audit": { "post": { "summary": "Run automatic skill maintenance audit (duplicates, stale, failures)" } },
-            "/v1/skills/consolidate": { "post": { "summary": "Consolidate two overlapping custom skills" } },
-            "/v1/plugins": { "get": { "summary": "List discovered plugins, hooks, tools, and commands" } },
-            "/v1/plugins/{id}/toggle": { "post": { "summary": "Enable or disable a plugin" } },
-            "/v1/plugins/{id}/trust": { "post": { "summary": "Trust or untrust a project-scoped plugin" } },
-            "/v1/workflows": {
-                "get": { "summary": "List webhook-triggered workflows and run history" },
-                "post": { "summary": "Create a webhook-triggered workflow" }
-            },
-            "/v1/workflows/{id}": { "delete": { "summary": "Delete a webhook workflow" } },
-            "/v1/webhooks/{slug}": { "post": { "summary": "Inbound HMAC-SHA256 verified webhook trigger", "security": [] } },
-            "/v1/channels/teams/events": { "post": { "summary": "Inbound Microsoft Teams Outgoing Webhook (HMAC-verified)", "security": [] } },
-            "/v1/channels/gchat/events": { "post": { "summary": "Inbound Google Chat App Webhook (token-verified)", "security": [] } },
-            "/v1/rpc": { "post": { "summary": "JSON-RPC 2.0 endpoint" } }
-        }
+        "paths": Value::Object(paths)
     })
 }
 
@@ -966,6 +1595,7 @@ pub fn default_config(cwd: &Path) -> ServeConfig {
         cwd: cwd.to_path_buf(),
         token: None,
         no_auth: false,
+        print_json: false,
     }
 }
 
@@ -997,6 +1627,7 @@ mod tests {
             cwd: proj.clone(),
             token: Some("test-api-token-123456".into()),
             no_auth: false,
+            print_json: false,
         };
         let (addr, handle, stop, _) = start_server(cfg, true).await.unwrap();
         let base = format!("http://{addr}");
@@ -1156,6 +1787,307 @@ mod tests {
 
         stop.cancel();
         let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn serve_preserves_sdk_final_answer_when_auto_verification_passes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-serve-verify-ans-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"verify_ans_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("src/lib.rs"), "pub fn answer() -> i32 { 1 }\n").unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        let _guard = HomeGuard;
+
+        // Scripted OpenAI-compatible mock LLM:
+        // Call 1: write valid Rust file (`src/lib.rs`)
+        // Call 2: return final answer text (engine then auto-runs `cargo check --all-targets` which succeeds!)
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let turn_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let turn_c = Arc::clone(&turn_num);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = llm_listener.accept().await {
+                let tn = Arc::clone(&turn_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut raw = Vec::new();
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw[..he]);
+                            let cl: usize = hdr.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).unwrap_or(0);
+                            if raw.len() >= he + 4 + cl { break; }
+                        }
+                    }
+                    let step = tn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let sse = if step == 0 {
+                        let args = serde_json::to_string(&json!({ "path": "src/lib.rs", "content": "pub fn answer() -> i32 { 42 }\n" })).unwrap();
+                        let chunk = json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call_write_1",
+                                        "type": "function",
+                                        "function": { "name": "write_file", "arguments": args }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                        });
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                    } else {
+                        let chunk = json!({
+                            "choices": [{
+                                "delta": { "content": "Updated answer() to return 42." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 30, "completion_tokens": 8 }
+                        });
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse);
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut remote = crate::api::RemoteConfig::guest();
+        remote.models.main = Some("mock-coder".into());
+        let (eng_handle, mut eng_events) = crate::agent::spawn(crate::agent::EngineConfig {
+            api: crate::api::Api::new_with_base(format!("http://127.0.0.1:{}", llm_addr.port()), Some("tok".into())),
+            cwd: proj.clone(),
+            settings: Settings {
+                permission_mode: PermissionMode::Full,
+                proxy_mode: crate::settings::ProxyMode::Off,
+                sounds_off: true,
+                mcp_off: vec!["*".into()],
+                verify_on_finish_off: false,
+                ..Settings::default()
+            },
+            remote,
+            models: vec![serde_json::from_value(json!({
+                "id": "mock-coder",
+                "name": "Mock Coder",
+                "context_length": 128_000,
+                "capabilities": { "tools": true }
+            }))
+            .unwrap()],
+        })
+        .unwrap();
+
+        let shared = Arc::new(std::sync::Mutex::new(crate::daemon::Shared {
+            log: Vec::new(),
+            subs: Vec::new(),
+            seq: 0,
+            busy: false,
+            pending: None,
+            title: String::new(),
+            last_active: Instant::now(),
+            ended: false,
+            current: crate::daemon::Current::default(),
+        }));
+        let sh_pump = Arc::clone(&shared);
+        tokio::spawn(async move {
+            while let Some(ev) = eng_events.recv().await {
+                let mut g = sh_pump.lock().unwrap();
+                let seq = g.seq;
+                g.seq += 1;
+                let arc = Arc::new(ev);
+                g.subs.retain(|tx| tx.send((seq, Arc::clone(&arc))).is_ok());
+            }
+        });
+
+        let sess = Arc::new(crate::daemon::Session {
+            id: "sess-verify-1".into(),
+            robot: false,
+            cwd: proj.clone(),
+            handle: eng_handle,
+            shared,
+            startup: Arc::new(std::sync::Mutex::new(crate::daemon::AttachedStartup {
+                signed_in: false,
+                remote: Default::default(),
+                models: Vec::new(),
+                offline_note: None,
+            })),
+        });
+        let sessions = Sessions::default();
+        sessions.lock().unwrap().insert("sess-verify-1".into(), sess);
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let state = Arc::new(ServerState {
+            cwd: proj.clone(),
+            token: Some("sdk-tok-123".into()),
+            sessions,
+            started: Instant::now(),
+            webhook_dry_dispatch: true,
+        });
+        let stop_c = stop.clone();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_c.cancelled() => break,
+                    acc = api_listener.accept() => {
+                        let Ok((stream, _)) = acc else { continue };
+                        let st = Arc::clone(&state);
+                        let cs = stop_c.clone();
+                        tokio::spawn(async move { let _ = handle_connection(stream, st, cs).await; });
+                    }
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let res: Value = client
+            .post(format!("http://{api_addr}/v1/sessions/sess-verify-1/messages"))
+            .bearer_auth("sdk-tok-123")
+            .json(&json!({ "content": "Update answer to 42", "wait": true, "timeout_secs": 90 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "done", "auto-verification should succeed: {res}");
+        assert_eq!(res["answer"], "Updated answer() to return 42.", "successful auto-verification must NOT erase the SDK final answer: {res}");
+        assert_eq!(res["errors"].as_array().map(|a| a.len()), Some(0), "{res}");
+
+        stop.cancel();
+        let _ = srv_handle.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn wave6_sse_last_event_id_replay_and_jsonrpc_batch_endpoints() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-serve-w6-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        let _guard = HomeGuard;
+
+        // Create a live session with pre-recorded seq-tagged events 1, 2, 3.
+        let sessions: Sessions = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (handle, _cmds) = crate::agent::EngineHandle::detached();
+        let shared = Arc::new(std::sync::Mutex::new(crate::daemon::Shared {
+            log: vec![
+                (1, Arc::new(Event::Notice("ev-one".into()))),
+                (2, Arc::new(Event::Notice("ev-two".into()))),
+                (3, Arc::new(Event::Notice("ev-three".into()))),
+            ],
+            subs: Vec::new(),
+            seq: 3,
+            busy: false,
+            pending: None,
+            title: "SSE Test".into(),
+            last_active: Instant::now(),
+            ended: false,
+            current: Default::default(),
+        }));
+        let startup_meta = Arc::new(std::sync::Mutex::new(crate::daemon::AttachedStartup {
+            signed_in: false,
+            remote: crate::api::RemoteConfig::guest(),
+            models: Vec::new(),
+            offline_note: None,
+        }));
+        sessions.lock().unwrap().insert(
+            "sse-1".into(),
+            Arc::new(crate::daemon::Session {
+                id: "sse-1".into(),
+                robot: false,
+                cwd: proj.clone(),
+                handle,
+                shared,
+                startup: startup_meta,
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let state = Arc::new(ServerState {
+            cwd: proj.clone(),
+            token: Some("w6-tok-999".into()),
+            sessions,
+            started: Instant::now(),
+            webhook_dry_dispatch: true,
+        });
+        let stop_c = stop.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_c.cancelled() => break,
+                    acc = listener.accept() => {
+                        let Ok((stream, _)) = acc else { continue };
+                        let st = Arc::clone(&state);
+                        let cs = stop_c.clone();
+                        tokio::spawn(async move { let _ = handle_connection(stream, st, cs).await; });
+                    }
+                }
+            }
+        });
+
+        // 1. SSE with `Last-Event-ID: 1` MUST replay ONLY seq 2 and 3 (never replaying seq 1 or id: 0 snapshots!).
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        let req = "GET /v1/sessions/sse-1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer w6-tok-999\r\nLast-Event-ID: 1\r\n\r\n";
+        raw.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut collected = String::new();
+        for _ in 0..8 {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(300), raw.read(&mut buf)).await {
+                if n == 0 { break; }
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if collected.contains("ev-three") { break; }
+            }
+        }
+        assert!(collected.contains("retry: 2000"), "{collected}");
+        assert!(!collected.contains("ev-one"), "must skip events <= Last-Event-ID: {collected}");
+        assert!(collected.contains("id: 2") && collected.contains("ev-two"), "{collected}");
+        assert!(collected.contains("id: 3") && collected.contains("ev-three"), "{collected}");
+
+        // 2. JSON-RPC 2.0 batch array executes multiple methods in one roundtrip.
+        let client = reqwest::Client::new();
+        let batch: Value = client
+            .post(format!("http://{addr}/v1/rpc"))
+            .bearer_auth("w6-tok-999")
+            .json(&json!([
+                { "jsonrpc": "2.0", "id": 1, "method": "health" },
+                { "jsonrpc": "2.0", "id": 2, "method": "schedules.list" },
+                { "jsonrpc": "2.0", "id": 3, "method": "skills.proposals" }
+            ]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = batch.as_array().expect("JSON-RPC batch must return JSON array");
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["result"]["ok"], true);
+        assert!(arr[1]["result"]["schedules"].is_array());
+        assert!(arr[2]["result"]["proposals"].is_array());
+
+        stop.cancel();
+        let _ = srv.await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

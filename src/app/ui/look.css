@@ -156,8 +156,10 @@
 }
 
 /* An empty conversation gathers in the middle: the question, then the message box right under it. */
-#main.empty #scroll { flex: 0 0 auto; margin-top: auto; padding-bottom: 22px; overflow: visible; }
-#main.empty #composer { margin-bottom: auto; padding-bottom: 9vh; }
+/* Keep the composer in reach when model chips, attachments or a tall draft leave
+   too little room for the welcome ideas. Only the welcome area should scroll. */
+#main.empty #scroll { flex: 0 1 auto; margin-top: auto; padding-bottom: 22px; overflow-y: auto; align-content: safe center; }
+#main.empty #composer { margin-bottom: auto; padding-bottom: clamp(8px, 100vh - 680px, 9vh); }
 #main.empty::before { inset: 0 0 30% 0; background: radial-gradient(560px 300px at 50% 46%, rgba(245, 178, 75, 0.13), transparent 70%), radial-gradient(460px 280px at 30% 40%, rgba(183, 156, 255, 0.12), transparent 70%), radial-gradient(460px 280px at 72% 42%, rgba(79, 209, 197, 0.08), transparent 70%); }
 
 /* =============================== Third pass: the reading experience =============================== */

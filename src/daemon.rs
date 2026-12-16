@@ -115,6 +115,12 @@ pub enum ToClient {
         cwd: String,
         fresh: bool,
         #[serde(default)]
+        collaboration: bool,
+        #[serde(default)]
+        collaboration_rounds: bool,
+        #[serde(default)]
+        collaboration_team: bool,
+        #[serde(default)]
         startup: Option<AttachedStartup>,
     },
     Event(Event),
@@ -276,7 +282,7 @@ fn read_lock() -> Option<Lock> {
 }
 
 pub struct Shared {
-    pub log: Vec<Arc<Event>>,
+    pub log: Vec<(u64, Arc<Event>)>,
     /// Everyone watching the session live. Each event carries its number in the session's history.
     pub subs: Vec<mpsc::UnboundedSender<(u64, Arc<Event>)>>,
     /// How many events the session has produced so far.
@@ -294,6 +300,10 @@ pub struct Shared {
 
 #[derive(Default)]
 pub struct Current {
+    // Keep only the latest status per participant while a turn is active.
+    collaborators: std::collections::BTreeMap<usize, Event>,
+    turn_active: bool,
+    collaboration_run: Option<String>,
     state: Option<Event>,
     usage: Option<Event>,
     mcp: Option<Event>,
@@ -304,6 +314,29 @@ pub struct Current {
 impl Current {
     fn note(&mut self, ev: &Event) {
         match ev {
+            Event::TurnStarted | Event::TurnFinished(_) | Event::Cleared => {
+                self.turn_active = matches!(ev, Event::TurnStarted);
+                self.collaboration_run = None;
+                self.collaborators.clear();
+            }
+            Event::ToolProgress { id, .. } if id.starts_with("collaboration/") => {
+                let mut parts = id.split('/').skip(1);
+                let (Some(run), Some(slot), Some(stage), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return };
+                let Some(slot) = slot.parse::<usize>().ok().filter(|n| *n <= 32) else { return };
+                if stage == "recovered" {
+                    // This is a draft offered after opening history, never a live participant.
+                    if self.turn_active || slot != 0 { return; }
+                } else {
+                    // Late reports cannot revive a completed turn or join another team.
+                    if !self.turn_active { return; }
+                    match self.collaboration_run.as_deref() {
+                        None if slot == 0 && stage == "planning" => self.collaboration_run = Some(run.to_owned()),
+                        Some(active) if active == run => {}
+                        _ => return,
+                    }
+                }
+                self.collaborators.insert(slot, ev.clone());
+            }
             Event::State(_) => self.state = Some(ev.clone()),
             Event::Repeat(r) => {
                 if let Some(Event::State(st)) = self.state.as_mut() {
@@ -319,7 +352,7 @@ impl Current {
     }
 
     pub(crate) fn all(&self) -> Vec<Event> {
-        [&self.skills, &self.mcp, &self.checkpoints, &self.usage, &self.state].into_iter().flatten().cloned().collect()
+        [&self.skills, &self.mcp, &self.checkpoints, &self.usage, &self.state].into_iter().flatten().chain(self.collaborators.values()).cloned().collect()
     }
 
     pub(crate) fn state(&self) -> Option<&crate::agent::State> {
@@ -441,9 +474,9 @@ async fn daemon_connect() -> Result<crate::Startup> {
     Ok(fresh)
 }
 
-/// Adds an event to a session's replay log, skipping transient progress and snapshot events
-/// already carried in `Current` (which are emitted once at attach time) and coalescing text deltas.
-fn record(log: &mut Vec<Arc<Event>>, ev: &Arc<Event>) {
+/// Adds an event to a session's replay log with its monotonic sequence ID, skipping transient
+/// progress/snapshot events already carried in `Current` and coalescing adjacent text deltas.
+fn record(log: &mut Vec<(u64, Arc<Event>)>, seq: u64, ev: &Arc<Event>) {
     match ev.as_ref() {
         Event::Reasoning(_)
         | Event::ToolProgress { .. }
@@ -454,22 +487,33 @@ fn record(log: &mut Vec<Arc<Event>>, ev: &Arc<Event>) {
         | Event::Checkpoints(_)
         | Event::Repeat(_) => return,
         Event::Text(t) => {
-            if let Some(last) = log.last_mut() {
-                if matches!(last.as_ref(), Event::Text(_)) {
-                    if let Event::Text(prev) = Arc::make_mut(last) {
+            if let Some((last_seq, last_ev)) = log.last_mut() {
+                if matches!(last_ev.as_ref(), Event::Text(_)) {
+                    if let Event::Text(prev) = Arc::make_mut(last_ev) {
                         prev.push_str(t);
+                        *last_seq = seq;
                         return;
                     }
                 }
             }
-            log.push(Arc::clone(ev));
+            log.push((seq, Arc::clone(ev)));
         }
-        _ => log.push(Arc::clone(ev)),
+        _ => log.push((seq, Arc::clone(ev))),
     }
     if log.len() > MAX_LOG + 512 {
         let extra = log.len() - MAX_LOG;
         log.drain(..extra);
     }
+}
+
+// A multi-day turn may outlive the bounded replay log. The Window uses
+// TurnStarted to enable Stop and to avoid closing a busy service on detach.
+fn replay_history(log: &[(u64, Arc<Event>)], busy: bool) -> Vec<(u64, Arc<Event>)> {
+    let mut history = log.to_vec();
+    if busy && !history.iter().any(|(_, ev)| matches!(ev.as_ref(), Event::TurnStarted)) {
+        history.insert(0, (0, Arc::new(Event::TurnStarted)));
+    }
+    history
 }
 
 pub async fn new_session(sessions: &Sessions, cwd: PathBuf, settings: Settings) -> Result<Arc<Session>> {
@@ -488,7 +532,18 @@ pub async fn new_session_with(sessions: &Sessions, cwd: PathBuf, settings: Setti
         offline_note: startup.offline_note.clone(),
     }));
     let robot = settings.seat.is_some() || extras.session.as_deref().is_some_and(crate::history::is_scheduled);
-    let (handle, mut events) = agent::spawn_with(EngineConfig { api: startup.api, cwd: cwd.clone(), settings, remote: startup.remote, models: startup.models }, extras).map_err(|e| anyhow!(e))?;
+    let (handle, events) = agent::spawn_with(EngineConfig { api: startup.api, cwd: cwd.clone(), settings, remote: startup.remote, models: startup.models }, extras).map_err(|e| anyhow!(e))?;
+    Ok(register_session(sessions, cwd, robot, handle, events, startup_meta))
+}
+
+fn register_session(
+    sessions: &Sessions,
+    cwd: PathBuf,
+    robot: bool,
+    handle: EngineHandle,
+    mut events: mpsc::UnboundedReceiver<Event>,
+    startup_meta: Arc<Mutex<AttachedStartup>>,
+) -> Arc<Session> {
     let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
     let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, current: Current::default() }));
     let session = Arc::new(Session { id: id.clone(), robot, cwd, handle, shared: shared.clone(), startup: startup_meta.clone() });
@@ -523,14 +578,14 @@ pub async fn new_session_with(sessions: &Sessions, cwd: PathBuf, settings: Setti
             sh.last_active = Instant::now();
             sh.current.note(&ev);
             let ev_arc = Arc::new(ev);
-            record(&mut sh.log, &ev_arc);
             sh.seq += 1;
             let seq = sh.seq;
+            record(&mut sh.log, seq, &ev_arc);
             sh.subs.retain(|tx| tx.send((seq, Arc::clone(&ev_arc))).is_ok());
         }
         shared.lock().unwrap().ended = true;
     });
-    Ok(session)
+    session
 }
 
 #[derive(Serialize)]
@@ -698,11 +753,11 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
         sh.last_active = Instant::now();
         // The session as it is now follows the history, so a screen shows this session's own model
         // and settings even when the events that set them have dropped off a long history.
-        (sh.log.clone(), sh.current.all(), sh.pending)
+        (replay_history(&sh.log, sh.busy), sh.current.all(), sh.pending)
     };
     let attached_startup = session.startup.lock().ok().map(|s| s.clone());
-    let mut ok = send_buffered(&mut write, &ToClient::Attached { session: session.id.clone(), cwd: session.cwd.display().to_string(), fresh, startup: attached_startup }).await.is_ok();
-    for ev in &history {
+    let mut ok = send_buffered(&mut write, &ToClient::Attached { session: session.id.clone(), cwd: session.cwd.display().to_string(), fresh, collaboration: true, collaboration_rounds: true, collaboration_team: true, startup: attached_startup }).await.is_ok();
+    for (_, ev) in &history {
         if !ok {
             break;
         }
@@ -899,6 +954,7 @@ pub async fn serve() -> Result<()> {
     tokio::spawn(crate::remote::run(sessions.clone(), remote.clone()));
     tokio::spawn(crate::channels::run_all(sessions.clone()));
     tokio::spawn(crate::schedule::run(sessions.clone()));
+    tokio::spawn(crate::workflows::run_scheduled(sessions.clone()));
     tokio::spawn(crate::crew::run(sessions.clone()));
     {
         let (sessions, clients) = (sessions.clone(), clients.clone());
@@ -1222,6 +1278,9 @@ pub async fn channel_rpc(action: &str, payload: serde_json::Value, start_if_need
 }
 
 pub struct Link {
+    pub collaboration: bool,
+    pub collaboration_rounds: bool,
+    pub collaboration_team: bool,
     pub handle: EngineHandle,
     pub events: mpsc::UnboundedReceiver<Event>,
     pub session: String,
@@ -1241,11 +1300,15 @@ pub struct Link {
 pub async fn open(hello: Hello) -> Result<Link> {
     // Opening a session that is already inside the service must not replace the service under it.
     let (lock, kept) = ensure(matches!(hello, Hello::Attach { .. })).await?;
-    let (mut lines, mut write) = dial(&lock, hello).await?;
+    open_link(&lock, hello, kept).await
+}
+
+async fn open_link(lock: &Lock, hello: Hello, kept: Option<Kept>) -> Result<Link> {
+    let (mut lines, mut write) = dial(lock, hello).await?;
     // Creating a session connects quickly from cache or LessStrict without waiting on MCP servers.
     let first = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await.map_err(|_| anyhow!("the background service did not answer"))??.ok_or_else(|| anyhow!("the background service closed the connection"))?;
-    let (session, cwd, fresh, startup) = match serde_json::from_str::<ToClient>(&first)? {
-        ToClient::Attached { session, cwd, fresh, startup } => (session, PathBuf::from(cwd), fresh, startup),
+    let (session, cwd, fresh, collaboration, collaboration_rounds, collaboration_team, startup) = match serde_json::from_str::<ToClient>(&first)? {
+        ToClient::Attached { session, cwd, fresh, collaboration, collaboration_rounds, collaboration_team, startup } => (session, PathBuf::from(cwd), fresh, collaboration, collaboration_rounds, collaboration_team, startup),
         ToClient::Error(e) => bail!(e),
         _ => bail!("unexpected answer from the background service"),
     };
@@ -1282,7 +1345,46 @@ pub async fn open(hello: Hello) -> Result<Link> {
             }
         }
     });
-    Ok(Link { handle: EngineHandle::remote(out_tx), events: evt_rx, session, cwd, fresh, kept, moved, startup })
+    Ok(Link { handle: EngineHandle::remote(out_tx), events: evt_rx, session, cwd, fresh, kept, moved, startup, collaboration, collaboration_rounds, collaboration_team })
+}
+
+/// Exercise the Window protocol with an already-running synthetic engine. Only
+/// discovery and service startup are omitted. Both endpoints use the standard
+/// session, authentication, peer identity, command and event paths.
+#[cfg(test)]
+pub(crate) async fn test_window_link(handle: EngineHandle, events: mpsc::UnboundedReceiver<Event>, cwd: PathBuf) -> Link {
+    crate::copy::note();
+    tokio::task::spawn_blocking(crate::peer::note).await.unwrap();
+    let sessions = Sessions::default();
+    let startup = AttachedStartup { signed_in: false, remote: crate::api::RemoteConfig::guest(), models: Vec::new(), offline_note: None };
+    let preloaded = events.len() as u64;
+    let session = register_session(&sessions, cwd, false, handle, events, Arc::new(Mutex::new(startup)));
+    // Preloaded tests exercise replay, never a race with the live subscription.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.shared.lock().unwrap().seq < preloaded {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let token = Arc::new(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
+    let lock = Lock {
+        port: listener.local_addr().unwrap().port(),
+        token: token.to_string(),
+        pid: std::process::id(),
+        version: VERSION.to_string(),
+    };
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let (moved_tx, moved) = watch::channel(false);
+        serve_client(stream, sessions, token, Clients::default(), crate::remote::SharedRemote::default(), moved).await;
+        drop(moved_tx);
+    });
+    let hello = Hello::Attach { session: Some(session.id.clone()) };
+    let link = open_link(&lock, hello, None).await.unwrap();
+    assert_eq!(link.session, session.id);
+    assert!(link.handle.is_remote() && link.collaboration && link.collaboration_rounds && link.collaboration_team && !link.fresh);
+    link
 }
 
 pub async fn list() -> Result<Vec<SessionInfo>> {
@@ -1396,9 +1498,91 @@ mod tests {
     }
 
     #[test]
+    fn collaboration_reconnects_only_active_participants_and_detects_old_servers() {
+        let old: ToClient = serde_json::from_str(r#"{"attached":{"session":"x","cwd":".","fresh":true}}"#).unwrap();
+        assert!(matches!(old, ToClient::Attached { collaboration:false, collaboration_rounds:false, collaboration_team:false,.. }));
+        let single: ToClient = serde_json::from_str(r#"{"attached":{"session":"s","cwd":".","fresh":false,"collaboration":true}}"#).unwrap();
+        assert!(matches!(single, ToClient::Attached { collaboration:true, collaboration_rounds:false, collaboration_team:false,.. }));
+        let rounds: ToClient = serde_json::from_str(r#"{"attached":{"session":"s","cwd":".","fresh":false,"collaboration":true,"collaboration_rounds":true}}"#).unwrap();
+        assert!(matches!(rounds, ToClient::Attached { collaboration:true, collaboration_rounds:true, collaboration_team:false,.. }));
+        let mut state = Current::default();
+        state.note(&Event::TurnStarted);
+        state.note(&Event::ToolProgress {id:"collaboration/run/0/planning".into(),text:"planning".into()});
+        for (slot, stage) in [(1,"queued"), (0,"working"), (1,"done"), (100,"working")] {
+            state.note(&Event::ToolProgress {id:format!("collaboration/run/{slot}/{stage}"),text:stage.to_string()});
+        }
+        state.note(&Event::ToolProgress {id:"collaboration/old/1/working".into(),text:"late".into()});
+        assert_eq!(state.all().len(),2);
+        assert!(matches!(&state.all()[1],Event::ToolProgress{text,..} if text=="done"));
+        state.note(&Event::TurnFinished(crate::agent::TurnEnd::Done));
+        state.note(&Event::ToolProgress {id:"collaboration/run/1/working".into(),text:"late".into()});
+        assert!(state.all().is_empty());
+        state.note(&Event::ToolProgress {id:"collaboration/run/0/recovered".into(),text:"draft".into()});
+        assert_eq!(state.all().len(), 1);
+        state.note(&Event::TurnStarted);
+        state.note(&Event::ToolProgress {id:"collaboration/run/0/recovered".into(),text:"draft".into()});
+        assert!(state.all().is_empty());
+    }
+
+    #[test]
+    fn long_collaboration_replay_keeps_stop_available_after_turn_start_scrolls_off() {
+        let mut log = Vec::new();
+        record(&mut log, 1, &Arc::new(Event::TurnStarted));
+        let notice = Arc::new(Event::Notice("Round finished".into()));
+        for n in 2..(MAX_LOG as u64 + 600) {
+            record(&mut log, n, &notice);
+        }
+        assert!(matches!(log[0].1.as_ref(), Event::Notice(_)));
+        let active = replay_history(&log, true);
+        assert!(matches!(active[0].1.as_ref(), Event::TurnStarted));
+        assert_eq!(active.len(), log.len() + 1);
+        assert_eq!(replay_history(&log, false).len(), log.len());
+        assert_eq!(replay_history(&active, true).len(), active.len());
+    }
+
+    #[tokio::test]
+    async fn collaboration_recovery_precedes_first_window_attach_without_starting_a_turn() {
+        let (handle, _commands) = EngineHandle::detached();
+        let (tx, events) = mpsc::unbounded_channel();
+        let state = serde_json::from_value(serde_json::json!({"session":"saved","model":"lead","mode":"ask"})).unwrap();
+        tx.send(Event::Cleared).unwrap();
+        tx.send(Event::UserMessage("Earlier request".into())).unwrap();
+        tx.send(Event::State(state)).unwrap();
+        let progress = Event::ToolProgress {
+            id: "collaboration/run/0/recovered".into(),
+            text: serde_json::json!({"session":"saved","run":"run","member":0,"stage":"recovered","config":{"budget_usd":3.25}}).to_string(),
+        };
+        tx.send(progress.clone()).unwrap();
+        tx.send(progress).unwrap();
+        let mut link = test_window_link(handle, events, PathBuf::from(".")).await;
+        let mut restored = false;
+        let mut offers = 0;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match link.events.recv().await.unwrap() {
+                    Event::State(st) => restored = st.session == "saved",
+                    Event::TurnStarted => panic!("an interrupted draft must remain idle"),
+                    Event::ToolProgress { id, text } => {
+                        assert!(restored, "the Window must know which chat owns the draft");
+                        assert_eq!(id, "collaboration/run/0/recovered");
+                        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["config"]["budget_usd"], 3.25);
+                        offers += 1;
+                    }
+                    Event::Replayed { .. } => break,
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(offers, 1);
+        link.handle.leave(false);
+        drop(tx);
+    }
+
+    #[test]
     fn history_merges_streamed_text_and_keeps_the_latest_usage() {
         let mut log = Vec::new();
         let mut cur = Current::default();
+        let mut seq = 0u64;
         for ev in [
             Event::Text("Hel".into()),
             Event::Text("lo".into()),
@@ -1411,13 +1595,14 @@ mod tests {
         ] {
             cur.note(&ev);
             let arc = Arc::new(ev);
-            record(&mut log, &arc);
+            seq += 1;
+            record(&mut log, seq, &arc);
         }
         // Snapshot events (Usage/State/etc.) live in `Current` and transient ToolProgress/Reasoning are excluded from `log`.
         assert_eq!(log.len(), 3);
-        assert!(matches!(log[0].as_ref(), Event::Text(t) if t == "Hello"));
-        assert!(matches!(log[1].as_ref(), Event::Notice(n) if n == "n"));
-        assert!(matches!(log[2].as_ref(), Event::Text(t) if t == "again"));
+        assert!(matches!(log[0].1.as_ref(), Event::Text(t) if t == "Hello"));
+        assert!(matches!(log[1].1.as_ref(), Event::Notice(n) if n == "n"));
+        assert!(matches!(log[2].1.as_ref(), Event::Text(t) if t == "again"));
         assert!(matches!(cur.usage, Some(Event::Usage(ref u)) if u.requests == 2));
     }
 

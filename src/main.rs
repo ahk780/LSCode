@@ -52,6 +52,7 @@ mod sites;
 mod store;
 mod skills;
 mod sound;
+mod sub_bridge;
 mod subscriptions;
 mod tools;
 mod tui;
@@ -255,9 +256,41 @@ enum Sub {
         /// Disable Bearer auth on localhost (loopback only).
         #[arg(long)]
         no_auth: bool,
+        /// Print a single machine-readable JSON readiness line (`{"ok":true,"url":...,"port":...,"token":...}`) on stdout.
+        #[arg(long)]
+        print_json: bool,
         /// Default workspace folder for API calls (defaults to current folder).
         #[arg(long)]
         cwd: Option<std::path::PathBuf>,
+    },
+    /// Indexed BM25+ full-text search across all past LS Code conversations (`"phrase"`, `-exclude`, `file:`, `role:`, `days:`).
+    Search {
+        /// Search query words (supports `"phrase"`, `-exclude`, `file:`, `role:`, `project:`, `model:`, `days:`).
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Restrict results to the current project folder.
+        #[arg(long)]
+        project: bool,
+        /// Filter by message role (`user`, `assistant`, or `tool`).
+        #[arg(long)]
+        role: Option<String>,
+        /// Filter by file path substring touched in the session.
+        #[arg(long)]
+        file: Option<String>,
+        /// Only include sessions updated in the last N days.
+        #[arg(long)]
+        days: Option<u64>,
+        /// Maximum number of results (default 10).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Print results as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage skills, health audits, autonomous proposals, consolidations, and backup snapshots.
+    Skills {
+        #[command(subcommand)]
+        action: Option<SkillsAction>,
     },
     /// Manage HMAC-verified webhook-triggered automated workflows (`lscode workflows add|list|remove|toggle|secret|test`).
     Workflows {
@@ -275,6 +308,23 @@ enum Sub {
         /// Workspace folder to serve project memory, skills, and code outlines for (defaults to current folder).
         #[arg(long)]
         cwd: Option<std::path::PathBuf>,
+        /// Proxy live tools directly to the active parent LS Code session bridge (`LSCODE_BRIDGE_URL`).
+        #[arg(long)]
+        bridge: bool,
+    },
+    /// Invoke a live tool on the active parent LS Code session bridge (`lscode tool list` or `lscode tool <name> --arg k=v ...`).
+    Tool {
+        /// Tool name (or `list` to list all active LS Code tools in this session).
+        name: Option<String>,
+        /// JSON object arguments for the tool (use `-` to read JSON from stdin).
+        #[arg(long)]
+        json: Option<String>,
+        /// Path to a JSON file containing arguments for the tool.
+        #[arg(long = "json-file")]
+        json_file: Option<std::path::PathBuf>,
+        /// Repeatable `key=value` tool arguments (no JSON quoting needed on Windows PowerShell).
+        #[arg(short = 'a', long = "arg", value_name = "KEY=VALUE")]
+        args: Vec<String>,
     },
     /// Internal board bridge invoked by CLI subscription crew robots in full-access mode.
     #[command(name = "_crew-board", hide = true)]
@@ -319,6 +369,15 @@ enum WorkflowsAction {
         /// Optional custom signing secret (auto-generated if omitted)
         #[arg(long)]
         secret: Option<String>,
+        /// Optional recurring cron or timing schedule (e.g. `cron "0 9 * * 1-5"`, `@daily`, `every 2h`)
+        #[arg(long)]
+        schedule: Option<String>,
+        /// Optional timezone for scheduled runs (e.g. `UTC`, `America/New_York`, `Asia/Karachi`)
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Max automatic retries on failure (0..5)
+        #[arg(long, default_value_t = 0)]
+        retries: u32,
     },
     /// Enable a workflow by slug or ID.
     Enable { target: String },
@@ -370,8 +429,50 @@ enum PluginsAction {
     Trust { id: String },
     /// Revoke trust for a project-scoped plugin.
     Untrust { id: String },
+    /// Validate a plugin manifest and verify all declared hook/tool executables exist.
+    Test { id: String },
+    /// Install a plugin from a local directory (scanned for hidden Unicode / safety checks).
+    Install {
+        /// Path to a folder containing `lscode-plugin.json`
+        folder: std::path::PathBuf,
+        /// Install into the current project (`.lscode/plugins/`) instead of personal home (`~/.lscode/plugins/`).
+        #[arg(long)]
+        project: bool,
+    },
     /// Delete a plugin directory permanently.
     Remove { id: String },
+}
+
+#[derive(Subcommand)]
+enum SkillsAction {
+    /// List installed skills with usage & success-rate telemetry.
+    List,
+    /// Audit skills for duplicates, stale entries, bloated instructions, high failure rates, and orphan stats.
+    Audit,
+    /// List pending autonomous skill crystallization/refinement/consolidation proposals.
+    Proposals {
+        /// Include already approved and dismissed proposals.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Approve and apply a pending skill proposal by ID.
+    Approve { id: String },
+    /// Dismiss a pending skill proposal by ID.
+    Dismiss { id: String },
+    /// Merge a duplicate custom skill into a target skill and combine telemetry.
+    Consolidate { keep: String, merge: String },
+    /// Prune orphaned skill telemetry entries.
+    Prune,
+    /// List automatic pre-mutation skill backup snapshots.
+    Snapshots {
+        /// Optional skill name filter.
+        name: Option<String>,
+    },
+    /// Rollback a custom skill to a backup snapshot (defaults to latest).
+    Rollback {
+        name: String,
+        snapshot_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1149,24 +1250,33 @@ async fn run() -> Result<()> {
             }
             Ok(())
         }
-        Some(Sub::Serve { host, port, token, no_auth, cwd }) => run_serve(host, port, token, no_auth, cwd).await,
+        Some(Sub::Serve { host, port, token, no_auth, print_json, cwd }) => run_serve(host, port, token, no_auth, print_json, cwd).await,
+        Some(Sub::Search { query, project, role, file, days, limit, json }) => run_search(query, project, role, file, days, limit, json).await,
+        Some(Sub::Skills { action }) => run_skills(action).await,
         Some(Sub::Workflows { action }) => run_workflows(action).await,
         Some(Sub::Plugins { action }) => run_plugins(action).await,
-        Some(Sub::McpServe { cwd }) => {
+        Some(Sub::McpServe { cwd, bridge }) => {
             let raw = match cwd {
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
             let abs = if raw.is_absolute() { raw } else { std::env::current_dir()?.join(raw) };
             let root = std::fs::canonicalize(&abs).map(tools::strip_verbatim).unwrap_or_else(|_| tools::resolve(&abs, "."));
-            mcp_serve::run(&root)
+            mcp_serve::run_with_bridge(&root, bridge)
+        }
+        Some(Sub::Tool { name, json, json_file, args }) => {
+            let code = sub_bridge::run_cli_tool(name.as_deref(), json.as_deref(), json_file.as_deref(), &args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         None => run_session_entry(cli).await,
     }
 }
 
 #[inline(never)]
-fn run_serve(host: String, port: u16, token: Option<String>, no_auth: bool, cwd: Option<std::path::PathBuf>) -> BoxFut {
+fn run_serve(host: String, port: u16, token: Option<String>, no_auth: bool, print_json: bool, cwd: Option<std::path::PathBuf>) -> BoxFut {
     Box::pin(async move {
         let raw = match cwd {
             Some(p) => p,
@@ -1174,7 +1284,107 @@ fn run_serve(host: String, port: u16, token: Option<String>, no_auth: bool, cwd:
         };
         let abs = if raw.is_absolute() { raw } else { std::env::current_dir()?.join(raw) };
         let root = std::fs::canonicalize(&abs).map(tools::strip_verbatim).unwrap_or(abs);
-        serve::run_cli(serve::ServeConfig { host, port, cwd: root, token, no_auth }).await
+        serve::run_cli(serve::ServeConfig { host, port, cwd: root, token, no_auth, print_json }).await
+    })
+}
+
+#[inline(never)]
+fn run_search(query: Vec<String>, project: bool, role: Option<String>, file: Option<String>, days: Option<u64>, limit: usize, as_json: bool) -> BoxFut {
+    Box::pin(async move {
+        let cwd = std::env::current_dir()?;
+        let raw = query.join(" ");
+        let mut parsed = history::parse_session_query(&raw, project.then_some(cwd.as_path()), limit, days);
+        if parsed.role_filter.is_none() { parsed.role_filter = role; }
+        if parsed.file_filter.is_none() { parsed.file_filter = file; }
+        let root = history::sessions_dir();
+        let hits = tokio::task::spawn_blocking(move || history::search_sessions_advanced(&root, &parsed))
+            .await
+            .unwrap_or_default();
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&hits)?);
+            return Ok(());
+        }
+        if hits.is_empty() {
+            println!("No past sessions matched \"{raw}\".");
+            return Ok(());
+        }
+        println!("Found {} matching session{}:", hits.len(), if hits.len() == 1 { "" } else { "s" });
+        for h in hits {
+            println!("  {}  {}  ({}, {})", h.id, h.title, history::ago(h.updated), history::short_folder(&h.cwd, 36));
+            for sn in h.snippets.iter().take(2) {
+                println!("    › {sn}");
+            }
+        }
+        println!("\nResume with: lscode --resume <id>");
+        Ok(())
+    })
+}
+
+#[inline(never)]
+fn run_skills(action: Option<SkillsAction>) -> BoxFut {
+    Box::pin(async move {
+        let cwd = std::env::current_dir()?;
+        match action.unwrap_or(SkillsAction::List) {
+            SkillsAction::List => {
+                let all = skills::discover_all(&cwd);
+                let telemetry = skills::load_telemetry();
+                let settings = Settings::load();
+                for s in all {
+                    let on = if skills::is_on(&s, &settings) { "on" } else { "off" };
+                    let t = telemetry.get(&s.name.to_ascii_lowercase());
+                    let stats = match t {
+                        Some(st) if st.uses > 0 => format!(" · {}× ({}/{} ok)", st.uses, st.successes, st.successes + st.failures),
+                        _ => String::new(),
+                    };
+                    println!("{} [{} · {}{stats}] — {}", s.name, s.origin, on, s.description);
+                }
+            }
+            SkillsAction::Audit => {
+                println!("{}", skills::audit_skills(&cwd).format_report());
+            }
+            SkillsAction::Proposals { all } => {
+                let list = skills::list_proposals(all);
+                if list.is_empty() {
+                    println!("No {}skill proposals.", if all { "" } else { "pending " });
+                    return Ok(());
+                }
+                for p in list {
+                    println!("[{}] {:?} {:?} `{}` — {}", p.id, p.status, p.kind, p.skill_name, p.title);
+                    println!("    {}", p.reason);
+                }
+            }
+            SkillsAction::Approve { id } => {
+                let msg = skills::approve_proposal(&cwd, &id).map_err(|e| anyhow!(e))?;
+                println!("{msg}");
+            }
+            SkillsAction::Dismiss { id } => {
+                let msg = skills::dismiss_proposal(&id).map_err(|e| anyhow!(e))?;
+                println!("{msg}");
+            }
+            SkillsAction::Consolidate { keep, merge } => {
+                let msg = skills::consolidate_skills(&cwd, &keep, &merge).map_err(|e| anyhow!(e))?;
+                println!("{msg}");
+            }
+            SkillsAction::Prune => {
+                let n = skills::prune_orphan_stats(&cwd).map_err(|e| anyhow!(e))?;
+                println!("Pruned {n} orphaned skill telemetry entr{}.", if n == 1 { "y" } else { "ies" });
+            }
+            SkillsAction::Snapshots { name } => {
+                let snaps = skills::list_snapshots(name.as_deref());
+                if snaps.is_empty() {
+                    println!("No skill backup snapshots found.");
+                    return Ok(());
+                }
+                for s in snaps.iter().take(30) {
+                    println!("[{}] `{}` ({}, {} bytes, op={})", s.id, s.skill_name, s.scope, s.bytes, s.op);
+                }
+            }
+            SkillsAction::Rollback { name, snapshot_id } => {
+                let msg = skills::rollback_skill(&cwd, &name, snapshot_id.as_deref()).map_err(|e| anyhow!(e))?;
+                println!("{msg}");
+            }
+        }
+        Ok(())
     })
 }
 
@@ -1207,12 +1417,20 @@ fn run_workflows(action: Option<WorkflowsAction>) -> BoxFut {
                     }
                 }
             }
-            WorkflowsAction::Add { slug, prompt, name, source, events, mode, cooldown, folder, secret } => {
+            WorkflowsAction::Add { slug, prompt, name, source, events, mode, cooldown, folder, secret, schedule, timezone, retries } => {
                 let dir = match folder {
                     Some(p) => p,
                     None => std::env::current_dir()?,
                 };
                 let perm = PermissionMode::from_arg(&mode).ok_or_else(|| anyhow!("Mode must be ask, auto-edit, full, or plan."))?;
+                let parsed_sched = match schedule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => {
+                        let words: Vec<&str> = s.split_whitespace().collect();
+                        let (w, _) = schedule::parse_when(&words).map_err(|e| anyhow!(e))?;
+                        Some(w)
+                    }
+                    None => None,
+                };
                 let (wf, sec) = workflows::add(workflows::NewWorkflow {
                     slug,
                     name,
@@ -1224,10 +1442,17 @@ fn run_workflows(action: Option<WorkflowsAction>) -> BoxFut {
                     cooldown_secs: cooldown,
                     notify: true,
                     secret,
+                    schedule: parsed_sched,
+                    timezone,
+                    max_retries: retries,
+                    ..Default::default()
                 })
                 .map_err(|e| anyhow!(e))?;
                 println!("Created workflow \"{}\" ({}) -> POST /v1/webhooks/{}", wf.name, wf.id, wf.slug);
                 println!("Signing secret (save now — stored securely in keychain): {sec}");
+                if let Some(ref sc) = wf.schedule {
+                    println!("Recurring schedule: {}", schedule::describe_when(sc));
+                }
                 println!("Start the server with: lscode serve");
             }
             WorkflowsAction::Enable { target } => {
@@ -1247,13 +1472,12 @@ fn run_workflows(action: Option<WorkflowsAction>) -> BoxFut {
                 println!("Removed workflow \"{}\".", wf.slug);
             }
             WorkflowsAction::Test { slug, event, payload } => {
-                let Some(wf) = workflows::find_by_slug(&slug) else {
-                    bail!("No workflow with slug \"{slug}\".");
-                };
                 let parsed: serde_json::Value = serde_json::from_str(&payload).map_err(|e| anyhow!("Invalid JSON payload: {e}"))?;
-                let rendered = workflows::render_template(&wf.prompt_template, &wf.name, wf.source, &event, "dry-run", &parsed);
-                println!("Workflow: {} ({} · {})", wf.name, wf.source.label(), wf.mode.label());
-                println!("Rendered prompt:\n{rendered}");
+                let out = workflows::trigger_manual(&slug, &event, &parsed, true, None);
+                println!("Status: {} ({})", if out.accepted { "MATCHED" } else { "SKIPPED" }, out.message);
+                if !out.prompt_preview.is_empty() {
+                    println!("Rendered prompt preview:\n{}", out.prompt_preview);
+                }
             }
         }
         Ok(())
@@ -1352,6 +1576,18 @@ fn run_plugins(action: Option<PluginsAction>) -> BoxFut {
             PluginsAction::Untrust { id } => {
                 let msg = plugins::trust_project_plugin(&cwd, &id, false).map_err(|e| anyhow!(e))?;
                 println!("{msg}");
+            }
+            PluginsAction::Test { id } => {
+                let report = plugins::test_plugin(&cwd, &id).map_err(|e| anyhow!(e))?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            PluginsAction::Install { folder, project } => {
+                let scope = if project { "project" } else { "personal" };
+                let loaded = plugins::install_from_folder(&cwd, &folder, scope).map_err(|e| anyhow!(e))?;
+                println!("Installed plugin \"{}\" ({}) to {}.", loaded.manifest.id, loaded.origin, loaded.dir.display());
+                if !loaded.trusted {
+                    println!("Project plugins require trust before running: lscode plugins trust {}", loaded.manifest.id);
+                }
             }
             PluginsAction::Remove { id } => {
                 let removed = plugins::remove_plugin(&cwd, &id).map_err(|e| anyhow!(e))?;
@@ -2784,7 +3020,17 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                 if task.trim().is_empty() {
                     bail!("There is no task. Give one after -p, or pipe one in with: lscode -p -");
                 }
-                let s = connect().await?;
+                let mut s = connect().await?;
+                // When `-p` explicitly targets a `sub:*` model (or default model is `sub:*`) and
+                // subscription detection hasn't populated the disk cache yet, detect synchronously
+                // before rejecting the model.
+                let want_model = asked_model.as_deref().or(settings.model_main.as_deref());
+                if want_model.is_some_and(subscriptions::is_subscription_id)
+                    && !want_model.is_some_and(|m| s.models.iter().any(|x| x.id == m))
+                {
+                    let _ = subscriptions::detect_all().await;
+                    subscriptions::extend(&mut s.models);
+                }
                 // A model of the user's own that was asked for by name and cannot be used: the run
                 // stops here, instead of quietly doing the work on a model LessStrict bills.
                 if let Some(m) = asked_model.as_deref().filter(|m| m.contains(':') && !s.models.iter().any(|x| x.id == *m)) {

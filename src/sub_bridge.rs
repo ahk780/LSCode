@@ -1,0 +1,945 @@
+//! Live per-turn localhost tool bridge for subscription CLIs (`claude`, `codex`, `agy`, `kimi`,
+//! `gemini`, `copilot`, `opencode`).
+//!
+//! Why this exists:
+//! Official subscription CLIs run in their own process so user OAuth credentials and billing stay
+//! 100% inside each official CLI. Without a live bridge, subscription models cannot access LS Code's
+//! saved SSH servers (`server_exec`), saved databases (`db_query`), built-in browser (`browser`),
+//! messaging channels (`channel_send`), 3-tier persistent memory (`remember`), BM25+ conversation
+//! search (`session_search`), skills, configured MCP servers (`mcp__*`), runtime plugins
+//! (`plugin__*`), live LSP, `repo_map`, schedules, workflows, crews, interactive `Ask` permission
+//! prompts, checkpoints, or mandatory completion verification.
+//!
+//! Architecture:
+//! - At the start of every subscription turn, `Engine::run_subscription_turn` starts an ephemeral
+//!   loopback-only (`127.0.0.1:0`) HTTP server protected by a fresh 256-bit random Bearer token
+//!   (`LSCODE_BRIDGE_URL` + `LSCODE_BRIDGE_TOKEN`).
+//! - External CLIs connect to it via EITHER:
+//!   1. Native per-session MCP injection (`lscode mcp-serve --bridge`) — used automatically by
+//!      Claude Code (full LS Code harness with `--tools ""`), ChatGPT Codex (`-c mcp_servers.lscode`),
+//!      OpenCode (`OPENCODE_CONFIG_CONTENT`), and GitHub Copilot (`--additional-mcp-config`), OR
+//!   2. Direct CLI bridge (`lscode tool <name> --json <args>`) — works universally on every CLI
+//!      including Antigravity (`agy`), Kimi Code (`kimi`), and Gemini CLI (`gemini`) with `lscode`
+//!      prepended to the child's `PATH`.
+//! - Every bridged tool call dispatches straight into the parent LS Code `Engine::run_tool`, giving
+//!   subscription models 100% identical permissions, interactive `Ask` dialogs, `rules::RuleSet`,
+//!   keychain-backed SSH/DB vaults (zero credential exposure), checkpoints, plugin hooks, and UI cards.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::api::ToolDef;
+use crate::settings::PermissionMode;
+use crate::subscriptions::SubKind;
+
+pub const ENV_BRIDGE_URL: &str = "LSCODE_BRIDGE_URL";
+pub const ENV_BRIDGE_TOKEN: &str = "LSCODE_BRIDGE_TOKEN";
+pub const ENV_LSCODE_BIN: &str = "LSCODE_BIN";
+
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+
+/// Tool definition exposed over the live bridge to `lscode mcp-serve --bridge` and `lscode tool`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeToolDef {
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+    pub read_only: bool,
+    pub destructive: bool,
+}
+
+/// Incoming tool execution request forwarded from the bridge HTTP server to the parent `Engine`.
+pub struct BridgeCall {
+    pub name: String,
+    pub arguments: Value,
+    pub reply: oneshot::Sender<(bool, String)>,
+}
+
+/// Connection details handed into `subscriptions::run_turn` for one subscription turn.
+#[derive(Debug, Clone)]
+pub struct BridgeEnv {
+    pub url: String,
+    pub token: String,
+    pub lscode_bin: String,
+    pub full_harness: bool,
+    pub tool_names: Vec<String>,
+    pub system_context: String,
+}
+
+/// Live per-turn bridge server handle. Automatically shuts down the loopback server on drop.
+pub struct BridgeHandle {
+    pub url: String,
+    pub token: String,
+    pub tools: Vec<BridgeToolDef>,
+    pub calls_rx: mpsc::UnboundedReceiver<BridgeCall>,
+    stop: CancellationToken,
+}
+
+impl BridgeHandle {
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tools.iter().map(|t| t.name.clone()).collect()
+    }
+}
+
+impl Drop for BridgeHandle {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        let fallback = uuid::Uuid::new_v4().to_string();
+        return format!("{}{}", fallback.replace('-', ""), uuid::Uuid::new_v4().simple());
+    }
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Built-in LS Code tools that external CLIs (Codex, OpenCode, Antigravity, Kimi, Gemini, Copilot)
+/// already provide natively for local workspace editing/shell. In augmented-harness mode we focus
+/// the advertised MCP tool list on LS Code's superpowers so tool lists stay lean and unambiguous,
+/// while Claude Code (`full_harness = true`, `--tools ""`) receives EVERY tool in LS Code's engine.
+const NATIVE_CLI_OVERLAP: &[&str] = &[
+    "read_file",
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "list_dir",
+    "glob",
+    "grep",
+    "shell",
+    "shell_output",
+    "shell_stop",
+    "task",
+    "delegate",
+];
+
+fn is_read_only_tool(name: &str, mcp_ro: &HashSet<String>, plugin_ro: &HashSet<String>) -> bool {
+    if matches!(
+        name,
+        "read_file"
+            | "list_dir"
+            | "repo_map"
+            | "glob"
+            | "grep"
+            | "web_search"
+            | "web_fetch"
+            | "lsp"
+            | "session_search"
+            | "skill"
+            | "design_check"
+            | "channel_contacts"
+            | "view_image"
+            | "todo"
+            | "ask_user"
+    ) {
+        return true;
+    }
+    if name.starts_with("mcp__") {
+        return mcp_ro.contains(name);
+    }
+    if name.starts_with("plugin__") {
+        return plugin_ro.contains(name);
+    }
+    false
+}
+
+fn is_destructive_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "shell" | "server_exec" | "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "deploy_site" | "channel_send"
+    )
+}
+
+/// Converts `Engine::main_tools()` into the bridge tool catalog for a subscription turn.
+pub fn build_bridge_tools(
+    main_tools: &[ToolDef],
+    full_harness: bool,
+    mcp_ro: &HashSet<String>,
+    plugin_ro: &HashSet<String>,
+) -> Vec<BridgeToolDef> {
+    let mut out = Vec::new();
+    for td in main_tools {
+        if !full_harness && NATIVE_CLI_OVERLAP.contains(&td.name.as_str()) {
+            continue;
+        }
+        // `task` / `delegate` spawn inner LS Code sub-loops which are redundant inside external CLIs
+        // unless running in full-harness mode where LS Code owns the whole loop.
+        if !full_harness && matches!(td.name.as_str(), "task" | "delegate") {
+            continue;
+        }
+        let ro = is_read_only_tool(&td.name, mcp_ro, plugin_ro);
+        out.push(BridgeToolDef {
+            name: td.name.clone(),
+            description: td.description.clone(),
+            input_schema: td.parameters.clone(),
+            read_only: ro,
+            destructive: !ro && is_destructive_tool(&td.name),
+        });
+    }
+    out
+}
+
+/// Starts an ephemeral `127.0.0.1:0` authenticated HTTP bridge for one subscription turn.
+pub async fn start_bridge(
+    tools: Vec<BridgeToolDef>,
+    parent_cancel: CancellationToken,
+) -> std::io::Result<BridgeHandle> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let url = format!("http://127.0.0.1:{}", addr.port());
+    let token = generate_token();
+    let (calls_tx, calls_rx) = mpsc::unbounded_channel::<BridgeCall>();
+    let stop = parent_cancel.child_token();
+
+    let tools_json = Arc::new(
+        serde_json::to_vec(&json!({
+            "tools": tools.iter().map(|t| json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": t.input_schema,
+                "annotations": {
+                    "readOnlyHint": t.read_only,
+                    "destructiveHint": t.destructive,
+                    "openWorldHint": matches!(t.name.as_str(), "web_search" | "web_fetch" | "browser" | "server_exec" | "db_query" | "channel_send" | "deploy_site") || t.name.starts_with("mcp__")
+                }
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap_or_else(|_| b"{\"tools\":[]}".to_vec()),
+    );
+
+    let tok_arc = Arc::new(token.clone());
+    let stop_srv = stop.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_srv.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let tok = Arc::clone(&tok_arc);
+                    let tj = Arc::clone(&tools_json);
+                    let tx = calls_tx.clone();
+                    let cs = stop_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_conn(stream, &tok, &tj, tx, cs).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(BridgeHandle {
+        url,
+        token,
+        tools,
+        calls_rx,
+        stop,
+    })
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn write_http(stream: &mut TcpStream, status: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_conn(
+    mut stream: TcpStream,
+    expected_token: &str,
+    tools_json: &[u8],
+    calls_tx: mpsc::UnboundedSender<BridgeCall>,
+    stop: CancellationToken,
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            r = stream.read(&mut chunk) => r?,
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            write_http(&mut stream, "431 Request Header Fields Too Large", br#"{"ok":false,"error":"headers too large"}"#).await;
+            return Ok(());
+        }
+    };
+
+    let (method, path, content_len, auth_header) = {
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_str.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+
+        let mut content_len: usize = 0;
+        let mut auth_header = String::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    auth_header = v.trim().to_string();
+                }
+            }
+        }
+        (method, path, content_len, auth_header)
+    };
+
+    let provided = auth_header.strip_prefix("Bearer ").or_else(|| auth_header.strip_prefix("bearer ")).unwrap_or("");
+    if !ct_eq(provided.as_bytes(), expected_token.as_bytes()) {
+        write_http(&mut stream, "401 Unauthorized", br#"{"ok":false,"error":"unauthorized"}"#).await;
+        return Ok(());
+    }
+
+    if content_len > MAX_BODY_BYTES {
+        write_http(&mut stream, "413 Payload Too Large", br#"{"ok":false,"error":"body too large"}"#).await;
+        return Ok(());
+    }
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_len {
+        let n = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            r = stream.read(&mut chunk) => r?,
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = &buf[body_start..(body_start + content_len).min(buf.len())];
+
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            write_http(&mut stream, "200 OK", br#"{"ok":true}"#).await;
+        }
+        ("GET", "/tools") => {
+            write_http(&mut stream, "200 OK", tools_json).await;
+        }
+        ("POST", "/call") => {
+            let parsed: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = serde_json::to_vec(&json!({ "ok": false, "content": format!("Invalid JSON body: {e}") })).unwrap_or_default();
+                    write_http(&mut stream, "400 Bad Request", &msg).await;
+                    return Ok(());
+                }
+            };
+            let name = parsed.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let arguments = parsed.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if name.is_empty() {
+                write_http(&mut stream, "400 Bad Request", br#"{"ok":false,"content":"Missing tool `name`."}"#).await;
+                return Ok(());
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if calls_tx.send(BridgeCall { name, arguments, reply: reply_tx }).is_err() {
+                write_http(&mut stream, "503 Service Unavailable", br#"{"ok":false,"content":"LS Code turn ended."}"#).await;
+                return Ok(());
+            }
+            let (ok, content) = tokio::select! {
+                _ = stop.cancelled() => (false, "Cancelled: the user stopped the task.".to_string()),
+                r = reply_rx => r.unwrap_or_else(|_| (false, "LS Code bridge closed before replying.".to_string())),
+            };
+            let out = serde_json::to_vec(&json!({ "ok": ok, "content": content })).unwrap_or_default();
+            write_http(&mut stream, "200 OK", &out).await;
+        }
+        _ => {
+            write_http(&mut stream, "404 Not Found", br#"{"ok":false,"error":"not found"}"#).await;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the current running `lscode` binary path so spawned CLIs can invoke `mcp-serve` or `tool`.
+pub fn current_lscode_binary() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        // If invoked via `lscode-app.exe`, sibling `lscode.exe` is the CLI binary.
+        if name.starts_with("lscode-app") {
+            let sibling = exe.with_file_name(if cfg!(windows) { "lscode.exe" } else { "lscode" });
+            if sibling.is_file() {
+                return sibling.display().to_string();
+            }
+        }
+        return exe.display().to_string();
+    }
+    if cfg!(windows) { "lscode.exe".to_string() } else { "lscode".to_string() }
+}
+
+/// True when `kind` accepts ephemeral per-invocation MCP server injection without mutating global config.
+pub fn supports_native_mcp(kind: SubKind, caps: &crate::subscriptions::CliCaps) -> bool {
+    match kind {
+        SubKind::Claude | SubKind::Codex | SubKind::OpenCode => true,
+        SubKind::Copilot => caps.supports_additional_mcp_config,
+        SubKind::Antigravity | SubKind::Kimi | SubKind::Gemini | SubKind::Zai => false,
+    }
+}
+
+/// True when we run the subscription CLI in full LS Code harness mode (disabling its built-in tools
+/// so EVERY tool call — files, shell, servers, DBs, browser, channels, memory, skills, MCP, plugins —
+/// executes directly through LS Code's live engine).
+pub fn uses_full_harness(kind: SubKind) -> bool {
+    matches!(kind, SubKind::Claude)
+}
+
+/// Parameters for building the live LS Code context briefing injected into subscription CLIs.
+pub struct SubscriptionContextInput<'a> {
+    pub kind: SubKind,
+    pub cwd: &'a Path,
+    pub mode: PermissionMode,
+    pub full_harness: bool,
+    pub native_mcp: bool,
+    pub short_replies: bool,
+    pub tool_names: &'a [String],
+    pub mcp_summary: &'a [String],
+    pub plugin_summary: &'a [String],
+    pub skills_summary: &'a [(String, String)],
+    pub project_instructions: Option<&'a str>,
+    pub has_outbound_channels: bool,
+    pub is_robot: bool,
+}
+
+/// Builds a concise, high-signal LS Code harness briefing so every subscription model knows:
+/// - It is running INSIDE LS Code with full access to LS Code's live capabilities
+/// - Exact saved SSH servers, saved databases, connected MCP servers, plugins, channels, memory, skills, and project instructions
+/// - Exact invocation path (MCP tools or `lscode tool <name> --json '<args>'`)
+/// Never includes any secret, password, hostname, or credential.
+pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("# LS Code Harness Context\n");
+    out.push_str(&format!(
+        "You are running INSIDE **LS Code** (workspace: `{}`, permission mode: **{}**). Do NOT claim you lack access to saved SSH servers, saved databases, LS Code memory, past LS Code conversations, connected messaging channels, LS Code browser, or LS Code MCP/plugin tools — you have live access to ALL of them through LS Code's active session bridge.\n",
+        inp.cwd.display(),
+        inp.mode.label()
+    ));
+
+    if inp.full_harness {
+        out.push_str("\n## Tool Execution (Full LS Code Harness)\n");
+        out.push_str("All built-in CLI tools are disabled on purpose: use the `lscode` MCP server tools (`mcp__lscode__*`) for ALL file, patch, shell, search, server, database, browser, channel, memory, skill, LSP, MCP, and plugin operations. LS Code enforces permissions (including live Ask prompts), checkpoints, diffs, and hooks automatically.\n");
+    } else if inp.native_mcp {
+        out.push_str("\n## LS Code Live Tools (MCP Server `lscode`)\n");
+        out.push_str("The `lscode` MCP server is connected live to this LS Code session. Call its MCP tools directly for ANY LS Code feature (saved servers, saved databases, LS Code browser, messaging channels, 3-tier memory, past session search, skills, repo_map, LSP, schedules, workflows, crews, LS Code MCP servers, and runtime plugins).\n");
+        if !inp.tool_names.is_empty() {
+            out.push_str("Available `lscode` MCP tools: ");
+            out.push_str(&inp.tool_names.join(", "));
+            out.push('\n');
+        }
+        out.push_str("Fallback (if an MCP call is unavailable): run `lscode tool <name> --arg key=value ...` (or pipe JSON to `lscode tool <name> --json -`) in your shell.\n");
+    } else {
+        out.push_str("\n## LS Code Live Tools (`lscode tool` Bridge)\n");
+        out.push_str("`lscode` is pre-authenticated and already on `PATH` for this turn (`LSCODE_BRIDGE_URL` + `LSCODE_BRIDGE_TOKEN` are set in your environment). To use ANY LS Code capability, run:\n");
+        out.push_str("  `lscode tool <name> --arg key=value ...`  (recommended — no JSON quoting issues on Windows/PowerShell!)\n");
+        out.push_str("  or pipe JSON via stdin: `'{\"key\":\"value\"}' | lscode tool <name> --json -`\n");
+        out.push_str("  (Run `lscode tool list` to inspect all available tools in this session.)\n");
+        if !inp.tool_names.is_empty() {
+            out.push_str("Available live LS Code tools: ");
+            out.push_str(&inp.tool_names.join(", "));
+            out.push('\n');
+        }
+        out.push_str("Examples:\n");
+        out.push_str("  - Saved SSH server: `lscode tool server_exec --arg server=<nickname> --arg command=\"uptime\"`\n");
+        out.push_str("  - Saved database:   `lscode tool db_query --arg database=<nickname> --arg sql=\"SELECT 1\"`\n");
+        out.push_str("  - Past sessions:    `lscode tool session_search --arg query=\"auth\"`\n");
+        out.push_str("  - Persistent memory:`lscode tool remember --arg action=add --arg scope=project --arg fact=\"...\"`\n");
+    }
+
+    // Saved SSH Servers (nicknames & notes only — ZERO hostnames/users/passwords!)
+    let vault = crate::servers::Vault::load();
+    if !vault.servers.is_empty() {
+        out.push_str("\n## Saved SSH Servers (use `server_exec`)\n");
+        out.push_str("Connect by nickname ONLY via LS Code's `server_exec` tool (never run raw `ssh` or look for credentials on disk):\n");
+        out.push_str(&crate::servers::list_for_model(&vault));
+        out.push('\n');
+    }
+
+    // Saved Databases (nicknames, kinds, read-only & notes only — ZERO credentials!)
+    let dbs = crate::dbs::Vault::load();
+    if !dbs.dbs.is_empty() {
+        out.push_str("\n## Saved Databases (use `db_query`)\n");
+        out.push_str("Query by nickname ONLY via LS Code's `db_query` tool:\n");
+        out.push_str(&crate::dbs::list_for_model(&dbs));
+        out.push('\n');
+    }
+
+    // Connected Outbound Messaging Channels
+    if inp.has_outbound_channels {
+        out.push_str("\n## Connected Messaging Channels\n");
+        out.push_str("The user has configured outbound messaging channels in LS Code. Call `channel_contacts` to list allowed recipients and `channel_send` to message them (enforces LS Code's allowlist firewall).\n");
+    }
+
+    // Connected LS Code MCP Servers
+    if !inp.mcp_summary.is_empty() {
+        out.push_str("\n## Connected LS Code MCP Servers\n");
+        out.push_str("LS Code's live MCP server tools (`mcp__<server>__<tool>`) are bridged directly through LS Code: ");
+        out.push_str(&inp.mcp_summary.join(", "));
+        out.push('\n');
+    }
+
+    // Active LS Code Runtime Plugins
+    if !inp.plugin_summary.is_empty() {
+        out.push_str("\n## Active LS Code Runtime Plugins\n");
+        out.push_str("Active plugin tools (`plugin__<id>__<tool>`): ");
+        out.push_str(&inp.plugin_summary.join(", "));
+        out.push('\n');
+    }
+
+    // 3-Tier Persistent Memory (project + personal + USER.md)
+    let mem = crate::memory::prompt_section(inp.cwd);
+    if !mem.trim().is_empty() {
+        out.push('\n');
+        out.push_str(&crate::tools::clip(mem.trim(), 4_000));
+        out.push('\n');
+    }
+
+    // Active LS Code Skills Index
+    if !inp.skills_summary.is_empty() {
+        out.push_str("\n## Active LS Code Skills (call `skill` tool with `{\"name\":\"...\"}` to load full instructions)\n");
+        for (name, about) in inp.skills_summary.iter().take(24) {
+            if about.is_empty() {
+                out.push_str(&format!("- `{name}`\n"));
+            } else {
+                out.push_str(&format!("- `{name}`: {}\n", crate::tools::clip(about, 140)));
+            }
+        }
+    }
+
+    // Project Instructions (AGENTS.md / CLAUDE.md / LSCODE.md / rules)
+    if let Some(inst) = inp.project_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n## Workspace Instructions (AGENTS.md / CLAUDE.md / Rules)\n");
+        out.push_str(&crate::tools::clip(inst, 6_000));
+        out.push('\n');
+    }
+
+    // Coding Task Protocol + Short Replies
+    if !inp.is_robot {
+        out.push_str("\n## Coding Task Protocol\n");
+        out.push_str("1. Orient first: inspect layout/symbols (use `repo_map` or `lsp` when unfamiliar) and read relevant files before editing.\n");
+        out.push_str("2. Extract every explicit requirement and edge case before implementing.\n");
+        out.push_str("3. Make minimal, idiomatic edits matching existing conventions.\n");
+        out.push_str("4. Verify with real build and executable tests after editing — never claim done while checks fail.\n");
+        if inp.short_replies {
+            out.push_str("\n## Reply Style\nShort replies mode is ON: complete the work thoroughly, then keep your final response as brief and scannable as possible (1-4 short lines or tight bullets).\n");
+        }
+    }
+
+    // Note backend identity for clarity in logs/debugging without altering instructions.
+    let _ = inp.kind;
+    out
+}
+
+// ---- Synchronous HTTP Client for `lscode mcp-serve --bridge` and `lscode tool` ----
+
+fn active_bridge_env() -> Option<(String, String)> {
+    let url = std::env::var(ENV_BRIDGE_URL).ok()?.trim().to_string();
+    let tok = std::env::var(ENV_BRIDGE_TOKEN).ok()?.trim().to_string();
+    if url.is_empty() || tok.is_empty() {
+        None
+    } else {
+        Some((url, tok))
+    }
+}
+
+pub fn has_live_bridge() -> bool {
+    active_bridge_env().is_some()
+}
+
+/// Pure stdlib synchronous HTTP/1.1 loopback request to `LSCODE_BRIDGE_URL`.
+/// Zero Tokio runtime creation and zero TLS/proxy overhead — safe to call from `#[tokio::main]`,
+/// `spawn_blocking`, or any plain thread without ever risking nested-runtime panics.
+fn bridge_http_request(method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let (url, token) = active_bridge_env()
+        .ok_or_else(|| "No active LS Code session bridge found (LSCODE_BRIDGE_URL / LSCODE_BRIDGE_TOKEN not set).".to_string())?;
+    let host_port = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(&url)
+        .trim_end_matches('/');
+    let mut stream = std::net::TcpStream::connect(host_port)
+        .map_err(|e| format!("Could not reach LS Code session bridge ({host_port}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n"
+    );
+    if !payload.is_empty() || method == "POST" {
+        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| format!("Bridge write failed: {e}"))?;
+    if !payload.is_empty() {
+        stream.write_all(payload).map_err(|e| format!("Bridge body write failed: {e}"))?;
+    }
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| format!("Bridge read failed: {e}"))?;
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Invalid HTTP response from LS Code session bridge.".to_string());
+    };
+    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+    let status: u16 = hdr_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(500);
+    Ok((status, raw[hdr_end + 4..].to_vec()))
+}
+
+/// Fetches live tool definitions from the parent LS Code session bridge (blocking, for stdio MCP / CLI).
+pub fn client_list_tools() -> Result<Vec<Value>, String> {
+    let (status, bytes) = bridge_http_request("GET", "/tools", None, Duration::from_secs(15))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("LS Code bridge returned HTTP {status}"));
+    }
+    let body: Value = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid bridge tools JSON: {e}"))?;
+    Ok(body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default())
+}
+
+/// Executes one tool call against the parent LS Code session bridge (blocking, 10-minute timeout to
+/// accommodate SSH commands, DB queries, browser runs, and interactive Ask-mode approvals).
+pub fn client_call_tool(name: &str, arguments: &Value) -> Result<(bool, String), String> {
+    let payload = serde_json::to_vec(&json!({ "name": name, "arguments": arguments }))
+        .map_err(|e| format!("Could not encode tool call JSON: {e}"))?;
+    let (status, bytes) = bridge_http_request("POST", "/call", Some(&payload), Duration::from_secs(600))?;
+    let body: Value = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid bridge response JSON: {e}"))?;
+    if !(200..300).contains(&status) {
+        let err = body.get("content").or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("Bridge call failed");
+        return Ok((false, err.to_string()));
+    }
+    let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let content = body.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+    Ok((ok, content))
+}
+
+fn parse_kv_value(raw: &str) -> Value {
+    let t = raw.trim();
+    if t == "true" {
+        return Value::Bool(true);
+    }
+    if t == "false" {
+        return Value::Bool(false);
+    }
+    if t == "null" {
+        return Value::Null;
+    }
+    if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            return v;
+        }
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return json!(n);
+    }
+    Value::String(raw.to_string())
+}
+
+/// CLI entrypoint for `lscode tool [list | <name> --arg k=v ... | --json <args>]`.
+pub fn run_cli_tool(name: Option<&str>, json_arg: Option<&str>, json_file: Option<&Path>, kv_args: &[String]) -> i32 {
+    let target = name.map(str::trim).unwrap_or("");
+    if target.is_empty() || target.eq_ignore_ascii_case("list") {
+        match client_list_tools() {
+            Ok(tools) => {
+                for t in &tools {
+                    let n = t.get("name").and_then(Value::as_str).unwrap_or("");
+                    let d = t.get("description").and_then(Value::as_str).unwrap_or("");
+                    let first_line = d.lines().next().unwrap_or("");
+                    println!("{n} — {}", crate::tools::clip(first_line, 140));
+                }
+                if tools.is_empty() {
+                    println!("No tools advertised by the active LS Code session.");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    } else {
+        let mut args: Value = if let Some(path) = json_file {
+            match std::fs::read_to_string(path).and_then(|s| serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Could not read JSON from {}: {e}", path.display());
+                    return 1;
+                }
+            }
+        } else if let Some(s) = json_arg {
+            let raw = if s.trim() == "-" {
+                let mut buf = String::new();
+                if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf) {
+                    eprintln!("Could not read JSON from stdin: {e}");
+                    return 1;
+                }
+                buf
+            } else {
+                s.to_string()
+            };
+            match serde_json::from_str(if raw.trim().is_empty() { "{}" } else { &raw }) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Invalid JSON arguments for `{target}`: {e} (tip: on Windows PowerShell use `--arg key=value` or pipe JSON to `--json -`)");
+                    return 1;
+                }
+            }
+        } else if !kv_args.is_empty() {
+            json!({})
+        } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+            if buf.trim().is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str(buf.trim()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Invalid JSON from stdin for `{target}`: {e}");
+                        return 1;
+                    }
+                }
+            }
+        } else {
+            json!({})
+        };
+
+        if !kv_args.is_empty() {
+            if !args.is_object() {
+                args = json!({});
+            }
+            if let Some(map) = args.as_object_mut() {
+                for pair in kv_args {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        let key = k.trim();
+                        if !key.is_empty() {
+                            map.insert(key.to_string(), parse_kv_value(v));
+                        }
+                    } else {
+                        eprintln!("Invalid --arg \"{pair}\": expected key=value.");
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        match client_call_tool(target, &args) {
+            Ok((ok, content)) => {
+                if !content.is_empty() {
+                    println!("{content}");
+                }
+                if ok { 0 } else { 1 }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct HomeGuard;
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_enforces_bearer_auth_serves_tools_and_dispatches_calls() {
+        let defs = vec![
+            ToolDef {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: json!({ "type": "object" }),
+            },
+            ToolDef {
+                name: "server_exec".into(),
+                description: "Run SSH command on saved server".into(),
+                parameters: json!({ "type": "object", "properties": { "server": { "type": "string" }, "command": { "type": "string" } } }),
+            },
+            ToolDef {
+                name: "mcp__github__list_issues".into(),
+                description: "List GitHub issues".into(),
+                parameters: json!({ "type": "object" }),
+            },
+        ];
+        let mut mcp_ro = HashSet::new();
+        mcp_ro.insert("mcp__github__list_issues".to_string());
+
+        // Augmented mode filters out native read_file but keeps LS Code superpowers (server_exec + mcp__*).
+        let aug = build_bridge_tools(&defs, false, &mcp_ro, &HashSet::new());
+        assert_eq!(aug.len(), 2);
+        assert!(aug.iter().any(|t| t.name == "server_exec" && !t.read_only && t.destructive));
+        assert!(aug.iter().any(|t| t.name == "mcp__github__list_issues" && t.read_only && !t.destructive));
+
+        // Full harness mode (Claude Code) keeps ALL tools including read_file.
+        let full = build_bridge_tools(&defs, true, &mcp_ro, &HashSet::new());
+        assert_eq!(full.len(), 3);
+
+        let cancel = CancellationToken::new();
+        let mut handle = start_bridge(aug, cancel.clone()).await.unwrap();
+        let url = handle.url.clone();
+        let tok = handle.token.clone();
+
+        // Spawn mock engine responder.
+        let responder = tokio::spawn(async move {
+            if let Some(call) = handle.calls_rx.recv().await {
+                let srv = call.arguments.get("server").and_then(Value::as_str).unwrap_or("");
+                let cmd = call.arguments.get("command").and_then(Value::as_str).unwrap_or("");
+                let _ = call.reply.send((true, format!("[{srv}] ran `{cmd}` -> up 42 days")));
+            }
+            handle
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // 1. Missing/wrong token is strictly 401.
+        let unauth = client.get(format!("{url}/tools")).send().await.unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+        let wrong = client.get(format!("{url}/tools")).bearer_auth("wrong-token").send().await.unwrap();
+        assert_eq!(wrong.status().as_u16(), 401);
+
+        // 2. Valid token returns tool catalog with MCP annotations.
+        let tools_res: Value = client.get(format!("{url}/tools")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+        let arr = tools_res["tools"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[1]["annotations"]["readOnlyHint"], true);
+
+        // 3. Valid /call executes against parent engine and returns live result.
+        let call_res: Value = client
+            .post(format!("{url}/call"))
+            .bearer_auth(&tok)
+            .json(&json!({ "name": "server_exec", "arguments": { "server": "prod", "command": "uptime" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(call_res["ok"], true);
+        assert_eq!(call_res["content"], "[prod] ran `uptime` -> up 42 days");
+
+        cancel.cancel();
+        let _ = responder.await;
+    }
+
+    #[test]
+    fn subscription_context_exposes_saved_servers_dbs_memory_without_leaking_secrets() {
+        let root = std::env::temp_dir().join(format!("lscode-subctx-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _guard = HomeGuard;
+
+        // Write a saved SSH server with private host/user and a saved DB.
+        std::fs::write(
+            home.join("servers.json"),
+            serde_json::to_string_pretty(&json!({
+                "servers": {
+                    "prod-api": {
+                        "host": "10.99.88.77",
+                        "port": 2222,
+                        "user": "secretadmin",
+                        "policy": "ask",
+                        "note": "Production API box"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("databases.json"),
+            serde_json::to_string_pretty(&json!({
+                "dbs": {
+                    "billing-pg": {
+                        "kind": "postgres",
+                        "note": "Billing ledger",
+                        "read_only": true
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = crate::memory::add(crate::memory::Scope::Project, &proj, "Always run cargo test --locked before tagging.");
+
+        let ctx = build_subscription_context(&SubscriptionContextInput {
+            kind: SubKind::Antigravity,
+            cwd: &proj,
+            mode: PermissionMode::AutoEdit,
+            full_harness: false,
+            native_mcp: false,
+            short_replies: true,
+            tool_names: &["server_exec".into(), "db_query".into(), "remember".into()],
+            mcp_summary: &["firecrawl (39 tools)".into()],
+            plugin_summary: &["sec-guard (1 tool)".into()],
+            skills_summary: &[("release-flow".into(), "Ship releases safely".into())],
+            project_instructions: Some("Never modify migrations in place."),
+            has_outbound_channels: true,
+            is_robot: false,
+        });
+
+        assert!(ctx.contains("prod-api"), "must list saved server nickname: {ctx}");
+        assert!(ctx.contains("Production API box"), "{ctx}");
+        assert!(!ctx.contains("10.99.88.77"), "must NEVER leak server host IP: {ctx}");
+        assert!(!ctx.contains("secretadmin"), "must NEVER leak server SSH username: {ctx}");
+        assert!(ctx.contains("billing-pg"), "must list saved database nickname: {ctx}");
+        assert!(ctx.contains("firecrawl (39 tools)"), "{ctx}");
+        assert!(ctx.contains("sec-guard (1 tool)"), "{ctx}");
+        assert!(ctx.contains("Always run cargo test --locked"), "{ctx}");
+        assert!(ctx.contains("Never modify migrations in place."), "{ctx}");
+        assert!(ctx.contains("lscode tool <name> --arg key=value"), "{ctx}");
+        assert!(ctx.contains("Short replies mode is ON"), "{ctx}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

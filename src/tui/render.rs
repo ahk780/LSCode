@@ -707,6 +707,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if app.settings.short_replies {
         left.push(Span::styled("  ·  short replies", theme::ok()));
     }
+    if !app.plugin_badge.is_empty() {
+        let style = if app.plugin_badge.contains("untrusted") { theme::accent() } else { theme::info() };
+        left.push(Span::styled(format!("  ·  {}", app.plugin_badge), style));
+    }
     // While a sent message is edited, "/" types a slash and opens no commands (the input box says how the edit ends).
     if app.editing.is_none() {
         left.push(Span::styled("  ·  / commands", theme::faint()));

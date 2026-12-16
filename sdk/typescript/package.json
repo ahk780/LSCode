@@ -1,7 +1,7 @@
 {
   "name": "@lessstrict/lscode-sdk",
-  "version": "0.55.0",
-  "description": "Zero-dependency TypeScript / JavaScript SDK for embedding and automating LS Code via HTTP, SSE, Webhooks, and JSON-RPC 2.0.",
+  "version": "0.56.0",
+  "description": "Zero-dependency TypeScript / JavaScript SDK & embeddable process runner for LS Code via HTTP, SSE, Webhooks, and JSON-RPC 2.0.",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",
@@ -9,7 +9,14 @@
     ".": {
       "types": "./index.d.ts",
       "import": "./index.mjs"
+    },
+    "./server": {
+      "types": "./server.d.ts",
+      "import": "./server.mjs"
     }
+  },
+  "scripts": {
+    "test": "node --test ./test/*.test.mjs"
   },
   "engines": {
     "node": ">=18.0.0"

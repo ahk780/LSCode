@@ -57,6 +57,8 @@ const FINISH_STYLE: &str = include_str!("ui/finish.css");
 const SIDE_STYLE: &str = include_str!("ui/side.css");
 const STUDIO: &str = include_str!("ui/studio.js");
 const STUDIO_STYLE: &str = include_str!("ui/studio.css");
+const COLLABORATION: &str = include_str!("ui/collaboration.js");
+const COLLABORATION_STYLE: &str = include_str!("ui/collaboration.css");
 const MEDIA: &str = include_str!("ui/media.js");
 const MEDIA_STYLE: &str = include_str!("ui/media.css");
 
@@ -223,7 +225,7 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
     if let Some(dir) = std::env::var_os("LSCODE_APP_UI_DIR") {
         let name = match path.trim_start_matches('/') {
             "" => "index.html",
-            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "channels.js" | "channels.css" | "marketplace.js" | "marketplace.css" | "finish.css" | "side.css" | "studio.js" | "studio.css" | "media.js" | "media.css") => n,
+            n @ ("index.html" | "first.js" | "app.css" | "app.js" | "more.js" | "projects.js" | "look.js" | "look.css" | "steps.js" | "steps.css" | "theme.js" | "theme.css" | "crew.js" | "crew.css" | "channels.js" | "channels.css" | "marketplace.js" | "marketplace.css" | "finish.css" | "side.css" | "studio.js" | "studio.css" | "media.js" | "media.css" | "collaboration.js" | "collaboration.css") => n,
             _ => "",
         };
         if let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) {
@@ -254,6 +256,8 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "side.css" => (SIDE_STYLE, "text/css; charset=utf-8"),
         "studio.js" => (STUDIO, "text/javascript; charset=utf-8"),
         "studio.css" => (STUDIO_STYLE, "text/css; charset=utf-8"),
+        "collaboration.js" => (COLLABORATION, "text/javascript; charset=utf-8"),
+        "collaboration.css" => (COLLABORATION_STYLE, "text/css; charset=utf-8"),
         "media.js" => (MEDIA, "text/javascript; charset=utf-8"),
         "media.css" => (MEDIA_STYLE, "text/css; charset=utf-8"),
         _ => return Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])).unwrap(),
@@ -822,6 +826,9 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
 
 /// A session and its stream of events.
 struct Live {
+    collaboration: bool,
+    collaboration_rounds: bool,
+    collaboration_team: bool,
     handle: EngineHandle,
     events: mpsc::UnboundedReceiver<Event>,
     cwd: PathBuf,
@@ -844,12 +851,12 @@ async fn open_session(startup: &crate::Startup, settings: &Settings, cwd: &std::
         None => crate::daemon::Hello::New { cwd: cwd.to_path_buf(), settings: settings.clone() },
     };
     match crate::daemon::open(hello).await {
-        Ok(link) => Ok(Live { handle: link.handle, events: link.events, cwd: link.cwd, session: Some(link.session), replaying: true, moved: link.moved, kept: link.kept }),
+        Ok(link) => Ok(Live { handle: link.handle, events: link.events, cwd: link.cwd, session: Some(link.session), replaying: true, moved: link.moved, kept: link.kept, collaboration: link.collaboration, collaboration_rounds: link.collaboration_rounds, collaboration_team: link.collaboration_team }),
         Err(e) if attaching => Err(e),
         // Without the background service a session still works, inside this window.
         Err(_) => {
             let (handle, events) = agent::spawn(EngineConfig { api: startup.api.clone(), cwd: cwd.to_path_buf(), settings: settings.clone(), remote: startup.remote.clone(), models: startup.models.clone() }).map_err(|e| anyhow!(e))?;
-            Ok(Live { handle, events, cwd: cwd.to_path_buf(), session: None, replaying: false, moved: Arc::default(), kept: None })
+            Ok(Live { handle, events, cwd: cwd.to_path_buf(), session: None, replaying: false, moved: Arc::default(), kept: None, collaboration: true, collaboration_rounds: true, collaboration_team: true })
         }
     }
 }
@@ -1200,40 +1207,6 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                         // 12ms to bundle rapid token chunks into a single WebView2 evaluate_script call.
                         let streaming_chunk = matches!(first, Event::Text(_) | Event::Reasoning(_));
                         let mut batch = vec![first];
-                        // Coalesce consecutive Text/Reasoning deltas, latest-wins snapshot events,
-                        // and same-id ToolProgress updates within each batch (never across Cleared).
-                        let push_merged = |batch: &mut Vec<Event>, e: Event| {
-                            match (batch.last_mut(), &e) {
-                                (Some(Event::Text(prev)), Event::Text(more)) => {
-                                    prev.push_str(more);
-                                    return;
-                                }
-                                (Some(Event::Reasoning(prev)), Event::Reasoning(more)) => {
-                                    prev.push_str(more);
-                                    return;
-                                }
-                                _ => {}
-                            }
-                            let floor = batch.iter().rposition(|x| matches!(x, Event::Cleared)).map(|i| i + 1).unwrap_or(0);
-                            let replace_idx = match &e {
-                                Event::Usage(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Usage(_))).map(|i| i + floor),
-                                Event::State(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::State(_))).map(|i| i + floor),
-                                Event::Checkpoints(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Checkpoints(_))).map(|i| i + floor),
-                                Event::Mcp(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Mcp(_))).map(|i| i + floor),
-                                Event::Skills(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Skills(_))).map(|i| i + floor),
-                                Event::Repeat(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Repeat(_))).map(|i| i + floor),
-                                Event::ToolProgress { id, .. } => batch[floor..]
-                                    .iter()
-                                    .rposition(|x| matches!(x, Event::ToolProgress { id: pid, .. } if pid == id))
-                                    .map(|i| i + floor),
-                                _ => None,
-                            };
-                            if let Some(idx) = replace_idx {
-                                batch[idx] = e;
-                            } else {
-                                batch.push(e);
-                            }
-                        };
                         while batch.len() < 400 {
                             match live.events.try_recv() {
                                 Ok(e) => push_merged(&mut batch, e),
@@ -1355,7 +1328,10 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 page.send(json!({ "t": "scope", "id": id, "key": key }));
                             }
                         }
-                        page.send(json!({ "t": "events", "session": live.session, "list": batch }));
+                        // The daemon transports live collaboration as ordinary progress. Older
+                        // attached clients can keep following the same session without a new wire enum.
+                        let list: Vec<_> = batch.iter().map(|event| desktop_event(event, live.collaboration, live.collaboration_rounds, live.collaboration_team)).collect();
+                        page.send(json!({ "t": "events", "session": live.session, "list": list }));
                     }
                     _ = tick.tick() => {
                         // A question or a request that is still open calls again: after 20 seconds, then 40, 60... six times in all.
@@ -1411,6 +1387,12 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             }
                             "cmd" => match serde_json::from_value::<Command>(msg["cmd"].clone()) {
                                 // The page may give work, answer, inspect workspace state, and tidy the conversation.
+                                Ok(Command::Collaborate(_) | Command::CollabControl { .. }) if !live.collaboration => {
+                                    page.toast("Model collaboration needs the updated background service. Let active tasks finish and reopen LS Code Window.");
+                                }
+                                Ok(Command::Collaborate(team)) if team.needs_rounds_service() && !live.collaboration_rounds => {
+                                    page.toast("Long-running collaboration needs the updated service. Let active tasks finish and reopen LS Code Window.");
+                                }
                                 Ok(c) if desktop_cmd_allowed(&c) => live.handle.send(c),
                                 Ok(c @ (Command::Permission { .. } | Command::Answer { .. })) => {
                                     waiting = None;
@@ -1960,21 +1942,29 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let seq = msg["seq"].as_u64().unwrap_or(0);
                                 let project_only = msg["project_only"].as_bool().unwrap_or(false);
                                 let days = msg["days"].as_u64().filter(|&d| d > 0);
+                                let role = msg["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                                let file = msg["file"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                                 let cwd_filter = project_only.then_some(cwd.clone());
                                 let page_c = page.clone();
                                 tokio::spawn(async move {
-                                    let hits = tokio::task::spawn_blocking(move || crate::history::search_bm25(&q, cwd_filter.as_deref(), 20, days))
-                                        .await
-                                        .unwrap_or_default();
+                                    let hits = tokio::task::spawn_blocking(move || {
+                                        let mut parsed = crate::history::parse_session_query(&q, cwd_filter.as_deref(), 20, days);
+                                        if parsed.role_filter.is_none() { parsed.role_filter = role; }
+                                        if parsed.file_filter.is_none() { parsed.file_filter = file; }
+                                        crate::history::search_sessions_advanced(&crate::history::sessions_dir(), &parsed)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
                                     page_c.send(json!({ "t": "search_bm25", "seq": seq, "hits": hits }));
                                 });
                             }
                             "session_excerpt" => {
                                 let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                let around = msg["q"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                                 let page_c = page.clone();
                                 tokio::spawn(async move {
                                     let id_c = id.clone();
-                                    let res = tokio::task::spawn_blocking(move || crate::history::read_session_excerpt(&id_c, 6_000))
+                                    let res = tokio::task::spawn_blocking(move || crate::history::read_session_excerpt_around(&id_c, around.as_deref(), 6_000))
                                         .await
                                         .unwrap_or_else(|e| Err(format!("Could not read session: {e}")));
                                     match res {
@@ -3300,6 +3290,12 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 if what.starts_with("rule_") && said.is_ok() {
                                     live.handle.send(Command::ReloadRules);
                                 }
+                                if what.starts_with("plugin_") && what != "plugin_test" && said.is_ok() {
+                                    live.handle.send(Command::ReloadPlugins);
+                                }
+                                if matches!(what.as_str(), "skill_proposal_approve" | "skill_consolidate" | "skill_rollback") && said.is_ok() {
+                                    live.handle.send(Command::ReloadSkills);
+                                }
                                 if what.starts_with("memory_") && said.is_ok() {
                                     live.handle.send(Command::ReloadMemory);
                                 }
@@ -3473,10 +3469,65 @@ fn save_picture(data_url: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+// Coalesce consecutive Text/Reasoning deltas, latest-wins snapshot events,
+// and same-id ToolProgress updates within each batch (never across Cleared).
+pub(crate) fn push_merged(batch: &mut Vec<Event>, e: Event) {
+    match (batch.last_mut(), &e) {
+        (Some(Event::Text(prev)), Event::Text(more)) => {
+            prev.push_str(more);
+            return;
+        }
+        (Some(Event::Reasoning(prev)), Event::Reasoning(more)) => {
+            prev.push_str(more);
+            return;
+        }
+        _ => {}
+    }
+    let floor = batch.iter().rposition(|x| matches!(x, Event::Cleared)).map(|i| i + 1).unwrap_or(0);
+    let replace_idx = match &e {
+        Event::Usage(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Usage(_))).map(|i| i + floor),
+        Event::State(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::State(_))).map(|i| i + floor),
+        Event::Checkpoints(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Checkpoints(_))).map(|i| i + floor),
+        Event::Mcp(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Mcp(_))).map(|i| i + floor),
+        Event::Skills(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Skills(_))).map(|i| i + floor),
+        Event::Repeat(_) => batch[floor..].iter().rposition(|x| matches!(x, Event::Repeat(_))).map(|i| i + floor),
+        // A helper can finish a report and then answer a question in the same batch.
+        // Replacing the first "done" would move the answer before the question.
+        Event::ToolProgress { id, .. } if !id.starts_with("collaboration/") => batch[floor..]
+            .iter()
+            .rposition(|x| matches!(x, Event::ToolProgress { id: pid, .. } if pid == id))
+            .map(|i| i + floor),
+        _ => None,
+    };
+    if let Some(idx) = replace_idx {
+        batch[idx] = e;
+    } else {
+        batch.push(e);
+    }
+}
+
+pub(crate) fn desktop_event(event: &Event, collaboration: bool, collaboration_rounds: bool, collaboration_team: bool) -> Value {
+    if let Event::State(_) = event {
+        let mut state = json!(event);
+        state["State"]["collaboration"] = json!(collaboration);
+        state["State"]["collaboration_rounds"] = json!(collaboration_rounds);
+        state["State"]["collaboration_team"] = json!(collaboration_team);
+        return state;
+    }
+    if let Event::ToolProgress { id, text } = event
+        && id.starts_with("collaboration/")
+        && let Ok(payload) = serde_json::from_str::<Value>(text)
+        && payload["run"].as_str().is_some_and(|run| id.starts_with(&format!("collaboration/{run}/")))
+    {
+        return json!({"Collaboration": payload});
+    }
+    json!(event)
+}
+
 /// Commands that the Desktop WebView page is permitted to send directly via `{ t: "cmd", cmd: ... }`.
 /// Internal / privileged commands (`Settings`, `Wake`, `Unproven`, `Reload*`, `McpLogin/Logout`) are
 /// handled only through dedicated validated IPC messages.
-fn desktop_cmd_allowed(c: &Command) -> bool {
+pub(crate) fn desktop_cmd_allowed(c: &Command) -> bool {
     matches!(
         c,
         Command::Submit(_)
@@ -3513,6 +3564,8 @@ fn desktop_cmd_allowed(c: &Command) -> bool {
             | Command::Deploy { .. }
             | Command::Sites(_)
             | Command::Race { .. }
+            | Command::Collaborate(_)
+            | Command::CollabControl { .. }
             | Command::Update
             | Command::Refresh
     )
@@ -3521,6 +3574,32 @@ fn desktop_cmd_allowed(c: &Command) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collaboration_window_accepts_typed_commands_and_translates_progress() {
+        let command: Command = serde_json::from_value(json!({"Collaborate":{
+            "text":"Check the example", "lead":{"model":"lead","effort":"high"},
+            "members":[{"model":"review","effort":null,"assignment":"Reviewer."}],
+            "strategy":"review","parallel_edits":false,"concurrency":3,"minutes":15,"budget_usd":null,
+            "share_workspace":true,"share_history":false
+        }})).unwrap();
+        assert!(desktop_cmd_allowed(&command) && agent::starts_work(&command));
+        assert!(desktop_cmd_allowed(&Command::CollabControl{run:"r".into(),member:Some(1)}));
+        let ev = Event::ToolProgress {id:"collaboration/r/1/working".into(),text:json!({"run":"r","member":1,"stage":"working"}).to_string()};
+        assert_eq!(desktop_event(&ev,true,true,true)["Collaboration"]["stage"],"working");
+        let ordinary=Event::ToolProgress{id:"t1".into(),text:"Working".into()};
+        assert_eq!(desktop_event(&ordinary,true,true,true), json!(ordinary));
+    }
+
+    #[test]
+    fn collaboration_team_capability_is_independent_of_round_support() {
+        let state = Event::State(serde_json::from_value(json!({"model":"lead","mode":"ask"})).unwrap());
+        for supported in [false, true] {
+            let event = desktop_event(&state, true, true, supported);
+            assert_eq!(event["State"]["collaboration_rounds"], true);
+            assert_eq!(event["State"]["collaboration_team"], supported);
+        }
+    }
 
     #[test]
     fn the_window_serves_only_its_own_pages_and_listens_only_to_them() {
@@ -3543,7 +3622,7 @@ mod tests {
         // No script written into the page itself, no handlers in attributes, nothing fetched from the web.
         assert!(!INDEX.contains("<script>") && !INDEX.contains(" onclick=") && !INDEX.contains("http://") && !INDEX.contains("https://"));
         assert!(!STYLE.contains("url(") && !STYLE.contains("@import"));
-        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, CHANNELS, MARKETPLACE, STUDIO, MEDIA] {
+        for script in [FIRST, SCRIPT, MORE, PROJECTS, LOOK, STEPS, THEME, CREW, CHANNELS, MARKETPLACE, STUDIO, COLLABORATION, MEDIA] {
             assert!(!script.contains("fetch(") && !script.contains("XMLHttpRequest") && !script.contains("eval(") && !script.contains("innerHTML = m."));
         }
         assert_eq!(asset("/more.js").status(), 200);
@@ -3553,6 +3632,8 @@ mod tests {
         assert_eq!(asset("/marketplace.css").status(), 200);
         assert_eq!(asset("/studio.js").status(), 200);
         assert_eq!(asset("/studio.css").status(), 200);
+        assert_eq!(asset("/collaboration.js").status(), 200);
+        assert_eq!(asset("/collaboration.css").status(), 200);
         assert_eq!(asset("/media.js").status(), 200);
         assert_eq!(asset("/media.css").status(), 200);
     }
@@ -4275,6 +4356,7 @@ mod tests {
             Command::ReloadMcp,
             Command::ReloadSkills,
             Command::ReloadRules,
+            Command::ReloadPlugins,
             Command::ReloadMemory,
             Command::McpLogin("s".into()),
             Command::McpLogout("s".into()),

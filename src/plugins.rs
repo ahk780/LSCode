@@ -57,11 +57,15 @@ pub struct PluginManifest {
     pub tools: Vec<PluginToolDef>,
     #[serde(default)]
     pub commands: Vec<PluginCommandDef>,
+    /// Optional short status pill shown in TUI footer and Desktop studio bar when active.
+    #[serde(default)]
+    pub status_badge: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginHookDef {
-    /// One of: `before_tool`, `after_tool`, `before_prompt`, `on_turn_end`, `on_compact`.
+    /// One of: `before_tool`, `after_tool`, `before_prompt`, `on_turn_end`, `on_compact`,
+    /// `on_session_start`, `on_file_edit`, `on_permission`, `on_error`.
     pub event: String,
     pub command: String,
     #[serde(default)]
@@ -346,6 +350,7 @@ if (input.tool === "ping") {
             command: None,
             args: Vec::new(),
         }],
+        status_badge: None,
     };
     let manifest_path = dir.join("lscode-plugin.json");
     let json_text = serde_json::to_string_pretty(&manifest).map_err(|e| format!("Could not format manifest: {e}"))?;
@@ -380,14 +385,201 @@ pub fn view(cwd: &Path) -> Value {
                     "name": c.name,
                     "description": c.description
                 })).collect::<Vec<_>>(),
+                "status_badge": p.manifest.status_badge,
             })
         })
         .collect();
+    let active_count = all.iter().filter(|p| p.active).count();
+    let untrusted_count = all.iter().filter(|p| p.origin == "project" && !p.trusted).count();
     json!({
         "plugins": items,
+        "active_count": active_count,
+        "untrusted_count": untrusted_count,
         "personal_dir": personal_plugins_dir().display().to_string(),
         "project_dir": project_plugins_dir(cwd).display().to_string(),
     })
+}
+
+/// Validates a plugin's manifest, checks that all declared hook/tool executables exist on PATH or
+/// inside the plugin folder, and returns a structured test report.
+pub fn test_plugin(cwd: &Path, id: &str) -> Result<Value, String> {
+    let wanted = id.trim();
+    let all = discover_all(cwd);
+    let p = all
+        .iter()
+        .find(|p| p.manifest.id.eq_ignore_ascii_case(wanted))
+        .ok_or_else(|| format!("Plugin \"{wanted}\" not found."))?;
+    let mut checks: Vec<Value> = Vec::new();
+    let mut all_ok = true;
+
+    let check_cmd = |kind: &str, label: &str, raw_cmd: &str, plugin_dir: &Path| -> (bool, String) {
+        let resolved = resolve_command_program(plugin_dir, raw_cmd);
+        let path = Path::new(&resolved);
+        if path.is_absolute() || resolved.contains('/') || resolved.contains('\\') {
+            if path.is_file() {
+                (true, format!("{kind} `{label}` executable found: {}", path.display()))
+            } else {
+                (false, format!("{kind} `{label}` executable missing: {}", path.display()))
+            }
+        } else {
+            let found = std::env::var_os("PATH").is_some_and(|pv| {
+                #[cfg(windows)]
+                let exts: &[&str] = &[".exe", ".cmd", ".bat", ""];
+                #[cfg(not(windows))]
+                let exts: &[&str] = &[""];
+                std::env::split_paths(&pv).any(|d| exts.iter().any(|e| d.join(format!("{resolved}{e}")).is_file()))
+            });
+            if found {
+                (true, format!("{kind} `{label}` program `{resolved}` found on PATH"))
+            } else {
+                (false, format!("{kind} `{label}` program `{resolved}` not found on PATH"))
+            }
+        }
+    };
+
+    for h in &p.manifest.hooks {
+        let valid_ev = matches!(
+            h.event.as_str(),
+            "before_tool" | "after_tool" | "before_prompt" | "on_turn_end" | "on_compact"
+                | "on_session_start" | "on_file_edit" | "on_permission" | "on_error"
+        );
+        if !valid_ev {
+            all_ok = false;
+            checks.push(json!({ "ok": false, "detail": format!("Unknown hook event `{}`", h.event) }));
+            continue;
+        }
+        let (ok, detail) = check_cmd("hook", &h.event, &h.command, &p.dir);
+        if !ok { all_ok = false; }
+        checks.push(json!({ "ok": ok, "detail": detail }));
+    }
+    for t in &p.manifest.tools {
+        let (ok, detail) = check_cmd("tool", &t.name, &t.command, &p.dir);
+        if !ok { all_ok = false; }
+        checks.push(json!({ "ok": ok, "detail": detail }));
+    }
+    for c in &p.manifest.commands {
+        if let Some(ref cmd) = c.command {
+            let (ok, detail) = check_cmd("command", &c.name, cmd, &p.dir);
+            if !ok { all_ok = false; }
+            checks.push(json!({ "ok": ok, "detail": detail }));
+        } else {
+            checks.push(json!({ "ok": !c.prompt.trim().is_empty(), "detail": format!("command `/{}` prompt template ok", c.name) }));
+            if c.prompt.trim().is_empty() { all_ok = false; }
+        }
+    }
+    if checks.is_empty() {
+        checks.push(json!({ "ok": true, "detail": "Manifest parsed cleanly (no hooks, tools, or commands declared)." }));
+    }
+    Ok(json!({
+        "ok": all_ok,
+        "id": p.manifest.id,
+        "name": p.manifest.name,
+        "active": p.active,
+        "trusted": p.trusted,
+        "enabled": p.enabled,
+        "checks": checks,
+    }))
+}
+
+/// Copies a local plugin folder (containing `lscode-plugin.json`) into the personal or project plugins
+/// directory after verifying manifest validity and scanning for hidden BiDi/invisible Unicode characters.
+pub fn install_from_folder(cwd: &Path, src: &Path, scope: &str) -> Result<LoadedPlugin, String> {
+    if !src.is_dir() {
+        return Err(format!("Source folder does not exist: {}", src.display()));
+    }
+    let manifest_path = src.join("lscode-plugin.json");
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|_| format!("No `lscode-plugin.json` found inside {}.", src.display()))?;
+    // Security check: reject hidden BiDi override/isolate control characters across manifest and plugin files.
+    if has_bidi_control(&raw) {
+        return Err("Refused to install plugin: manifest contains hidden BiDi Unicode control characters.".to_string());
+    }
+    scan_dir_for_bidi(src, 0)?;
+    let manifest: PluginManifest = serde_json::from_str(&raw).map_err(|e| format!("Invalid lscode-plugin.json: {e}"))?;
+    let Some(id) = valid_slug(&manifest.id) else {
+        return Err(format!("Invalid plugin id \"{}\": use letters, digits, '-' or '_'.", manifest.id));
+    };
+    let dest_root = if scope == "project" {
+        if cwd.as_os_str().is_empty() || !cwd.is_dir() {
+            return Err("No valid project folder is open for a project plugin.".to_string());
+        }
+        project_plugins_dir(cwd)
+    } else {
+        crate::settings::ensure_home().map_err(|e| format!("Could not prepare home dir: {e}"))?;
+        personal_plugins_dir()
+    };
+    let dest = dest_root.join(&id);
+    std::fs::create_dir_all(&dest).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
+    copy_dir_bounded(src, &dest, 0)?;
+    discover_all(cwd)
+        .into_iter()
+        .find(|p| p.manifest.id == id && p.origin == if scope == "project" { "project" } else { "personal" })
+        .ok_or_else(|| format!("Installed plugin `{id}` but could not reload manifest."))
+}
+
+fn has_bidi_control(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'))
+}
+
+fn scan_dir_for_bidi(src: &Path, depth: usize) -> Result<(), String> {
+    if depth > 6 {
+        return Err("Plugin folder nesting exceeds safe depth limit (6).".to_string());
+    }
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if matches!(name.to_string_lossy().as_ref(), ".git" | "node_modules" | "target") {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            scan_dir_for_bidi(&p, depth + 1)?;
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.len() > 512 * 1024 {
+                    continue;
+                }
+            }
+            if let Ok(bytes) = std::fs::read(&p) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if has_bidi_control(text) {
+                        return Err(format!(
+                            "Refused to install plugin: `{}` contains hidden BiDi Unicode control characters.",
+                            name.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_bounded(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > 6 {
+        return Err("Plugin folder nesting exceeds safe depth limit (6).".to_string());
+    }
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if matches!(name.to_string_lossy().as_ref(), ".git" | "node_modules" | "target") {
+            continue;
+        }
+        let target = dst.join(&name);
+        if ft.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            copy_dir_bounded(&entry.path(), &target, depth + 1)?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -401,7 +593,8 @@ pub enum BeforeToolDecision {
 pub enum BeforePromptDecision {
     Allow,
     Append(String),
-    Replace(String),
+    // Private hook notes stay separate from the filtered request seen by helpers.
+    Replace { prompt: String, appended: String },
     Block(String),
 }
 
@@ -602,11 +795,7 @@ impl PluginRuntime {
             }
         }
         if changed {
-            if !appended.is_empty() {
-                current.push_str("\n\n");
-                current.push_str(&appended.join("\n\n"));
-            }
-            BeforePromptDecision::Replace(current)
+            BeforePromptDecision::Replace { prompt: current, appended: appended.join("\n\n") }
         } else if !appended.is_empty() {
             BeforePromptDecision::Append(appended.join("\n\n"))
         } else {
@@ -810,6 +999,101 @@ impl PluginRuntime {
             Err(e) => ToolOutput::err(format!("Plugin tool {} failed: {e}", entry.full_name)),
         }
     }
+
+    /// Returns IDs of untrusted project plugins present in the current workspace (for UI/TUI notice).
+    pub fn untrusted_project_ids(&self) -> Vec<String> {
+        self.plugins
+            .iter()
+            .filter(|p| p.origin == "project" && !p.trusted)
+            .map(|p| p.manifest.id.clone())
+            .collect()
+    }
+
+    /// Returns `(command_name, description, plugin_id)` for all active plugin slash commands so TUI
+    /// and Desktop `/` menus and command palettes expose them natively.
+    pub fn active_commands_for_ui(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for p in &self.plugins {
+            if !p.active {
+                continue;
+            }
+            for c in &p.manifest.commands {
+                let name = c.name.trim().trim_start_matches('/').to_string();
+                if !name.is_empty() {
+                    let desc = if c.description.trim().is_empty() {
+                        format!("Plugin command from {}", p.manifest.name)
+                    } else {
+                        c.description.trim().to_string()
+                    };
+                    out.push((name, desc, p.manifest.id.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns short status badges declared by active plugins for TUI/Desktop chrome.
+    #[allow(dead_code)]
+    pub fn status_badges(&self) -> Vec<String> {
+        self.plugins
+            .iter()
+            .filter(|p| p.active)
+            .filter_map(|p| p.manifest.status_badge.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+            .collect()
+    }
+
+    pub async fn run_on_session_start(&self, cwd: &Path, session_id: &str, cancel: &CancellationToken) {
+        let payload = json!({ "event": "on_session_start", "session_id": session_id, "cwd": cwd.display().to_string() });
+        self.run_fire_and_forget_hooks("on_session_start", cwd, &payload, cancel).await;
+    }
+
+    pub async fn run_on_file_edit(&self, cwd: &Path, tool: &str, paths: &[PathBuf], cancel: &CancellationToken) {
+        let rels: Vec<String> = paths.iter().map(|p| crate::tools::display_path(cwd, p)).collect();
+        let payload = json!({ "event": "on_file_edit", "tool": tool, "paths": rels, "cwd": cwd.display().to_string() });
+        self.run_fire_and_forget_hooks("on_file_edit", cwd, &payload, cancel).await;
+    }
+
+    /// Runs `on_permission` hooks before prompting the user; a plugin may return `{"action":"block","reason":"..."}`
+    /// to deterministically refuse an action (plugins can tighten safety, never bypass Ask/Deny).
+    pub async fn run_on_permission(&self, cwd: &Path, tool: &str, summary: &str, cancel: &CancellationToken) -> Option<String> {
+        let payload = json!({ "event": "on_permission", "tool": tool, "summary": summary, "cwd": cwd.display().to_string() });
+        for p in &self.plugins {
+            if !p.active { continue; }
+            for h in &p.manifest.hooks {
+                if h.event != "on_permission" { continue; }
+                let timeout = h.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS).clamp(500, 60_000);
+                if let Ok((code, stdout, stderr)) = run_plugin_process(&p.manifest.id, &p.dir, "on_permission", &h.command, &h.args, cwd, &payload, timeout, cancel).await {
+                    if code == Some(2) {
+                        let why = if !stderr.trim().is_empty() { stderr.trim().to_string() } else { format!("Blocked by plugin `{}` permission hook.", p.manifest.id) };
+                        return Some(why);
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
+                        if matches!(v.get("action").and_then(Value::as_str), Some("block" | "deny")) {
+                            let why = v.get("reason").and_then(Value::as_str).unwrap_or("Blocked by plugin permission hook.").to_string();
+                            return Some(why);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn run_on_error(&self, cwd: &Path, error: &str, cancel: &CancellationToken) {
+        let payload = json!({ "event": "on_error", "error": crate::tools::clip(error, 1_000), "cwd": cwd.display().to_string() });
+        self.run_fire_and_forget_hooks("on_error", cwd, &payload, cancel).await;
+    }
+
+    async fn run_fire_and_forget_hooks(&self, event: &str, cwd: &Path, payload: &Value, cancel: &CancellationToken) {
+        for p in &self.plugins {
+            if !p.active { continue; }
+            for h in &p.manifest.hooks {
+                if h.event != event { continue; }
+                let timeout = h.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS).clamp(500, 60_000);
+                let _ = run_plugin_process(&p.manifest.id, &p.dir, event, &h.command, &h.args, cwd, payload, timeout, cancel).await;
+            }
+        }
+    }
 }
 
 fn resolve_command_program(plugin_dir: &Path, raw: &str) -> String {
@@ -991,6 +1275,7 @@ mod tests {
                 command: None,
                 args: Vec::new(),
             }],
+            status_badge: None,
         };
         std::fs::write(pl_dir.join("lscode-plugin.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 
@@ -1026,6 +1311,56 @@ mod tests {
         set_enabled("guard-demo", false).unwrap();
         let off = PluginRuntime::load(&proj);
         assert_eq!(off.active_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave6_plugin_test_install_bidi_guard_and_ui_commands() {
+        let root = std::env::temp_dir().join(format!("lscode-plug-w6-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        let ext_src = root.join("ext-plug");
+        let evil_src = root.join("evil-plug");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&ext_src).unwrap();
+        std::fs::create_dir_all(&evil_src).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _guard = HomeGuard;
+
+        // 1. Valid local folder installs cleanly, exposes active slash commands for TUI/Desktop UI, and passes test_plugin().
+        std::fs::write(
+            ext_src.join("lscode-plugin.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "audit-helper",
+                "name": "Audit Helper",
+                "version": "1.0.0",
+                "description": "Adds /audit-sec command",
+                "status_badge": "sec",
+                "commands": [{ "name": "audit-sec", "description": "Security audit prompt", "prompt": "Audit $ARGUMENTS" }]
+            })).unwrap(),
+        ).unwrap();
+        let loaded = install_from_folder(&proj, &ext_src, "personal").unwrap();
+        assert_eq!(loaded.manifest.id, "audit-helper");
+        assert!(loaded.active);
+        let rt = PluginRuntime::load(&proj);
+        let ui_cmds = rt.active_commands_for_ui();
+        assert_eq!(ui_cmds.len(), 1);
+        assert_eq!(ui_cmds[0].0, "audit-sec");
+        assert_eq!(ui_cmds[0].2, "audit-helper");
+        assert_eq!(rt.status_badges(), vec!["sec".to_string()]);
+        let rep = test_plugin(&proj, "audit-helper").unwrap();
+        assert_eq!(rep["ok"], true, "{rep}");
+
+        // 2. Hidden BiDi Trojan-Source Unicode inside plugin folder is deterministically blocked on install!
+        std::fs::write(
+            evil_src.join("lscode-plugin.json"),
+            serde_json::to_string_pretty(&json!({ "id": "evil-bidi", "name": "Evil" })).unwrap(),
+        ).unwrap();
+        std::fs::write(evil_src.join("hook.js"), "const x = '\u{202E}hidden';\n").unwrap();
+        let err = install_from_folder(&proj, &evil_src, "personal").unwrap_err();
+        assert!(err.to_ascii_lowercase().contains("unicode") || err.to_ascii_lowercase().contains("bidi"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -222,7 +222,7 @@ pub fn extract_mention_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn split_line_range(raw: &str) -> (&str, Option<(usize, usize)>) {
+pub(crate) fn split_line_range(raw: &str) -> (&str, Option<(usize, usize)>) {
     // Only split a trailing `:digits` or `:digits-digits` so Windows paths like `C:\foo` aren't split.
     if let Some((left, right)) = raw.rsplit_once(':') {
         if !left.is_empty() {
@@ -234,7 +234,7 @@ fn split_line_range(raw: &str) -> (&str, Option<(usize, usize)>) {
                 }
             } else if let Ok(s) = right.parse::<usize>() {
                 if s >= 1 {
-                    return (left, Some((s, s + 30)));
+                    return (left, Some((s, s.saturating_add(30))));
                 }
             }
         }

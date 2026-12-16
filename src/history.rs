@@ -16,8 +16,8 @@ use crate::agent::{Event, Totals};
 use crate::api::Msg;
 use crate::settings::home_dir;
 
-/// Saved sessions kept in total, across all folders.
-const KEEP: usize = 300;
+/// Saved sessions kept in total, across all folders (fast persistent `.fts.idx` scales easily past 2,000).
+const KEEP: usize = 2_000;
 
 /// Serializable file stamp `(mtime_secs, mtime_nanos, byte_len)` for exact cache validation across processes.
 type FileStamp = (u64, u32, u64);
@@ -235,6 +235,9 @@ pub struct Saved {
     /// A goal that was paused or not yet approved when the session was saved, so it can be carried on later.
     #[serde(default)]
     pub goal: Option<crate::agent::ActiveGoal>,
+    /// Optional, inert team draft. Decode it separately so an incompatible draft can never block opening a chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_checkpoint: Option<serde_json::Value>,
     /// The session's own settings (never the proxy's address; whether it is used, yes), so it comes back as it was left.
     #[serde(default)]
     pub settings: Option<crate::settings::Settings>,
@@ -416,6 +419,9 @@ pub fn save_in(d: &Path, s: &Saved) -> Result<(), String> {
                 cache.insert(path.clone(), (stamp, info));
             }
             persist_index(d);
+            // Keep the persistent BM25+/BM25F conversation search index fresh immediately from memory.
+            let arch_stamp = std::fs::metadata(path.with_extension("history.jsonl")).ok().and_then(|m| file_stamp(&m));
+            update_fts_entry_from_saved(d, &path, stamp, arch_stamp, s);
         }
     }
     maybe_prune_in(d);
@@ -498,6 +504,7 @@ pub fn info(id: &str) -> Option<SavedInfo> {
 
 /// Streams a saved session's `transcript` for the first `UserMessage` or `Text` containing `query_lower`,
 /// skipping `messages` (including base64 screenshots), `ledger`, and `totals` with zero full-AST allocation.
+#[allow(dead_code)]
 pub fn find_snippet(id: &str, query_lower: &str) -> Option<String> {
     if query_lower.is_empty() {
         return None;
@@ -645,6 +652,7 @@ pub fn delete(id: &str) -> Result<bool, String> {
             let _ = set_pinned_in(&d, id, false);
         }
         persist_index(&d);
+        remove_fts_entry(&d, &path);
     }
     res
 }
@@ -811,6 +819,7 @@ fn prune_in(d: &Path) {
         if let Ok(mut cache) = META_CACHE.lock() {
             cache.remove(&path);
         }
+        remove_fts_entry(d, &path);
     }
 }
 
@@ -839,9 +848,9 @@ pub fn ago(then: u64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
-// ---- Cross-Session BM25 Episodic Search (`session_search`) & Usage Analytics (`stats`) ----
+// ---- Persistent Incremental BM25+/BM25F Cross-Session Search (`session_search`, `/search`, `lscode search`) & Analytics ----
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSearchHit {
     pub id: String,
     pub title: String,
@@ -849,200 +858,989 @@ pub struct SessionSearchHit {
     pub updated: u64,
     pub score: f64,
     pub snippets: Vec<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub matched_files: Vec<String>,
+    #[serde(default)]
+    pub matched_terms: Vec<String>,
 }
 
-fn tokenize_bm25(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
-            }
-        } else if !cur.is_empty() {
-            if cur.len() >= 2 {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
+/// Structured query supporting free-text, `"exact phrases"`, `-negations`, and inline filters
+/// (`file:`, `role:`, `project:`, `model:`, `days:`, `after:`, `before:`).
+#[derive(Debug, Clone, Default)]
+pub struct SessionSearchQuery {
+    pub raw: String,
+    pub terms: Vec<String>,
+    pub phrases: Vec<String>,
+    pub exclude: Vec<String>,
+    pub cwd_filter: Option<PathBuf>,
+    pub project_filter: Option<String>,
+    pub file_filter: Option<String>,
+    pub role_filter: Option<String>,
+    pub model_filter: Option<String>,
+    pub after_epoch: Option<u64>,
+    pub before_epoch: Option<u64>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FtsSnippet {
+    role: String,
+    turn: usize,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FtsEntry {
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    len: u64,
+    #[serde(default)]
+    arch_mtime_secs: u64,
+    #[serde(default)]
+    arch_mtime_nanos: u32,
+    #[serde(default)]
+    arch_len: u64,
+    id: String,
+    cwd: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    updated: u64,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    tf_title: HashMap<String, u32>,
+    #[serde(default)]
+    tf_user: HashMap<String, u32>,
+    #[serde(default)]
+    tf_assistant: HashMap<String, u32>,
+    #[serde(default)]
+    tf_files: HashMap<String, u32>,
+    #[serde(default)]
+    tf_tools: HashMap<String, u32>,
+    #[serde(default)]
+    doc_len: u32,
+    #[serde(default)]
+    snippets: Vec<FtsSnippet>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct FtsDiskIndex {
+    version: u32,
+    entries: HashMap<String, FtsEntry>,
+}
+
+const FTS_INDEX_VERSION: u32 = 2;
+static FTS_CACHE: LazyLock<Mutex<HashMap<PathBuf, FtsEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static FTS_STATE: LazyLock<Mutex<(Option<PathBuf>, Option<FileStamp>)>> = LazyLock::new(|| Mutex::new((None, None)));
+
+fn fts_index_path(d: &Path) -> PathBuf {
+    d.join(".fts.idx")
+}
+
+fn light_stem_word(word: &str) -> String {
+    let w = word.to_ascii_lowercase();
+    if w.len() <= 3 {
+        return w;
+    }
+    for (suf, min_stem, repl) in [
+        ("ations", 3, "at"),
+        ("ation", 3, "at"),
+        ("ments", 3, ""),
+        ("ment", 3, ""),
+        ("ities", 3, ""),
+        ("ingly", 3, ""),
+        ("edly", 3, ""),
+        ("ing", 3, ""),
+        ("ies", 3, "y"),
+        ("ied", 3, "y"),
+        ("ers", 3, ""),
+        ("est", 3, ""),
+        ("ion", 3, ""),
+        ("ed", 3, ""),
+        ("es", 3, ""),
+        ("ly", 3, ""),
+        ("s", 3, ""),
+    ] {
+        if let Some(stem) = w.strip_suffix(suf) {
+            if stem.len() >= min_stem && !stem.ends_with('s') {
+                return format!("{stem}{repl}");
             }
         }
     }
-    if cur.len() >= 2 {
-        out.push(cur);
+    w
+}
+
+fn is_fts_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the" | "and" | "for" | "with" | "that" | "this" | "from" | "are" | "was" | "were"
+            | "have" | "has" | "had" | "not" | "but" | "you" | "your" | "our" | "into" | "onto"
+            | "about" | "just" | "very" | "also" | "can" | "will" | "would" | "could" | "should"
+            | "been" | "being" | "what" | "when" | "where" | "which" | "there" | "their" | "then"
+            | "than" | "them" | "they" | "some" | "more" | "only" | "each" | "does" | "did"
+    )
+}
+
+/// Splits identifiers on camelCase, snake_case, kebab-case, and path delimiters, drops stop-words,
+/// and applies lightweight English stemming so `run_migration` matches `migrate` / `migrations`.
+pub fn tokenize_bm25(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chunk = String::new();
+    let flush = |chunk: &mut String, out: &mut Vec<String>| {
+        if chunk.is_empty() {
+            return;
+        }
+        // Split camelCase transitions inside alphanumeric chunks (`getUserById` -> `get`, `User`, `By`, `Id`).
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut start = 0usize;
+        let mut subparts: Vec<String> = Vec::new();
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let cur = chars[i];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+            let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
+                || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
+                || (prev.is_ascii_digit() && cur.is_ascii_alphabetic());
+            if boundary {
+                let piece: String = chars[start..i].iter().collect();
+                if piece.len() >= 2 {
+                    subparts.push(piece.to_lowercase());
+                }
+                start = i;
+            }
+        }
+        let tail: String = chars[start..].iter().collect();
+        if tail.len() >= 2 {
+            subparts.push(tail.to_lowercase());
+        }
+        let whole = chunk.to_lowercase();
+        if whole.len() >= 2 && !is_fts_stopword(&whole) {
+            let stemmed = light_stem_word(&whole);
+            if stemmed.len() >= 2 {
+                out.push(stemmed);
+            }
+        }
+        if subparts.len() > 1 {
+            for sp in subparts {
+                if sp.len() >= 2 && !is_fts_stopword(&sp) {
+                    let st = light_stem_word(&sp);
+                    if st.len() >= 2 && out.last().map(String::as_str) != Some(st.as_str()) {
+                        out.push(st);
+                    }
+                }
+            }
+        }
+        chunk.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            chunk.push(ch);
+        } else {
+            flush(&mut chunk, &mut out);
+        }
+    }
+    flush(&mut chunk, &mut out);
+    out
+}
+
+fn parse_ymd_epoch(s: &str, end_of_day: bool) -> Option<u64> {
+    let parts: Vec<&str> = s.trim().split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let y: i32 = parts[0].parse().ok()?;
+    let m: u32 = parts[1].parse().ok()?;
+    let d: u32 = parts[2].parse().ok()?;
+    let nd = chrono::NaiveDate::from_ymd_opt(y, m, d)?;
+    let dt = if end_of_day { nd.and_hms_opt(23, 59, 59)? } else { nd.and_hms_opt(0, 0, 0)? };
+    let ts = dt.and_utc().timestamp();
+    if ts >= 0 { Some(ts as u64) } else { None }
+}
+
+/// Parses inline qualifiers (`file:`, `role:`, `project:`, `model:`, `days:`, `after:`, `before:`),
+/// `"quoted phrases"`, and `-excluded` terms out of a user search query.
+pub fn parse_session_query(raw: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> SessionSearchQuery {
+    let mut q = SessionSearchQuery {
+        raw: raw.trim().to_string(),
+        cwd_filter: cwd_filter.map(Path::to_path_buf),
+        limit: limit.clamp(1, 50),
+        ..SessionSearchQuery::default()
+    };
+    if let Some(d) = max_age_days {
+        q.after_epoch = Some(now().saturating_sub(d.saturating_mul(86_400)));
+    }
+    let mut chars = raw.trim().chars().peekable();
+    let mut free_parts: Vec<String> = Vec::new();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut phrase = String::new();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    break;
+                }
+                phrase.push(c);
+            }
+            let p = phrase.trim().to_lowercase();
+            if p.len() >= 2 {
+                q.phrases.push(p.clone());
+                free_parts.push(p);
+            }
+            continue;
+        }
+        let mut tok = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            tok.push(c);
+            chars.next();
+        }
+        if let Some(neg) = tok.strip_prefix('-') {
+            if neg.len() >= 2 {
+                q.exclude.extend(tokenize_bm25(neg));
+                continue;
+            }
+        }
+        if let Some((k, v)) = tok.split_once(':') {
+            let val = v.trim_matches('"').trim();
+            if !val.is_empty() {
+                match k.to_ascii_lowercase().as_str() {
+                    "file" | "path" => { q.file_filter = Some(val.to_ascii_lowercase()); continue; }
+                    "role" => { q.role_filter = Some(val.to_ascii_lowercase()); continue; }
+                    "project" | "cwd" | "dir" => { q.project_filter = Some(val.to_ascii_lowercase()); continue; }
+                    "model" => { q.model_filter = Some(val.to_ascii_lowercase()); continue; }
+                    "days" => {
+                        if let Ok(d) = val.parse::<u64>() {
+                            q.after_epoch = Some(now().saturating_sub(d.saturating_mul(86_400)));
+                            continue;
+                        }
+                    }
+                    "after" | "since" => {
+                        if let Some(ts) = parse_ymd_epoch(val, false) {
+                            q.after_epoch = Some(ts);
+                            continue;
+                        }
+                    }
+                    "before" | "until" => {
+                        if let Some(ts) = parse_ymd_epoch(val, true) {
+                            q.before_epoch = Some(ts);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        free_parts.push(tok);
+    }
+    let free_joined = free_parts.join(" ");
+    let mut seen = HashSet::new();
+    for t in tokenize_bm25(&free_joined) {
+        if seen.insert(t.clone()) {
+            q.terms.push(t);
+        }
+    }
+    // If user typed a multi-word free query with no explicit quotes, keep a soft phrase boost candidate.
+    if q.phrases.is_empty() && free_parts.len() >= 2 {
+        let p = free_joined.trim().to_lowercase();
+        if p.len() >= 4 {
+            q.phrases.push(p);
+        }
+    }
+    q
+}
+
+fn push_tf(map: &mut HashMap<String, u32>, text: &str, cap: usize) -> u32 {
+    let mut added = 0u32;
+    for tok in tokenize_bm25(text) {
+        if map.len() >= cap && !map.contains_key(&tok) {
+            continue;
+        }
+        *map.entry(tok).or_insert(0) += 1;
+        added += 1;
+    }
+    added
+}
+
+fn extract_tool_call_files_and_text(calls: &[crate::api::ToolCall], files: &mut Vec<String>, file_seen: &mut HashSet<String>) -> String {
+    let mut out = String::new();
+    for c in calls {
+        out.push_str(&c.name);
+        out.push(' ');
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&c.arguments) {
+            for key in ["path", "file", "file_path", "target"] {
+                if let Some(p) = v.get(key).and_then(|x| x.as_str()) {
+                    let clean = p.trim().to_string();
+                    if !clean.is_empty() && file_seen.insert(clean.to_ascii_lowercase()) && files.len() < 80 {
+                        files.push(clean.clone());
+                    }
+                    out.push_str(&clean);
+                    out.push(' ');
+                }
+            }
+            for key in ["command", "pattern", "query", "url"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    out.push_str(&crate::tools::clip(s, 240));
+                    out.push(' ');
+                }
+            }
+            if c.name == "apply_patch" {
+                if let Some(patch) = v.get("patch").and_then(|x| x.as_str()) {
+                    for line in patch.lines() {
+                        for pref in ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"] {
+                            if let Some(rest) = line.strip_prefix(pref) {
+                                let clean = rest.trim().to_string();
+                                if !clean.is_empty() && file_seen.insert(clean.to_ascii_lowercase()) && files.len() < 80 {
+                                    files.push(clean.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     out
 }
 
-/// Pure-Rust BM25 + exact-phrase + recency ranked full-text search across saved conversations.
-/// Powers the `session_search` LLM tool and `/search <query>`, with automatic secret redaction.
-pub fn search_bm25(query: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> Vec<SessionSearchHit> {
-    search_bm25_in(&dir(), query, cwd_filter, limit, max_age_days)
+fn build_fts_entry(
+    stamp: FileStamp,
+    arch_stamp: Option<FileStamp>,
+    id: &str,
+    cwd: &str,
+    title: &str,
+    model: &str,
+    updated: u64,
+    summary: Option<&str>,
+    ledger_files: &[crate::compact::FileNote],
+    ledger_commands: &std::collections::VecDeque<crate::compact::CommandNote>,
+    messages: &[Msg],
+    archived_messages: &[Msg],
+) -> FtsEntry {
+    let mut tf_title = HashMap::new();
+    let mut tf_user = HashMap::new();
+    let mut tf_assistant = HashMap::new();
+    let mut tf_files = HashMap::new();
+    let mut tf_tools = HashMap::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut file_seen: HashSet<String> = HashSet::new();
+    let mut snippets: Vec<FtsSnippet> = Vec::new();
+    let mut doc_len = 0u32;
+
+    doc_len += push_tf(&mut tf_title, title, 128);
+    for fn_note in ledger_files {
+        let clean = fn_note.path.trim().to_string();
+        if !clean.is_empty() && file_seen.insert(clean.to_ascii_lowercase()) && files.len() < 80 {
+            files.push(clean.clone());
+        }
+        doc_len += push_tf(&mut tf_files, &clean, 256);
+    }
+    for cn in ledger_commands {
+        doc_len += push_tf(&mut tf_tools, &cn.command, 512);
+    }
+    if let Some(sum) = summary.filter(|s| !s.trim().is_empty()) {
+        doc_len += push_tf(&mut tf_assistant, sum, 1024);
+        let (red, _) = crate::secrets::redact(&crate::tools::clip(sum.trim(), 500));
+        snippets.push(FtsSnippet { role: "summary".into(), turn: 0, text: red });
+    }
+
+    let mut turn_idx = 0usize;
+    let all_msgs = archived_messages.iter().chain(messages.iter());
+    for msg in all_msgs {
+        turn_idx += 1;
+        match msg {
+            Msg::User { content } | Msg::Images { content, .. } => {
+                let c = content.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                doc_len += push_tf(&mut tf_user, c, 1024);
+                if snippets.len() < 28 {
+                    let (red, _) = crate::secrets::redact(&crate::tools::clip(c, 360));
+                    snippets.push(FtsSnippet { role: "user".into(), turn: turn_idx, text: format!("User: {red}") });
+                }
+            }
+            Msg::Assistant { content, tool_calls, .. } => {
+                let c = content.trim();
+                if !c.is_empty() {
+                    doc_len += push_tf(&mut tf_assistant, c, 1536);
+                    if snippets.len() < 28 {
+                        let (red, _) = crate::secrets::redact(&crate::tools::clip(c, 360));
+                        snippets.push(FtsSnippet { role: "assistant".into(), turn: turn_idx, text: format!("Assistant: {red}") });
+                    }
+                }
+                if !tool_calls.is_empty() {
+                    let tc_text = extract_tool_call_files_and_text(tool_calls, &mut files, &mut file_seen);
+                    doc_len += push_tf(&mut tf_tools, &tc_text, 768);
+                }
+            }
+            Msg::Tool { name, content, .. } => {
+                // Index compact head/tail of tool outputs (compiler errors, test failures, diff paths) without bloating RAM.
+                let clipped = crate::tools::clip_middle(content.trim(), 600);
+                if !clipped.is_empty() {
+                    doc_len += push_tf(&mut tf_tools, &format!("{name} {clipped}"), 768);
+                    if snippets.len() < 28 && (clipped.contains("error") || clipped.contains("FAILED") || clipped.contains("panicked")) {
+                        let (red, _) = crate::secrets::redact(&crate::tools::clip(&clipped, 260));
+                        snippets.push(FtsSnippet { role: "tool".into(), turn: turn_idx, text: format!("Tool({name}): {red}") });
+                    }
+                }
+            }
+        }
+    }
+    for fp in &files {
+        doc_len += push_tf(&mut tf_files, fp, 256);
+    }
+
+    let (am_s, am_n, a_len) = arch_stamp.unwrap_or((0, 0, 0));
+    FtsEntry {
+        mtime_secs: stamp.0,
+        mtime_nanos: stamp.1,
+        len: stamp.2,
+        arch_mtime_secs: am_s,
+        arch_mtime_nanos: am_n,
+        arch_len: a_len,
+        id: id.to_string(),
+        cwd: cwd.to_string(),
+        title: title.to_string(),
+        model: model.to_string(),
+        updated,
+        files,
+        tf_title,
+        tf_user,
+        tf_assistant,
+        tf_files,
+        tf_tools,
+        doc_len: doc_len.max(1),
+        snippets,
+    }
 }
 
-pub fn search_bm25_in(sessions_root: &Path, query: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> Vec<SessionSearchHit> {
-    let q_trimmed = query.trim();
-    let q_terms = tokenize_bm25(q_trimmed);
-    if q_terms.is_empty() {
+fn load_archived_messages(session_json: &Path) -> Vec<Msg> {
+    let arch = session_json.with_extension("history.jsonl");
+    let Ok(raw) = std::fs::read_to_string(&arch) else {
         return Vec::new();
-    }
-    let q_low = q_trimmed.to_lowercase();
-    let cutoff = max_age_days.map(|d| now().saturating_sub(d.saturating_mul(86_400)));
-    let limit = limit.clamp(1, 25);
+    };
+    raw.lines()
+        .take(400)
+        .filter_map(|line| serde_json::from_str::<Msg>(line).ok())
+        .collect()
+}
 
-    #[derive(Deserialize)]
-    struct LightDoc {
-        id: String,
-        cwd: String,
-        #[serde(default)]
-        title: String,
-        #[serde(default)]
-        updated: u64,
-        #[serde(default)]
-        messages: Vec<Msg>,
+fn sync_fts_from_disk(d: &Path) {
+    let idx = fts_index_path(d);
+    let disk_stamp = std::fs::metadata(&idx).ok().and_then(|m| file_stamp(&m));
+    let need_load = if let Ok(mut st) = FTS_STATE.lock() {
+        let dir_changed = st.0.as_deref() != Some(d);
+        let stamp_changed = disk_stamp.is_some() && st.1 != disk_stamp;
+        if !dir_changed && !stamp_changed {
+            false
+        } else {
+            *st = (Some(d.to_path_buf()), disk_stamp);
+            true
+        }
+    } else {
+        false
+    };
+    if !need_load {
+        return;
     }
+    let loaded = std::fs::read(&idx)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<FtsDiskIndex>(&b).ok())
+        .filter(|i| i.version == FTS_INDEX_VERSION)
+        .map(|i| i.entries)
+        .unwrap_or_default();
+    if let Ok(mut cache) = FTS_CACHE.lock() {
+        cache.retain(|p, _| p.parent() != Some(d));
+        for (name, entry) in loaded {
+            cache.insert(d.join(name), entry);
+        }
+    }
+}
 
+fn persist_fts_index(d: &Path) {
+    let entries: HashMap<String, FtsEntry> = if let Ok(cache) = FTS_CACHE.lock() {
+        cache
+            .iter()
+            .filter(|(p, _)| p.parent() == Some(d))
+            .filter_map(|(p, e)| Some((p.file_name()?.to_str()?.to_string(), e.clone())))
+            .collect()
+    } else {
+        return;
+    };
+    let disk = FtsDiskIndex { version: FTS_INDEX_VERSION, entries };
+    let idx = fts_index_path(d);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = d.join(format!(".fts.{}.{}.tmp", std::process::id(), seq));
+    let Ok(bytes) = serde_json::to_vec(&disk) else { return };
+    if std::fs::write(&tmp, bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp, &idx).is_ok() {
+            if let Some(st) = std::fs::metadata(&idx).ok().and_then(|m| file_stamp(&m)) {
+                if let Ok(mut g) = FTS_STATE.lock() {
+                    *g = (Some(d.to_path_buf()), Some(st));
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn update_fts_entry_from_saved(d: &Path, path: &Path, stamp: FileStamp, arch_stamp: Option<FileStamp>, s: &Saved) {
+    if is_scheduled(&s.id) || s.messages.is_empty() {
+        return;
+    }
+    sync_fts_from_disk(d);
+    let archived = if arch_stamp.is_some() { load_archived_messages(path) } else { Vec::new() };
+    let entry = build_fts_entry(
+        stamp,
+        arch_stamp,
+        &s.id,
+        &s.cwd,
+        &s.title,
+        &s.model,
+        s.updated,
+        s.summary.as_deref(),
+        &s.ledger.files,
+        &s.ledger.commands,
+        &s.messages,
+        &archived,
+    );
+    if let Ok(mut cache) = FTS_CACHE.lock() {
+        cache.insert(path.to_path_buf(), entry);
+    }
+    persist_fts_index(d);
+}
+
+fn remove_fts_entry(d: &Path, path: &Path) {
+    let removed = FTS_CACHE.lock().ok().and_then(|mut c| c.remove(path)).is_some();
+    if removed {
+        persist_fts_index(d);
+    }
+}
+
+/// Incrementally synchronizes `~/.lscode/sessions/.fts.idx` against files on disk, parsing only
+/// newly added or modified session files, and returns a snapshot of all indexed session entries.
+fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<FtsEntry> {
+    sync_fts_from_disk(sessions_root);
     let Ok(rd) = std::fs::read_dir(sessions_root) else {
         return Vec::new();
     };
-    let mut docs: Vec<(LightDoc, HashMap<String, usize>, usize, Vec<String>)> = Vec::new();
-    let mut df: HashMap<String, usize> = HashMap::new();
-    let mut total_docs = 0usize;
-    let mut total_len = 0usize;
-
+    let mut disk_files: HashMap<PathBuf, (FileStamp, Option<FileStamp>)> = HashMap::new();
     for entry in rd.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(raw) = std::fs::read_to_string(&p) else { continue };
-        let Ok(doc) = serde_json::from_str::<LightDoc>(&raw) else { continue };
-        if is_scheduled(&doc.id) {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
             continue;
         }
-        if let Some(c) = cutoff {
-            if doc.updated < c {
-                continue;
-            }
-        }
-        if let Some(folder) = cwd_filter {
-            if !same_folder(&doc.cwd, folder) {
-                continue;
-            }
-        }
-
-        let mut tf: HashMap<String, usize> = HashMap::new();
-        let mut doc_len = 0usize;
-        let mut texts: Vec<String> = Vec::new();
-        // Title weighs 3x so matching session titles rank cleanly at the top.
-        for tok in tokenize_bm25(&doc.title) {
-            *tf.entry(tok).or_insert(0) += 3;
-            doc_len += 3;
-        }
-        for msg in &doc.messages {
-            let body = match msg {
-                Msg::User { content } | Msg::Images { content, .. } => format!("User: {content}"),
-                Msg::Assistant { content, .. } if !content.trim().is_empty() => format!("Assistant: {content}"),
-                _ => continue,
-            };
-            for tok in tokenize_bm25(&body) {
-                *tf.entry(tok).or_insert(0) += 1;
-                doc_len += 1;
-            }
-            texts.push(body);
-        }
-        if doc_len == 0 {
-            continue;
-        }
-        // Count ALL valid corpus documents for true BM25 IDF & avg_dl (even non-matching docs!).
-        total_docs += 1;
-        total_len += doc_len;
-        if !q_terms.iter().any(|t| tf.contains_key(t)) {
-            continue;
-        }
-        for term in &q_terms {
-            if tf.contains_key(term) {
-                *df.entry(term.clone()).or_insert(0) += 1;
-            }
-        }
-        docs.push((doc, tf, doc_len, texts));
+        let Some(stamp) = entry.metadata().ok().and_then(|m| file_stamp(&m)) else { continue };
+        let arch_stamp = std::fs::metadata(p.with_extension("history.jsonl")).ok().and_then(|m| file_stamp(&m));
+        disk_files.insert(p, (stamp, arch_stamp));
     }
 
-    if docs.is_empty() {
+    let mut to_index: Vec<(PathBuf, FileStamp, Option<FileStamp>)> = Vec::new();
+    let mut dirty = false;
+    if let Ok(mut cache) = FTS_CACHE.lock() {
+        let before = cache.len();
+        cache.retain(|p, _| p.parent() != Some(sessions_root) || disk_files.contains_key(p));
+        if cache.len() != before {
+            dirty = true;
+        }
+        for (p, (stamp, arch_stamp)) in &disk_files {
+            let (as0, as1, as2) = arch_stamp.unwrap_or((0, 0, 0));
+            let fresh = cache.get(p).is_some_and(|e| {
+                e.mtime_secs == stamp.0
+                    && e.mtime_nanos == stamp.1
+                    && e.len == stamp.2
+                    && e.arch_mtime_secs == as0
+                    && e.arch_mtime_nanos == as1
+                    && e.arch_len == as2
+            });
+            if !fresh {
+                to_index.push((p.clone(), *stamp, *arch_stamp));
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct IndexDoc {
+        id: String,
+        cwd: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        updated: u64,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        ledger: crate::compact::Ledger,
+        #[serde(default)]
+        messages: Vec<Msg>,
+    }
+
+    if !to_index.is_empty() {
+        let mut newly_built: Vec<(PathBuf, FtsEntry)> = Vec::new();
+        for (p, stamp, arch_stamp) in to_index {
+            let Ok(raw) = std::fs::read_to_string(&p) else { continue };
+            let Ok(doc) = serde_json::from_str::<IndexDoc>(&raw) else { continue };
+            if is_scheduled(&doc.id) {
+                continue;
+            }
+            let archived = if arch_stamp.is_some() { load_archived_messages(&p) } else { Vec::new() };
+            let entry = build_fts_entry(
+                stamp,
+                arch_stamp,
+                &doc.id,
+                &doc.cwd,
+                &doc.title,
+                &doc.model,
+                doc.updated,
+                doc.summary.as_deref(),
+                &doc.ledger.files,
+                &doc.ledger.commands,
+                &doc.messages,
+                &archived,
+            );
+            newly_built.push((p, entry));
+        }
+        if !newly_built.is_empty() {
+            if let Ok(mut cache) = FTS_CACHE.lock() {
+                for (p, e) in newly_built {
+                    cache.insert(p, e);
+                }
+            }
+            dirty = true;
+        }
+    }
+    if dirty {
+        persist_fts_index(sessions_root);
+    }
+
+    FTS_CACHE
+        .lock()
+        .ok()
+        .map(|c| c.iter().filter(|(p, _)| p.parent() == Some(sessions_root)).map(|(_, e)| e.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn entry_weighted_tf(entry: &FtsEntry, term: &str, role_filter: Option<&str>) -> f64 {
+    match role_filter {
+        Some("user") => *entry.tf_user.get(term).unwrap_or(&0) as f64 * 2.5 + *entry.tf_title.get(term).unwrap_or(&0) as f64 * 1.5,
+        Some("assistant") | Some("summary") => *entry.tf_assistant.get(term).unwrap_or(&0) as f64 * 2.0,
+        Some("tool") | Some("tools") => *entry.tf_tools.get(term).unwrap_or(&0) as f64 * 2.0 + *entry.tf_files.get(term).unwrap_or(&0) as f64 * 2.0,
+        _ => {
+            *entry.tf_title.get(term).unwrap_or(&0) as f64 * 3.5
+                + *entry.tf_files.get(term).unwrap_or(&0) as f64 * 2.8
+                + *entry.tf_user.get(term).unwrap_or(&0) as f64 * 2.2
+                + *entry.tf_assistant.get(term).unwrap_or(&0) as f64 * 1.4
+                + *entry.tf_tools.get(term).unwrap_or(&0) as f64 * 1.2
+        }
+    }
+}
+
+fn entry_has_any_term(entry: &FtsEntry, term: &str) -> bool {
+    entry.tf_title.contains_key(term)
+        || entry.tf_user.contains_key(term)
+        || entry.tf_assistant.contains_key(term)
+        || entry.tf_files.contains_key(term)
+        || entry.tf_tools.contains_key(term)
+}
+
+/// Pure-Rust persistent BM25+ / BM25F + phrase + qualifier full-text search across saved conversations.
+/// Powers `session_search`, `/search`, `lscode search`, Desktop sidebar/modal search, and `/v1/sessions/search`.
+pub fn search_bm25(query: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> Vec<SessionSearchHit> {
+    search_bm25_in(&dir(), query, cwd_filter, limit, max_age_days)
+}
+
+pub fn search_bm25_in(sessions_root: &Path, query: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> Vec<SessionSearchHit> {
+    let parsed = parse_session_query(query, cwd_filter, limit, max_age_days);
+    search_sessions_advanced(sessions_root, &parsed)
+}
+
+pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) -> Vec<SessionSearchHit> {
+    let has_filters = q.file_filter.is_some()
+        || q.project_filter.is_some()
+        || q.model_filter.is_some()
+        || q.after_epoch.is_some()
+        || q.before_epoch.is_some();
+    if q.terms.is_empty() && q.phrases.is_empty() && !has_filters {
         return Vec::new();
     }
-    let n_docs = total_docs.max(docs.len()) as f64;
+    let all_entries = load_or_refresh_fts_entries(sessions_root);
+    if all_entries.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<&FtsEntry> = Vec::new();
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    let mut total_docs = 0usize;
+    let mut total_len = 0u64;
+
+    for e in &all_entries {
+        if let Some(after) = q.after_epoch {
+            if e.updated < after {
+                continue;
+            }
+        }
+        if let Some(before) = q.before_epoch {
+            if e.updated > before {
+                continue;
+            }
+        }
+        if let Some(ref folder) = q.cwd_filter {
+            if !same_folder(&e.cwd, folder) {
+                continue;
+            }
+        }
+        if let Some(ref proj) = q.project_filter {
+            if !e.cwd.to_ascii_lowercase().contains(proj) {
+                continue;
+            }
+        }
+        if let Some(ref model_q) = q.model_filter {
+            if !e.model.to_ascii_lowercase().contains(model_q) {
+                continue;
+            }
+        }
+        if let Some(ref file_q) = q.file_filter {
+            if !e.files.iter().any(|f| f.to_ascii_lowercase().contains(file_q)) {
+                continue;
+            }
+        }
+        if q.exclude.iter().any(|ex| entry_has_any_term(e, ex)) {
+            continue;
+        }
+        total_docs += 1;
+        total_len += e.doc_len as u64;
+
+        let matches_terms = q.terms.is_empty()
+            || q.terms.iter().any(|t| entry_weighted_tf(e, t, q.role_filter.as_deref()) > 0.0);
+        if !matches_terms {
+            continue;
+        }
+        for t in &q.terms {
+            if entry_weighted_tf(e, t, q.role_filter.as_deref()) > 0.0 {
+                *df.entry(t.as_str()).or_insert(0) += 1;
+            }
+        }
+        candidates.push(e);
+    }
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let n_docs = total_docs.max(candidates.len()) as f64;
     let avg_dl = (total_len as f64 / n_docs).max(1.0);
     let k1 = 1.5;
     let b = 0.75;
+    let delta = 0.5; // BM25+ lower-bound prevents unfair long-session penalty.
     let now_ts = now();
+    let raw_words: Vec<String> = q
+        .raw
+        .split_whitespace()
+        .filter(|w| !w.contains(':') && !w.starts_with('-'))
+        .map(|w| w.trim_matches('"').to_lowercase())
+        .filter(|w| w.len() >= 2)
+        .collect();
 
-    let mut scored: Vec<SessionSearchHit> = docs
+    let mut scored: Vec<SessionSearchHit> = candidates
         .into_iter()
-        .map(|(doc, tf, dl, texts)| {
-            let mut score = 0.0f64;
-            for term in &q_terms {
-                let f = *tf.get(term).unwrap_or(&0) as f64;
+        .map(|e| {
+            let mut score = if q.terms.is_empty() { 1.0 } else { 0.0 };
+            let mut matched_terms = Vec::new();
+            for term in &q.terms {
+                let f = entry_weighted_tf(e, term, q.role_filter.as_deref());
                 if f <= 0.0 {
                     continue;
                 }
-                let doc_freq = *df.get(term).unwrap_or(&0) as f64;
+                matched_terms.push(term.clone());
+                let doc_freq = *df.get(term.as_str()).unwrap_or(&0) as f64;
                 let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
-                score += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (dl as f64 / avg_dl))));
+                score += idf * (((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (e.doc_len as f64 / avg_dl)))) + delta);
             }
-            // Exact phrase boost (Unicode-aware)
-            if q_low.len() >= 3 && (doc.title.to_lowercase().contains(&q_low) || texts.iter().any(|t| t.to_lowercase().contains(&q_low))) {
+            // Multi-term coverage boost so sessions matching ALL query terms beat single-term spam.
+            if q.terms.len() > 1 && matched_terms.len() == q.terms.len() {
+                score *= 1.35;
+            }
+            // Exact phrase boost
+            let title_low = e.title.to_lowercase();
+            let phrase_hit = q.phrases.iter().any(|ph| {
+                title_low.contains(ph) || e.snippets.iter().any(|s| s.text.to_lowercase().contains(ph))
+            });
+            if phrase_hit {
                 score *= 1.45;
             }
-            // Mild recency preference (up to +15% for sessions in the last 7 days)
-            let age_days = now_ts.saturating_sub(doc.updated) as f64 / 86_400.0;
+            // Mild recency boost (up to +15% within 7 days)
+            let age_days = now_ts.saturating_sub(e.updated) as f64 / 86_400.0;
             score *= 1.0 + 0.15 / (1.0 + age_days / 7.0);
 
+            let matched_files: Vec<String> = e
+                .files
+                .iter()
+                .filter(|f| {
+                    let fl = f.to_ascii_lowercase();
+                    q.file_filter.as_ref().is_some_and(|fq| fl.contains(fq))
+                        || raw_words.iter().any(|w| fl.contains(w))
+                        || q.terms.iter().any(|t| fl.contains(t))
+                })
+                .take(5)
+                .cloned()
+                .collect();
+
             let mut snippets = Vec::new();
-            for t in &texts {
-                if let Some(sn) = extract_snippet(t, &q_low).or_else(|| q_terms.iter().find_map(|qt| extract_snippet(t, qt))) {
-                    let (redacted, _) = crate::secrets::redact(&sn);
-                    if !snippets.contains(&redacted) {
-                        snippets.push(redacted);
+            for sn in &e.snippets {
+                if let Some(ref rf) = q.role_filter {
+                    if !sn.role.eq_ignore_ascii_case(rf) {
+                        continue;
+                    }
+                }
+                let hit = q
+                    .phrases
+                    .iter()
+                    .find_map(|ph| extract_snippet(&sn.text, ph))
+                    .or_else(|| raw_words.iter().find_map(|w| extract_snippet(&sn.text, w)))
+                    .or_else(|| q.terms.iter().find_map(|t| extract_snippet(&sn.text, t)));
+                if let Some(excerpt) = hit {
+                    if !snippets.contains(&excerpt) {
+                        snippets.push(excerpt);
                         if snippets.len() >= 2 {
                             break;
                         }
                     }
                 }
             }
-            SessionSearchHit { id: doc.id, title: doc.title, cwd: doc.cwd, updated: doc.updated, score, snippets }
+            if snippets.is_empty() && !matched_files.is_empty() {
+                snippets.push(format!("Files: {}", matched_files.join(", ")));
+            }
+            if snippets.is_empty() {
+                if let Some(first) = e.snippets.first() {
+                    snippets.push(crate::tools::clip(&first.text, 180));
+                }
+            }
+            SessionSearchHit {
+                id: e.id.clone(),
+                title: e.title.clone(),
+                cwd: e.cwd.clone(),
+                updated: e.updated,
+                score: (score * 1000.0).round() / 1000.0,
+                snippets,
+                model: e.model.clone(),
+                matched_files,
+                matched_terms,
+            }
         })
         .collect();
 
     scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.updated.cmp(&a.updated)));
-    scored.truncate(limit);
+    scored.truncate(q.limit);
     scored
 }
 
 /// Reads a compact, secret-redacted excerpt from a specific past session by ID (for `session_search` drill-down).
 #[allow(dead_code)]
 pub fn read_session_excerpt(id: &str, max_chars: usize) -> Result<String, String> {
-    read_session_excerpt_in(&dir(), id, max_chars)
+    read_session_excerpt_around_in(&dir(), id, None, max_chars)
+}
+
+/// Reads a compact, secret-redacted excerpt centered around `around_query` (including pre-compaction
+/// `.history.jsonl` archived turns, compaction summary, and ledger files).
+pub fn read_session_excerpt_around(id: &str, around_query: Option<&str>, max_chars: usize) -> Result<String, String> {
+    read_session_excerpt_around_in(&dir(), id, around_query, max_chars)
 }
 
 /// Reads a compact, secret-redacted excerpt from `sessions_root/<id>.json` (safe on blocking pool threads).
+#[allow(dead_code)]
 pub fn read_session_excerpt_in(sessions_root: &Path, id: &str, max_chars: usize) -> Result<String, String> {
+    read_session_excerpt_around_in(sessions_root, id, None, max_chars)
+}
+
+pub fn read_session_excerpt_around_in(sessions_root: &Path, id: &str, around_query: Option<&str>, max_chars: usize) -> Result<String, String> {
     if id.is_empty() || id.contains(['/', '\\', '.']) {
         return Err(format!("Invalid session id \"{id}\"."));
     }
     let path = sessions_root.join(format!("{id}.json"));
     let text = std::fs::read_to_string(&path).map_err(|e| format!("No saved session found with id \"{id}\": {e}"))?;
     let saved: Saved = serde_json::from_str(&text).map_err(|e| format!("Could not read session \"{id}\": {e}"))?;
-    let mut out = format!("Session {} ({}, updated {})\nFolder: {}\nModel: {}\n\n", saved.id, saved.title, ago(saved.updated), saved.cwd, saved.model);
-    for msg in &saved.messages {
+    let archived = load_archived_messages(&path);
+
+    let mut out = format!("Session {} ({}, updated {})\nFolder: {}\nModel: {}\n", saved.id, saved.title, ago(saved.updated), saved.cwd, saved.model);
+    if !saved.ledger.files.is_empty() {
+        let flist: Vec<&str> = saved.ledger.files.iter().take(12).map(|f| f.path.as_str()).collect();
+        out.push_str(&format!("Files: {}\n", flist.join(", ")));
+    }
+    if let Some(ref sum) = saved.summary {
+        if !sum.trim().is_empty() {
+            out.push_str(&format!("\nSummary:\n{}\n", crate::tools::clip(sum.trim(), 700)));
+        }
+    }
+    out.push('\n');
+
+    let mut turns: Vec<String> = Vec::new();
+    for msg in archived.iter().chain(saved.messages.iter()) {
         match msg {
-            Msg::User { content } | Msg::Images { content, .. } => {
-                out.push_str(&format!("User: {}\n\n", crate::tools::clip(content.trim(), 600)));
+            Msg::User { content } | Msg::Images { content, .. } if !content.trim().is_empty() => {
+                turns.push(format!("User: {}", crate::tools::clip(content.trim(), 600)));
             }
             Msg::Assistant { content, .. } if !content.trim().is_empty() => {
-                out.push_str(&format!("Assistant: {}\n\n", crate::tools::clip(content.trim(), 900)));
+                turns.push(format!("Assistant: {}", crate::tools::clip(content.trim(), 900)));
+            }
+            Msg::Tool { name, content, .. } if content.contains("error") || content.contains("FAILED") => {
+                turns.push(format!("Tool({name}): {}", crate::tools::clip_middle(content.trim(), 320)));
             }
             _ => {}
         }
+    }
+
+    let start_idx = if let Some(q) = around_query.map(str::trim).filter(|s| !s.is_empty()) {
+        let q_terms = tokenize_bm25(q);
+        let q_low = q.to_lowercase();
+        let best = turns
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let tl = t.to_lowercase();
+                let mut sc = if tl.contains(&q_low) { 10usize } else { 0 };
+                let toks: HashSet<String> = tokenize_bm25(t).into_iter().collect();
+                sc += q_terms.iter().filter(|qt| toks.contains(*qt)).count() * 2;
+                (i, sc)
+            })
+            .max_by_key(|(_, sc)| *sc)
+            .filter(|(_, sc)| *sc > 0)
+            .map(|(i, _)| i.saturating_sub(1))
+            .unwrap_or(0);
+        if best > 0 {
+            out.push_str(&format!("(... jumped to matching turn #{} of {} ...)\n\n", best + 1, turns.len()));
+        }
+        best
+    } else {
+        0
+    };
+
+    for t in turns.iter().skip(start_idx) {
+        out.push_str(t);
+        out.push_str("\n\n");
         if out.len() >= max_chars {
             break;
         }
@@ -1321,6 +2119,7 @@ mod tests {
                 transcript: Vec::new(),
                 totals: Totals { input_tokens: inp, output_tokens: out, cached_tokens: inp / 2, value_usd: cost, ..Totals::default() },
                 goal: None,
+                collab_checkpoint: None,
                 settings: None,
                 summary: None,
                 ledger: Default::default(),
@@ -1365,6 +2164,7 @@ mod tests {
                 transcript: vec![Event::UserMessage("hi".into())],
                 totals: Totals::default(),
                 goal: None,
+                collab_checkpoint: None,
                 settings: None,
                 summary: None,
                 ledger: Default::default(),
@@ -1396,6 +2196,88 @@ mod tests {
         // Unpin works cleanly too.
         assert_eq!(set_pinned_in(&root, "s_0000", false).unwrap(), false);
         assert!(!is_pinned_in(&root, "s_0000"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave6_persistent_fts_index_filters_stemming_archive_and_match_excerpt() {
+        let root = std::env::temp_dir().join(format!("lscode-fts-w6-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let make = |id: &str, title: &str, file: &str, user_msg: &str, asst_msg: &str, updated: u64| {
+            let mut ledger = crate::compact::Ledger::default();
+            ledger.files.push(crate::compact::FileNote { path: file.into(), created: false, times: 1 });
+            Saved {
+                id: id.into(),
+                cwd: "/work/billing-api".into(),
+                title: title.into(),
+                named: true,
+                updated,
+                model: "claude-sonnet".into(),
+                messages: vec![
+                    Msg::User { content: user_msg.into() },
+                    Msg::Assistant { content: asst_msg.into(), tool_calls: Vec::new(), reasoning_details: Vec::new() },
+                ],
+                transcript: Vec::new(),
+                totals: Totals::default(),
+                goal: None,
+                collab_checkpoint: None,
+                settings: None,
+                summary: None,
+                ledger,
+                timers: Default::default(),
+                external_sessions: HashMap::new(),
+                parent_session: None,
+            }
+        };
+
+        let s1 = make(
+            "s_auth_01",
+            "OAuth token refresh race",
+            "src/authMiddleware.ts",
+            "Fix tokenRefreshRace in authMiddleware when authenticating parallel requests",
+            "Implemented mutex guard around refreshToken and verified with integration tests.",
+            1_800_000_200,
+        );
+        let s2 = make(
+            "s_pay_02",
+            "Stripe webhook retry",
+            "src/stripe_webhook.rs",
+            "Handle duplicate stripe invoice webhooks cleanly",
+            "Added persistent delivery ring buffer and constant-time HMAC check.",
+            1_800_000_100,
+        );
+        save_in(&root, &s1).unwrap();
+        save_in(&root, &s2).unwrap();
+        // Also write archived pre-compaction turns in `.history.jsonl` for s1.
+        let arch_line = serde_json::to_string(&Msg::User { content: "Earlier compacted note about QuantumFlamingo42 secret bug".into() }).unwrap();
+        std::fs::write(root.join("s_auth_01.history.jsonl"), format!("{arch_line}\n")).unwrap();
+
+        // 1. Persistent `.fts.idx` is created on disk and supports camelCase splitting + stemming + archive lookup.
+        let q1 = parse_session_query("authenticating middleware", None, 10, None);
+        let h1 = search_sessions_advanced(&root, &q1);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].id, "s_auth_01");
+        assert!(root.join(".fts.idx").is_file(), "persistent FTS index must be written to disk");
+
+        // 2. Archived `.history.jsonl` terms are searchable!
+        let q_arch = parse_session_query("QuantumFlamingo42", None, 10, None);
+        let h_arch = search_sessions_advanced(&root, &q_arch);
+        assert_eq!(h_arch.len(), 1);
+        assert_eq!(h_arch[0].id, "s_auth_01");
+
+        // 3. Phrase, -exclude, file:, and role: filters work accurately.
+        let q_file = parse_session_query("\"delivery ring\" file:stripe_webhook role:assistant -oauth", None, 10, None);
+        let h_file = search_sessions_advanced(&root, &q_file);
+        assert_eq!(h_file.len(), 1);
+        assert_eq!(h_file[0].id, "s_pay_02");
+
+        let q_excl = parse_session_query("webhook -stripe", None, 10, None);
+        assert!(search_sessions_advanced(&root, &q_excl).is_empty(), "-exclude must drop matching docs");
+
+        // 4. Match-anchored excerpt centers around query term.
+        let excerpt = read_session_excerpt_around_in(&root, "s_auth_01", Some("mutex"), 4000).unwrap();
+        assert!(excerpt.contains("mutex guard"), "{excerpt}");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

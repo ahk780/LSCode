@@ -27,9 +27,14 @@ fn normalize_cwd(cwd: &Path) -> std::path::PathBuf {
     crate::tools::canonical_or_ancestor(&abs)
 }
 
-/// Runs the MCP stdio server loop until stdin closes.
-pub fn run(cwd: &Path) -> anyhow::Result<()> {
+/// Runs the MCP stdio server loop. When `prefer_bridge` is true (or `LSCODE_BRIDGE_URL` +
+/// `LSCODE_BRIDGE_TOKEN` are set in the environment), `tools/list` and `tools/call` dynamically
+/// proxy to the active parent LS Code session's live `SubscriptionBridge` (exposing saved SSH
+/// servers, databases, browser, channels, MCP servers, plugins, interactive Ask prompts, etc.),
+/// falling back cleanly to standalone LS Code tools when no parent bridge is active.
+pub fn run_with_bridge(cwd: &Path, prefer_bridge: bool) -> anyhow::Result<()> {
     let root = normalize_cwd(cwd);
+    let live_bridge = (prefer_bridge || crate::sub_bridge::has_live_bridge()) && crate::sub_bridge::has_live_bridge();
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
@@ -53,7 +58,7 @@ pub fn run(cwd: &Path) -> anyhow::Result<()> {
                 continue;
             }
         };
-        if let Some(resp) = handle_request(&req, &root) {
+        if let Some(resp) = handle_request_inner(&req, &root, live_bridge) {
             let _ = writeln!(out, "{resp}");
             let _ = out.flush();
         }
@@ -61,8 +66,13 @@ pub fn run(cwd: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Handles a single JSON-RPC 2.0 MCP message. Returns `None` for notifications (no `id`).
+/// Handles a single JSON-RPC 2.0 MCP message (standalone mode). Returns `None` for notifications.
+#[cfg(test)]
 pub fn handle_request(req: &Value, cwd: &Path) -> Option<Value> {
+    handle_request_inner(req, cwd, false)
+}
+
+fn handle_request_inner(req: &Value, cwd: &Path, live_bridge: bool) -> Option<Value> {
     let root = normalize_cwd(cwd);
     let cwd = root.as_path();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -94,11 +104,26 @@ pub fn handle_request(req: &Value, cwd: &Path) -> Option<Value> {
             ))
         }
         "ping" => Some(ok_reply(id, json!({}))),
-        "tools/list" => Some(ok_reply(id, json!({ "tools": tool_definitions() }))),
+        "tools/list" => {
+            if live_bridge {
+                match crate::sub_bridge::client_list_tools() {
+                    Ok(tools) => return Some(ok_reply(id, json!({ "tools": tools }))),
+                    Err(_) => {}
+                }
+            }
+            Some(ok_reply(id, json!({ "tools": tool_definitions() })))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (ok, text) = call_tool(name, &args, cwd);
+            let (ok, text) = if live_bridge {
+                match crate::sub_bridge::client_call_tool(name, &args) {
+                    Ok(pair) => pair,
+                    Err(e) => (false, e),
+                }
+            } else {
+                call_tool(name, &args, cwd)
+            };
             Some(ok_reply(
                 id,
                 json!({
@@ -127,12 +152,18 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "lscode_session_search",
-            "description": "BM25 ranked search across all past LS Code conversations (secret-redacted), or read a compact excerpt of one past session by session_id.",
+            "description": "Indexed BM25+ search across all past LS Code conversations (supports \"exact phrase\", -exclude, file:, role:, project:, model:, days:, secret-redacted), or read a match-anchored excerpt of one past session by session_id.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Keywords or phrase to search for across past sessions." },
+                    "query": { "type": "string", "description": "Keywords, phrases, or filter tokens to search for across past sessions." },
                     "session_id": { "type": "string", "description": "Optional session ID from a previous search hit to read its conversation excerpt." },
+                    "around_query": { "type": "string", "description": "Optional keywords to center the session_id excerpt around matching turns." },
+                    "role": { "type": "string", "enum": ["user", "assistant", "tool"] },
+                    "file": { "type": "string", "description": "Filter sessions that touched a file path substring." },
+                    "project_only": { "type": "boolean" },
+                    "max_age_days": { "type": "integer" },
                     "limit": { "type": "integer", "description": "Maximum search results (default 6, max 20)." }
                 }
             }
@@ -157,18 +188,22 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "lscode_skills",
-            "description": "List available LS Code procedural skills (built-in, personal, and project skills with usage/outcome telemetry), load one skill's instructions, or audit skills for duplicates, stale entries, and failure rates.",
+            "description": "List, load, audit, consolidate, prune, inspect proposals/snapshots, or rollback LS Code procedural skills.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "load", "audit"], "description": "List, load, or audit skills (default: list)." },
-                    "name": { "type": "string", "description": "Skill name (or `name/part`) when action=load." }
+                    "action": { "type": "string", "enum": ["list", "load", "audit", "consolidate", "prune_stale", "proposals", "approve_proposal", "dismiss_proposal", "snapshots", "rollback"], "description": "Action (default: list)." },
+                    "name": { "type": "string", "description": "Skill name (for load, consolidate keep, snapshots filter, or rollback)." },
+                    "merge": { "type": "string", "description": "Duplicate skill slug to merge when action=consolidate." },
+                    "proposal_id": { "type": "string", "description": "Proposal ID for approve_proposal or dismiss_proposal." },
+                    "snapshot_id": { "type": "string", "description": "Optional snapshot ID for rollback (defaults to latest)." }
                 }
             }
         },
         {
             "name": "lscode_lsp_outline",
             "description": "Extract structural code symbols (functions, structs, classes, interfaces, methods) from a file or search symbols across the workspace.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -180,12 +215,43 @@ fn tool_definitions() -> Value {
         {
             "name": "lscode_usage_stats",
             "description": "Return cross-session LS Code usage analytics: sessions, turns, input/output/cached tokens, cache hit rate, estimated cost, and top models.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "days": { "type": "integer", "description": "Optional lookback window in days (omit for all-time stats)." }
                 }
             }
+        },
+        {
+            "name": "lscode_repo_map",
+            "description": "Fast architectural overview of the workspace: build/test manifests, directory layout, and top structural symbols per key source file.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional relative subfolder." },
+                    "max_files": { "type": "integer", "description": "Maximum files to outline (default 40, max 120)." }
+                }
+            }
+        },
+        {
+            "name": "lscode_server_list",
+            "description": "List the user's saved SSH server nicknames and notes from LS Code's server vault (never exposes hostnames, usernames, passwords, or keys).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "lscode_db_list",
+            "description": "List the user's saved database nicknames, engines, read-only status, and notes from LS Code's database vault (never exposes credentials).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "lscode_workflows",
+            "description": "List configured LS Code webhook and cron workflows along with their status and next scheduled run times.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -194,18 +260,26 @@ fn call_tool(name: &str, args: &Value, cwd: &Path) -> (bool, String) {
     match name {
         "lscode_session_search" => {
             if let Some(sid) = args.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                return match crate::history::read_session_excerpt(sid, 10_000) {
+                let around = args.get("around_query").or_else(|| args.get("query")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                return match crate::history::read_session_excerpt_around(sid, around, 10_000) {
                     Ok(txt) => (true, txt),
                     Err(e) => (false, e),
                 };
             }
             let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
-            if query.is_empty() {
+            let role = args.get("role").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let file = args.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if query.is_empty() && role.is_none() && file.is_none() {
                 return (false, "Pass `query` (keywords) or `session_id`.".to_string());
             }
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(6).clamp(1, 20) as usize;
-            let hits = crate::history::search_bm25(query, None, limit, None);
-            let mem_hits = crate::memory::search_ranked(cwd, query, None, None, 4);
+            let project_only = args.get("project_only").and_then(Value::as_bool).unwrap_or(false);
+            let max_age = args.get("max_age_days").and_then(Value::as_u64);
+            let mut parsed = crate::history::parse_session_query(query, project_only.then_some(cwd), limit, max_age);
+            if parsed.role_filter.is_none() { parsed.role_filter = role; }
+            if parsed.file_filter.is_none() { parsed.file_filter = file; }
+            let hits = crate::history::search_sessions_advanced(&crate::history::sessions_dir(), &parsed);
+            let mem_hits = if query.is_empty() { Vec::new() } else { crate::memory::search_ranked(cwd, query, None, None, 4) };
             if hits.is_empty() && mem_hits.is_empty() {
                 return (true, format!("No saved LS Code sessions or memories matched \"{query}\"."));
             }
@@ -332,7 +406,60 @@ fn call_tool(name: &str, args: &Value, cwd: &Path) -> (bool, String) {
                     let rep = crate::skills::audit_skills(cwd);
                     (true, rep.format_report())
                 }
-                other => (false, format!("Unknown skills action \"{other}\". Use list, load, or audit.")),
+                "consolidate" => {
+                    let keep = args.get("name").and_then(Value::as_str).unwrap_or("");
+                    let merge = args.get("merge").and_then(Value::as_str).unwrap_or("");
+                    match crate::skills::consolidate_skills(cwd, keep, merge) {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    }
+                }
+                "prune_stale" => match crate::skills::prune_orphan_stats(cwd) {
+                    Ok(n) => (true, format!("Pruned {n} orphaned skill telemetry entries.")),
+                    Err(e) => (false, e),
+                },
+                "proposals" => {
+                    let props = crate::skills::list_proposals(false);
+                    if props.is_empty() {
+                        (true, "No pending skill proposals.".to_string())
+                    } else {
+                        let out = props.iter().map(|p| format!("- [{}] {:?} `{}`: {} — {}", p.id, p.kind, p.skill_name, p.title, p.reason)).collect::<Vec<_>>().join("\n");
+                        (true, out)
+                    }
+                }
+                "approve_proposal" => {
+                    let pid = args.get("proposal_id").and_then(Value::as_str).unwrap_or("");
+                    match crate::skills::approve_proposal(cwd, pid) {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    }
+                }
+                "dismiss_proposal" => {
+                    let pid = args.get("proposal_id").and_then(Value::as_str).unwrap_or("");
+                    match crate::skills::dismiss_proposal(pid) {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    }
+                }
+                "snapshots" => {
+                    let filter = args.get("name").and_then(Value::as_str);
+                    let snaps = crate::skills::list_snapshots(filter);
+                    if snaps.is_empty() {
+                        (true, "No skill snapshots found.".to_string())
+                    } else {
+                        let out = snaps.iter().take(25).map(|s| format!("- [{}] `{}` ({}, {} bytes, op={})", s.id, s.skill_name, s.scope, s.bytes, s.op)).collect::<Vec<_>>().join("\n");
+                        (true, out)
+                    }
+                }
+                "rollback" => {
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+                    let snap = args.get("snapshot_id").and_then(Value::as_str);
+                    match crate::skills::rollback_skill(cwd, name, snap) {
+                        Ok(m) => (true, m),
+                        Err(e) => (false, e),
+                    }
+                }
+                other => (false, format!("Unknown skills action \"{other}\". Use list, load, audit, consolidate, prune_stale, proposals, approve_proposal, dismiss_proposal, snapshots, or rollback.")),
             }
         }
         "lscode_lsp_outline" => {
@@ -371,6 +498,44 @@ fn call_tool(name: &str, args: &Value, cwd: &Path) -> (bool, String) {
             let stats = crate::history::compute_stats(days);
             (true, stats.format_report(days))
         }
+        "lscode_repo_map" => {
+            let out = crate::tools::repo_map_standalone(cwd, args);
+            (out.ok, out.content)
+        }
+        "lscode_server_list" => {
+            let vault = crate::servers::Vault::load();
+            if vault.servers.is_empty() {
+                (true, "No saved SSH servers in LS Code yet.".to_string())
+            } else {
+                (true, format!("Saved SSH servers (connect via `server_exec` inside LS Code):\n{}", crate::servers::list_for_model(&vault)))
+            }
+        }
+        "lscode_db_list" => {
+            let vault = crate::dbs::Vault::load();
+            if vault.dbs.is_empty() {
+                (true, "No saved databases in LS Code yet.".to_string())
+            } else {
+                (true, format!("Saved databases (query via `db_query` inside LS Code):\n{}", crate::dbs::list_for_model(&vault)))
+            }
+        }
+        "lscode_workflows" => {
+            let v = crate::workflows::view(cwd);
+            let list = v.get("workflows").and_then(Value::as_array).cloned().unwrap_or_default();
+            if list.is_empty() {
+                (true, "No LS Code workflows configured yet.".to_string())
+            } else {
+                let mut out = format!("Configured LS Code workflows ({}):\n", list.len());
+                for w in list {
+                    let slug = w.get("slug").and_then(Value::as_str).unwrap_or("");
+                    let name = w.get("name").and_then(Value::as_str).unwrap_or(slug);
+                    let enabled = w.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    let src = w.get("source").and_then(Value::as_str).unwrap_or("custom");
+                    let sched = w.get("schedule_label").and_then(Value::as_str).unwrap_or("webhook-only");
+                    out.push_str(&format!("- `{slug}` ({name}) — {} · {src} · {sched}\n", if enabled { "enabled" } else { "disabled" }));
+                }
+                (true, out)
+            }
+        }
         other => (false, format!("Unknown LS Code MCP tool \"{other}\".")),
     }
 }
@@ -397,10 +562,12 @@ mod tests {
         // 2. notification yields None
         assert!(handle_request(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &proj).is_none());
 
-        // 3. tools/list exposes all 5 tools
+        // 3. tools/list exposes all 9 standalone tools with MCP annotations
         let list = handle_request(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), &proj).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 9);
+        assert!(tools.iter().any(|t| t["name"] == "lscode_server_list" && t["annotations"]["readOnlyHint"] == true));
+        assert!(tools.iter().any(|t| t["name"] == "lscode_repo_map" && t["annotations"]["readOnlyHint"] == true));
 
         // 4. lscode_memory add + list on `user` (USER.md) tier
         let add = handle_request(&json!({
@@ -472,5 +639,83 @@ mod tests {
         .unwrap();
         assert_eq!(esc["result"]["isError"], true, "escape outside `--cwd .` must be blocked: {esc}");
         assert!(esc["result"]["content"][0]["text"].as_str().unwrap_or("").contains("outside the workspace root"), "{esc}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_serve_bridge_mode_proxies_live_tools_list_and_call() {
+        let defs = vec![
+            crate::api::ToolDef {
+                name: "server_exec".into(),
+                description: "Run SSH command on saved server".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "server": { "type": "string" }, "command": { "type": "string" } },
+                    "required": ["server", "command"]
+                }),
+            },
+            crate::api::ToolDef {
+                name: "db_query".into(),
+                description: "Query saved database".into(),
+                parameters: json!({ "type": "object" }),
+            },
+        ];
+        let btools = crate::sub_bridge::build_bridge_tools(&defs, false, &Default::default(), &Default::default());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut handle = crate::sub_bridge::start_bridge(btools, cancel.clone()).await.unwrap();
+        let url = handle.url.clone();
+        let tok = handle.token.clone();
+
+        let responder = tokio::spawn(async move {
+            while let Some(call) = handle.calls_rx.recv().await {
+                if call.name == "server_exec" {
+                    let s = call.arguments.get("server").and_then(Value::as_str).unwrap_or("");
+                    let c = call.arguments.get("command").and_then(Value::as_str).unwrap_or("");
+                    let _ = call.reply.send((true, format!("SSH[{s}] OK: {c}")));
+                } else {
+                    let _ = call.reply.send((false, format!("unexpected tool {}", call.name)));
+                }
+            }
+        });
+
+        let proj = std::env::temp_dir();
+        let list_res = tokio::task::spawn_blocking({
+            let url = url.clone();
+            let tok = tok.clone();
+            let proj = proj.clone();
+            move || {
+                unsafe {
+                    std::env::set_var(crate::sub_bridge::ENV_BRIDGE_URL, &url);
+                    std::env::set_var(crate::sub_bridge::ENV_BRIDGE_TOKEN, &tok);
+                }
+                let list = handle_request_inner(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), &proj, true).unwrap();
+                let call = handle_request_inner(
+                    &json!({
+                        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": { "name": "server_exec", "arguments": { "server": "prod", "command": "df -h" } }
+                    }),
+                    &proj,
+                    true,
+                )
+                .unwrap();
+                unsafe {
+                    std::env::remove_var(crate::sub_bridge::ENV_BRIDGE_URL);
+                    std::env::remove_var(crate::sub_bridge::ENV_BRIDGE_TOKEN);
+                }
+                (list, call)
+            }
+        })
+        .await
+        .unwrap();
+
+        let (list, call) = list_res;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "{list}");
+        assert!(tools.iter().any(|t| t["name"] == "server_exec"));
+        assert!(tools.iter().any(|t| t["name"] == "db_query"));
+        assert_eq!(call["result"]["isError"], false, "{call}");
+        assert_eq!(call["result"]["content"][0]["text"], "SSH[prod] OK: df -h");
+
+        cancel.cancel();
+        let _ = responder.await;
     }
 }

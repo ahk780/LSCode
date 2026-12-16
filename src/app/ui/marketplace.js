@@ -930,7 +930,14 @@
       // 1. Installed Plugins
       const plugins = (inst.plugins || []).filter((p) => match(`${p.name} ${p.description} ${p.category} ${p.id}`));
       const ph = el("div", "mkt-sec-head");
-      ph.append(el("h2", "", `Installed Plugins (${plugins.length})`));
+      const rtBtn = el("button", "btn small ghost", "Runtime Plugins →");
+      rtBtn.type = "button";
+      rtBtn.addEventListener("click", () => {
+        if (typeof closeMarketplace === "function") closeMarketplace();
+        if (typeof openSettingsPage === "function") openSettingsPage("plugins");
+        else if ($("open-settings")) { S.settingsPage = "plugins"; $("open-settings").click(); }
+      });
+      ph.append(el("h2", "", `Installed Plugins (${plugins.length})`), rtBtn);
       slot.append(ph);
       if (!plugins.length) {
         slot.append(el("div", "mkt-empty", q ? "No installed plugins match your filter." : "No plugin bundles installed yet. Browse the Plugins tab to install bundled MCPs + Skills + Commands in 1 click."));

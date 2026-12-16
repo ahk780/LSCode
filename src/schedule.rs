@@ -11,18 +11,76 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use chrono::{Datelike, Local, TimeZone, Timelike};
+use chrono::{Datelike, FixedOffset, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::agent::{Command, Decision, Event, TurnEnd};
 use crate::daemon::Sessions;
 use crate::settings::{PermissionMode, Settings, home_dir};
 
-pub const MAX_JOBS: usize = 20;
+pub const MAX_JOBS: usize = 50;
 const MIN_EVERY_MINUTES: u32 = 5;
+const MAX_RUN_HISTORY: usize = 20;
 /// A job that has not finished after this long is stopped.
 const MAX_RUN: Duration = Duration::from_secs(60 * 60);
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_retry_backoff() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryOn {
+    #[default]
+    Always,
+    Success,
+    Failure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryTarget {
+    pub channel: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub on: DeliveryOn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChainAction {
+    #[serde(default)]
+    pub trigger_workflow: Option<String>,
+    #[serde(default)]
+    pub crew_id: Option<String>,
+    #[serde(default)]
+    pub crew_stage: Option<String>,
+    #[serde(default)]
+    pub title_template: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleRunRecord {
+    pub at: u64,
+    pub status: String,
+    pub duration_ms: u64,
+    pub attempt: u32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HeadlessRunOutcome {
+    pub ok: bool,
+    pub status: String,
+    pub answer: String,
+    pub errors: Vec<String>,
+    pub duration_ms: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -32,6 +90,12 @@ pub enum When {
     /// One time only, at this moment (seconds since 1970). The job stays listed with its result
     /// for a week afterwards.
     Once { at: u64 },
+    /// Standard 5-field cron expression (`min hour dom month dow`, plus `@hourly`/`@daily`/`@weekly`/`@monthly`/`@weekdays`).
+    Cron {
+        expr: String,
+        #[serde(default)]
+        tz: Option<String>,
+    },
 }
 
 /// How long a one-time task that has run stays listed.
@@ -42,19 +106,357 @@ const MAX_AHEAD: u64 = 366 * 24 * 3600;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
+    #[serde(default)]
+    pub name: String,
     pub when: When,
     pub folder: String,
     pub task: String,
     pub mode: PermissionMode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_backoff")]
+    pub retry_backoff_secs: u64,
+    #[serde(default)]
+    pub deliver_to: Vec<DeliveryTarget>,
+    #[serde(default)]
+    pub on_success: Option<ChainAction>,
+    #[serde(default)]
+    pub on_failure: Option<ChainAction>,
     pub created: u64,
     #[serde(default)]
     pub last_run: Option<u64>,
     /// How the last run ended, in a sentence.
     #[serde(default)]
     pub last_result: Option<String>,
+    #[serde(default)]
+    pub recent_runs: Vec<ScheduleRunRecord>,
     /// A run is under way right now.
     #[serde(default)]
     pub running: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CronSchedule {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    dom: [bool; 32],
+    months: [bool; 13],
+    dow: [bool; 7], // 0 = Sun .. 6 = Sat
+    dom_any: bool,
+    dow_any: bool,
+}
+
+pub fn expand_cron_macro(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "@hourly" => "0 * * * *",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@weekly" => "0 0 * * 0",
+        "@monthly" => "0 0 1 * *",
+        "@weekdays" => "0 9 * * 1-5",
+        _ => raw.trim(),
+    }
+}
+
+fn parse_cron_atom(tok: &str, is_month: bool, is_dow: bool) -> Result<u32, String> {
+    let low = tok.trim().to_ascii_lowercase();
+    if is_month {
+        match low.as_str() {
+            "jan" => return Ok(1),
+            "feb" => return Ok(2),
+            "mar" => return Ok(3),
+            "apr" => return Ok(4),
+            "may" => return Ok(5),
+            "jun" => return Ok(6),
+            "jul" => return Ok(7),
+            "aug" => return Ok(8),
+            "sep" => return Ok(9),
+            "oct" => return Ok(10),
+            "nov" => return Ok(11),
+            "dec" => return Ok(12),
+            _ => {}
+        }
+    }
+    if is_dow {
+        match low.as_str() {
+            "sun" => return Ok(0),
+            "mon" => return Ok(1),
+            "tue" => return Ok(2),
+            "wed" => return Ok(3),
+            "thu" => return Ok(4),
+            "fri" => return Ok(5),
+            "sat" => return Ok(6),
+            _ => {}
+        }
+    }
+    low.parse::<u32>().map_err(|_| format!("Invalid cron value \"{tok}\"."))
+}
+
+fn parse_cron_field(field: &str, min: u32, max: u32, is_month: bool, is_dow: bool, out: &mut [bool]) -> Result<bool, String> {
+    let f = field.trim();
+    if f.is_empty() {
+        return Err("Empty cron field.".to_string());
+    }
+    let is_star = f == "*" || f == "?";
+    for part in f.split(',') {
+        let part = part.trim();
+        let (range_part, step) = if let Some((l, r)) = part.split_once('/') {
+            let s: u32 = r.trim().parse().map_err(|_| format!("Invalid cron step \"{r}\"."))?;
+            if s == 0 {
+                return Err("Cron step must be >= 1.".to_string());
+            }
+            (l.trim(), s)
+        } else {
+            (part, 1u32)
+        };
+        let (start, end) = if range_part == "*" || range_part == "?" {
+            (min, max)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let sa = parse_cron_atom(a, is_month, is_dow)?;
+            let sb = parse_cron_atom(b, is_month, is_dow)?;
+            (sa, sb)
+        } else {
+            let v = parse_cron_atom(range_part, is_month, is_dow)?;
+            if part.contains('/') {
+                (v, max)
+            } else {
+                (v, v)
+            }
+        };
+        let max_allowed = if is_dow { 7 } else { max };
+        if start < min || end > max_allowed || start > end {
+            return Err(format!("Cron value \"{part}\" out of range ({min}..={max})."));
+        }
+        let mut cur = start;
+        while cur <= end {
+            let idx = if is_dow && cur == 7 { 0 } else { cur as usize };
+            if idx < out.len() {
+                out[idx] = true;
+            }
+            cur = cur.saturating_add(step);
+        }
+    }
+    Ok(is_star)
+}
+
+pub fn parse_cron_expr(raw: &str) -> Result<CronSchedule, String> {
+    let expanded = expand_cron_macro(raw);
+    let parts: Vec<&str> = expanded.split_whitespace().collect();
+    if parts.len() != 5 {
+        return Err("Cron expression must have 5 fields (`min hour dom month dow`), or use @hourly/@daily/@weekly/@monthly/@weekdays.".to_string());
+    }
+    let mut sched = CronSchedule {
+        minutes: [false; 60],
+        hours: [false; 24],
+        dom: [false; 32],
+        months: [false; 13],
+        dow: [false; 7],
+        dom_any: false,
+        dow_any: false,
+    };
+    parse_cron_field(parts[0], 0, 59, false, false, &mut sched.minutes)?;
+    parse_cron_field(parts[1], 0, 23, false, false, &mut sched.hours)?;
+    sched.dom_any = parse_cron_field(parts[2], 1, 31, false, false, &mut sched.dom)?;
+    parse_cron_field(parts[3], 1, 12, true, false, &mut sched.months)?;
+    sched.dow_any = parse_cron_field(parts[4], 0, 6, false, true, &mut sched.dow)?;
+    Ok(sched)
+}
+
+/// Resolves an optional timezone name (`UTC`, `Local`, `+05:00`, `-04:00`, `America/New_York`, `Asia/Karachi`, etc.)
+/// into a `FixedOffset` (falling back to the host's local offset when unset or `"local"`).
+pub fn resolve_tz_offset(tz: Option<&str>) -> FixedOffset {
+    let local_off = *Local::now().offset();
+    let Some(raw) = tz.map(str::trim).filter(|s| !s.is_empty()) else {
+        return local_off;
+    };
+    let low = raw.to_ascii_lowercase();
+    if low == "local" || low == "system" {
+        return local_off;
+    }
+    if low == "utc" || low == "gmt" || low == "z" {
+        return FixedOffset::east_opt(0).unwrap_or(local_off);
+    }
+    // Parse numeric offsets like `+05:00`, `-04:30`, `UTC+5`, `GMT-8`
+    let stripped = low.strip_prefix("utc").or_else(|| low.strip_prefix("gmt")).unwrap_or(&low);
+    if let Some(sign) = stripped.chars().next().filter(|&c| c == '+' || c == '-') {
+        let rest = &stripped[1..];
+        let (h, m) = if let Some((hs, ms)) = rest.split_once(':') {
+            (hs.parse::<i32>().ok(), ms.parse::<i32>().ok())
+        } else {
+            (rest.parse::<i32>().ok(), Some(0))
+        };
+        if let (Some(hh), Some(mm)) = (h, m) {
+            let secs = (hh * 3600 + mm * 60) * if sign == '-' { -1 } else { 1 };
+            if let Some(off) = FixedOffset::east_opt(secs) {
+                return off;
+            }
+        }
+    }
+    let hours_x2: Option<i32> = match low.as_str() {
+        "america/los_angeles" | "us/pacific" | "pst" | "pdt" => Some(-16),
+        "america/denver" | "us/mountain" | "mst" | "mdt" => Some(-14),
+        "america/chicago" | "us/central" | "cst" | "cdt" => Some(-12),
+        "america/new_york" | "america/toronto" | "us/eastern" | "est" | "edt" => Some(-10),
+        "america/sao_paulo" => Some(-6),
+        "europe/london" | "uk" => Some(0),
+        "europe/berlin" | "europe/paris" | "europe/amsterdam" | "cet" => Some(2),
+        "europe/istanbul" | "europe/moscow" => Some(6),
+        "asia/dubai" | "gst" => Some(8),
+        "asia/karachi" | "pkt" => Some(10),
+        "asia/kolkata" | "asia/calcutta" | "ist" => Some(11), // +05:30
+        "asia/dhaka" => Some(12),
+        "asia/bangkok" | "asia/jakarta" => Some(14),
+        "asia/singapore" | "asia/shanghai" | "asia/hong_kong" | "asia/taipei" => Some(16),
+        "asia/tokyo" | "asia/seoul" | "jst" | "kst" => Some(18),
+        "australia/sydney" | "aest" => Some(20),
+        "pacific/auckland" => Some(24),
+        _ => None,
+    };
+    hours_x2
+        .and_then(|hx2| FixedOffset::east_opt(hx2 * 1800))
+        .unwrap_or(local_off)
+}
+
+impl CronSchedule {
+    pub fn matches_epoch(&self, epoch_secs: u64, tz: Option<&str>) -> bool {
+        let off = resolve_tz_offset(tz);
+        let Some(dt) = off.timestamp_opt(epoch_secs as i64, 0).single() else {
+            return false;
+        };
+        let min = dt.minute() as usize;
+        let hr = dt.hour() as usize;
+        let dom = dt.day() as usize;
+        let mon = dt.month() as usize;
+        let dow = dt.weekday().num_days_from_sunday() as usize;
+        if !self.minutes[min] || !self.hours[hr] || !self.months[mon] {
+            return false;
+        }
+        // Standard Vixie cron semantics: if both DOM and DOW are restricted, match EITHER; otherwise both.
+        if !self.dom_any && !self.dow_any {
+            self.dom[dom] || self.dow[dow]
+        } else {
+            self.dom[dom] && self.dow[dow]
+        }
+    }
+
+    /// Finds the next `count` firing timestamps (epoch seconds, minute-aligned) strictly after `from_epoch`.
+    pub fn next_fires(&self, from_epoch: u64, tz: Option<&str>, count: usize) -> Vec<u64> {
+        let mut out = Vec::with_capacity(count);
+        if count == 0 {
+            return out;
+        }
+        let mut cur = (from_epoch / 60 + 1) * 60;
+        let max_steps = 366 * 24 * 60; // cap scan at 1 year of minutes
+        let off = resolve_tz_offset(tz);
+        let mut scanned = 0usize;
+        while out.len() < count && scanned < max_steps {
+            let Some(dt) = off.timestamp_opt(cur as i64, 0).single() else { break };
+            let mon = dt.month() as usize;
+            if !self.months[mon] {
+                cur += 24 * 3600;
+                cur = (cur / 3600) * 3600;
+                scanned += 24 * 60;
+                continue;
+            }
+            let dom = dt.day() as usize;
+            let dow = dt.weekday().num_days_from_sunday() as usize;
+            let day_ok = if !self.dom_any && !self.dow_any {
+                self.dom[dom] || self.dow[dow]
+            } else {
+                self.dom[dom] && self.dow[dow]
+            };
+            if !day_ok {
+                cur += 3600;
+                cur = (cur / 3600) * 3600;
+                scanned += 60;
+                continue;
+            }
+            let hr = dt.hour() as usize;
+            if !self.hours[hr] {
+                cur += 3600;
+                cur = (cur / 3600) * 3600;
+                scanned += 60;
+                continue;
+            }
+            let min = dt.minute() as usize;
+            if self.minutes[min] {
+                out.push(cur);
+            }
+            cur += 60;
+            scanned += 1;
+        }
+        out
+    }
+}
+
+/// Computes the next `count` firing epochs for any `When` schedule variant.
+pub fn next_fire_times(when: &When, from_epoch: u64, tz: Option<&str>, count: usize) -> Vec<u64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    match when {
+        When::Once { at } => if *at > from_epoch { vec![*at] } else { Vec::new() },
+        When::Every { minutes } => {
+            let step = (*minutes as u64).max(1) * 60;
+            (1..=count as u64).map(|k| from_epoch + k * step).collect()
+        }
+        When::Daily { hour, minute, weekdays_only } => {
+            let expr = if *weekdays_only {
+                format!("{minute} {hour} * * 1-5")
+            } else {
+                format!("{minute} {hour} * * *")
+            };
+            parse_cron_expr(&expr)
+                .map(|c| c.next_fires(from_epoch, tz, count))
+                .unwrap_or_default()
+        }
+        When::Cron { expr, tz: cron_tz } => {
+            parse_cron_expr(expr)
+                .map(|c| c.next_fires(from_epoch, cron_tz.as_deref().or(tz), count))
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// Helper to check whether a cron `When` is due at `now` given `created` and `last_run`.
+pub fn when_due(when: &When, created: u64, last_run: Option<u64>, tz: Option<&str>, now: u64) -> bool {
+    match when {
+        When::Every { minutes } => now >= last_run.unwrap_or(created) + *minutes as u64 * 60,
+        When::Daily { hour, minute, weekdays_only } => {
+            let off = resolve_tz_offset(tz);
+            let Some(local) = off.timestamp_opt(now as i64, 0).single() else { return false };
+            if *weekdays_only && local.weekday().number_from_monday() > 5 {
+                return false;
+            }
+            let Some(slot) = local.with_hour(*hour).and_then(|t| t.with_minute(*minute)).and_then(|t| t.with_second(0)) else { return false };
+            let slot = slot.timestamp() as u64;
+            now >= slot && now < slot + 3600 && last_run.unwrap_or(0) < slot && created <= slot
+        }
+        When::Once { at } => last_run.is_none() && now >= *at && now < *at + 3600,
+        When::Cron { expr, tz: cron_tz } => {
+            let Ok(sched) = parse_cron_expr(expr) else { return false };
+            let eff_tz = cron_tz.as_deref().or(tz);
+            let current_min = (now / 60) * 60;
+            // Check the current minute (and up to 2 minutes prior in case the 20s poll slept over the boundary).
+            for back in 0..=2u64 {
+                let slot = current_min.saturating_sub(back * 60);
+                if slot < created {
+                    continue;
+                }
+                if sched.matches_epoch(slot, eff_tz) && last_run.unwrap_or(0) < slot {
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 static SCHEDULE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -87,7 +489,7 @@ pub fn parse_when(words: &[&str]) -> Result<(When, usize), String> {
     parse_when_at(words, crate::history::now())
 }
 
-const HELP: &str = "Say when: every 30m, every 2h, daily 09:00, weekdays 09:00, once 18:30, or once 2026-12-01 18:30 (24-hour time).";
+const HELP: &str = "Say when: every 30m, every 2h, daily 09:00, weekdays 09:00, once 18:30, once 2026-12-01 18:30, in 45m, at 2026-12-01T18:30, @daily/@hourly/@weekdays, or cron \"0 9 * * 1-5\".";
 
 fn clock(value: &str) -> Result<(u32, u32), String> {
     let (h, m) = value.split_once(':').ok_or(HELP.to_string())?;
@@ -99,8 +501,90 @@ fn clock(value: &str) -> Result<(u32, u32), String> {
 }
 
 pub fn parse_when_at(words: &[&str], now: u64) -> Result<(When, usize), String> {
-    let (Some(kind), Some(value)) = (words.first(), words.get(1)) else { return Err(HELP.to_string()) };
-    match kind.to_lowercase().as_str() {
+    let Some(first) = words.first().copied() else { return Err(HELP.to_string()) };
+    let low = first.to_ascii_lowercase();
+    if matches!(low.as_str(), "@hourly" | "@daily" | "@midnight" | "@weekly" | "@monthly" | "@weekdays") {
+        let expr = expand_cron_macro(&low).to_string();
+        parse_cron_expr(&expr)?;
+        return Ok((When::Cron { expr, tz: None }, 1));
+    }
+    if low == "cron" {
+        if words.len() < 2 {
+            return Err(HELP.to_string());
+        }
+        // Support either `cron "0 9 * * 1-5"` (1 quoted arg) or 5 separate fields `cron 0 9 * * 1-5`.
+        let first_val = words[1].trim_matches(|c| c == '"' || c == '\'');
+        if first_val.split_whitespace().count() == 5 || first_val.starts_with('@') {
+            let expr = expand_cron_macro(first_val).to_string();
+            parse_cron_expr(&expr)?;
+            let mut used = 2;
+            let mut tz = None;
+            if words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("tz")) && words.get(3).is_some() {
+                tz = Some(words[3].to_string());
+                used = 4;
+            }
+            return Ok((When::Cron { expr, tz }, used));
+        }
+        if words.len() >= 6 {
+            let expr = words[1..6].join(" ");
+            parse_cron_expr(&expr)?;
+            let mut used = 6;
+            let mut tz = None;
+            if words.get(6).is_some_and(|w| w.eq_ignore_ascii_case("tz")) && words.get(7).is_some() {
+                tz = Some(words[7].to_string());
+                used = 8;
+            }
+            return Ok((When::Cron { expr, tz }, used));
+        }
+        return Err("Cron requires 5 fields: `cron \"0 9 * * 1-5\"` or `cron 0 9 * * 1-5`.".to_string());
+    }
+    let Some(value) = words.get(1).copied() else { return Err(HELP.to_string()) };
+    match low.as_str() {
+        "in" => {
+            let Some((split_idx, unit_char)) = value.char_indices().next_back() else {
+                return Err(HELP.to_string());
+            };
+            let n: u64 = value[..split_idx].parse().map_err(|_| HELP.to_string())?;
+            let secs = match unit_char {
+                'm' | 'M' => n.saturating_mul(60),
+                'h' | 'H' => n.saturating_mul(3600),
+                'd' | 'D' => n.saturating_mul(86400),
+                _ => return Err(HELP.to_string()),
+            };
+            if secs < 60 {
+                return Err("One-shot delay must be at least 1 minute (`in 1m`).".to_string());
+            }
+            if secs > MAX_AHEAD {
+                return Err("That is more than a year away.".to_string());
+            }
+            Ok((When::Once { at: now.saturating_add(secs) }, 2))
+        }
+        "at" => {
+            let cleaned = value.trim();
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(cleaned) {
+                let ts = dt.timestamp();
+                if ts <= now as i64 {
+                    return Err("That time has already passed.".to_string());
+                }
+                if ts as u64 > now + MAX_AHEAD {
+                    return Err("That is more than a year away.".to_string());
+                }
+                return Ok((When::Once { at: ts as u64 }, 2));
+            }
+            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(cleaned, "%Y-%m-%dT%H:%M")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(cleaned, "%Y-%m-%dT%H:%M:%S"))
+            {
+                let at = Local.from_local_datetime(&ndt).earliest().ok_or(HELP.to_string())?.timestamp();
+                if at <= now as i64 {
+                    return Err("That time has already passed.".to_string());
+                }
+                if at as u64 > now + MAX_AHEAD {
+                    return Err("That is more than a year away.".to_string());
+                }
+                return Ok((When::Once { at: at as u64 }, 2));
+            }
+            Err(HELP.to_string())
+        }
         "once" => {
             // A date first means that day; a time alone means the next time the clock shows it.
             if let Ok(day) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d") {
@@ -152,6 +636,10 @@ pub fn describe_when(w: &When) -> String {
         When::Daily { hour, minute, weekdays_only: false } => format!("daily {hour:02}:{minute:02}"),
         When::Daily { hour, minute, weekdays_only: true } => format!("weekdays {hour:02}:{minute:02}"),
         When::Once { at } => format!("once {}", Local.timestamp_opt(*at as i64, 0).single().map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()),
+        When::Cron { expr, tz } => match tz.as_deref().filter(|s| !s.is_empty()) {
+            Some(z) => format!("cron \"{expr}\" ({z})"),
+            None => format!("cron \"{expr}\""),
+        },
     }
 }
 
@@ -168,28 +656,36 @@ fn stale(job: &Job, now: u64) -> bool {
 
 /// Whether the job should start now. `now` is seconds since 1970.
 pub fn due(job: &Job, now: u64) -> bool {
-    match &job.when {
-        When::Every { minutes } => now >= job.last_run.unwrap_or(job.created) + *minutes as u64 * 60,
-        When::Daily { hour, minute, weekdays_only } => {
-            let Some(local) = Local.timestamp_opt(now as i64, 0).single() else { return false };
-            if *weekdays_only && local.weekday().number_from_monday() > 5 {
-                return false;
-            }
-            let Some(slot) = local.with_hour(*hour).and_then(|t| t.with_minute(*minute)).and_then(|t| t.with_second(0)) else { return false };
-            let slot = slot.timestamp() as u64;
-            // Today's time has come, it has not run for it yet, and the job existed before it (so a job
-            // made at 10:00 for 09:00 waits for tomorrow). A slot missed by more than an hour (the
-            // computer was off) is skipped rather than run late.
-            now >= slot && now < slot + 3600 && job.last_run.unwrap_or(0) < slot && job.created <= slot
-        }
-        When::Once { at } => job.last_run.is_none() && now >= *at && now < *at + 3600,
+    if !job.enabled {
+        return false;
     }
+    when_due(&job.when, job.created, job.last_run, job.timezone.as_deref(), now)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobOptions {
+    pub name: String,
+    pub timezone: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub max_retries: u32,
+    pub retry_backoff_secs: u64,
+    pub deliver_to: Vec<DeliveryTarget>,
+    pub on_success: Option<ChainAction>,
+    pub on_failure: Option<ChainAction>,
 }
 
 pub fn add(when: When, folder: &std::path::Path, task: &str, mode: PermissionMode) -> Result<Job, String> {
+    add_with_options(when, folder, task, mode, JobOptions::default())
+}
+
+pub fn add_with_options(when: When, folder: &std::path::Path, task: &str, mode: PermissionMode, opts: JobOptions) -> Result<Job, String> {
     let task = task.trim();
     if task.is_empty() {
         return Err("Say what to do after the time, for example: /schedule add daily 09:00 Check for outdated dependencies and list them".to_string());
+    }
+    if let When::Cron { ref expr, .. } = when {
+        parse_cron_expr(expr)?;
     }
     let _g = SCHEDULE_LOCK.lock().unwrap();
     let mut jobs = load();
@@ -199,10 +695,121 @@ pub fn add(when: When, folder: &std::path::Path, task: &str, mode: PermissionMod
     if jobs.len() >= MAX_JOBS {
         return Err(format!("There are already {MAX_JOBS} scheduled tasks. Remove one first."));
     }
-    let job = Job { id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(), when, folder: folder.display().to_string(), task: task.to_string(), mode, created: crate::history::now(), last_run: None, last_result: None, running: false };
+    let job = Job {
+        id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+        name: opts.name.trim().to_string(),
+        when,
+        folder: folder.display().to_string(),
+        task: task.to_string(),
+        mode,
+        enabled: true,
+        timezone: opts.timezone.filter(|s| !s.trim().is_empty()),
+        model: opts.model.filter(|s| !s.trim().is_empty()),
+        effort: opts.effort.filter(|s| !s.trim().is_empty()),
+        max_retries: opts.max_retries.min(5),
+        retry_backoff_secs: if opts.retry_backoff_secs == 0 { default_retry_backoff() } else { opts.retry_backoff_secs.clamp(5, 3600) },
+        deliver_to: opts.deliver_to,
+        on_success: opts.on_success,
+        on_failure: opts.on_failure,
+        created: now,
+        last_run: None,
+        last_result: None,
+        recent_runs: Vec::new(),
+        running: false,
+    };
     jobs.push(job.clone());
     save(&jobs)?;
     Ok(job)
+}
+
+pub fn set_enabled(id_or_num: &str, enabled: bool) -> Result<Job, String> {
+    let q = id_or_num.trim();
+    let _g = SCHEDULE_LOCK.lock().unwrap();
+    let mut jobs = load();
+    let idx = if let Ok(n) = q.parse::<usize>() {
+        n.checked_sub(1).filter(|&i| i < jobs.len())
+    } else {
+        jobs.iter().position(|j| j.id == q)
+    };
+    let Some(i) = idx else {
+        return Err(format!("No scheduled task matching \"{q}\" was found."));
+    };
+    jobs[i].enabled = enabled;
+    let out = jobs[i].clone();
+    save(&jobs)?;
+    Ok(out)
+}
+
+pub fn remove_by_id(id_or_num: &str) -> Result<Job, String> {
+    let q = id_or_num.trim();
+    if let Ok(n) = q.parse::<usize>() {
+        return remove(n);
+    }
+    let _g = SCHEDULE_LOCK.lock().unwrap();
+    let mut jobs = load();
+    let Some(pos) = jobs.iter().position(|j| j.id == q) else {
+        return Err(format!("No scheduled task matching \"{q}\" was found."));
+    };
+    let job = jobs.remove(pos);
+    save(&jobs)?;
+    forget_run(&job);
+    Ok(job)
+}
+
+pub fn run_now_by_id(id_or_num: &str) -> Result<Job, String> {
+    let q = id_or_num.trim();
+    if let Ok(n) = q.parse::<usize>() {
+        return run_now(n);
+    }
+    let jobs = load();
+    let job = jobs.into_iter().find(|j| j.id == q).ok_or_else(|| format!("No scheduled task matching \"{q}\" was found."))?;
+    ask_for_run(&job.id)?;
+    Ok(job)
+}
+
+pub fn view_json() -> Value {
+    let now = crate::history::now();
+    let jobs = load();
+    let items: Vec<Value> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            let next: Vec<String> = next_fire_times(&j.when, now, j.timezone.as_deref(), 3)
+                .into_iter()
+                .filter_map(|ts| {
+                    let off = resolve_tz_offset(j.timezone.as_deref());
+                    off.timestamp_opt(ts as i64, 0).single().map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                })
+                .collect();
+            json!({
+                "number": i + 1,
+                "id": j.id,
+                "name": j.name,
+                "when": j.when,
+                "when_label": describe_when(&j.when),
+                "folder": j.folder,
+                "task": j.task,
+                "mode": j.mode.label(),
+                "enabled": j.enabled,
+                "timezone": j.timezone,
+                "model": j.model,
+                "effort": j.effort,
+                "max_retries": j.max_retries,
+                "retry_backoff_secs": j.retry_backoff_secs,
+                "deliver_to": j.deliver_to,
+                "on_success": j.on_success,
+                "on_failure": j.on_failure,
+                "created": j.created,
+                "last_run": j.last_run,
+                "last_result": j.last_result,
+                "recent_runs": j.recent_runs,
+                "running": j.running,
+                "saved_run": saved_run(j),
+                "next_runs": next,
+            })
+        })
+        .collect();
+    json!({ "schedules": items })
 }
 
 /// Removes job number `n` (starting at 1) and returns it.
@@ -312,49 +919,136 @@ pub async fn run(sessions: Sessions) {
             let (sessions, running) = (sessions.clone(), running.clone());
             tokio::spawn(async move {
                 let _at_work = at_work;
-                let result = run_job(&sessions, &job).await;
+                let max_attempts = job.max_retries.min(5) + 1;
+                let mut final_out = HeadlessRunOutcome {
+                    ok: false,
+                    status: "failed".to_string(),
+                    answer: String::new(),
+                    errors: Vec::new(),
+                    duration_ms: 0,
+                };
+                let mut used_attempt = 1u32;
+                for attempt in 1..=max_attempts {
+                    used_attempt = attempt;
+                    final_out = run_job_detailed(&sessions, &job).await;
+                    if final_out.ok || attempt >= max_attempts {
+                        break;
+                    }
+                    let wait = job.retry_backoff_secs.max(5).saturating_mul(1u64 << (attempt - 1).min(4)).min(900);
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                let result = final_out.answer.clone();
+                let rec = ScheduleRunRecord {
+                    at: crate::history::now(),
+                    status: final_out.status.clone(),
+                    duration_ms: final_out.duration_ms,
+                    attempt: used_attempt,
+                    summary: crate::tools::clip(&result, 400),
+                };
                 update(&job.id, |j| {
                     j.last_result = Some(result.clone());
                     j.running = false;
+                    j.recent_runs.insert(0, rec);
+                    j.recent_runs.truncate(MAX_RUN_HISTORY);
                 });
-                crate::channels::tell(&format!("Scheduled task ({}) in {}:\n{}\n\n{result}", describe_when(&job.when), job.folder, crate::tools::clip(&job.task, 200))).await;
+                let label = if job.name.trim().is_empty() { describe_when(&job.when) } else { format!("{} · {}", job.name, describe_when(&job.when)) };
+                let msg = format!("Scheduled task ({label}) in {}:\n{}\n\n{result}", job.folder, crate::tools::clip(&job.task, 200));
+                crate::channels::deliver_targets(&job.deliver_to, final_out.ok, "schedule", &msg).await;
+                let chain = if final_out.ok { job.on_success.as_ref() } else { job.on_failure.as_ref() };
+                if let Some(act) = chain {
+                    crate::workflows::execute_chain_action(act, &label, final_out.ok, &result, Some(sessions.clone()), 0).await;
+                }
                 running.lock().unwrap().remove(&job.id);
             });
         }
     }
 }
 
-async fn run_job(sessions: &Sessions, job: &Job) -> String {
+async fn run_job_detailed(sessions: &Sessions, job: &Job) -> HeadlessRunOutcome {
     let folder = PathBuf::from(&job.folder);
-    run_headless_task(sessions, &folder, job.mode, &crate::history::scheduled_slot(&job.id), &job.task).await
+    run_headless_task_detailed(
+        sessions,
+        &folder,
+        job.mode,
+        job.model.as_deref(),
+        job.effort.as_deref(),
+        &crate::history::scheduled_slot(&job.id),
+        &job.task,
+    )
+    .await
 }
 
-/// Runs one headless autonomous LS Code turn (reused by both cron schedules and webhook workflows).
-pub async fn run_headless_task(sessions: &Sessions, folder: &std::path::Path, mode: PermissionMode, session_slot: &str, prompt: &str) -> String {
+/// Runs one headless autonomous LS Code turn and returns a structured outcome (reused by both
+/// cron schedules and webhook workflows for reliable retry, condition, delivery, and chaining logic).
+pub async fn run_headless_task_detailed(
+    sessions: &Sessions,
+    folder: &std::path::Path,
+    mode: PermissionMode,
+    model: Option<&str>,
+    effort: Option<&str>,
+    session_slot: &str,
+    prompt: &str,
+) -> HeadlessRunOutcome {
+    let began = std::time::Instant::now();
     if !folder.is_dir() {
-        return format!("Not run: the folder {} is not there any more.", folder.display());
+        let msg = format!("Not run: the folder {} is not there any more.", folder.display());
+        return HeadlessRunOutcome {
+            ok: false,
+            status: "not_run".to_string(),
+            answer: msg.clone(),
+            errors: vec![msg],
+            duration_ms: began.elapsed().as_millis() as u64,
+        };
     }
     let mut settings = Settings::for_new_session();
     settings.permission_mode = mode;
     settings.one_shot = true;
-    // Saved under the job's own slot: each run replaces the one before. The slot also marks the
-    // session as the task's and not the user's, which keeps it out of every list of conversations,
-    // while it runs and afterwards.
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        settings.model_main = Some(m.to_string());
+    }
+    if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        settings.effort = Some(e.to_string());
+    }
     let extras = crate::agent::Extras { session: Some(session_slot.to_string()), ..Default::default() };
     let session = match crate::daemon::new_session_with(sessions, folder.to_path_buf(), settings, extras).await {
         Ok(s) => s,
-        Err(e) => return format!("Not run: {e}"),
+        Err(e) => {
+            let msg = format!("Not run: {e}");
+            return HeadlessRunOutcome {
+                ok: false,
+                status: "not_run".to_string(),
+                answer: msg.clone(),
+                errors: vec![msg],
+                duration_ms: began.elapsed().as_millis() as u64,
+            };
+        }
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, std::sync::Arc<Event>)>();
     session.shared.lock().unwrap().subs.push(tx);
     session.handle.send(Command::Submit(prompt.to_string()));
     let mut answer = String::new();
+    let mut clear_on_next_text = false;
     let mut refused = 0u32;
+    let mut errors: Vec<String> = Vec::new();
     let outcome = tokio::time::timeout(MAX_RUN, async {
         while let Some((_, ev)) = rx.recv().await {
             match ev.as_ref() {
-                Event::Text(t) => answer.push_str(t),
-                Event::ToolStarted { .. } => answer.clear(),
+                Event::Text(t) => {
+                    if clear_on_next_text {
+                        answer.clear();
+                        clear_on_next_text = false;
+                    }
+                    answer.push_str(t);
+                }
+                Event::ToolStarted { id, .. } => {
+                    if id.starts_with("verify-") {
+                        clear_on_next_text = true;
+                    } else {
+                        answer.clear();
+                        clear_on_next_text = false;
+                    }
+                }
+                Event::Error(e) => errors.push(e.clone()),
                 // Nobody is here to say yes.
                 Event::PermissionNeeded { id, .. } | Event::GoalReview { id, .. } => {
                     refused += 1;
@@ -374,15 +1068,28 @@ pub async fn run_headless_task(sessions: &Sessions, folder: &std::path::Path, mo
     .await;
     session.handle.cancel();
     sessions.lock().unwrap().remove(&session.id);
-    let answer = crate::tools::clip(answer.trim(), 1500);
+    let answer_clip = crate::tools::clip(answer.trim(), 1500);
     let note = if refused > 0 { format!("\n({refused} step{} needed your OK and {} refused, because nobody was there to answer. Create the task in a mode that allows them.)", if refused == 1 { "" } else { "s" }, if refused == 1 { "was" } else { "were" }) } else { String::new() };
-    match outcome {
-        Err(_) => format!("Stopped after an hour without finishing.{note}"),
-        Ok(Some(TurnEnd::Done)) => format!("{}{note}", if answer.is_empty() { "Done.".to_string() } else { answer }),
-        Ok(Some(TurnEnd::BudgetReached)) => format!("Stopped at its budget. {answer}{note}"),
-        Ok(Some(TurnEnd::Cancelled)) => format!("Stopped. {answer}{note}"),
-        Ok(Some(TurnEnd::Failed)) | Ok(None) => format!("Did not finish. {answer}{note}"),
+    let (ok, status, summary) = match outcome {
+        Err(_) => (false, "timeout".to_string(), format!("Stopped after an hour without finishing.{note}")),
+        Ok(Some(TurnEnd::Done)) => (true, "done".to_string(), format!("{}{note}", if answer_clip.is_empty() { "Done.".to_string() } else { answer_clip })),
+        Ok(Some(TurnEnd::BudgetReached)) => (false, "budget".to_string(), format!("Stopped at its budget. {answer_clip}{note}")),
+        Ok(Some(TurnEnd::Cancelled)) => (false, "cancelled".to_string(), format!("Stopped. {answer_clip}{note}")),
+        Ok(Some(TurnEnd::Failed)) | Ok(None) => (false, "failed".to_string(), format!("Did not finish. {answer_clip}{note}")),
+    };
+    HeadlessRunOutcome {
+        ok,
+        status,
+        answer: summary,
+        errors,
+        duration_ms: began.elapsed().as_millis() as u64,
     }
+}
+
+/// Backwards-compatible helper returning only the summary string of a headless task run.
+#[allow(dead_code)]
+pub async fn run_headless_task(sessions: &Sessions, folder: &std::path::Path, mode: PermissionMode, session_slot: &str, prompt: &str) -> String {
+    run_headless_task_detailed(sessions, folder, mode, None, None, session_slot, prompt).await.answer
 }
 
 /// What `/schedule` shows.
@@ -442,7 +1149,28 @@ mod tests {
     use super::*;
 
     fn job(when: When, created: u64, last_run: Option<u64>) -> Job {
-        Job { id: "a".into(), when, folder: ".".into(), task: "t".into(), mode: PermissionMode::Ask, created, last_run, last_result: None, running: false }
+        Job {
+            id: "a".into(),
+            name: String::new(),
+            when,
+            folder: ".".into(),
+            task: "t".into(),
+            mode: PermissionMode::Ask,
+            enabled: true,
+            timezone: None,
+            model: None,
+            effort: None,
+            max_retries: 0,
+            retry_backoff_secs: 30,
+            deliver_to: Vec::new(),
+            on_success: None,
+            on_failure: None,
+            created,
+            last_run,
+            last_result: None,
+            recent_runs: Vec::new(),
+            running: false,
+        }
     }
 
     #[test]
@@ -493,5 +1221,42 @@ mod tests {
         // 2026-11-21 is a Saturday.
         let saturday = Local.with_ymd_and_hms(2026, 11, 21, 12, 0, 30).single().unwrap().timestamp() as u64;
         assert!(!due(&job(When::Daily { hour: 12, minute: 0, weekdays_only: true }, 0, None), saturday));
+    }
+
+    #[test]
+    fn wave6_cron_parser_timezones_next_runs_and_pause() {
+        // 1. 5-field cron + macros + `in` / `at` parse accurately.
+        assert!(parse_cron_expr("*/15 9-17 * JAN-DEC MON-FRI").is_ok());
+        assert!(parse_cron_expr("@weekdays").is_ok());
+        assert!(parse_cron_expr("99 * * * *").is_err());
+        assert!(parse_cron_expr("* * *").is_err());
+
+        let base = 1_763_460_000u64; // 2025-11-18 10:00:00 UTC (Tuesday)
+        let (w_in, used_in) = parse_when_at(&["in", "30m", "check"], base).unwrap();
+        assert_eq!(used_in, 2);
+        assert_eq!(w_in, When::Once { at: base + 1800 });
+
+        let (w_cron, used_c) = parse_when_at(&["cron", "0 9 * * 1-5", "tz", "UTC", "run"], base).unwrap();
+        assert_eq!(used_c, 4);
+        assert_eq!(w_cron, When::Cron { expr: "0 9 * * 1-5".into(), tz: Some("UTC".into()) });
+
+        // 2. next_fire_times returns 3 strictly ascending future UTC 09:00 weekday slots (skipping Sat/Sun!).
+        // 2026-11-20 is Friday 08:00:00 UTC.
+        let fri_8am = FixedOffset::east_opt(0).unwrap().with_ymd_and_hms(2026, 11, 20, 8, 0, 0).single().unwrap().timestamp() as u64;
+        let next3 = next_fire_times(&w_cron, fri_8am, Some("UTC"), 3);
+        assert_eq!(next3.len(), 3);
+        let fmt = |ts: u64| FixedOffset::east_opt(0).unwrap().timestamp_opt(ts as i64, 0).single().unwrap().format("%Y-%m-%d %H:%M").to_string();
+        assert_eq!(fmt(next3[0]), "2026-11-20 09:00"); // Friday
+        assert_eq!(fmt(next3[1]), "2026-11-23 09:00"); // Monday (skipped Sat+Sun!)
+        assert_eq!(fmt(next3[2]), "2026-11-24 09:00"); // Tuesday
+
+        // 3. Timezone offsets resolve accurately (Asia/Karachi = +05:00, Asia/Kolkata = +05:30).
+        assert_eq!(resolve_tz_offset(Some("Asia/Karachi")).local_minus_utc(), 5 * 3600);
+        assert_eq!(resolve_tz_offset(Some("Asia/Kolkata")).local_minus_utc(), 5 * 3600 + 1800);
+
+        // 4. Paused job is never due.
+        let mut paused = job(When::Every { minutes: 5 }, 1000, None);
+        paused.enabled = false;
+        assert!(!due(&paused, 10_000));
     }
 }

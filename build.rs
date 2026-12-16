@@ -7,6 +7,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Match Linux/macOS default 8 MB main-thread stack on Windows (MSVC defaults to 1 MB).
+        println!("cargo:rustc-link-arg-bin=lscode=/STACK:8388608");
+    }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("packaging/icon.ico");
     res.set("ProductName", "LS Code");

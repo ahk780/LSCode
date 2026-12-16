@@ -89,6 +89,7 @@ fn app() -> (App, UnboundedReceiver<Command>) {
         checkpoints: Vec::new(),
         mcp: Vec::new(),
         skills: Vec::new(),
+        plugin_badge: String::new(),
         replaying: false,
         own_messages: std::collections::VecDeque::new(),
         user_turns: Vec::new(),

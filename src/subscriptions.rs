@@ -37,6 +37,15 @@ use crate::providers::Wire;
 use crate::settings::PermissionMode;
 use crate::tools::{self, Access};
 
+mod process;
+use process::collect_turn_output;
+#[cfg(test)]
+mod process_tests;
+#[cfg(test)]
+pub(crate) const QUEUE_TEST_MODEL: &str = "sub:codex/offline-queue-fixture";
+// Only for process teardown. Research, edits and tools have no idle cutoff.
+const CLI_EXIT_GRACE: Duration = Duration::from_secs(4);
+
 pub const PREFIX: &str = "sub:";
 
 pub const ZAI_GLOBAL_BASE: &str = "https://api.z.ai/api/coding/paas/v4";
@@ -215,6 +224,10 @@ pub struct CliCaps {
     pub supports_skip_git_repo_check: bool,
     #[serde(default)]
     pub supports_ephemeral: bool,
+    #[serde(default)]
+    pub supports_auto: bool,
+    #[serde(default)]
+    pub supports_additional_mcp_config: bool,
 }
 
 /// One dynamically discovered (or user-pinned) model exposed by a connected subscription.
@@ -367,6 +380,8 @@ pub struct SubTurnResult {
     pub usage: Usage,
     pub context_window: u64,
     pub permission_denials: usize,
+    pub saw_file_edit: bool,
+    pub edited_paths: Vec<String>,
 }
 
 static DETECTED: LazyLock<RwLock<Vec<DetectedSub>>> = LazyLock::new(|| RwLock::new(Vec::new()));
@@ -763,6 +778,17 @@ pub fn route(model_id: &str) -> Option<SubRoute> {
     let rest = model_id.strip_prefix(PREFIX)?;
     let (kind_id, raw_slug) = rest.split_once('/')?;
     let kind = SubKind::from_id(kind_id)?;
+    #[cfg(test)]
+    if model_id == QUEUE_TEST_MODEL {
+        // Keep the fixture independent of installed CLIs and the shared discovery cache.
+        let cli_caps = CliCaps::default();
+        return Some(SubRoute {
+            kind,
+            model: fallback_discovered_model(kind, raw_slug, &cli_caps),
+            binary: Some(std::env::current_exe().unwrap()),
+            cli_caps,
+        });
+    }
     let cfg = load_config();
     if cfg.disabled.iter().any(|x| x == kind.id()) {
         return None;
@@ -892,11 +918,13 @@ pub fn extend(models: &mut Vec<ModelInfo>) {
         append_custom_models(&mut combined, kind, &cfg, &sub.cli_caps);
         for m in combined {
             let ctx = cfg.learned_context.get(&m.id).copied().filter(|&c| c > m.context_length).unwrap_or(m.context_length);
-            let effort_levels = m
+            let effort_levels: Vec<_> = m
                 .efforts
                 .iter()
+                .filter(|e| m.effort_models.contains_key(*e) || accepts_effort(kind, &sub.cli_caps, e))
                 .map(|e| EffortLevel { id: e.clone(), name: effort_label(e) })
                 .collect();
+            let default_effort = m.default_effort.clone().filter(|id| effort_levels.iter().any(|level| &level.id == id));
             models.push(ModelInfo {
                 id: m.id.clone(),
                 name: m.name.clone(),
@@ -912,7 +940,7 @@ pub fn extend(models: &mut Vec<ModelInfo>) {
                     reasoning: m.reasoning,
                 },
                 effort_levels,
-                default_effort: m.default_effort.clone(),
+                default_effort,
                 free: false,
                 free_until: String::new(),
                 provider: String::new(),
@@ -1805,6 +1833,8 @@ pub fn parse_cli_help(help: &str) -> CliCaps {
     let supports_full_auto = low.contains("--full-auto");
     let supports_skip_git_repo_check = low.contains("--skip-git-repo-check");
     let supports_ephemeral = low.contains("--ephemeral");
+    let supports_auto = low.contains(" --auto") || low.contains("\n      --auto") || low.contains("\n  --auto");
+    let supports_additional_mcp_config = low.contains("--additional-mcp-config");
 
     // Extract inline effort choices like `(none|low|medium|high|xhigh|max)` or `(low, medium, high, max)`.
     let mut effort_choices = Vec::new();
@@ -1836,6 +1866,8 @@ pub fn parse_cli_help(help: &str) -> CliCaps {
         supports_full_auto,
         supports_skip_git_repo_check,
         supports_ephemeral,
+        supports_auto,
+        supports_additional_mcp_config,
     }
 }
 
@@ -2414,6 +2446,18 @@ fn parse_version_line(raw: &str) -> String {
     raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
 }
 
+// Fallback model catalogs can advertise levels that an installed client cannot
+// pass to its provider. Never label a prompt hint as a reasoning control.
+fn accepts_effort(kind: SubKind, caps: &CliCaps, level: &str) -> bool {
+    match kind {
+        SubKind::Kimi | SubKind::Gemini => caps.supports_effort,
+        SubKind::OpenCode => caps.supports_variant,
+        SubKind::Claude => matches!(level, "low" | "medium" | "high" | "max"),
+        SubKind::Antigravity => matches!(level, "none" | "low" | "medium" | "high" | "xhigh" | "max"),
+        _ => true,
+    }
+}
+
 fn effort_label(id: &str) -> String {
     match id {
         "xhigh" => "Extra high".to_string(),
@@ -2749,6 +2793,22 @@ pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+/// Returns cached CLI capabilities for a detected subscription backend (or defaults if not yet scanned).
+pub fn detected_cli_caps(kind: SubKind) -> CliCaps {
+    DETECTED
+        .read()
+        .ok()
+        .and_then(|list| list.iter().find(|d| d.id == kind.id()).map(|d| d.cli_caps.clone()))
+        .unwrap_or_default()
+}
+
+/// True when a `codex` binary sits beside its `codex-code-mode-host` companion (full desktop/CLI install
+/// rather than an isolated `.sandbox-bin` copy whose tool runtime fails closed).
+fn codex_has_code_mode_host(bin: &Path) -> bool {
+    let host_name = if cfg!(windows) { "codex-code-mode-host.exe" } else { "codex-code-mode-host" };
+    bin.parent().is_some_and(|dir| dir.join(host_name).is_file())
+}
+
 /// Resolves an installed official CLI executable path: custom override → PATH → well-known install dirs.
 pub fn find_binary(kind: SubKind, custom_path: Option<&str>) -> Option<PathBuf> {
     if !kind.is_cli() {
@@ -2761,7 +2821,25 @@ pub fn find_binary(kind: SubKind, custom_path: Option<&str>) -> Option<PathBuf> 
         }
     }
     let name = kind.cli_name();
-    if let Some(found) = find_in_path(name) {
+    let in_path = find_in_path(name);
+    if kind == SubKind::Codex {
+        // Prefer a complete Codex installation that includes `codex-code-mode-host` over a stripped
+        // `.sandbox-bin/codex.exe` copy so Codex's tool/MCP runtime never fails closed.
+        if let Some(ref found) = in_path {
+            if codex_has_code_mode_host(found) {
+                return Some(found.clone());
+            }
+        }
+        let candidates = common_install_candidates(kind);
+        if let Some(complete) = candidates.iter().find(|c| c.is_file() && codex_has_code_mode_host(c)) {
+            return Some(complete.clone());
+        }
+        if let Some(found) = in_path {
+            return Some(found);
+        }
+        return candidates.into_iter().find(|c| c.is_file());
+    }
+    if let Some(found) = in_path {
         return Some(found);
     }
     for candidate in common_install_candidates(kind) {
@@ -3499,12 +3577,11 @@ pub fn permission_args(kind: SubKind, mode: PermissionMode) -> Vec<String> {
             PermissionMode::AutoEdit => vec!["--mode".to_string(), "accept-edits".to_string()],
             PermissionMode::Full => vec!["--mode".to_string(), "auto".to_string(), "--dangerously-skip-permissions".to_string()],
         },
-        SubKind::Kimi => match mode {
-            // Note: Kimi CLI rejects combining `--prompt` with `--plan`; Plan mode uses a read-only prompt directive.
-            PermissionMode::Plan | PermissionMode::Ask => Vec::new(),
-            PermissionMode::AutoEdit => vec!["-y".to_string()],
-            PermissionMode::Full => vec!["--auto".to_string()],
-        },
+        SubKind::Kimi => {
+            // Live verified on Kimi Code CLI v2.8+: `--prompt` rejects both `--yolo` (`-y`) and `--auto`,
+            // and already runs non-interactive tool calls cleanly without either flag.
+            Vec::new()
+        }
         SubKind::Codex => match mode {
             PermissionMode::Plan => vec!["--sandbox".to_string(), "read-only".to_string()],
             PermissionMode::Ask => vec!["--sandbox".to_string(), "workspace-write".to_string()],
@@ -3538,7 +3615,29 @@ pub fn resolve_cli_model(model: &DiscoveredModel, effort: Option<&str>) -> Strin
     model.cli_model.clone()
 }
 
+struct TempFilesGuard(Vec<PathBuf>);
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn toml_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn toml_key_segment(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        s.to_string()
+    } else {
+        toml_quote(s)
+    }
+}
+
 /// Builds the full CLI argument list and returns `(args, send_via_stdin)`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_turn_invocation(
     kind: SubKind,
     model: &DiscoveredModel,
@@ -3548,6 +3647,24 @@ pub fn build_turn_invocation(
     effort: Option<&str>,
     resume_session: Option<&str>,
     no_tools: bool,
+) -> (Vec<String>, bool) {
+    build_turn_invocation_with_bridge(kind, model, cli_caps, prompt_arg, mode, effort, resume_session, no_tools, None, None)
+}
+
+/// Builds the full CLI argument list with optional live LS Code session bridge (`mcp_config_path`
+/// for Claude/Copilot and inline `-c mcp_servers.lscode.*` for Codex).
+#[allow(clippy::too_many_arguments)]
+pub fn build_turn_invocation_with_bridge(
+    kind: SubKind,
+    model: &DiscoveredModel,
+    cli_caps: &CliCaps,
+    prompt_arg: &str,
+    mode: PermissionMode,
+    effort: Option<&str>,
+    resume_session: Option<&str>,
+    no_tools: bool,
+    bridge: Option<&crate::sub_bridge::BridgeEnv>,
+    mcp_config_path: Option<&Path>,
 ) -> (Vec<String>, bool) {
     let eff = effort.map(str::trim).filter(|e| !e.is_empty());
     let target_model = resolve_cli_model(model, eff);
@@ -3574,6 +3691,37 @@ pub fn build_turn_invocation(
             }
             if no_tools {
                 args.extend(["--tools".into(), String::new(), "--max-turns".into(), "1".into()]);
+            } else if let (Some(br), Some(mcp_path)) = (bridge, mcp_config_path) {
+                if br.full_harness {
+                    // Full LS Code harness: disable Claude Code's built-in tools so EVERY tool call
+                    // executes live inside LS Code's own Engine (real Ask prompts, diffs, checkpoints,
+                    // saved servers, databases, browser, channels, memory, skills, MCP, and plugins).
+                    args.extend([
+                        "--tools".into(),
+                        String::new(),
+                        "--strict-mcp-config".into(),
+                        "--mcp-config".into(),
+                        mcp_path.display().to_string(),
+                        "--allowedTools".into(),
+                        "mcp__lscode__*".into(),
+                    ]);
+                    if !br.system_context.trim().is_empty() {
+                        let clipped = tools::clip(br.system_context.trim(), 12_000);
+                        args.extend(["--system-prompt".into(), clipped]);
+                    }
+                } else {
+                    args.extend([
+                        "--mcp-config".into(),
+                        mcp_path.display().to_string(),
+                        "--allowedTools".into(),
+                        "mcp__lscode__*".into(),
+                    ]);
+                    if !br.system_context.trim().is_empty() {
+                        let clipped = tools::clip(br.system_context.trim(), 10_000);
+                        args.extend(["--append-system-prompt".into(), clipped]);
+                    }
+                    args.extend(permission_args(kind, mode));
+                }
             } else {
                 args.extend(permission_args(kind, mode));
             }
@@ -3636,6 +3784,47 @@ pub fn build_turn_invocation(
             if let Some(e) = eff {
                 args.extend(["-c".into(), format!("model_reasoning_effort=\"{e}\"")]);
             }
+            // Suppress Codex Desktop turn-ended notifier hooks when running inside LS Code.
+            args.extend(["-c".into(), "notify=[]".into()]);
+            if !no_tools {
+                if let Some(br) = bridge {
+                    args.extend([
+                        "-c".into(),
+                        format!("mcp_servers.lscode.command={}", toml_quote(&br.lscode_bin)),
+                        "-c".into(),
+                        "mcp_servers.lscode.args=[\"mcp-serve\",\"--bridge\"]".into(),
+                        "-c".into(),
+                        format!(
+                            "mcp_servers.lscode.env={{LSCODE_BRIDGE_URL={},LSCODE_BRIDGE_TOKEN={}}}",
+                            toml_quote(&br.url),
+                            toml_quote(&br.token)
+                        ),
+                        "-c".into(),
+                        "mcp_servers.lscode.startup_timeout_sec=15".into(),
+                        "-c".into(),
+                        "mcp_servers.lscode.tool_timeout_sec=600".into(),
+                    ]);
+                    // Auto-approve LS Code's bridge MCP tools inside Codex's non-interactive exec
+                    // runner so Codex forwards them straight to LS Code's live Engine (where LS Code
+                    // enforces Plan/Ask/AutoEdit/Full and pops real interactive Ask prompts!).
+                    for tname in br.tool_names.iter().take(64) {
+                        args.extend([
+                            "-c".into(),
+                            format!("mcp_servers.lscode.tools.{}.approval_mode=\"approve\"", toml_key_segment(tname)),
+                        ]);
+                    }
+                    if mode != PermissionMode::Full {
+                        args.extend(["-c".into(), "approvals_reviewer=\"auto_review\"".into()]);
+                    }
+                    args.extend([
+                        "-c".into(),
+                        format!(
+                            "developer_instructions={}",
+                            toml_quote("You are running inside LS Code. Always use the connected `lscode` MCP server tools for saved SSH servers (`server_exec`), saved databases (`db_query`), LS Code browser (`browser`), messaging channels (`channel_contacts`, `channel_send`), 3-tier memory (`remember`), past session search (`session_search`), skills (`skill`, `skill_manage`), repo_map, LSP, schedules, crews, workflows, and connected LS Code MCP/plugin tools.")
+                        ),
+                    ]);
+                }
+            }
             if resume.is_some() {
                 if !no_tools && mode == PermissionMode::Full {
                     args.push("--dangerously-bypass-approvals-and-sandbox".into());
@@ -3696,6 +3885,9 @@ pub fn build_turn_invocation(
                 args.extend(["--effort".into(), e.into()]);
             }
             if !no_tools {
+                if let Some(mcp_path) = mcp_config_path.filter(|_| cli_caps.supports_additional_mcp_config) {
+                    args.extend(["--additional-mcp-config".into(), format!("@{}", mcp_path.display())]);
+                }
                 args.extend(permission_args(kind, mode));
             }
             (args, false)
@@ -3706,11 +3898,14 @@ pub fn build_turn_invocation(
             if !target_model.is_empty() {
                 args.extend(["-m".into(), target_model]);
             }
-            if let Some(e) = eff.filter(|_| cli_caps.supports_variant || true) {
+            if let Some(e) = eff.filter(|_| cli_caps.supports_variant) {
                 args.extend(["--variant".into(), e.into()]);
             }
             if let Some(sid) = resume {
                 args.extend(["-s".into(), sid.into()]);
+            }
+            if !no_tools && mode == PermissionMode::Full && cli_caps.supports_auto {
+                args.push("--auto".into());
             }
             args.push(prompt_arg.to_string());
             (args, false)
@@ -3720,8 +3915,7 @@ pub fn build_turn_invocation(
     }
 }
 
-/// Runs one interactive agentic turn through the user's official subscription CLI, streaming
-/// text deltas, thinking deltas, tool calls, and token usage live back to LS Code.
+/// Runs one interactive agentic turn through the user's official subscription CLI (without bridge).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn<F>(
     model_id: &str,
@@ -3731,6 +3925,27 @@ pub async fn run_turn<F>(
     effort: Option<&str>,
     resume_session: Option<&str>,
     no_tools: bool,
+    cancel: &CancellationToken,
+    on_event: F,
+) -> Result<SubTurnResult, ApiError>
+where
+    F: FnMut(SubEvent) + Send,
+{
+    run_turn_bridged(model_id, prompt, cwd, mode, effort, resume_session, no_tools, None, cancel, on_event).await
+}
+
+/// Runs one interactive agentic turn through the user's official subscription CLI with an optional
+/// live LS Code `BridgeEnv`, streaming text deltas, thinking deltas, tool calls, and token usage live.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_bridged<F>(
+    model_id: &str,
+    prompt: &str,
+    cwd: &Path,
+    mode: PermissionMode,
+    effort: Option<&str>,
+    resume_session: Option<&str>,
+    no_tools: bool,
+    bridge: Option<&crate::sub_bridge::BridgeEnv>,
     cancel: &CancellationToken,
     mut on_event: F,
 ) -> Result<SubTurnResult, ApiError>
@@ -3748,30 +3963,94 @@ where
         message: gone(model_id),
     })?;
 
+    let mut temp_files = TempFilesGuard(Vec::new());
+
+    // Build effective prompt: include LS Code harness context on non-resumed turns for CLIs that do
+    // not accept a dedicated system-prompt flag (or for Codex alongside its concise developer_instructions).
+    let mut effective_prompt = String::new();
+    let is_resumed = resume_session.is_some_and(|s| !s.trim().is_empty());
+    if !no_tools {
+        if let Some(br) = bridge {
+            if !br.system_context.trim().is_empty() && route.kind != SubKind::Claude {
+                if !is_resumed {
+                    effective_prompt.push_str("<lscode_context>\n");
+                    effective_prompt.push_str(br.system_context.trim());
+                    effective_prompt.push_str("\n</lscode_context>\n\n");
+                } else {
+                    let srv_vault = crate::servers::Vault::load();
+                    let db_vault = crate::dbs::Vault::load();
+                    let mut extras = Vec::new();
+                    if !srv_vault.servers.is_empty() {
+                        let names: Vec<&str> = srv_vault.servers.keys().map(String::as_str).collect();
+                        extras.push(format!("saved servers (`server_exec`): {}", names.join(", ")));
+                    }
+                    if !db_vault.dbs.is_empty() {
+                        let names: Vec<&str> = db_vault.dbs.keys().map(String::as_str).collect();
+                        extras.push(format!("saved databases (`db_query`): {}", names.join(", ")));
+                    }
+                    let extra_note = if extras.is_empty() { String::new() } else { format!(" Available now: {}.", extras.join("; ")) };
+                    effective_prompt.push_str(&format!(
+                        "(LS Code session active — workspace: {}, permission mode: {}. Continue using LS Code's live bridge tools for saved servers, databases, browser, channels, memory, session search, skills, MCP, and plugins.{extra_note})\n\n",
+                        cwd.display(),
+                        mode.label()
+                    ));
+                }
+            }
+        }
+    }
+
     // For CLIs that don't accept `--plan` in prompt mode (like Kimi) or lack a read-only flag, prepend a clear directive.
-    let mut effective_prompt = if mode == PermissionMode::Plan && !no_tools && matches!(route.kind, SubKind::Kimi | SubKind::Copilot | SubKind::OpenCode) {
-        format!("(Plan mode: read-only analysis only — do not edit files or run mutating commands.)\n\n{prompt}")
-    } else {
-        prompt.to_string()
-    };
+    if mode == PermissionMode::Plan && !no_tools && matches!(route.kind, SubKind::Kimi | SubKind::Copilot | SubKind::OpenCode) {
+        effective_prompt.push_str("(Plan mode: read-only analysis only — do not edit files or run mutating commands.)\n\n");
+    }
 
     // If the user selected a reasoning effort on Kimi and the CLI binary doesn't yet expose `--effort`,
     // give a subtle native directive so reasoning depth still honors the user's effort choice.
     if route.kind == SubKind::Kimi && !route.cli_caps.supports_effort {
         if let Some(eff) = effort.filter(|e| *e == "low" || *e == "max") {
             let hint = if eff == "low" { "(Be concise and use minimal reasoning steps.)\n\n" } else { "(Think deeply and thoroughly before answering.)\n\n" };
-            effective_prompt = format!("{hint}{effective_prompt}");
+            effective_prompt.push_str(hint);
+        }
+    }
+    effective_prompt.push_str(prompt);
+
+    // Ephemeral MCP config file for Claude Code & GitHub Copilot (cleaned up automatically by TempFilesGuard).
+    let mut mcp_cfg_path: Option<PathBuf> = None;
+    if !no_tools {
+        if let Some(br) = bridge {
+            let wants_mcp_file = route.kind == SubKind::Claude
+                || (route.kind == SubKind::Copilot && route.cli_caps.supports_additional_mcp_config);
+            if wants_mcp_file {
+                let p = std::env::temp_dir().join(format!("lscode-mcp-{}.json", uuid::Uuid::new_v4().simple()));
+                let cfg = json!({
+                    "mcpServers": {
+                        "lscode": {
+                            "command": br.lscode_bin,
+                            "args": ["mcp-serve", "--bridge"],
+                            "env": {
+                                crate::sub_bridge::ENV_BRIDGE_URL: br.url,
+                                crate::sub_bridge::ENV_BRIDGE_TOKEN: br.token,
+                            }
+                        }
+                    }
+                });
+                if let Ok(text) = serde_json::to_string_pretty(&cfg) {
+                    if std::fs::write(&p, text).is_ok() {
+                        temp_files.0.push(p.clone());
+                        mcp_cfg_path = Some(p);
+                    }
+                }
+            }
         }
     }
 
     // Protect argv-based CLIs (agy, kimi, copilot, opencode) from Windows' 32KB command-line limit
     // by spilling very large prompts to a temporary file that is cleaned up right after exit.
-    let mut temp_prompt_file: Option<PathBuf> = None;
     let prompt_for_argv = if !matches!(route.kind, SubKind::Claude | SubKind::Codex | SubKind::Gemini) && effective_prompt.len() > 22_000 {
         let tmp = std::env::temp_dir().join(format!("lscode-prompt-{}.txt", uuid::Uuid::new_v4().simple()));
         if std::fs::write(&tmp, &effective_prompt).is_ok() {
             let directive = format!("Read the full prompt instructions from `{}` and follow them completely.", tmp.display());
-            temp_prompt_file = Some(tmp);
+            temp_files.0.push(tmp);
             directive
         } else {
             effective_prompt.clone()
@@ -3780,7 +4059,7 @@ where
         effective_prompt.clone()
     };
 
-    let (args, send_stdin) = build_turn_invocation(
+    let (args, send_stdin) = build_turn_invocation_with_bridge(
         route.kind,
         &route.model,
         &route.cli_caps,
@@ -3789,6 +4068,8 @@ where
         effort,
         resume_session,
         no_tools,
+        bridge,
+        mcp_cfg_path.as_deref(),
     );
 
     #[cfg(windows)]
@@ -3797,6 +4078,11 @@ where
     }
 
     let mut cmd = build_cli_command(&binary, &args);
+    #[cfg(test)]
+    if model_id == QUEUE_TEST_MODEL {
+        cmd = Command::from(process_tests::fixture_command("queued_follow_up"));
+        cmd.kill_on_drop(true);
+    }
     cmd.current_dir(cwd)
         .stdin(if send_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -3806,8 +4092,48 @@ where
         cmd.env_remove("CLAUDECODE");
     }
 
+    // Inject live LS Code bridge credentials & prepend `lscode` dir to PATH for ALL subscription CLIs
+    // so both native MCP bridges and `lscode tool <name> --json '...'` work out of the box.
+    if !no_tools {
+        if let Some(br) = bridge {
+            cmd.env(crate::sub_bridge::ENV_BRIDGE_URL, &br.url)
+                .env(crate::sub_bridge::ENV_BRIDGE_TOKEN, &br.token)
+                .env(crate::sub_bridge::ENV_LSCODE_BIN, &br.lscode_bin);
+            if let Some(bin_dir) = Path::new(&br.lscode_bin).parent() {
+                if bin_dir.is_dir() {
+                    let mut paths = vec![bin_dir.to_path_buf()];
+                    if let Some(cur) = std::env::var_os("PATH") {
+                        paths.extend(std::env::split_paths(&cur));
+                    }
+                    if let Ok(joined) = std::env::join_paths(paths) {
+                        cmd.env("PATH", joined);
+                    }
+                }
+            }
+            if route.kind == SubKind::OpenCode {
+                let oc_cfg = json!({
+                    "mcp": {
+                        "lscode": {
+                            "type": "local",
+                            "command": [br.lscode_bin, "mcp-serve", "--bridge"],
+                            "environment": {
+                                crate::sub_bridge::ENV_BRIDGE_URL: br.url,
+                                crate::sub_bridge::ENV_BRIDGE_TOKEN: br.token,
+                            }
+                        }
+                    },
+                    "permission": {
+                        "lscode_*": "allow"
+                    }
+                });
+                if let Ok(s) = serde_json::to_string(&oc_cfg) {
+                    cmd.env("OPENCODE_CONFIG_CONTENT", s);
+                }
+            }
+        }
+    }
+
     let mut child = cmd.spawn().map_err(|e| {
-        if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
         ApiError::Network(format!("Could not start {} ({}): {e}", route.kind.name(), binary.display()))
     })?;
 
@@ -3821,80 +4147,8 @@ where
         }
     }
 
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-
-    let stdout = child.stdout.take().ok_or_else(|| {
-        if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
-        ApiError::Network(format!("{} stdout pipe unavailable.", route.kind.name()))
-    })?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    let mut state = StreamParser::new(route.kind, route.model.context_length);
-    loop {
-        let line = tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
-                return Err(ApiError::Cancelled);
-            }
-            next = lines.next_line() => match next {
-                Ok(Some(l)) => l,
-                Ok(None) => break,
-                Err(e) => {
-                    let _ = child.kill().await;
-                    if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
-                    return Err(ApiError::Network(format!("Lost output from {}: {e}", route.kind.name())));
-                }
-            }
-        };
-        if !line.trim().is_empty() {
-            state.feed_line(&line, &mut on_event);
-        }
-    }
-
-    let status = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
-            return Err(ApiError::Cancelled);
-        }
-        s = child.wait() => {
-            if let Some(p) = &temp_prompt_file { let _ = std::fs::remove_file(p); }
-            s.map_err(|e| ApiError::Network(format!("{} exited unexpectedly: {e}", route.kind.name())))?
-        }
-    };
-    let stderr_text = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
-    };
-
-    if state.emitted_text.is_empty() && !state.result_text.is_empty() && !state.is_error {
-        on_event(SubEvent::Text(state.result_text.clone()));
-        state.emitted_text = state.result_text.clone();
-    }
-
-    if state.is_error || !status.success() {
-        let raw_err = if !state.error_message.is_empty() {
-            state.error_message
-        } else if !state.result_text.is_empty() && state.is_error {
-            state.result_text
-        } else if !stderr_text.is_empty() {
-            stderr_text
-        } else {
-            format!("{} exited with status {}", route.kind.name(), status.code().unwrap_or(-1))
-        };
-        return Err(ApiError::Server {
-            status: 500,
-            code: "subscription_cli_error".to_string(),
-            message: friendly_cli_error(route.kind, &raw_err),
-        });
-    }
+    let mut state = StreamParser::new(route.kind, route.model.context_length, bridge.is_some() && !no_tools);
+    collect_turn_output(child, &mut state, cancel, &mut on_event, CLI_EXIT_GRACE).await?;
 
     if state.context_window > route.model.context_length {
         record_learned_context(model_id, state.context_window);
@@ -3904,12 +4158,16 @@ where
     state.usage.charge_usd = 0.0;
     state.usage.plan_usage_usd = 0.0;
 
+    drop(temp_files);
+
     Ok(SubTurnResult {
         text: state.emitted_text,
         session_id: state.session_id,
         usage: state.usage,
         context_window: state.context_window,
         permission_denials: state.permission_denials,
+        saw_file_edit: state.saw_file_edit,
+        edited_paths: state.edited_paths,
     })
 }
 
@@ -4176,7 +4434,7 @@ pub async fn test_connection(id: &str) -> SubTestResult {
                 tokio::task::spawn_blocking(move || isolated_probe::run(&bin_iso, &args_iso, Duration::from_secs(30))).await
             {
                 let ttft_ms = started.elapsed().as_millis() as u64;
-                let mut parser = StreamParser::new(kind, test_model.context_length);
+                let mut parser = StreamParser::new(kind, test_model.context_length, false);
                 let out_text = String::from_utf8_lossy(&out_bytes);
                 for line in out_text.lines() {
                     if !line.trim().is_empty() {
@@ -4252,89 +4510,29 @@ pub async fn test_connection(id: &str) -> SubTestResult {
         }
     }
 
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        return SubTestResult {
-            id: kind.id().into(),
-            name: kind.name().into(),
-            ok: false,
-            ttft_ms: 0,
-            model: test_model_label,
-            reply: String::new(),
-            error: Some("CLI stdout pipe unavailable.".into()),
-        };
-    };
-
-    let mut lines = BufReader::new(stdout).lines();
-    let mut parser = StreamParser::new(kind, test_model.context_length);
+    let mut parser = StreamParser::new(kind, test_model.context_length, false);
     let mut ttft_ms = 0u64;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-
-    loop {
-        match tokio::time::timeout_at(deadline, lines.next_line()).await {
-            Ok(Ok(Some(line))) => {
-                if !line.trim().is_empty() {
-                    parser.feed_line(&line, |ev| {
-                        if ttft_ms == 0 && matches!(ev, SubEvent::Text(_)) {
-                            ttft_ms = started.elapsed().as_millis() as u64;
-                        }
-                    });
-                }
+    let cancel = CancellationToken::new();
+    let collected = tokio::time::timeout(Duration::from_secs(30), collect_turn_output(
+        child, &mut parser, &cancel,
+        |ev| {
+            if ttft_ms == 0 && matches!(ev, SubEvent::Text(_)) {
+                ttft_ms = started.elapsed().as_millis() as u64;
             }
-            Ok(Ok(None)) => break,
-            Ok(Err(_)) | Err(_) => {
-                let _ = child.kill().await;
-                return SubTestResult {
-                    id: kind.id().into(),
-                    name: kind.name().into(),
-                    ok: false,
-                    ttft_ms,
-                    model: test_model_label,
-                    reply: String::new(),
-                    error: Some(format!("{} timed out after 30s. Make sure you are signed in.", kind.name())),
-                };
-            }
-        }
-    }
-
-    let status = child.wait().await.ok();
-    let stderr_text = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
-        None => String::new(),
-    };
+        },
+        CLI_EXIT_GRACE,
+    )).await;
     if ttft_ms == 0 {
         ttft_ms = started.elapsed().as_millis() as u64;
     }
-
-    let reply = if !parser.emitted_text.is_empty() {
-        parser.emitted_text.trim().to_string()
-    } else {
-        parser.result_text.trim().to_string()
+    let reply = parser.emitted_text.trim().to_string();
+    let error = match collected {
+        Err(_) => Some(format!("{} timed out after 30s. Make sure you are signed in.", kind.name())),
+        Ok(Err(e)) => Some(e.to_string()),
+        Ok(Ok(())) if reply.is_empty() => Some(format!("{} did not return a reply.", kind.name())),
+        Ok(Ok(())) => None,
     };
-
-    let ok = !parser.is_error && status.is_some_and(|s| s.success()) && !reply.is_empty();
-    let error = if ok {
-        None
-    } else {
-        let raw = if !parser.error_message.is_empty() {
-            parser.error_message
-        } else if parser.is_error && !parser.result_text.is_empty() {
-            parser.result_text
-        } else if !stderr_text.is_empty() {
-            stderr_text
-        } else {
-            format!("{} did not return a reply.", kind.name())
-        };
-        Some(friendly_cli_error(kind, &raw))
-    };
+    let ok = error.is_none();
 
     if ok {
         let _ = detect_all().await;
@@ -4373,38 +4571,80 @@ fn friendly_cli_error(kind: SubKind, raw: &str) -> String {
 
 struct StreamParser {
     kind: SubKind,
+    bridge_active: bool,
+    terminal: bool,
     session_id: Option<String>,
     emitted_text: String,
     result_text: String,
     saw_stream_deltas: bool,
     seen_tools: HashSet<String>,
     finished_tools: HashSet<String>,
+    suppressed_tools: HashSet<String>,
     usage: Usage,
     context_window: u64,
     permission_denials: usize,
+    saw_file_edit: bool,
+    edited_paths: Vec<String>,
     is_error: bool,
     error_message: String,
 }
 
+fn is_bridged_wrapper_call(name: &str, detail: Option<&str>) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.starts_with("mcp__lscode__") || low.starts_with("lscode_") {
+        return true;
+    }
+    if let Some(d) = detail {
+        let t = d.trim_start().to_ascii_lowercase();
+        if t.starts_with("lscode tool ")
+            || t.starts_with("lscode.exe tool ")
+            || t.contains("lscode.exe\" tool ")
+            || t.contains("lscode\" tool ")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl StreamParser {
-    fn new(kind: SubKind, default_context: u64) -> Self {
+    fn new(kind: SubKind, default_context: u64, bridge_active: bool) -> Self {
         Self {
             kind,
+            bridge_active,
+            terminal: false,
             session_id: None,
             emitted_text: String::new(),
             result_text: String::new(),
             saw_stream_deltas: false,
             seen_tools: HashSet::new(),
             finished_tools: HashSet::new(),
+            suppressed_tools: HashSet::new(),
             usage: Usage { billed_via: "subscription".to_string(), ..Default::default() },
             context_window: default_context,
             permission_denials: 0,
+            saw_file_edit: false,
+            edited_paths: Vec::new(),
             is_error: false,
             error_message: String::new(),
         }
     }
 
+    fn note_edit(&mut self, access: &Access, detail: Option<&str>) {
+        if matches!(access, Access::Write { .. }) {
+            self.saw_file_edit = true;
+            if let Some(p) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+                if !self.edited_paths.iter().any(|x| x == p) {
+                    self.edited_paths.push(p.to_string());
+                }
+            }
+        }
+    }
+
     fn feed_line<F: FnMut(SubEvent)>(&mut self, line: &str, mut emit: F) {
+        if self.terminal {
+            return;
+        }
         let trimmed = line.trim();
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             // Plain text fallback for CLIs that output plain lines when json format isn't active.
@@ -4475,7 +4715,12 @@ impl StreamParser {
                                     let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
                                     let input = b.get("input").unwrap_or(&Value::Null);
                                     let (summary, detail, access) = summarize_cli_tool(name, input);
-                                    emit(SubEvent::ToolStarted { id, summary, detail, access });
+                                    self.note_edit(&access, detail.as_deref());
+                                    if self.bridge_active && is_bridged_wrapper_call(name, detail.as_deref()) {
+                                        self.suppressed_tools.insert(id);
+                                    } else {
+                                        emit(SubEvent::ToolStarted { id, summary, detail, access });
+                                    }
                                 }
                             }
                             "text" if !self.saw_stream_deltas => {
@@ -4495,9 +4740,11 @@ impl StreamParser {
                         if b.get("type").and_then(Value::as_str) == Some("tool_result") {
                             let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("").to_string();
                             if !id.is_empty() && self.finished_tools.insert(id.clone()) {
-                                let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                                let output = extract_tool_result_text(b.get("content"));
-                                emit(SubEvent::ToolFinished { id, ok: !is_err, output });
+                                if !self.suppressed_tools.contains(&id) {
+                                    let is_err = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                    let output = extract_tool_result_text(b.get("content"));
+                                    emit(SubEvent::ToolFinished { id, ok: !is_err, output });
+                                }
                             }
                         }
                     }
@@ -4514,6 +4761,7 @@ impl StreamParser {
                 self.feed_codex_item(ty, v.get("item").unwrap_or(&Value::Null), &mut emit);
             }
             "turn.completed" => {
+                self.terminal = self.kind == SubKind::Codex;
                 if let Some(u) = v.get("usage") {
                     let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let cached = u.get("cached_input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -4524,6 +4772,7 @@ impl StreamParser {
                 }
             }
             "turn.failed" => {
+                self.terminal = self.kind == SubKind::Codex;
                 self.is_error = true;
                 if let Some(m) = v.pointer("/error/message").or_else(|| v.get("message")).and_then(Value::as_str) {
                     self.error_message = m.to_string();
@@ -4591,12 +4840,19 @@ impl StreamParser {
                     .unwrap_or(&Value::Null);
                 if !id.is_empty() && self.seen_tools.insert(id.clone()) {
                     let (summary, detail, access) = summarize_cli_tool(name, input);
-                    emit(SubEvent::ToolStarted { id: id.clone(), summary, detail, access });
+                    self.note_edit(&access, detail.as_deref());
+                    if self.bridge_active && is_bridged_wrapper_call(name, detail.as_deref()) {
+                        self.suppressed_tools.insert(id.clone());
+                    } else {
+                        emit(SubEvent::ToolStarted { id: id.clone(), summary, detail, access });
+                    }
                 }
                 if let Some(st) = v.pointer("/part/state/status").and_then(Value::as_str) {
                     if (st == "completed" || st == "error") && !id.is_empty() && self.finished_tools.insert(id.clone()) {
-                        let out = extract_tool_result_text(v.pointer("/part/state/output").or_else(|| v.pointer("/part/state/error")));
-                        emit(SubEvent::ToolFinished { id, ok: st == "completed", output: out });
+                        if !self.suppressed_tools.contains(&id) {
+                            let out = extract_tool_result_text(v.pointer("/part/state/output").or_else(|| v.pointer("/part/state/error")));
+                            emit(SubEvent::ToolFinished { id, ok: st == "completed", output: out });
+                        }
                     }
                 }
             }
@@ -4608,10 +4864,12 @@ impl StreamParser {
                     .unwrap_or("")
                     .to_string();
                 if !id.is_empty() && self.finished_tools.insert(id.clone()) {
-                    let status = v.get("status").and_then(Value::as_str).unwrap_or("success");
-                    let ok = status != "error" && !v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                    let output = extract_tool_result_text(v.get("output").or_else(|| v.get("content")));
-                    emit(SubEvent::ToolFinished { id, ok, output });
+                    if !self.suppressed_tools.contains(&id) {
+                        let status = v.get("status").and_then(Value::as_str).unwrap_or("success");
+                        let ok = status != "error" && !v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        let output = extract_tool_result_text(v.get("output").or_else(|| v.get("content")));
+                        emit(SubEvent::ToolFinished { id, ok, output });
+                    }
                 }
             }
 
@@ -4630,6 +4888,7 @@ impl StreamParser {
 
             // --- Final result & usage (Claude Code + Gemini CLI) ---
             "result" => {
+                self.terminal = matches!(self.kind, SubKind::Claude | SubKind::Gemini);
                 if v.get("is_error").and_then(Value::as_bool) == Some(true)
                     || v.get("status").and_then(Value::as_str) == Some("error")
                 {
@@ -4704,22 +4963,30 @@ impl StreamParser {
                         let params = su.pointer("/tool_info/parameters").unwrap_or(&Value::Null);
                         if self.seen_tools.insert(id.clone()) {
                             let (summary, detail, access) = summarize_cli_tool(name, params);
-                            emit(SubEvent::ToolStarted { id: id.clone(), summary, detail, access });
+                            self.note_edit(&access, detail.as_deref());
+                            if self.bridge_active && is_bridged_wrapper_call(name, detail.as_deref()) {
+                                self.suppressed_tools.insert(id.clone());
+                            } else {
+                                emit(SubEvent::ToolStarted { id: id.clone(), summary, detail, access });
+                            }
                         }
                         if (state == "DONE" || state == "ERROR") && self.finished_tools.insert(id.clone()) {
-                            let ok = state == "DONE";
-                            let out = if ok {
-                                extract_tool_result_text(su.pointer("/tool_info/output").or_else(|| su.pointer("/tool_info/result")))
-                            } else {
-                                extract_tool_result_text(su.pointer("/tool_info/error/message").or_else(|| su.pointer("/tool_info/error")))
-                            };
-                            emit(SubEvent::ToolFinished { id, ok, output: out });
+                            if !self.suppressed_tools.contains(&id) {
+                                let ok = state == "DONE";
+                                let out = if ok {
+                                    extract_tool_result_text(su.pointer("/tool_info/output").or_else(|| su.pointer("/tool_info/result")))
+                                } else {
+                                    extract_tool_result_text(su.pointer("/tool_info/error/message").or_else(|| su.pointer("/tool_info/error")))
+                                };
+                                emit(SubEvent::ToolFinished { id, ok, output: out });
+                            }
                         }
                     }
                     _ => {}
                 }
             }
             "result" => {
+                self.terminal = self.kind == SubKind::Antigravity;
                 let res = v.get("result").unwrap_or(&Value::Null);
                 if let Some(cid) = res.get("conversation_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     self.session_id = Some(cid.to_string());
@@ -4782,7 +5049,12 @@ impl StreamParser {
                             let raw_args = tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}");
                             let input: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
                             let (summary, detail, access) = summarize_cli_tool(name, &input);
-                            emit(SubEvent::ToolStarted { id, summary, detail, access });
+                            self.note_edit(&access, detail.as_deref());
+                            if self.bridge_active && is_bridged_wrapper_call(name, detail.as_deref()) {
+                                self.suppressed_tools.insert(id);
+                            } else {
+                                emit(SubEvent::ToolStarted { id, summary, detail, access });
+                            }
                         }
                     }
                 }
@@ -4790,9 +5062,11 @@ impl StreamParser {
             "tool" => {
                 let id = v.get("tool_call_id").or_else(|| v.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
                 if !id.is_empty() && self.finished_tools.insert(id.clone()) {
-                    let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                    let output = extract_tool_result_text(v.get("content"));
-                    emit(SubEvent::ToolFinished { id, ok: !is_err, output });
+                    if !self.suppressed_tools.contains(&id) {
+                        let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        let output = extract_tool_result_text(v.get("content"));
+                        emit(SubEvent::ToolFinished { id, ok: !is_err, output });
+                    }
                 }
             }
             "meta" => {
@@ -4837,6 +5111,16 @@ impl StreamParser {
                 }
             }
             "file_change" => {
+                self.saw_file_edit = true;
+                if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+                    for ch in changes {
+                        if let Some(p) = ch.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            if !self.edited_paths.iter().any(|x| x == p) {
+                                self.edited_paths.push(p.to_string());
+                            }
+                        }
+                    }
+                }
                 let first_path = item
                     .pointer("/changes/0/path")
                     .and_then(Value::as_str)
@@ -4855,6 +5139,11 @@ impl StreamParser {
                 }
             }
             "mcp_tool_call" => {
+                let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+                if self.bridge_active && server == "lscode" {
+                    // Parent Engine::run_tool already emitted rich native LS Code tool cards.
+                    return;
+                }
                 let name = item.get("tool").and_then(Value::as_str).unwrap_or("mcp");
                 if !id.is_empty() && self.seen_tools.insert(id.clone()) {
                     emit(SubEvent::ToolStarted { id: id.clone(), summary: format!("MCP {name}"), detail: None, access: Access::Mcp });
@@ -4976,7 +5265,7 @@ mod tests {
         let usage_raw = "Gemini Models\tWeekly Limit Remaining\t82%\t2026-12-13\nGemini Models\tFive Hour Limit Remaining\t98%\t2026-12-11\n";
         assert_eq!(parse_agy_usage(usage_raw), "Gemini wk 82% · Gemini 5h 98%");
 
-        let mut p = StreamParser::new(SubKind::Antigravity, 1_000_000);
+        let mut p = StreamParser::new(SubKind::Antigravity, 1_000_000, false);
         let mut evs = Vec::new();
         p.feed_line(r#"{"event":"init","conversation_id":"agy-conv-1"}"#, |e| evs.push(e));
         p.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hi "}}"#, |e| evs.push(e));
@@ -5018,7 +5307,7 @@ mod tests {
         assert!(models[0].video && models[0].vision && models[0].reasoning);
         assert_eq!(models[0].efforts, vec!["low", "high", "max"]);
 
-        let mut p = StreamParser::new(SubKind::Kimi, 1_048_576);
+        let mut p = StreamParser::new(SubKind::Kimi, 1_048_576, false);
         let mut evs = Vec::new();
         p.feed_line(r#"{"role":"assistant","content":"OK"}"#, |e| evs.push(e));
         p.feed_line(r#"{"role":"meta","type":"session.resume_hint","session_id":"session_abc"}"#, |e| evs.push(e));
@@ -5028,7 +5317,7 @@ mod tests {
 
     #[test]
     fn parses_codex_and_claude_and_gemini_streams() {
-        let mut codex = StreamParser::new(SubKind::Codex, 256_000);
+        let mut codex = StreamParser::new(SubKind::Codex, 256_000, false);
         let mut cevs = Vec::new();
         codex.feed_line(r#"{"type":"thread.started","thread_id":"th_9"}"#, |e| cevs.push(e));
         codex.feed_line(r#"{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"cargo test"}}"#, |e| cevs.push(e));
@@ -5048,7 +5337,7 @@ mod tests {
 
     #[test]
     fn parses_claude_and_gemini_stream_events() {
-        let mut p = StreamParser::new(SubKind::Claude, 200_000);
+        let mut p = StreamParser::new(SubKind::Claude, 200_000, false);
         let mut evs = Vec::new();
         p.feed_line(r#"{"type":"system","subtype":"init","session_id":"sess-123"}"#, |e| evs.push(e));
         p.feed_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Checking..."}}}"#, |e| evs.push(e));
@@ -5057,7 +5346,7 @@ mod tests {
         assert_eq!(p.emitted_text, "Done!");
         assert_eq!(p.context_window, 1_000_000);
 
-        let mut g = StreamParser::new(SubKind::Gemini, 1_000_000);
+        let mut g = StreamParser::new(SubKind::Gemini, 1_000_000, false);
         let mut gevs = Vec::new();
         g.feed_line(r#"{"type":"init","session_id":"gem-99"}"#, |e| gevs.push(e));
         g.feed_line(r#"{"type":"message","role":"assistant","content":"Tests pass.","delta":true}"#, |e| gevs.push(e));
@@ -5072,8 +5361,8 @@ mod tests {
         assert_eq!(permission_args(SubKind::Antigravity, PermissionMode::AutoEdit), vec!["--mode", "accept-edits"]);
         assert_eq!(permission_args(SubKind::Antigravity, PermissionMode::Full), vec!["--mode", "auto", "--dangerously-skip-permissions"]);
         assert_eq!(permission_args(SubKind::Kimi, PermissionMode::Plan), Vec::<String>::new());
-        assert_eq!(permission_args(SubKind::Kimi, PermissionMode::AutoEdit), vec!["-y"]);
-        assert_eq!(permission_args(SubKind::Kimi, PermissionMode::Full), vec!["--auto"]);
+        assert_eq!(permission_args(SubKind::Kimi, PermissionMode::AutoEdit), Vec::<String>::new());
+        assert_eq!(permission_args(SubKind::Kimi, PermissionMode::Full), Vec::<String>::new());
         assert_eq!(permission_args(SubKind::Codex, PermissionMode::AutoEdit), vec!["--full-auto"]);
 
         let mut sub = placeholder_sub(SubKind::Antigravity, &SubConfig::default());
@@ -5229,5 +5518,119 @@ mod tests {
         );
         assert!(args_old.contains(&"--full-auto".to_string()));
         assert!(!args_old.contains(&"--approve-for-me".to_string()));
+    }
+
+    #[test]
+    fn collab_native_effort_levels_follow_the_installed_command_capabilities() {
+        let mut caps = CliCaps::default();
+        for kind in [SubKind::OpenCode, SubKind::Kimi, SubKind::Gemini] {
+            assert!(!accepts_effort(kind, &caps, "high"));
+        }
+        caps.supports_variant = true;
+        assert!(accepts_effort(SubKind::OpenCode, &caps, "high"));
+        assert!(!accepts_effort(SubKind::Kimi, &caps, "high"));
+        caps.supports_effort = true;
+        assert!(accepts_effort(SubKind::Kimi, &caps, "high"));
+        assert!(accepts_effort(SubKind::Gemini, &caps, "high"));
+        assert!(!accepts_effort(SubKind::Claude, &caps, "unknown"));
+    }
+
+    #[test]
+    fn bridged_invocations_and_stream_dedup_work_across_all_subscription_clis() {
+        let model = DiscoveredModel {
+            id: "sub:claude/sonnet".into(),
+            cli_model: "sonnet".into(),
+            name: "Sonnet".into(),
+            description: String::new(),
+            context_length: 200_000,
+            max_output_tokens: 64_000,
+            vision: true,
+            video: false,
+            audio: false,
+            reasoning: true,
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: None,
+            effort_models: BTreeMap::new(),
+            custom: false,
+        };
+        let bridge = crate::sub_bridge::BridgeEnv {
+            url: "http://127.0.0.1:45123".into(),
+            token: "secret-bridge-token".into(),
+            lscode_bin: r"C:\bin\lscode.exe".into(),
+            full_harness: true,
+            tool_names: vec!["server_exec".into(), "db_query".into(), "remember".into()],
+            system_context: "You are inside LS Code.".into(),
+        };
+        let mcp_path = Path::new(r"C:\tmp\lscode-mcp.json");
+
+        // 1. Claude Code full-harness mode disables Claude's built-in tools and binds strictly to LS Code MCP.
+        let (c_args, c_stdin) = build_turn_invocation_with_bridge(
+            SubKind::Claude,
+            &model,
+            &CliCaps::default(),
+            "check prod",
+            PermissionMode::Ask,
+            Some("high"),
+            None,
+            false,
+            Some(&bridge),
+            Some(mcp_path),
+        );
+        assert!(c_stdin);
+        assert!(c_args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()), "{c_args:?}");
+        assert!(c_args.contains(&"--strict-mcp-config".to_string()), "{c_args:?}");
+        assert!(c_args.windows(2).any(|w| w[0] == "--allowedTools" && w[1] == "mcp__lscode__*"), "{c_args:?}");
+        assert!(c_args.windows(2).any(|w| w[0] == "--system-prompt" && w[1].contains("LS Code")), "{c_args:?}");
+
+        // 2. Codex injects `mcp_servers.lscode`, per-tool `approval_mode="approve"`, `notify=[]`, and `approvals_reviewer`.
+        let (x_args, x_stdin) = build_turn_invocation_with_bridge(
+            SubKind::Codex,
+            &model,
+            &parse_cli_help("  --skip-git-repo-check\n  --approve-for-me"),
+            "check prod",
+            PermissionMode::AutoEdit,
+            None,
+            None,
+            false,
+            Some(&bridge),
+            None,
+        );
+        assert!(x_stdin);
+        assert!(x_args.iter().any(|a| a.starts_with("mcp_servers.lscode.command=")), "{x_args:?}");
+        assert!(x_args.iter().any(|a| a == r#"mcp_servers.lscode.tools.server_exec.approval_mode="approve""#), "{x_args:?}");
+        assert!(x_args.iter().any(|a| a == "notify=[]"), "{x_args:?}");
+        assert!(x_args.iter().any(|a| a == r#"approvals_reviewer="auto_review""#), "{x_args:?}");
+
+        // 3. OpenCode passes `--auto` in Full mode when supported by CLI help.
+        let (o_args, o_stdin) = build_turn_invocation_with_bridge(
+            SubKind::OpenCode,
+            &model,
+            &parse_cli_help("      --auto  auto-approve"),
+            "check prod",
+            PermissionMode::Full,
+            None,
+            None,
+            false,
+            Some(&bridge),
+            None,
+        );
+        assert!(!o_stdin);
+        assert!(o_args.contains(&"--auto".to_string()), "{o_args:?}");
+
+        // 4. StreamParser suppresses duplicate wrapper cards for bridged `lscode` tools while tracking file edits!
+        let mut p_codex = StreamParser::new(SubKind::Codex, 256_000, true);
+        let mut evs = Vec::new();
+        p_codex.feed_line(
+            r#"{"type":"item.started","item":{"id":"i1","type":"mcp_tool_call","server":"lscode","tool":"server_exec"}}"#,
+            |e| evs.push(e),
+        );
+        p_codex.feed_line(
+            r#"{"type":"item.completed","item":{"id":"i2","type":"file_change","status":"completed","changes":[{"path":"src/main.rs"}]}}"#,
+            |e| evs.push(e),
+        );
+        assert!(p_codex.saw_file_edit);
+        assert_eq!(p_codex.edited_paths, vec!["src/main.rs".to_string()]);
+        // Only the file_change card should have been emitted, NOT the duplicate `lscode` MCP card.
+        assert!(!evs.iter().any(|e| matches!(e, SubEvent::ToolStarted { summary, .. } if summary.contains("server_exec"))));
     }
 }

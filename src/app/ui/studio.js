@@ -1232,7 +1232,7 @@
   }
 
   // ========================================================================
-  // 3. INLINE @ FUZZY FILE MENTION POPOVER
+  // 3. INLINE @ MODELS, FILES AND CONTEXT
   // ========================================================================
   function insertMention(path) {
     const inp = $("input");
@@ -1255,10 +1255,45 @@
   }
 
   function closeMention() {
+    clearTimeout(mentionTimer);
     ST.mentionOpen = false;
+    ST.mentionExplicit = false;
     ST.mentionStart = -1;
     ST.mentionItems = [];
-    if ($("mention-pop")) $("mention-pop").hidden = true;
+    const pop = $("mention-pop");
+    if (pop) { pop.hidden = true; pop.replaceChildren(); }
+    $("input")?.removeAttribute("aria-activedescendant");
+    $("input")?.removeAttribute("aria-controls");
+  }
+  window.closeStudioMention = closeMention;
+
+  function chooseMention(item) {
+    const input = $("input");
+    const at = ST.mentionStart;
+    if (at < 0 || input.value.slice(at, input.selectionStart) !== "@" + ST.mentionQuery) return;
+    if (!item.model && !item.configure) return insertMention(item.path);
+    // Keep model identifiers out of the text that expands @files and @custom-agents.
+    if (item.model && !window.collaboration.add(item.model)) return;
+    input.setRangeText("", at, input.selectionStart, "end");
+    closeMention();
+    input.focus();
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    if (item.configure) window.collaboration.open();
+  }
+
+  function mentionChoices(files) {
+    const query = ST.mentionQuery.toLowerCase();
+    const quick = QUICK_MENTIONS.filter((x) => !query || x.path.startsWith(query) || x.name.includes(query));
+    const previous = ST.mentionExplicit ? ST.mentionItems[ST.mentionAt] : null;
+    const command = /^(?:!|\/[\w-]+)/.test($("input").value.trimStart());
+    const models = command ? [] : window.collaboration?.mentions(query) || [];
+    // Prefer an exact file over a partial model match. Keep the same selection
+    // if workspace results arrive after explicit keyboard navigation.
+    const exact = (file) => query && [file.name, file.path].some((s) => s?.toLowerCase() === query);
+    ST.mentionItems = query ? [...quick, ...files.filter(exact), ...models, ...files.filter((f) => !exact(f))]
+      : [...models, ...quick, ...files];
+    if (previous) ST.mentionAt = ST.mentionItems.findIndex((x) => x.model === previous.model && x.path === previous.path && x.configure === previous.configure);
+    drawMention();
   }
 
   const QUICK_MENTIONS = [
@@ -1272,46 +1307,70 @@
   function drawMention() {
     const pop = $("mention-pop");
     if (!pop) return;
-    if (!ST.mentionOpen || !ST.mentionItems.length) { pop.hidden = true; return; }
+    if (!ST.mentionOpen || !ST.mentionItems.length) {
+      pop.hidden = true;
+      pop.replaceChildren();
+      $("input").removeAttribute("aria-activedescendant");
+      $("input").removeAttribute("aria-controls");
+      return;
+    }
     pop.hidden = false;
+    $("input").setAttribute("aria-controls", pop.id);
     pop.textContent = "";
     const head = el("div", "mention-head");
-    head.append(el("span", "", "Attach file or context"), el("span", "", "Tab / Enter to insert"));
+    head.setAttribute("aria-hidden", "true");
+    head.append(el("span", "", "Models, files & context"), el("span", "", "Tab / Enter to select"));
     pop.appendChild(head);
     ST.mentionAt = Math.min(ST.mentionAt, ST.mentionItems.length - 1);
     ST.mentionItems.forEach((f, idx) => {
       const b = el("button", "mention-item" + (idx === ST.mentionAt ? " on" : ""));
+      b.id = "mention-choice-" + idx;
+      b.tabIndex = -1;
       b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", String(idx === ST.mentionAt));
+      if (f.model || f.configure) {
+        b.classList.add(f.model ? "mention-model" : "mention-configure");
+        if (f.model) b.dataset.model = f.model;
+        b.append(el("span", "mention-kind", f.model ? (f.pinned ? "★ Model" : "Model") : "Set up"));
+      }
       b.append(el("span", "mention-name", f.name));
       if (f.dir) b.appendChild(el("span", "mention-dir", f.dir));
-      b.addEventListener("mousedown", (e) => { e.preventDefault(); insertMention(f.path); });
+      b.addEventListener("mousedown", (e) => e.preventDefault());
+      b.addEventListener("click", () => chooseMention(f));
       b.addEventListener("mousemove", () => {
-        if (ST.mentionAt === idx) return;
+        if (ST.mentionAt < 0 || ST.mentionAt === idx) return;
         ST.mentionAt = idx;
-        pop.querySelectorAll(".mention-item").forEach((x, j) => x.classList.toggle("on", j === idx));
+        syncMentionActive(false);
       });
       pop.appendChild(b);
     });
     const active = pop.querySelector(".mention-item.on");
-    if (active) active.scrollIntoView({ block: "nearest" });
+    if (active) {
+      $("input").setAttribute("aria-activedescendant", active.id);
+      active.scrollIntoView({ block: "nearest" });
+    } else $("input").removeAttribute("aria-activedescendant");
   }
 
-  function syncMentionActive() {
+  function syncMentionActive(scroll = true) {
     const pop = $("mention-pop");
     if (!pop) return;
     let active = null;
     pop.querySelectorAll(".mention-item").forEach((x, j) => {
       const on = j === ST.mentionAt;
       x.classList.toggle("on", on);
+      x.setAttribute("aria-selected", String(on));
       if (on) active = x;
     });
-    if (active) active.scrollIntoView({ block: "nearest" });
+    if (active) {
+      $("input").setAttribute("aria-activedescendant", active.id);
+      if (scroll) active.scrollIntoView({ block: "nearest" });
+    }
   }
 
   let mentionTimer = null;
   const inputEl = $("input");
   if (inputEl) {
-    const checkMention = () => {
+    const checkMention = (event) => {
       const val = inputEl.value || "";
       const rawPos = inputEl.selectionStart;
       const pos = (rawPos == null || (rawPos === 0 && inputEl.selectionEnd === 0 && val.length > 0 && document.activeElement !== inputEl)) ? val.length : rawPos;
@@ -1320,13 +1379,20 @@
       if (!m) { closeMention(); return; }
       ST.mentionOpen = true;
       ST.mentionStart = pos - m[2].length - 1;
-      ST.mentionAt = 0;
+      // Pasted text (e.g. a quoted @name) is literal by default. Keep the
+      // options clickable but require arrow navigation before Tab/Enter.
+      const pasted = /^(insertFromPaste|insertFromDrop|historyUndo|historyRedo)/.test(event?.inputType || "");
+      ST.mentionAt = pasted ? -1 : 0;
+      ST.mentionExplicit = false;
       const q = m[2];
       ST.mentionQuery = q;
       clearTimeout(mentionTimer);
+      // Clear stale results immediately. A file search for a previous query can arrive
+      // while a fast typist is already selecting a model from the local catalog.
+      const seq = ++ST.reqSeq;
+      ST.mentionSeq = seq;
+      mentionChoices([]);
       mentionTimer = setTimeout(() => {
-        const seq = ++ST.reqSeq;
-        ST.mentionSeq = seq;
         post({ t: "files_search", q, limit: 14, seq });
       }, q ? 25 : 0);
     };
@@ -1337,16 +1403,19 @@
     inputEl.addEventListener("click", checkMention);
     inputEl.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== inputEl) closeMention(); }, 160));
     inputEl.addEventListener("keydown", (e) => {
-      if (!ST.mentionOpen || !ST.mentionItems.length) return;
+      if (e.isComposing || !ST.mentionOpen || !ST.mentionItems.length) return;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault(); e.stopImmediatePropagation();
         const n = ST.mentionItems.length;
-        ST.mentionAt = (ST.mentionAt + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
+        ST.mentionExplicit = true;
+        ST.mentionAt = ST.mentionAt < 0 ? (e.key === "ArrowDown" ? 0 : n - 1)
+          : (ST.mentionAt + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
         syncMentionActive();
       } else if (e.key === "Enter" || e.key === "Tab") {
+        if (ST.mentionAt < 0) { closeMention(); return; }
         e.preventDefault(); e.stopImmediatePropagation();
         const pick = ST.mentionItems[ST.mentionAt];
-        if (pick) insertMention(pick.path);
+        if (pick) chooseMention(pick);
       } else if (e.key === "Escape") {
         e.preventDefault(); e.stopImmediatePropagation();
         closeMention();
@@ -1374,6 +1443,7 @@
     const selEnd = hadFocus ? prevInp.selectionEnd : null;
     pop.textContent = "";
     const t = S.totals || ST.lastTotals;
+    const cliEstimate = !!t?.cli_context_estimate;
     const ctxUsed = t ? (t.context_tokens ?? t.context_used ?? 0) : 0;
     const ctxWin = t ? (t.context_window ?? 0) : 0;
     const inTok = t ? (t.input_tokens ?? t.prompt_tokens ?? 0) : 0;
@@ -1383,7 +1453,9 @@
     const pct = ctxWin ? Math.min(100, Math.round((ctxUsed / ctxWin) * 100)) : 0;
     const compactAt = Math.max(40, Math.min(95, Number(S.settings?.compact_at) || 80));
     const head = el("div", "u-head");
-    head.append(el("span", "", "Context window"), el("span", "u-num", ctxWin ? `${fmtK(ctxUsed)} / ${fmtK(ctxWin)} · ${pct}%` : "No tokens yet"));
+    const contextLabel = cliEstimate ? "Local chat estimate" : "Context window";
+    const contextSize = cliEstimate ? `${fmtK(ctxUsed)} tokens` : ctxWin ? `${fmtK(ctxUsed)} / ${fmtK(ctxWin)} · ${pct}%` : "No tokens yet";
+    head.append(el("span", "", contextLabel), el("span", "u-num", contextSize));
     pop.appendChild(head);
     const bar = el("div", "u-bar");
     const fill = el("div", "u-fill" + (pct >= 90 ? " hot" : pct >= compactAt - 5 ? " warn" : ""));
@@ -1395,11 +1467,16 @@
       tick.title = `Auto-compact threshold (${compactAt}%)`;
       bar.appendChild(tick);
     }
-    pop.appendChild(bar);
+    if (cliEstimate) {
+      pop.appendChild(el("p", "muted", "The connected CLI manages its own context. Its current usage is unavailable. Token totals include all requests."));
+    } else {
+      pop.appendChild(bar);
+    }
 
     const grid = el("div", "u-grid");
     const row = (k, v) => { grid.append(el("span", "", k), el("span", "u-num", v)); };
     if (t) {
+      if (cliEstimate && ctxWin) row("Model capacity", `${fmtK(ctxWin)} tokens`);
       row("Input tokens", fmtK(inTok));
       row("Cached tokens", `${fmtK(cachedTok)}${inTok ? ` (${Math.round((cachedTok / Math.max(1, inTok)) * 100)}%)` : ""}`);
       row("Output tokens", fmtK(outTok));
@@ -1412,7 +1489,7 @@
     }
     pop.appendChild(grid);
 
-    const bd = t && t.breakdown;
+    const bd = !cliEstimate && t && t.breakdown;
     if (bd && (bd.system || bd.instructions || bd.skills || bd.builtin_tools || bd.mcp_tools || bd.conversation)) {
       const bdTitle = el("div", "u-subhead", "Context breakdown (est.)");
       pop.appendChild(bdTitle);
@@ -2091,7 +2168,7 @@
   const SET_GROUPS = [
     ["Workspace", ["Work", "rules", "team", "Browser", "Sounds"]],
     ["AI & Models", ["models", "subscriptions", "providers", "local", "skills", "custom", "memory"]],
-    ["Integrations", ["mcp", "servers", "dbs", "schedules", "hooks"]],
+    ["Integrations", ["plugins", "mcp", "servers", "dbs", "schedules", "workflows", "hooks"]],
     ["System", ["remote", "proxy", "About"]],
   ];
   const SET_KEYWORDS = {
@@ -2104,13 +2181,15 @@
     subscriptions: "claude code anthropic pro max google ai gemini cli antigravity agy kimi moonshot video audio chatgpt openai codex zai z.ai glm zhipu copilot github opencode subscription oauth sign in auto connect efforts quota",
     providers: "api key openai anthropic claude google gemini openrouter groq deepseek byok custom provider",
     local: "ollama lm studio lmstudio gguf llama vram gpu offline download huggingface benchmark unload eject ttl idle memory ram switch",
-    skills: "slash instructions markdown prompt workflow",
+    skills: "slash instructions markdown prompt workflow audit proposals rollback snapshot",
+    plugins: "plugin runtime hooks custom tools slash commands trust project extension",
     custom: "commands agents persona template",
     memory: "facts remember notes persistent",
     mcp: "servers tools oauth stdio http catalog import",
     servers: "ssh remote host linux deploy",
     dbs: "database sql postgres mysql sqlite query",
-    schedules: "cron timer recurring automation background",
+    schedules: "cron timer recurring automation background timezone retries delivery chain",
+    workflows: "webhook hmac github stripe sentry cron automation condition trigger chain crew",
     hooks: "after edit finish script lint format",
     remote: "phone web qr relay mobile",
     proxy: "firewall vpn corporate http socks",
@@ -2442,6 +2521,19 @@
         });
         filters.appendChild(b);
       }
+      state.role = null;
+      for (const [rVal, rLabel] of [[null, "Any role"], ["user", "User"], ["assistant", "Assistant"], ["tool", "Tools"]]) {
+        const b = el("button", "sk-pill", rLabel);
+        b.type = "button";
+        b.dataset.role = rVal == null ? "" : rVal;
+        b.setAttribute("aria-pressed", String(state.role === rVal));
+        b.addEventListener("click", () => {
+          state.role = rVal;
+          for (const x of filters.querySelectorAll("button[data-role]")) x.setAttribute("aria-pressed", String(x === b));
+          runQuery();
+        });
+        filters.appendChild(b);
+      }
 
       const list = el("div", "gs-list");
       const preview = el("pre", "gs-preview");
@@ -2458,7 +2550,7 @@
       const render = () => {
         list.textContent = "";
         if (!state.q.trim()) {
-          list.appendChild(el("div", "gs-empty", "Type keywords to search across all saved conversations (ranked by BM25 + exact phrase + recency, secret-redacted)."));
+          list.appendChild(el("div", "gs-empty", "Instant indexed BM25+ search across all saved conversations. Supports \"exact phrase\", -exclude, file:name, role:user|assistant, project:name, days:7."));
           preview.hidden = true;
           return;
         }
@@ -2493,7 +2585,7 @@
             state.previewText = "Loading excerpt…";
             preview.hidden = false;
             preview.textContent = state.previewText;
-            post({ t: "session_excerpt", id: h.id });
+            post({ t: "session_excerpt", id: h.id, q: state.q.trim() });
             render();
           });
           const goB = el("button", "btn small primary", "Resume");
@@ -2539,7 +2631,7 @@
         state.loading = true;
         render();
         const seq = ++ST.bm25Seq;
-        post({ t: "search_bm25", seq, q, project_only: state.projectOnly, days: state.days });
+        post({ t: "search_bm25", seq, q, project_only: state.projectOnly, days: state.days, role: state.role });
       };
 
       inp.addEventListener("input", () => {
@@ -2879,11 +2971,7 @@
         break;
       case "files_search":
         if (m.seq === ST.mentionSeq && ST.mentionOpen) {
-          const mq = (ST.mentionQuery || "").toLowerCase();
-          const quick = QUICK_MENTIONS.filter((x) => !mq || x.path.startsWith(mq) || x.name.includes(mq));
-          const files = (m.data && m.data.files) || [];
-          ST.mentionItems = [...quick, ...files];
-          drawMention();
+          mentionChoices((m.data && m.data.files) || []);
         }
         if (m.seq === ST.fileSearchSeq) {
           ST.fileList = (m.data && m.data.files) || [];
@@ -2940,7 +3028,7 @@
   };
 
   // Update composer hint with the new power-user shortcuts
-  if ($("hint")) $("hint").textContent = "Enter send · @ files · / commands · Ctrl+K · Ctrl+Shift+D";
+  if ($("hint")) $("hint").textContent = "Enter send · @ models & files · / commands · Ctrl+K · Ctrl+Shift+D";
 
   // Initial sync once booted
   const bootPoll = setInterval(() => {
