@@ -783,6 +783,20 @@ async fn each_ai_can_have_a_browser_window_of_its_own() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// attach() preloads the controller in each document. An idle controller
+// must never create the overlay or simulate motion in a background tab.
+async fn assert_no_background_pointer(b: &Browser) {
+    let state = b.pointer_state().await;
+    if !state.is_null() {
+        assert_eq!(state["on"], false, "{state}");
+        assert_eq!(state["glides"], 0, "{state}");
+        assert_eq!(state["presses"], 0, "{state}");
+        assert!(state["tip"].is_null() && state["name"].is_null(), "{state}");
+    }
+    // Fail even if pointer_state() returned null because the page failed to reply.
+    assert_eq!(b.ask("!window.__lsp || (!window.__lsp.host && !window.__lsp.has)").await, Value::Bool(true));
+}
+
 /// The one test that needs a browser window on the screen, so it is not run with the others:
 /// `cargo test --bin lscode a_tab_gets_its_pointer_only_while_it_is_showing -- --ignored --nocapture`.
 /// It checks that LS Code can tell which tab a person can be looking at, which nothing can be asked
@@ -817,7 +831,7 @@ async fn a_tab_gets_its_pointer_only_while_it_is_showing() {
     let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "click", "name": "Alpha" }, { "do": "click", "name": "Far away" }, { "do": "scroll", "to": "top" }] })).await;
     println!("three steps in the background took {:?}", began.elapsed());
     assert!(ok && t.contains("Clicked ["), "{t}");
-    assert_eq!(b.pointer_state().await, Value::Null, "no pointer was put on the page");
+    assert_no_background_pointer(&b).await;
 
     // A page that changes all the time is told from one that is showing, too.
     let (ok, _) = run(&mut b, json!({ "steps": [{ "do": "open", "url": "busy.html", "new_tab": true }] })).await;
@@ -826,7 +840,7 @@ async fn a_tab_gets_its_pointer_only_while_it_is_showing() {
     assert!(!b.showing_now().await, "a busy page in the background is not showing either");
     let (ok, t) = run(&mut b, json!({ "steps": [{ "do": "click", "name": "Go" }] })).await;
     assert!(ok && t.contains("Busy pressed"), "{t}");
-    assert_eq!(b.pointer_state().await, Value::Null);
+    assert_no_background_pointer(&b).await;
 
     // The tab is brought to the front, as when the user clicks it: now it is showing, and the
     // pointer is drawn. (Where the screen cannot be read, a tab among the others is never known to

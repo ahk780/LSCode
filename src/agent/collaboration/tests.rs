@@ -4,6 +4,7 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod endurance;
+mod restart;
 mod limits;
 mod team_limits;
 mod teamwork;

@@ -73,7 +73,7 @@ pub struct ScheduleRunRecord {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeadlessRunOutcome {
     pub ok: bool,
     pub status: String,
@@ -860,16 +860,112 @@ fn ask_for_run(id: &str) -> Result<(), String> {
     writeln!(f, "{id}").map_err(|e| e.to_string())
 }
 
-fn update(id: &str, f: impl FnOnce(&mut Job)) {
+fn update(id: &str, f: impl FnOnce(&mut Job)) -> bool {
     let _g = SCHEDULE_LOCK.lock().unwrap();
     let mut jobs = load();
     if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
         f(j);
-        let _ = save(&jobs);
+        return save(&jobs).is_ok();
     }
+    false
 }
 
 /// Runs for the life of the background service.
+#[derive(Clone,Copy,Debug,PartialEq,Serialize,Deserialize)]
+enum Phase {Prepared, Running, Result, Delivering, Delivered, Chaining, Complete, Review}
+
+#[derive(Serialize,Deserialize)]
+struct Occurrence {
+    id:String,
+    claimed:u64,
+    phase:Phase,
+    outcome:Option<HeadlessRunOutcome>,
+    attempt:u32,
+    config:String,
+}
+
+fn handoff_path(job:&Job)->PathBuf{
+    home_dir().join(format!("scheduled-{}.handoff",crate::update::sha256_hex(job.id.as_bytes())))
+}
+
+fn handoff_config(job:&Job)->String{
+    crate::update::sha256_hex(serde_json::to_string(&(&job.task,&job.folder,&job.deliver_to,&job.on_success,&job.on_failure)).unwrap().as_bytes())
+}
+
+impl Occurrence {
+    fn prepare(job: &Job, now: u64) -> Self {
+        Self { id: format!("{}-{}", job.id, now), claimed: now, phase: Phase::Prepared, config: handoff_config(job), outcome: None, attempt: 1 }
+    }
+
+    fn store(&mut self, job: &Job, next: Phase) -> bool {
+        self.phase = next;
+        crate::mcp_auth::write_private(&handoff_path(job), &serde_json::to_string(self).unwrap()).is_ok()
+    }
+
+    fn recover(&self, job: &Job) -> Phase {
+        if self.config != handoff_config(job) && self.phase != Phase::Complete {
+            return Phase::Review;
+        }
+        match self.phase {
+            Phase::Running|Phase::Delivering|Phase::Chaining=>Phase::Review,
+            Phase::Result|Phase::Delivered if self.outcome.is_none()=>Phase::Review,
+            phase=>phase
+        }
+    }
+}
+
+fn enabled(job: &Job) -> bool {
+    load().iter().any(|j| j.id == job.id && j.enabled && handoff_config(j) == handoff_config(job))
+}
+
+async fn handoff(job: &Job, run: &mut Occurrence, sessions: Sessions) {
+    let Some(out) = run.outcome.clone() else {
+        return;
+    };
+    if !enabled(job) {
+        return;
+    }
+    let result = out.answer;
+    let label = if job.name.trim().is_empty() { describe_when(&job.when) } else { format!("{} · {}", job.name, describe_when(&job.when)) };
+    if run.phase == Phase::Result {
+        let rec = ScheduleRunRecord {
+            at: run.claimed,
+            status: out.status,
+            duration_ms: out.duration_ms,
+            attempt: run.attempt,
+            summary: crate::tools::clip(&result, 400),
+        };
+        if !update(&job.id, |j| {
+            j.last_result = Some(result.clone());
+            j.running = false;
+            if !j.recent_runs.iter().any(|old| old.at == rec.at) {
+                j.recent_runs.insert(0, rec);
+            }
+            j.recent_runs.truncate(MAX_RUN_HISTORY);
+        }) || !enabled(job)
+            || !run.store(job, Phase::Delivering)
+        {
+            return;
+        }
+        let msg = format!("Scheduled task ({label}) in {}:\n{}\n\n{result}", job.folder, crate::tools::clip(&job.task, 200));
+        crate::channels::deliver_targets(&job.deliver_to, out.ok, "schedule", &msg).await;
+        if !run.store(job, Phase::Delivered) {
+            return;
+        }
+    }
+    if run.phase == Phase::Delivered && enabled(job) {
+        let chain = if out.ok { job.on_success.as_ref() } else { job.on_failure.as_ref() };
+        if let Some(act) = chain {
+            if !run.store(job, Phase::Chaining) {
+                return;
+            }
+            crate::workflows::execute_chain_action(act, &label, out.ok, &result, Some(sessions), 0).await;
+        }
+        run.outcome = None;
+        run.store(job, Phase::Complete);
+    }
+}
+
 pub async fn run(sessions: Sessions) {
     let running: Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Arc::default();
     // A run that was under way when the service last stopped is not under way now.
@@ -892,14 +988,62 @@ pub async fn run(sessions: Sessions) {
             let _ = save(&kept);
         }
         for job in all.into_iter().filter(|j| !stale(j, now)) {
-            if missed(&job, now) && !forced.contains(&job.id) {
+            if !job.enabled || running.lock().unwrap().contains(&job.id) {
+                continue;
+            }
+            let mut saved = match std::fs::read(handoff_path(&job)) {
+                Ok(raw) => match serde_json::from_slice::<Occurrence>(&raw) {
+                    Ok(o) => Some(o),
+                    Err(_) => {
+                        update(&job.id, |j| {
+                            j.enabled = false;
+                            j.last_result = Some("Unreadable schedule recovery record. Review before resuming.".into());
+                        });
+                        continue;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => continue,
+            };
+            if let Some(ref mut run) = saved {
+                match run.recover(&job) {
+                    Phase::Review => {
+                        if run.phase == Phase::Review && forced.contains(&job.id) {
+                            saved = None;
+                        } else {
+                            let reason = format!("Occurrence {} interrupted at {:?}. Review effects before requesting a new run.", run.id, run.phase);
+                            if run.phase != Phase::Review {
+                                run.store(&job, Phase::Review);
+                            }
+                            update(&job.id, |j| {
+                                j.enabled = false;
+                                j.running = false;
+                                j.last_result = Some(reason);
+                            });
+                            continue;
+                        }
+                    }
+                    Phase::Result | Phase::Delivered => {
+                        if let Some(_work) = crate::daemon::begin_work() {
+                            handoff(&job, run, sessions.clone()).await;
+                        }
+                        continue;
+                    }
+                    Phase::Complete => {
+                        saved = None;
+                    }
+                    Phase::Prepared => {}
+                    _ => unreachable!(),
+                }
+            }
+            if saved.is_none() && missed(&job, now) && !forced.contains(&job.id) {
                 update(&job.id, |j| {
                     j.last_run = Some(now);
                     j.last_result = Some("Not run: LS Code was not running at that time.".to_string());
                 });
                 continue;
             }
-            let wanted = due(&job, now) || forced.contains(&job.id);
+            let wanted = saved.is_some() || due(&job, now) || forced.contains(&job.id);
             if !wanted || running.lock().unwrap().contains(&job.id) {
                 continue;
             }
@@ -911,11 +1055,20 @@ pub async fn run(sessions: Sessions) {
                 }
                 continue;
             };
-            running.lock().unwrap().insert(job.id.clone());
-            update(&job.id, |j| {
-                j.last_run = Some(now);
+            let mut run = saved.unwrap_or_else(|| Occurrence::prepare(&job, now));
+            if !run.store(&job, Phase::Prepared) || !enabled(&job) {
+                continue;
+            }
+            if !update(&job.id, |j| {
+                j.last_run = Some(run.claimed);
                 j.running = true;
-            });
+            }) {
+                continue;
+            }
+            if !run.store(&job, Phase::Running) {
+                continue;
+            }
+            running.lock().unwrap().insert(job.id.clone());
             let (sessions, running) = (sessions.clone(), running.clone());
             tokio::spawn(async move {
                 let _at_work = at_work;
@@ -929,6 +1082,9 @@ pub async fn run(sessions: Sessions) {
                 };
                 let mut used_attempt = 1u32;
                 for attempt in 1..=max_attempts {
+                    if !enabled(&job) {
+                        break;
+                    }
                     used_attempt = attempt;
                     final_out = run_job_detailed(&sessions, &job).await;
                     if final_out.ok || attempt >= max_attempts {
@@ -937,27 +1093,12 @@ pub async fn run(sessions: Sessions) {
                     let wait = job.retry_backoff_secs.max(5).saturating_mul(1u64 << (attempt - 1).min(4)).min(900);
                     tokio::time::sleep(Duration::from_secs(wait)).await;
                 }
-                let result = final_out.answer.clone();
-                let rec = ScheduleRunRecord {
-                    at: crate::history::now(),
-                    status: final_out.status.clone(),
-                    duration_ms: final_out.duration_ms,
-                    attempt: used_attempt,
-                    summary: crate::tools::clip(&result, 400),
-                };
-                update(&job.id, |j| {
-                    j.last_result = Some(result.clone());
-                    j.running = false;
-                    j.recent_runs.insert(0, rec);
-                    j.recent_runs.truncate(MAX_RUN_HISTORY);
-                });
-                let label = if job.name.trim().is_empty() { describe_when(&job.when) } else { format!("{} · {}", job.name, describe_when(&job.when)) };
-                let msg = format!("Scheduled task ({label}) in {}:\n{}\n\n{result}", job.folder, crate::tools::clip(&job.task, 200));
-                crate::channels::deliver_targets(&job.deliver_to, final_out.ok, "schedule", &msg).await;
-                let chain = if final_out.ok { job.on_success.as_ref() } else { job.on_failure.as_ref() };
-                if let Some(act) = chain {
-                    crate::workflows::execute_chain_action(act, &label, final_out.ok, &result, Some(sessions.clone()), 0).await;
+                run.attempt = used_attempt;
+                run.outcome = Some(final_out);
+                if run.store(&job, Phase::Result) {
+                    handoff(&job, &mut run, sessions).await;
                 }
+                update(&job.id, |j| j.running = false);
                 running.lock().unwrap().remove(&job.id);
             });
         }
@@ -1193,6 +1334,96 @@ mod tests {
         assert!(parse_when_at(&["once", "2026-11-17", "12:00"], noon).unwrap_err().contains("passed"));
         assert!(parse_when_at(&["once", "2029-01-01", "12:00"], noon).is_err() && parse_when_at(&["once", "2026-11-19"], noon).is_err() && parse_when_at(&["once", "soon"], noon).is_err());
         assert_eq!(describe_when(&When::Once { at: noon }), "once 2026-11-18 12:00");
+    }
+
+    // The child exits abruptly after writing the same durable records used by
+    // a claim, result or send. Use a separate test home and no channel targets.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn roadmap_recovery_after_interrupted_process() {
+        let now = crate::history::now();
+        if let Some(home) = std::env::var_os("LSCODE_TEST_SCHEDULE_CRASH_HOME") {
+            let dir = PathBuf::from(home);
+            assert!(dir.parent() == Some(std::env::temp_dir().as_path()));
+            assert!(dir.file_name().unwrap().to_string_lossy().starts_with("lscode-crash-"));
+            crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(dir));
+            let mut jobs = Vec::new();
+            for (id, phase) in [
+                ("claimed", Phase::Running), ("result", Phase::Result), ("send", Phase::Delivering),
+                ("sent", Phase::Delivered), ("paused", Phase::Prepared), ("chain", Phase::Chaining),
+            ] {
+                let mut j = job(When::Every { minutes: 1440 }, now, Some(now));
+                j.id = id.into();
+                j.running = phase == Phase::Running;
+                j.enabled = id != "paused";
+                let mut run = Occurrence::prepare(&j, now);
+                if !matches!(phase, Phase::Running | Phase::Prepared) {
+                    run.outcome = Some(HeadlessRunOutcome { ok: true, status: "done".into(), answer: "saved result".into(), errors: vec![], duration_ms: 12 });
+                }
+                assert!(run.store(&j, phase));
+                if id == "send" {
+                    std::fs::write(home_dir().join("simulated-delivery"), "sent once").unwrap();
+                }
+                jobs.push(j);
+            }
+            save(&jobs).unwrap();
+            std::process::exit(23);
+        }
+        let dir = std::env::temp_dir().join(format!("lscode-crash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "schedule::tests::roadmap_recovery_after_interrupted_process"])
+            .env("LSCODE_TEST_SCHEDULE_CRASH_HOME", &dir).output().unwrap();
+        assert_eq!(child.status.code(), Some(23), "{child:?}");
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.clone()));
+        // Run two real scheduler ticks on the paused Tokio clock.
+        assert!(tokio::time::timeout(Duration::from_secs(45), run(Default::default())).await.is_err());
+        let restored = load();
+        assert_eq!(restored.len(), 6);
+        for j in restored {
+            let state: Occurrence = serde_json::from_slice(&std::fs::read(handoff_path(&j)).unwrap()).unwrap();
+            assert!(!j.running);
+            match j.id.as_str() {
+                "result" => {
+                    assert_eq!(state.phase, Phase::Complete);
+                    assert_eq!(j.recent_runs.len(), 1);
+                    assert_eq!(j.last_result.as_deref(), Some("saved result"));
+                }
+                "sent" => assert_eq!(state.phase, Phase::Complete),
+                "paused" => assert!(!j.enabled && state.phase == Phase::Prepared),
+                "claimed" | "send" | "chain" => {
+                    assert!(!j.enabled && state.phase == Phase::Review);
+                    assert!(j.last_result.unwrap().contains("Review effects"));
+                    assert!(j.recent_runs.is_empty());
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("simulated-delivery")).unwrap(), "sent once");
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recover_only_safe_handoffs() {
+        let mut j = job(When::Every { minutes: 5 }, 100, None);
+        let mut run = Occurrence::prepare(&j, 400);
+        assert_eq!(run.id, Occurrence::prepare(&j, 400).id);
+        assert_eq!(run.recover(&j), Phase::Prepared);
+        for phase in [Phase::Running, Phase::Delivering, Phase::Chaining] {
+            run.phase = phase;
+            assert_eq!(run.recover(&j), Phase::Review);
+        }
+        run.outcome = Some(HeadlessRunOutcome { ok: true, status: "done".into(), answer: "result".into(), errors: vec![], duration_ms: 30 });
+        for phase in [Phase::Result, Phase::Delivered, Phase::Complete] {
+            run.phase = phase;
+            let reload: Occurrence = serde_json::from_slice(&serde_json::to_vec(&run).unwrap()).unwrap();
+            assert_eq!(reload.recover(&j), phase);
+        }
+        run.phase = Phase::Delivered;
+        j.task.push('!');
+        assert_eq!(run.recover(&j), Phase::Review);
+        j.enabled = false;
+        assert!(!due(&j, 800));
     }
 
     #[test]

@@ -80,6 +80,12 @@ const RULES: &[(&str, Level, &str)] = &[
     ("blur-overuse", Level::Consider, "Blurred glass on many surfaces is heavy to draw and hard to read. Keep it to one layer, such as a sticky header."),
 ];
 
+impl Report {
+    pub(crate) fn has_errors(&self) -> bool {
+        self.findings.iter().any(|f| rule(f.rule).0 == Level::Must)
+    }
+}
+
 fn rule(name: &str) -> (Level, &'static str) {
     RULES.iter().find(|r| r.0 == name).map(|r| (r.1, r.2)).unwrap_or((Level::Consider, ""))
 }

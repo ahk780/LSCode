@@ -357,6 +357,7 @@ fn event_kind(ev: &Event) -> &'static str {
         Event::TurnFinished(_) => "turn_finished",
         Event::Usage(_) => "usage",
         Event::State(_) => "state",
+        Event::Verification(_) => "verification",
         Event::Checkpoints(_) => "checkpoints",
         Event::Mcp(_) => "mcp",
         Event::Skills(_) => "skills",
@@ -634,6 +635,7 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             s.handle.send(Command::Submit(content.to_string()));
             let mut answer = String::new();
             let mut clear_on_next_text = false;
+            let mut checks = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             let timeout_secs = body.get("timeout_secs").and_then(Value::as_u64).unwrap_or(300).clamp(5, 1800);
             let res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
@@ -656,6 +658,7 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                                 clear_on_next_text = false;
                             }
                         }
+                        Event::Verification(rows) => checks = rows.clone(),
                         Event::Error(e) => errors.push(e.clone()),
                         Event::TurnFinished(end) => return Some(*end),
                         _ => {}
@@ -672,7 +675,11 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 Err(_) => "timeout",
             };
             let usage = s.shared.lock().unwrap().current.usage().cloned();
-            (200, json!({ "session_id": id, "status": status, "answer": answer.trim(), "errors": errors, "usage": usage }))
+        let measured = usage.clone().unwrap_or_default().measured();
+            (
+                200,
+                json!({ "session_id": id, "status": status, "answer": answer.trim(), "errors": errors, "usage": usage, "schema_version":2, "verification":checks,"verified":crate::agent::Proof::verified(status, &checks),"measured_usage":measured }),
+            )
         }
         ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/permissions") => {
             let id = &p["/v1/sessions/".len()..p.len() - "/permissions".len()];
@@ -1806,6 +1813,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(proj.join("src/lib.rs"), "pub fn answer() -> i32 { 1 }\n").unwrap();
+        // This fixture promises behavioral verification, so run a real assertion.
+        std::fs::create_dir_all(proj.join("tests")).unwrap();
+        std::fs::write(proj.join("tests/answer.rs"), "#[test] fn answer(){ assert_eq!(verify_ans_demo::answer(),42); }").unwrap();
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
         let _guard = HomeGuard;
 
@@ -1966,6 +1976,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res["status"], "done", "auto-verification should succeed: {res}");
+        assert_eq!(res["verified"], true, "{res}");
+        assert!(res["measured_usage"]["usage_known"].is_boolean());
         assert_eq!(res["answer"], "Updated answer() to return 42.", "successful auto-verification must NOT erase the SDK final answer: {res}");
         assert_eq!(res["errors"].as_array().map(|a| a.len()), Some(0), "{res}");
 

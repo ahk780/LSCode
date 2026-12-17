@@ -192,3 +192,22 @@ export async function connectOrSpawn(options = {}) {
   const srv = await createServer(options);
   return { ...srv, spawned: true };
 }
+
+/** Run a typed Markdown runbook through the local headless process. */
+export function runRecipe(name, inputs, options = {}) {
+  const args = ["-p", "/run " + name, "--output", "json", "--input-json", JSON.stringify(inputs)];
+  if (options.outputSchema) args.push("--output-schema", options.outputSchema);
+  if (options.validateOnly) args.push("--validate-only");
+  if (options.repairOutput) args.push("--repair-output");
+  return new Promise((resolve,reject) => {
+    const child = spawn(options.binary || "lscode", args, {cwd: options.cwd, windowsHide: true, stdio: ["ignore","pipe","pipe"]});
+    let data = "", err = "";
+    child.stdout.setEncoding("utf8").on("data", part => data += part);
+    child.stderr.setEncoding("utf8").on("data", part => err += part);
+    child.on("error",reject);
+    child.on("close", code => {
+      if (code) return reject(new Error(data || err));
+      try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+    });
+  });
+}

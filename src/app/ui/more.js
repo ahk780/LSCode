@@ -1300,6 +1300,14 @@ function drawSkillsSection(box, raw) {
       const top = el("div", "ms-title-row");
       top.append(el("span", "n", p.title || p.skill_name), el("span", "sk-badge", String(p.kind || "proposal").toUpperCase()));
       info.append(top, el("div", "d", p.reason || ""));
+      if (p.draft_body) {
+        const details = el("details");
+        const sources = p.source_runs || [];
+        const diff = p.draft_body.split("\n").map(line => "+ " + line).join("\n");
+        details.append(el("summary", "", "Review proposed additions · " + (p.scope || "project")),
+          el("pre", "", diff), el("div", "d", sources.join(", ")));
+        info.append(el("div", "d", sources.length + " source runs · " + (p.trial || "No comparative trial")), details);
+      }
       const chips = el("div", "chips");
       chips.append(
         button("Approve", () => act("skill_proposal_approve", { id: p.id }), "primary"),

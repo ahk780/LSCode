@@ -1048,6 +1048,11 @@ impl App {
             Event::Repeat(r) => {
                 self.state.repeat = r;
             }
+            Event::Verification(rows) => {
+                for r in rows {
+                    self.push(Kind::Notice(crate::tools::clip(&format!("{} {} · {} {}", r.id, r.status, r.cwd, r.command), 78)));
+                }
+            }
             Event::Checkpoints(c) => self.checkpoints = c,
             Event::Mcp(m) => self.mcp = m,
             Event::Skills(s) => {

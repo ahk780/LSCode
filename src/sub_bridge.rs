@@ -144,6 +144,8 @@ fn is_read_only_tool(name: &str, mcp_ro: &HashSet<String>, plugin_ro: &HashSet<S
             | "web_fetch"
             | "lsp"
             | "session_search"
+            | "read_evidence"
+            | "reference_read"
             | "skill"
             | "design_check"
             | "channel_contacts"
@@ -459,7 +461,7 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
     } else if inp.native_mcp {
         out.push_str("\n## LS Code Live Tools (MCP Server `lscode`)\n");
         out.push_str("The `lscode` MCP server is connected live to this LS Code session. Call its MCP tools directly for ANY LS Code feature (saved servers, saved databases, LS Code browser, messaging channels, 3-tier memory, past session search, skills, repo_map, LSP, schedules, workflows, crews, LS Code MCP servers, and runtime plugins).\n");
-        if !inp.tool_names.is_empty() {
+        if !inp.tool_names.is_empty() && (inp.tool_names.len() <= 40 || std::env::var_os("LSCODE_FULL_TOOLS").is_some()) {
             out.push_str("Available `lscode` MCP tools: ");
             out.push_str(&inp.tool_names.join(", "));
             out.push('\n');

@@ -40,3 +40,7 @@ export interface ConnectedOrSpawnedServer {
 export function signWebhookBody(secret: string, body: string | Uint8Array): string;
 export function createServer(options?: CreateServerOptions): Promise<ManagedServer>;
 export function connectOrSpawn(options?: ConnectOrSpawnOptions): Promise<ConnectedOrSpawnedServer>;
+
+export function runRecipe(name: string, inputs: Record<string, unknown>, options?: {
+  binary?: string; cwd?: string; outputSchema?: string; validateOnly?: boolean; repairOutput?: boolean;
+}): Promise<Record<string, unknown>>;

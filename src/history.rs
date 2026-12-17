@@ -431,41 +431,83 @@ pub fn save_in(d: &Path, s: &Saved) -> Result<(), String> {
 /// The most one session's word-for-word record may grow to.
 const MAX_ARCHIVE_BYTES: u64 = 40 * 1024 * 1024;
 
+pub(crate) fn journal_file(id: &str) -> PathBuf {
+    file(id).with_extension("rewind")
+}
+
 fn archive_file(id: &str) -> PathBuf {
     file(id).with_extension("history.jsonl")
 }
 
 /// Adds messages that are about to be summarized away to the session's word-for-word record: one
 /// message per line. The model is told where it is, so an exact earlier detail can be looked up.
-pub fn archive(id: &str, messages: &[Msg]) -> Result<PathBuf, String> {
-    use std::io::Write;
-    let d = dir();
-    std::fs::create_dir_all(&d).map_err(|e| format!("could not create {}: {e}", d.display()))?;
+pub fn archive(id: &str, messages: &[Msg]) -> Result<(PathBuf, String), String> {
     let path = archive_file(id);
-    if std::fs::metadata(&path).map(|m| m.len() > MAX_ARCHIVE_BYTES).unwrap_or(false) {
-        return Ok(path);
-    }
-    let mut out = String::new();
-    for m in messages {
-        // Pictures are large and useless as text; a note stands in for each.
-        let line = match m {
-            Msg::Images { content, images } => serde_json::to_string(&Msg::User { content: format!("{content} ({} picture{} left out of this record)", images.len(), if images.len() == 1 { "" } else { "s" }) }),
-            other => serde_json::to_string(other),
-        };
-        if let Ok(line) = line {
-            out.push_str(&line);
-            out.push('\n');
+    let note = archive_range(&path, messages, MAX_ARCHIVE_BYTES)?;
+    Ok((path, note))
+}
+
+fn archive_range(path: &Path, messages: &[Msg], limit: u64) -> Result<String, String> {
+    use std::io::Write;
+    let save = || -> std::io::Result<(u64, u64, usize)> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut file = opts.open(path)?;
+        let _lock = file.try_lock().map_err(std::io::Error::other)?;
+        let start = std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))?;
+        let (mut end, mut count) = (start, 0);
+        for m in messages {
+            // Pictures are large and useless as text; a note stands in for each.
+            let line = match m {
+                Msg::Images { content, images } => serde_json::to_string(&Msg::User {
+                    content: format!("{content} ({} picture{} left out of this record)", images.len(), if images.len() == 1 { "" } else { "s" }),
+                }),
+                other => serde_json::to_string(other),
+            };
+            let mut line = line?;
+            line.push('\n');
+            if end.saturating_add(line.len() as u64) > limit {
+                break;
+            }
+            if let Err(e) = file.write_all(line.as_bytes()) {
+                let _ = file.set_len(end);
+                return Err(e);
+            }
+            end += line.len() as u64;
+            count += 1;
+        }
+        file.sync_data()?;
+        Ok((start, end, count))
+    };
+    let n = messages.len();
+    let (start, end, count) = save().map_err(|e| format!("Archive error ({e}). Messages [0,{n}) not confirmed saved."))?;
+    let mut note = format!("Archive saved messages [0,{count}) of {n} from this compaction, bytes [{start},{end}).");
+    if count < n {
+        note.push_str(&format!(" Missing [{count},{n}) due to size limit."));
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        // Conversations can contain anything the user pasted; only they may read them.
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let manifest = path.with_extension("coverage");
+    let mut ranges: Vec<serde_json::Value> = std::fs::read(&manifest).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let decisions: Vec<_> = messages
+        .iter()
+        .rev()
+        .filter_map(|m| match m {
+            Msg::User { content } if !content.starts_with('[') => Some(crate::tools::clip(&crate::secrets::redact(content).0, 240)),
+            _ => None,
+        })
+        .take(3)
+        .collect();
+    ranges.push(serde_json::json!({"bytes":[start,end],"saved":count,"total":n,"user_decisions":decisions}));
+    ranges.drain(..ranges.len().saturating_sub(32));
+    if crate::mcp_auth::write_private(&manifest, &serde_json::to_string(&ranges).unwrap()).is_err() {
+        note.push_str(" Coverage manifest unavailable.");
     }
-    f.write_all(out.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    Ok(path)
+    Ok(note)
 }
 
 /// When a session's file was last written, as the file itself says. An engine remembers this after
@@ -644,6 +686,7 @@ pub fn delete(id: &str) -> Result<bool, String> {
     }
     let res = std::fs::remove_file(&path).map(|()| true).map_err(|e| format!("The conversation could not be deleted: {e}"));
     if res.is_ok() {
+        remove_companions(&path);
         let d = dir();
         if let Ok(mut cache) = META_CACHE.lock() {
             cache.remove(&path);
@@ -655,6 +698,12 @@ pub fn delete(id: &str) -> Result<bool, String> {
         remove_fts_entry(&d, &path);
     }
     res
+}
+
+fn remove_companions(path: &Path) {
+    for ext in ["history.jsonl", "history.coverage", "rewind"] {
+        let _ = std::fs::remove_file(path.with_extension(ext));
+    }
 }
 
 fn read_info(path: &Path) -> (Option<SavedInfo>, bool) {
@@ -814,7 +863,7 @@ fn prune_in(d: &Path) {
     files.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, path) in files.into_iter().skip(KEEP) {
         // A session's word-for-word record goes with it.
-        let _ = std::fs::remove_file(path.with_extension("history.jsonl"));
+        remove_companions(&path);
         let _ = std::fs::remove_file(&path);
         if let Ok(mut cache) = META_CACHE.lock() {
             cache.remove(&path);
@@ -2280,4 +2329,31 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn archive_boundaries_and_failed_save() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let p = root.join("test.history.jsonl");
+    let msgs = [Msg::User { content: "sentinel 中".into() }];
+    let len = serde_json::to_vec(&msgs[0]).unwrap().len() as u64 + 1;
+    for available in [0, 1, len - 1, len, len + 1] {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::File::create(&p).unwrap().set_len(MAX_ARCHIVE_BYTES-available).unwrap();
+        let note=archive_range(&p,&msgs,MAX_ARCHIVE_BYTES).unwrap();
+        assert_eq!(note.contains("Missing"),available<len);
+        assert!(p.metadata().unwrap().len()<=MAX_ARCHIVE_BYTES);
+        if available>=len {
+            use std::io::{Seek,Read};
+            let mut f=std::fs::File::open(&p).unwrap();
+            f.seek(std::io::SeekFrom::End(-(len as i64))).unwrap();
+            let mut tail = String::new();
+            f.read_to_string(&mut tail).unwrap();
+            assert!(tail.contains("sentinel 中"));
+        }
+    }
+    std::fs::File::create(&p).unwrap().set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+    assert!(archive_range(&p, &msgs, MAX_ARCHIVE_BYTES).unwrap().contains("Missing [0,1)"));
+    assert!(archive_range(&root, &msgs, 100).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
 }

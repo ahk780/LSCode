@@ -4108,3 +4108,10 @@ button.sub-chip.active.current {
   cursor: pointer;
 }
 .ins-sym-chip:hover { border-color: var(--accent); color: var(--ink); }
+
+.check-panel { flex: none; position: sticky; inset-block-start: 0; z-index: 1; background: var(--bg-1); border-bottom: 1px solid var(--line); padding: 4px 8px; max-height: 40%; overflow: auto; }
+.check-panel summary { cursor: pointer; padding: 6px 4px; font-size: 14px; font-weight: 600; min-height: 32px; }
+.check-panel .check-warning { color: var(--accent); }
+.check-panel .ins-btn { min-height: 32px; height: auto; font-size: 12px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; margin: 2px; }
+.check-panel .check-row { display: block; width: calc(100% - 4px); }
+.check-panel pre { font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; margin: 8px 4px; }

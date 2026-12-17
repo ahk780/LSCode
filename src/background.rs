@@ -14,7 +14,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 /// Output kept per job; older text is dropped from the front.
-const MAX_KEPT: usize = 400_000;
+const MAX_KEPT: usize = 6 * 1024 * 1024;
 const MAX_JOBS: usize = 8;
 
 /// Monotonic ring buffer tracking total bytes ever dropped from the front so `Job.read_to`
@@ -43,6 +43,7 @@ struct Job {
 
 #[derive(Default)]
 struct Inner {
+    evidence: crate::evidence::Store,
     next: u32,
     jobs: BTreeMap<u32, Job>,
 }
@@ -96,7 +97,7 @@ fn append_chunk(output: &Mutex<OutputBuf>, chunk: &str) {
     let mut o = output.lock().unwrap();
     o.text.push_str(chunk);
     // Cap unread background output in memory so noisy dev servers can never exhaust RAM.
-    let cap = MAX_KEPT * 2;
+    let cap = MAX_KEPT + 400_000;
     if o.text.len() > cap {
         let mut cut = o.text.len() - MAX_KEPT;
         while cut < o.text.len() && !o.text.is_char_boundary(cut) {
@@ -108,6 +109,16 @@ fn append_chunk(output: &Mutex<OutputBuf>, chunk: &str) {
 }
 
 impl Jobs {
+    pub fn output_preview(&self, text: &str, limit: usize) -> String {
+        self.0.lock().unwrap().evidence.preview(text, limit)
+    }
+    pub fn clear_evidence(&self) {
+        self.0.lock().unwrap().evidence = Default::default();
+    }
+    pub fn evidence(&self, args: &serde_json::Value) -> Result<String, String> {
+        self.0.lock().unwrap().evidence.read(args)
+    }
+
     /// Starts `cmd` (already set up with its shell, folder and environment) as a job.
     /// Returns its number and what it printed in its first moments.
     pub async fn start(&self, mut cmd: tokio::process::Command, command: &str) -> Result<(u32, String), String> {
@@ -207,7 +218,7 @@ impl Jobs {
             Some(None) => format!("(job {id} was stopped)"),
         };
         let cleaned = crate::tools::clean_shell_output(fresh.trim_end());
-        let clipped = crate::tools::clip_middle(&cleaned, 30_000);
+        let clipped = inner.evidence.preview(&cleaned, 30_000);
         let body = if skipped > 0 && !clipped.is_empty() {
             format!("[... skipped {} bytes of older unread output ...]\n{clipped}", crate::tools::thousands(skipped as u64))
         } else {
@@ -399,9 +410,9 @@ mod tests {
         assert!(first.contains("booting ✓ café 🔥") && first.contains("step 3") && !first.contains('\x1b'), "{first}");
         assert!(jobs.read(1).unwrap().starts_with("No new output."));
 
-        // Flood > 900 KB of multibyte UTF-8 so append_chunk drains the ring buffer past read_to.
+        // Flood the whole ring with multibyte UTF-8 to force a drain past read_to.
         let line = "🔥 café status line — 0123456789abcdef\n";
-        for _ in 0..24_000 {
+        for _ in 0..(MAX_KEPT + 500_000) / line.len() {
             append_chunk(&output, line);
         }
         append_chunk(&output, "\x1b[36mFINAL_TAIL_MARKER ✓\x1b[0m\n");

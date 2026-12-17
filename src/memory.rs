@@ -938,7 +938,10 @@ pub fn prompt_section_for(cwd: &Path, allow_remember: bool) -> String {
         let mut selected: Vec<usize> = Vec::new();
         for idx in order {
             let f = &list[idx].text;
-            if used + f.len() > MAX_PROMPT_CHARS {
+            if list[idx].importance < 5 && (status_topic(f).is_some() || list.len() > 8 && list[idx].importance < 4 && selected.len() >= 3) {
+                continue;
+            }
+            if used + f.len() > MAX_PROMPT_CHARS.min(2200) {
                 continue;
             }
             used += f.len();
@@ -1054,4 +1057,64 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn status_topic(text: &str) -> Option<String> {
+    let low = text.to_lowercase();
+    let (_, suffix) = ["crew check", "job status", "schedule check", "scheduled run", "pipeline was", "pipeline is"]
+        .iter().filter_map(|pat| low.find(pat).map(|pos| (pos, &low[pos + pat.len()..]))).min_by_key(|(pos,_)|*pos)?;
+    let name = suffix.trim_start_matches(|c: char| !c.is_alphanumeric())
+        .split_whitespace().take_while(|w| !matches!(*w,"at"|"was"|"is"|"nothing"|"on"|"still"|"stopped"|"started"|"last"|"failed"|"finished"|"completed"|"since"|"the"))
+        .take(2).collect::<Vec<_>>().join(" ");
+    if !name.is_empty() {return Some(name);}
+    let mut parts = low.split_whitespace();
+    if let Some(previous) = parts.find(|s| s.ends_with("pipeline")) {
+        let prefix = low.split_once(previous).unwrap().0;
+        if let Some(job) = prefix.split_whitespace().last() {
+            return Some(format!("{job} pipeline"));
+        }
+    }
+    Some("crew".into())
+}
+pub fn recall_for_task(root:&Path,query:&str)->String{
+    if query.trim().is_empty(){return String::new();}
+    let low=query.to_ascii_lowercase();
+    let mut hits=search_ranked(root,crate::tools::clip(query,1200).as_str(),None,None,60);
+    hits.sort_by_key(|h|std::cmp::Reverse((h.updated_at,h.number)));
+    let mut jobs=std::collections::HashSet::new();
+    hits.retain(|h|{
+        if h.importance==5{return false;}
+        if let Some(topic)=status_topic(&h.text){
+            return (low.contains(&topic) || (low.contains("status") && topic.split_whitespace().any(|w|w.len()>3 && low.contains(w))) || low=="job status") && jobs.insert(topic);
+        }
+        let words=tokenize(&h.text);
+        tokenize(&low).iter().any(|w|w.len()>4 && words.contains(w))
+    });
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut out = String::new();
+    for h in hits.into_iter().take(6) {
+        let date = chrono::DateTime::from_timestamp(h.updated_at, 0).map(|t| t.date_naive().to_string()).unwrap_or_default();
+        out.push_str(&format!("\n- {:?} #{} (task match, {date}) {}", h.scope, h.number, crate::tools::clip(&h.text, 360)));
+    }
+    if !out.is_empty() {
+        out.insert_str(0, "\nRelevant memory. Use remember to correct, pin (importance 5) or forget these facts.");
+    }
+    out
+}
+
+#[test]
+fn status_is_task_scoped_and_latest() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+    for i in 0..13 {
+        add(Scope::Project, &root, &format!("Crew check Outreach Pipeline stopped at {i}")).unwrap();
+    }
+    assert!(!prompt_section(&root).contains("Crew check"));
+    assert!(!recall_for_task(&root, "research coding assistants").contains("Crew check"));
+    let text = recall_for_task(&root, "Outreach Pipeline status");
+    assert_eq!(text.matches("Crew check").count(), 1);
+    assert!(text.contains("stopped at 12"));
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+    std::fs::remove_dir_all(root).unwrap();
 }

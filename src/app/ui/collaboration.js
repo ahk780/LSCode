@@ -50,20 +50,14 @@ window.collaboration = (() => {
     return m.provider || "LessStrict";
   }
   // Z.AI is API-backed. Other subscription models run via external CLIs.
-  const nativeCli = (m) => !!m && (m.subscription || m.id.startsWith("sub:")) && !m.id.startsWith("sub:zai/");
+  const nativeCli = (m) => m?.helper_cli ?? (!!m && (m.subscription || m.id.startsWith("sub:")) && !m.id.startsWith("sub:zai/"));
   const usesCli = (config) => [config.lead, ...config.members].some((p) => nativeCli(find(p.model)));
-  const canRead = (m) => !!m?.capabilities?.tools && !nativeCli(m);
+  const canRead = (m) => m?.helper_reader ?? (!!m?.capabilities?.tools && !nativeCli(m));
   const canEdit = (p) => canRead(find(p.model)) && !["Researcher", "Reviewer"].includes(p.role);
   const planMode = () => S.state?.mode === "plan";
   const assignment = (p) => ((p.role ? p.role + ". " : "") + p.assignment.trim()).trim();
-  function price(m) {
-    const pricing = m?.pricing;
-    if (!m) return "Unavailable";
-    if (m.free) return "Free offer";
-    if (m.local || m.subscription) return m.local ? "Local compute" : "Subscription quota";
-    if (!pricing?.input_per_1m && !pricing?.output_per_1m) return "Price unavailable";
-    return `$${pricing.input_per_1m} in / $${pricing.output_per_1m} out per 1M tokens`;
-  }
+  const price = modelCost;
+
   function brand(model) {
     const b = modelBrand(find(model) || { id: model });
     const icon = el("span", `m-brand ${b.cls}`, b.glyph);
@@ -502,7 +496,9 @@ window.collaboration = (() => {
     };
     const suggest = button("Suggest helpers", () => {
       const used = new Set([config.lead, ...config.members].map((p) => p.model));
-      const candidates = ranked($("input").value, config).filter(({ m }) => !used.has(m.id));
+      const task = $("input").value;
+      const localOnly = [...used].every(id => id.startsWith("local:"));
+      const candidates = ranked(task, config).filter(({ m }) => !used.has(m.id) && (!localOnly || m.id.startsWith("local:")));
       const next = candidates.slice(0, Math.min(2, MAX_MEMBERS - config.members.length));
       if (!next.length) return fail("All available models are already selected. Select a model again to give it another role.", findModel);
       const count = config.members.length + next.length + 1;
@@ -512,7 +508,10 @@ window.collaboration = (() => {
         config.members.push(candidate);
       });
       drawMembers();
-      suggestion.textContent = "Suggested roles and effort use your prompt, tool support, time and known prices. Adjust them before sending.";
+      const disputed = /\b(disagree|conflict|failed|failure|unresolved|regression|missing check|irreversible|migration|data loss)\b/i.test(task);
+      suggestion.textContent = disputed
+        ? "An independent review may help with this risk. Add further review if findings disagree. Check model prices before sending."
+        : "For a routine task the lead can start alone. Add review if a check fails or evidence conflicts. These suggestions are optional.";
     }, "collab-link", "collab-suggest");
     const suggestion = el("div", "collab-note");
     suggestion.setAttribute("role", "status");
@@ -590,8 +589,21 @@ window.collaboration = (() => {
     const previewDetails = el("details", "collab-destinations");
     const previewTitle = el("summary", "", "Preview sharing and prices");
     previewDetails.append(previewTitle, preview);
-    const warning = el("div", "collab-cli", "Native CLI permissions apply. CLI helpers start in a temporary folder and may use their own tools.");
+    const warning = el("div", "collab-cli", "Native CLI permissions apply. CLI helpers receive the brief in a temporary folder, with no LS Code tools. They cannot verify live sources.");
     sharing.append(el("strong", "", "What helpers receive"), permissions, warning, context, previewDetails);
+    const scopeNote = el("div", "collab-scope");
+    scopeNote.setAttribute("role", "status");
+    const prepare = button("Prepare source brief", () => {
+      previewDetails.open = true;
+      const field = $("input");
+      const brief = "\nSources and excerpts for helpers\n- ";
+      if (!field.value.includes(brief)) field.value += brief;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      editTeam(config);
+      closeDialog();
+      queueMicrotask(() => field.focus());
+    }, "collab-link");
+    prepare.title = "Add a space for sources to your unsent task. Check the recipients before sending.";
     function updateSharing() {
       const allow = config.share_workspace && !planMode() && config.members.some(canEdit);
       if (!allow) config.parallel_edits = false;
@@ -605,9 +617,18 @@ window.collaboration = (() => {
       checks.parallel_edits.disabled = !allow;
       for (const [k, box] of Object.entries(checks)) box.checked = config[k];
       warning.hidden = !usesCli(config);
+      const readers = config.share_workspace ? config.members.filter(p => canRead(find(p.model))).length : 0;
+      const recipients = config.members.map(p => find(p.model));
+      const costs = [...new Set(recipients.map(price))];
+      const summary = config.members.length + (config.members.length === 1 ? " helper" : " helpers") +
+        " · " + readers + " with LS Code repository tools" +
+        (readers ? "" : " · Brief only") + (config.share_workspace ? " · Shared excerpts" : "") +
+        (costs.length ? " · " + (costs.length > 2 ? "Mixed rates" : costs.join(" · ")) : "");
+      if (scopeNote.textContent !== summary) scopeNote.textContent = summary;
+      prepare.hidden = !config.members.length || readers > 0;
       const access = !config.share_workspace ? "LS Code shares no project excerpts and provides no tools to helpers."
         : config.parallel_edits ? "Divide the work lets eligible helpers edit separate Git copies."
-        : "LS Code gives helpers read-only access.";
+         : readers ? "Eligible helpers can read project files." : "Only the lead can inspect repository files.";
       const files = S.attached.length ? " Media goes to the lead. Helpers with project context may see attachment paths." : "";
       context.textContent = [
         "Helpers share the task, assignments and findings.",
@@ -632,7 +653,9 @@ window.collaboration = (() => {
           : config.parallel_edits && canEdit(p) ? "Isolated edits" : "Read only";
         const line = el("p");
         const scope = [access, i && config.share_history && "Recent chat", i && config.share_draft && coordinated && "Lead questions",
-          i && config.share_draft && "Draft for review", price(m)].filter(Boolean);
+          i && config.share_draft && "Draft for review",
+          i && (readers && canRead(m) ? "Investigation and review · scoped reads, web when enabled · no shell" : "All phases · supplied material only · no shell"),
+          price(m)].filter(Boolean);
         line.append(el("b", "", `${name(p.model)} → ${destination(m)}`), el("span", "", scope.join(" · ")));
         preview.append(line);
       });
@@ -826,7 +849,8 @@ window.collaboration = (() => {
         saved.scrollIntoView({ block: "nearest" });
       }, "collab-link"),
     );
-    $("modal-actions").prepend(error, shortcuts);
+    $("modal-actions").prepend(error, scopeNote, shortcuts);
+    shortcuts.append(prepare);
     if (focusSharing) {
       previewDetails.open = true;
       previewTitle.focus();

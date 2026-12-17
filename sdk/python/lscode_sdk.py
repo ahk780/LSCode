@@ -722,3 +722,20 @@ def connect_or_spawn(
         except Exception:
             pass
     return LSCodeServer(token=token, **server_kwargs).start()
+
+
+def run_recipe(name: str, inputs: Dict[str, Any], *, binary: str = "lscode",
+               cwd: Optional[str] = None, output_schema: Optional[str] = None,
+               validate_only: bool = False, repair_output: bool = False) -> Dict[str, Any]:
+    """Run a typed Markdown runbook through the local headless process."""
+    argv = [binary, "-p", "/run " + name, "--output", "json", "--input-json", json.dumps(inputs)]
+    if output_schema:
+        argv += ["--output-schema", output_schema]
+    if validate_only:
+        argv.append("--validate-only")
+    if repair_output:
+        argv.append("--repair-output")
+    proc = subprocess.run(argv, cwd=cwd, capture_output=True, encoding="utf-8")
+    if proc.returncode:
+        raise ValueError(proc.stdout or proc.stderr)
+    return json.loads(proc.stdout)

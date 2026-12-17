@@ -218,3 +218,71 @@ async fn peer_feedback_can_produce_a_real_second_patch_without_reapplying_other_
     assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap().trim(), "base");
     assert!(!project.join("b.txt").exists());
 }
+
+/// Compare both routing choices with the same offline script. The sampled
+/// responses contain one planted discrepancy and one directed question.
+#[tokio::test]
+async fn dispute_focus_keeps_initial_sources_and_reduces_calls() {
+    const ARM: &str = "LSCODE_TEST_TEAM_VARIANT";
+    if std::env::var_os(ARM).is_none() {
+        let mut measured = Vec::new();
+        for arm in ["focused", "rotation"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let case = format!("{}::dispute_focus_keeps_initial_sources_and_reduces_calls", module_path!().split_once("::").unwrap().1);
+            command.args(["--exact", &case, "--nocapture"]).env(ARM, arm).env_remove("LSCODE_FULL_ROTATION");
+            if arm == "rotation" {
+                command.env("LSCODE_FULL_ROTATION", "1");
+            }
+            let child = command.output().unwrap();
+            let text = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{text} {}", String::from_utf8_lossy(&child.stderr));
+            let line = text.lines().find_map(|line| line.strip_prefix("MEASURE ")).unwrap();
+            println!("{arm} {line}");
+            measured.push(line.split_whitespace().next().unwrap().parse::<usize>().unwrap());
+        }
+        assert!(measured[0] < measured[1], "{measured:?}");
+        return;
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    fn study(req: &Value) -> (Value, u64) {
+        let s = req["messages"].to_string();
+        if s.contains(INTEGRATE) {
+            return (reply("Checked."), 1);
+        }
+        if s.contains("Coordinate the following task") {
+            let jobs: Vec<_> = (1..=8).map(|n| json!({"member":n,"task":format!("Inspect unit {n}.")})).collect();
+            return (reply(&json!(jobs).to_string()), 1);
+        }
+        if s.contains("Team peer check") || s.contains("Team revision") || s.contains("Lead draft (unverified)") {
+            return (reply("Evidence consistent."), 3);
+        }
+        let i = (0..=8).find(|n| s.contains(&format!("Your role is #{n}."))).unwrap_or(0);
+        let report = format!(
+            "{}\nSource: unit{i}.rs:17\n{}\n{}",
+            "測".repeat(2500),
+            "ب".repeat(2500),
+            if i == 1 { "Conflict in the expected limit.\nASK #2: Verify the limit?" } else { "Confirmed." }
+        );
+        (reply(&report), 5)
+    }
+    let mut h = harness(study, PermissionMode::Plan, false).await;
+    let mut c = config("auto");
+    c.members = vec![c.members[1].clone(); 8];
+    for (i, m) in c.members.iter_mut().enumerate() {
+        m.assignment = format!("Inspect unit {}.", i + 1);
+    }
+    c.concurrency = Limit::Number(4);
+    let start = std::time::Instant::now();
+    h.handle.send(cmd(c));
+    h.end(TurnEnd::Done).await;
+    let requests = h.seen.requests.lock().unwrap();
+    let handoff = requests.iter().map(|(_,req)|req["messages"].to_string()).find(|text|text.contains(INTEGRATE))
+        .expect("Integration handoff");
+    let evidence = handoff.split_once(INTEGRATE).unwrap().1.split_once("[End collaboration evidence]").unwrap().0;
+    for i in 0..=8 {
+        assert!(evidence.contains(&format!("unit{i}.rs:17")), "missing unit {i}: {:?}", evidence.split("id=").skip(1).map(|v|v.chars().take(110).collect::<String>()).collect::<Vec<_>>());
+    }
+    assert!(evidence.contains("Verify the limit?"));
+    assert!(evidence.chars().count() < 36000);
+    println!("MEASURE {} calls, {} ms, 9 source locators, 1 discrepancy", requests.len(), start.elapsed().as_millis());
+}

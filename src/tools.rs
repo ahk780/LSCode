@@ -28,7 +28,8 @@ const MAX_LINE_CHARS: usize = 2000;
 const MAX_READ_CHARS: usize = 60_000;
 const MAX_GREP_CHARS: usize = 30_000;
 const MAX_OUTPUT_CHARS: usize = 30_000;
-const MAX_SHELL_STREAM_BYTES: usize = 1_048_576;
+pub(crate) const SHELL_NO_OUTPUT: &str = "(finished with no output)";
+const MAX_SHELL_STREAM_BYTES: usize = 9 * 1024 * 1024;
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
 const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
 
@@ -191,6 +192,9 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Subfolder to map (default: project root)." },
+                    "cursor": {"type":"string","description":"Continuation from the preceding page. Repeat path and query."},
+                    "query": {"type":"string","description":"Prioritize this symbol, file, or import."},
+                    "edited": {"type":"array","items":{"type":"string"},"description":"Recently edited paths relative to map root."},
                     "max_files": { "type": "integer", "description": "Max source files to include symbols for (default 45, up to 120)." }
                 }
             }),
@@ -1248,6 +1252,180 @@ fn render_file_slice(args: &Value, p: &Path, file_len: u64, mut reader: impl Buf
     Ok(out)
 }
 
+pub(crate) type Snapshot = std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+pub(crate) fn snapshot(paths: impl IntoIterator<Item = PathBuf>) -> Result<Snapshot, String> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let bytes = match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() <= 20 * 1024 * 1024 => Some(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                _ => return Err(format!("Cannot safely snapshot {} (link, oversized or unreadable file).", path.display())),
+            };
+            Ok((path, bytes))
+        })
+        .collect()
+}
+
+pub(crate) fn unchanged(base: &Snapshot) -> Result<(), String> {
+    for (path, bytes) in base {
+        let current = snapshot([path.clone()])?;
+        if &current[path] != bytes {
+            let preview = diff_text(
+                &String::from_utf8_lossy(bytes.as_deref().unwrap_or_default()),
+                &String::from_utf8_lossy(current[path].as_deref().unwrap_or_default()),
+                &path.display().to_string(),
+            );
+            return Err(format!(
+                "Conflict in {}. The file changed. Review the current diff before retrying.\n{}",
+                path.display(),
+                crate::secrets::redact(&clip(&preview, 1200)).0
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn replace_image(path: &Path, bytes: &Option<Vec<u8>>) -> Result<(), String> {
+    match bytes {
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
+        Some(data) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let tmp = path.with_file_name(format!(".lscode-{}.tmp", uuid::Uuid::new_v4()));
+            let write = || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut out = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+                out.write_all(data)?;
+                out.sync_all()?;
+                drop(out);
+                if let Ok(meta) = path.metadata() {
+                    std::fs::set_permissions(&tmp, meta.permissions())?;
+                }
+                std::fs::rename(&tmp, path)
+            };
+            let result = write();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            result.map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Apply the checked set only. Never roll back paths we did not write, or a
+/// new change that appeared between our successful write and a later error.
+/// Show three versions of each unresolved hunk without committing the user's side.
+/// Use the first and last differing lines so large unchanged prefixes do not hide the conflict.
+pub(crate) fn merge_preview(base: &Snapshot, target: &Snapshot) -> String {
+    let mut out = String::new();
+    for (p, original) in base {
+        let Ok(current) = snapshot([p.clone()]) else {
+            continue;
+        };
+        if current[p] == *original {
+            continue;
+        }
+        let Some(wanted) = target.get(p) else {
+            continue;
+        };
+        let lines = |bytes: &Option<Vec<u8>>| -> Vec<String> {
+            if let Some(bytes) = bytes {
+                if bytes.len() > 1_000_000 || bytes.contains(&0) {
+                    return vec!["[large or binary content]".into()];
+                }
+                String::from_utf8_lossy(bytes).lines().map(str::to_owned).collect()
+            } else {
+                vec!["[absent]".into()]
+            }
+        };
+        let a = lines(&current[p]);
+        let b = lines(original);
+        let c = lines(wanted);
+        let n = a.len().min(b.len()).min(c.len());
+        let start = (0..n).take_while(|&i| a[i] == b[i] && a[i] == c[i]).count();
+        let end = (0..n - start).take_while(|&i| a[a.len() - 1 - i] == b[b.len() - 1 - i] && a[a.len() - 1 - i] == c[c.len() - 1 - i]).count();
+        let excerpt = |lines: &[String]| clip_middle(&lines[start..lines.len() - end].join("\n"), 500);
+        out.push_str(&format!(
+            "\n{} line {} · three-way preview\n<<<<<<< current\n{}\n||||||| last applied\n{}\n=======\n{}\n>>>>>>> requested\n",
+            p.display(),
+            start + 1,
+            excerpt(&a),
+            excerpt(&b),
+            excerpt(&c)
+        ));
+        if out.len() > 4500 {
+            break;
+        }
+    }
+    crate::secrets::redact(&out).0
+}
+
+pub(crate) fn commit(base: &Snapshot, next: &Snapshot) -> Result<(), String> {
+    if base.keys().ne(next.keys()) {
+        return Err("Changed file set. Review again.".into());
+    }
+    unchanged(base)?;
+    let mut applied: Vec<&PathBuf> = vec![];
+    for (p, bytes) in next {
+        if &base[p] == bytes {
+            continue;
+        }
+        let check = || unchanged(&Snapshot::from([(p.clone(), base[p].clone())]));
+        if let Err(why) = check().and_then(|_| replace_image(p, bytes)) {
+            let mut failed = vec![];
+            for old in applied.into_iter().rev() {
+                if unchanged(&Snapshot::from([(old.clone(), next[old].clone())])).and_then(|_| replace_image(old, &base[old])).is_err() {
+                    failed.push(old.display().to_string());
+                }
+            }
+            return Err(format!("Could not apply {} ({why}). Unrecovered files: {failed:?}", p.display()));
+        }
+        applied.push(p);
+    }
+    Ok(())
+}
+
+#[test]
+fn conflict_and_second_write_failure_preserve_edits() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a");
+    let b = dir.join("b/file");
+    std::fs::write(&a, "原\r\n").unwrap();
+    let before = snapshot([a.clone(), b.clone()]).unwrap();
+    let next = Snapshot::from([(a.clone(), Some(b"replace".to_vec())), (b.clone(), Some(vec![1]))]);
+    // The second write must fail after preflight and after the first replacement.
+    let bad = a.join("nested");
+    let mid_base = Snapshot::from([(a.clone(), before[&a].clone()), (bad.clone(), None)]);
+    let mid_next = Snapshot::from([(a.clone(), Some(b"temporary".to_vec())), (bad.clone(), Some(vec![1]))]);
+    let created = dir.join("new");
+    let create = Snapshot::from([(created.clone(), None), (created.join("file"), None)]);
+    let mut fail = create.clone();
+    for image in fail.values_mut() {
+        *image = Some(vec![1]);
+    }
+    assert!(commit(&create, &fail).unwrap_err().contains("Unrecovered files: []"));
+    assert!(!created.exists());
+    assert!(commit(&mid_base, &mid_next).is_err());
+    std::fs::write(dir.join("b"), "occupied").unwrap();
+    assert!(commit(&before, &next).is_err());
+    std::fs::remove_file(dir.join("b")).unwrap();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "原\r\n");
+    std::fs::write(&a, "mine").unwrap();
+    assert!(commit(&before, &next).unwrap_err().contains("Conflict"));
+    let preview = merge_preview(&before, &next);
+    assert!(preview.contains("mine") && preview.contains("原") && preview.contains("replace"));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create the folder {}: {}", parent.display(), io_reason(&e)))?;
@@ -1365,19 +1543,10 @@ pub fn multi_edit_paths(args: &Value, cwd: &Path) -> Vec<PathBuf> {
 
 fn multi_edit(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let staged = stage_multi_edit(args, &ctx.cwd)?;
-    let mut names = Vec::with_capacity(staged.len());
-    let mut written: Vec<(&PathBuf, &String)> = Vec::with_capacity(staged.len());
-    for (p, orig, updated) in &staged {
-        if let Err(e) = write_atomic(p, updated) {
-            // Best-effort rollback of already-written files so multi_edit remains atomic on I/O failure too.
-            for (prev_path, prev_orig) in written.into_iter().rev() {
-                let _ = write_atomic(prev_path, prev_orig);
-            }
-            return Err(e);
-        }
-        written.push((p, orig));
-        names.push(display_path(&ctx.cwd, p));
-    }
+    let names = staged.iter().map(|(p, _, _)| display_path(&ctx.cwd, p)).collect::<Vec<_>>();
+    let before = staged.iter().map(|(p, old, _)| (p.clone(), Some(old.as_bytes().to_vec()))).collect();
+    let next = staged.iter().map(|(p, _, new)| (p.clone(), Some(new.as_bytes().to_vec()))).collect();
+    commit(&before, &next)?;
     let hunk_count = args.get("edits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(staged.len());
     Ok(format!("Applied {hunk_count} edit{} across {} file{}: {}.", if hunk_count == 1 { "" } else { "s" }, names.len(), if names.len() == 1 { "" } else { "s" }, names.join(", ")))
 }
@@ -1990,42 +2159,12 @@ pub fn apply_patch_raw_paths(args: &Value) -> Vec<(String, bool)> {
 }
 
 fn apply_patch(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    let before = snapshot(apply_patch_paths(args, &ctx.cwd).0)?;
     let staged = stage_apply_patch(args, &ctx.cwd)?;
-    // Capture raw original bytes for every touched path so any mid-apply I/O failure rolls back cleanly.
-    let mut originals: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(staged.all_paths.len());
-    for p in &staged.all_paths {
-        let bytes = std::fs::read(p).ok();
-        originals.push((p.clone(), bytes));
-    }
-    let rollback = |originals: &[(PathBuf, Option<Vec<u8>>)]| {
-        for (p, orig) in originals.iter().rev() {
-            match orig {
-                Some(bytes) => {
-                    if let Some(parent) = p.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(p, bytes);
-                }
-                None => {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-    };
-    for (p, content) in &staged.writes {
-        if let Err(e) = write_atomic(p, content) {
-            rollback(&originals);
-            return Err(e);
-        }
-    }
-    for p in &staged.deletes {
-        if p.exists() {
-            if let Err(e) = std::fs::remove_file(p) {
-                rollback(&originals);
-                return Err(format!("Could not delete {}: {}", display_path(&ctx.cwd, p), io_reason(&e)));
-            }
-        }
-    }
+    let mut next=before.clone();
+    for (p,content) in &staged.writes {next.insert(p.clone(),Some(content.as_bytes().to_vec()));}
+    for p in &staged.deletes {next.insert(p.clone(),None);}
+    commit(&before,&next)?;
     Ok(format!("Applied patch ({} operation{}): {}.", staged.report_items.len(), if staged.report_items.len() == 1 { "" } else { "s" }, staged.report_items.join(", ")))
 }
 
@@ -2682,12 +2821,12 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         Some(p) => crate::settings::proxy_secrets(p).iter().fold(text, |t, secret| t.replace(secret.as_str(), "[proxy]")),
         None => text,
     };
-    let text = clip_middle(&text, MAX_OUTPUT_CHARS);
+    let text = ctx.jobs.output_preview(&text, MAX_OUTPUT_CHARS);
     match end {
         End::Cancelled => Err(format!("Stopped by the user.\n{text}").trim_end().to_string()),
         End::TimedOut => Err(format!("The command was stopped after {} seconds without finishing.\n{text}", timeout.as_secs()).trim_end().to_string()),
         End::Done(Err(e)) => Err(format!("The command could not be run: {e}")),
-        End::Done(Ok(status)) if status.success() => Ok(if text.is_empty() { "(finished with no output)".to_string() } else { text }),
+        End::Done(Ok(status)) if status.success() => Ok(if text.is_empty() { SHELL_NO_OUTPUT.to_string() } else { text }),
         End::Done(Ok(status)) => Err(format!("Exit code {}.\n{text}", status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())).trim_end().to_string()),
     }
 }
@@ -3038,6 +3177,52 @@ fn repo_map(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     repo_map_in(&ctx.cwd, args, &ctx.cancel, None)
 }
 
+#[derive(Clone, Default)]
+struct Outline {
+    symbols: Vec<crate::lsp::CodeSymbol>,
+    imports: String,
+    error: Option<&'static str>
+}
+
+// Cache syntax only, keyed by extension and bytes. Never reuse a previous path's access.
+fn outline(path: &Path) -> Arc<Outline> {
+    use sha2::{Digest, Sha256};
+    type Cache = std::collections::HashMap<[u8; 32], Arc<Outline>>;
+    static INDEX: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let missing = |why| Arc::new(Outline { error: Some(why), ..Default::default() });
+    if path.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+        return missing("over 2 MiB outline limit");
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return missing("unreadable text");
+    };
+    let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+    let key: [u8; 32] = Sha256::new().chain_update(&ext).chain_update([0]).chain_update(&text).finalize().into();
+    let cache = INDEX.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let result = Arc::new(Outline {
+        symbols: crate::lsp::extract_symbols_from_text(&ext, &text),
+        imports: text
+            .lines()
+            .map(str::trim)
+            .filter(|l| ["import ", "use ", "from ", "mod ", "pub mod ", "#include "].iter().any(|p| l.starts_with(p)))
+            .take(100)
+            .map(|l| clip(l, 200))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase(),
+        error: None,
+    });
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, result.clone());
+    result
+}
+
 fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Option<ReadFilter>) -> Result<String, String> {
     let root = resolve(cwd, arg_opt_str(args, "path").unwrap_or("."));
     if !root.is_dir() {
@@ -3048,6 +3233,7 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
         .require_git(allowed.is_none())
         .hidden(false)
         .max_depth(Some(7))
+        .sort_by_file_path(|a, b| a.cmp(b))
         .filter_entry(move |e| {
             if allowed.as_ref().is_some_and(|accept| !accept(e.path())) {
                 return false;
@@ -3065,18 +3251,28 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
     let mut dirs_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut total_files = 0usize;
 
-    for entry in walker.flatten() {
+    let mut incomplete = false;
+    let mut size_skips = 0;
+    for item in walker {
+        let Ok(entry) = item else {
+            incomplete = true;
+            continue;
+        };
+        if entry.depth() == 7 && entry.path().is_dir() {
+            incomplete = true;
+        }
         if cancel.is_cancelled() {
             return Err("Stopped.".to_string());
         }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        total_files += 1;
-        if total_files > 4_000 {
+        if total_files == 4_000 {
+            incomplete = true;
             break;
         }
-        let rel = display_path(cwd, entry.path()).replace('\\', "/");
+        total_files += 1;
+        let rel = display_path(&root, entry.path()).replace('\\', "/");
         if let Some(parent) = rel.rsplit_once('/').map(|(d, _)| d) {
             if dirs_seen.len() < 40 {
                 dirs_seen.insert(parent.to_string());
@@ -3097,14 +3293,53 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
             "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart"
         );
         if is_src {
+            if entry.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+                size_skips += 1;
+            }
             all_files.push((path_priority(&rel), rel, entry.path().to_path_buf()));
         }
     }
 
     manifests.sort();
+    let query = arg_opt_str(args, "query").unwrap_or("").trim().to_ascii_lowercase();
+    let edited = args["edited"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    if !query.is_empty() || !edited.is_empty() {
+        let mut remaining = 64 * 1024 * 1024u64;
+        for (rank, rel, path) in &mut all_files {
+            if cancel.is_cancelled() {
+                return Err("Stopped.".into());
+            }
+            let size = path.metadata().map(|m| m.len()).unwrap_or_default();
+            let idx = if size <= remaining && size <= 2 * 1024 * 1024 {
+                remaining -= size;
+                outline(path)
+            } else {
+                Arc::default()
+            };
+            let weight = if !query.is_empty() && idx.symbols.iter().any(|s| s.name.eq_ignore_ascii_case(&query)) {
+                0
+            } else if edited.contains(&rel.as_str()) {
+                1
+            } else if !query.is_empty() && rel.to_ascii_lowercase().contains(&query) {
+                2
+            } else if (!query.is_empty() && idx.imports.contains(&query))
+                || edited.iter().any(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).is_some_and(|s| idx.imports.contains(&s.to_ascii_lowercase())))
+            {
+                3
+            } else {
+                4
+            };
+            *rank = weight * 32 + (*rank).min(31);
+        }
+    }
     all_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut out = format!("Repository map for {} ({total_files}{} files, {} source files)\n", display_path(cwd, &root), if total_files > 4_000 { "+" } else { "" }, all_files.len());
+    let mut out = format!(
+        "Repository map for {} ({total_files}{} files, {} source files)\n",
+        display_path(cwd, &root),
+        if incomplete { "+ partial" } else { "" },
+        all_files.len()
+    );
     if !manifests.is_empty() {
         out.push_str(&format!("\nManifests & instructions:\n- {}\n", manifests.join("\n- ")));
     }
@@ -3113,34 +3348,48 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
         out.push_str(&format!("\nKey directories:\n  {}\n", top_dirs.into_iter().cloned().collect::<Vec<_>>().join(", ")));
     }
     out.push_str("\nSource files & key symbols:\n");
-    let mut chars_used = out.len();
-    for (_, rel, full) in all_files.iter().take(max_files) {
-        let meta_len = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
-        let syms = if meta_len <= 256 * 1024 {
-            let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            std::fs::read_to_string(&full)
-                .ok()
-                .map(|txt| crate::lsp::extract_symbols_from_text(&ext, &txt))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let line = if syms.is_empty() {
-            format!("- {rel}\n")
-        } else {
-            let preview: Vec<String> = syms.iter().take(10).map(|s| format!("{} {}:{}", s.kind, s.name, s.line)).collect();
-            let extra = if syms.len() > 10 { format!(" (+{})", syms.len() - 10) } else { String::new() };
-            format!("- {rel}: {}{extra}\n", preview.join(", "))
-        };
-        if chars_used + line.len() > 14_000 {
-            out.push_str("... (map truncated for token budget — pass `path` to zoom into a subfolder)\n");
+    use std::hash::{Hash,Hasher};
+    let mut hash=std::collections::hash_map::DefaultHasher::new();
+    (&root,&query,&edited,&all_files).hash(&mut hash);
+    let snapshot=format!("{:016x}",hash.finish());
+    let start=match arg_opt_str(args,"cursor") {
+        Some(token)=>token.split_once(':').filter(|(id,_)|*id==snapshot).and_then(|(_,n)|n.parse::<usize>().ok())
+            .filter(|n|*n<all_files.len()).ok_or("Invalid or stale map cursor. Restart from the first page.")?,
+        None=>0
+    };
+    if out.len() > 6000 {
+        out = clip(&out, 1400);
+        out.push_str("\n[headers shortened]\n");
+    }
+    let mut emitted = 0;
+    let mut reason = "row limit";
+    for (_, rel, path) in all_files.iter().skip(start).take(max_files) {
+        let idx = outline(path);
+        let mut syms: Vec<_> = idx.symbols.iter().collect();
+        if !query.is_empty() {
+            syms.sort_by_key(|s| !s.name.eq_ignore_ascii_case(&query));
+        }
+        let mut preview = syms.iter().take(10).map(|s| format!("{} {}:{}", s.kind, s.name, s.line)).collect::<Vec<_>>().join(", ");
+        if syms.len() > 10 {
+            preview.push_str(&format!(" (+{})", syms.len() - 10));
+        }
+        if preview.is_empty() {
+            preview = idx.error.unwrap_or("no lexical symbols").into();
+        }
+        let line = format!("- {}: {}\n", clip(rel, 700), clip(&preview, 600));
+        if emitted > 0 && out.len() + line.len() > 14_000 {
+            reason = "byte limit";
             break;
         }
-        chars_used += line.len();
         out.push_str(&line);
+        emitted += 1;
     }
-    if all_files.len() > max_files {
-        out.push_str(&format!("... and {} more source files (pass `path` or use `glob`/`grep` to inspect).\n", all_files.len() - max_files));
+    let next = start + emitted;
+    let remaining = all_files.len() - next;
+    let more = if remaining > 0 { format!("{reason}, cursor={snapshot}:{next}") } else { "end".to_string() };
+    out.push_str(&format!("Depth 7, size skips {size_skips}, {start} previous, {emitted} emitted, {remaining} more source files ({more}).\n"));
+    if incomplete {
+        out.push_str("Partial scan (4,000 file cap, depth limit or unreadable entries). Narrow path for coverage.\n");
     }
     Ok(out)
 }
@@ -3562,4 +3811,39 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn map_pages_are_disjoint_and_ranked() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let big = root.join("z.rs");
+    std::fs::write(&big, format!("{}fn midpoint() {{}}", "\n".repeat(300000))).unwrap();
+    for i in 0..150 {
+        std::fs::write(root.join(format!("file{i}.rs")), "fn example_function_with_long_name() {}\n".repeat(11)).unwrap();
+    }
+    for limit in [5, 45, 120] {
+        let mut args = json!({"query":"midpoint","max_files":limit});
+        let mut paths = std::collections::HashSet::new();
+        loop {
+            let text = repo_map_standalone(&root, &args).content;
+            if paths.is_empty() {
+                assert!(text.contains("z.rs: fn midpoint"));
+            }
+            for line in text.lines().filter(|s| s.starts_with("- ")) {
+                assert!(paths.insert(line.to_string()));
+            }
+            assert!(text.contains(&format!("{} more source files", 151 - paths.len())));
+            let Some((_, token)) = text.split_once("cursor=") else { break };
+            args["cursor"] = json!(token.split(')').next().unwrap());
+        }
+        assert_eq!(paths.len(), 151);
+    }
+    std::fs::write(&big, "fn renamed(){}").unwrap();
+    assert_eq!(outline(&big).symbols[0].name, "renamed");
+    for i in 151..4001 {
+        std::fs::File::create(root.join(format!("{i}.txt"))).unwrap();
+    }
+    assert!(repo_map_standalone(&root, &json!({})).content.contains("Partial scan"));
+    std::fs::remove_dir_all(root).unwrap();
 }

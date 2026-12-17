@@ -263,7 +263,19 @@ fn percent_decode_path(s: &str) -> String {
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
-type DiagMap = Arc<Mutex<HashMap<String, (Instant, Vec<Diagnostic>)>>>;
+type DiagMap = Arc<Mutex<HashMap<String, (Instant, Vec<Diagnostic>, Option<i32>)>>>;
+fn publish(map: &DiagMap, key: String, version: Option<i32>, list: Vec<Diagnostic>) {
+    let mut map = map.lock().unwrap();
+    if let Some((_, _, Some(existing))) = map.get(&key)
+        && version.is_none_or(|v| v < *existing)
+    {
+        return;
+    }
+    map.insert(key, (Instant::now(), list, version));
+}
+fn identity(d: &Diagnostic) -> (u32, u32, String, String) {
+    (d.line, d.col, d.source.clone(), d.message.clone())
+}
 
 struct LspClient {
     server_id: String,
@@ -371,7 +383,7 @@ impl LspClient {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            diag_r.lock().unwrap().insert(canonical_uri_key(uri), (Instant::now(), list));
+                            publish(&diag_r, canonical_uri_key(uri), params["version"].as_i64().and_then(|n| i32::try_from(n).ok()), list);
                             notify_r.notify_waiters();
                         }
                     }
@@ -492,7 +504,8 @@ impl LspClient {
         Ok(uri)
     }
 
-    async fn wait_diagnostics(&self, uri: &str, since: Instant, wait: Duration) -> Vec<Diagnostic> {
+    async fn wait_diagnostics(&self, uri: &str, _since: Instant, wait: Duration) -> Option<Vec<Diagnostic>> {
+        let expected = self.versions.lock().unwrap().get(uri).map(|(v, _)| *v)?;
         let key = canonical_uri_key(uri);
         let deadline = Instant::now() + wait;
         loop {
@@ -502,9 +515,9 @@ impl LspClient {
             notified.as_mut().enable();
             {
                 let map = self.diagnostics.lock().unwrap();
-                if let Some((at, list)) = map.get(&key) {
-                    if *at >= since {
-                        return list.clone();
+                if let Some((_, list, version)) = map.get(&key) {
+                    if *version == Some(expected) {
+                        return Some(list.clone());
                     }
                 }
             }
@@ -514,7 +527,7 @@ impl LspClient {
             }
             let _ = tokio::time::timeout(remaining.min(Duration::from_millis(250)), notified).await;
         }
-        self.diagnostics.lock().unwrap().get(&key).map(|(_, l)| l.clone()).unwrap_or_default()
+        None
     }
 
     async fn shutdown(&self) {
@@ -574,6 +587,7 @@ async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> O
 /// Manages lazily-started LSP servers for one workspace session.
 #[derive(Default)]
 pub struct LspManager {
+    baseline: Mutex<HashMap<String, Vec<Diagnostic>>>,
     clients: tokio::sync::Mutex<HashMap<String, Arc<LspClient>>>,
     unavailable: tokio::sync::Mutex<HashMap<String, String>>,
     spawn_lock: tokio::sync::Mutex<()>,
@@ -634,13 +648,57 @@ impl LspManager {
 
     /// Automatic post-edit diagnostics: syncs the edited file to its language server (if installed)
     /// and returns a compact formatted diagnostic block when errors or warnings appear.
+    pub async fn baseline(&self, paths: impl Iterator<Item = PathBuf>) {
+        let clients = self.clients.lock().await;
+        let mut baseline = self.baseline.lock().unwrap();
+        for file in paths {
+            let key = canonical_uri_key(&path_to_uri(&file));
+            baseline
+                .entry(key.clone())
+                .or_insert_with(|| clients.values().find_map(|c| c.diagnostics.lock().unwrap().get(&key).map(|(_, list, _)| list.clone())).unwrap_or_default());
+        }
+    }
+    pub fn reset_baseline(&self) {
+        self.baseline.lock().unwrap().clear();
+    }
+
+    pub async fn new_errors(&self, files: &[PathBuf]) -> Vec<String> {
+        let clients = self.clients.lock().await;
+        let mut errors = Vec::new();
+        for p in files {
+            let uri = path_to_uri(p);
+            let key = canonical_uri_key(&uri);
+            for c in clients.values() {
+                let Some((version, _)) = c.versions.lock().unwrap().get(&uri).copied() else {
+                    continue;
+                };
+                let map = c.diagnostics.lock().unwrap();
+                let Some((_, list, Some(v))) = map.get(&key) else {
+                    continue;
+                };
+                if *v != version {
+                    continue;
+                }
+                let before = self.baseline.lock().unwrap();
+                for d in list.iter().filter(|d| d.severity == 1).take(15) {
+                    if !before.get(&key).is_some_and(|old| old.iter().any(|b| identity(b) == identity(d))) {
+                        errors.push(format!("{}:{} {}", p.display(), d.line, d.message));
+                    }
+                }
+            }
+        }
+        errors
+    }
+
     pub async fn post_edit_diagnostics(&self, root: &Path, file: &Path) -> Option<String> {
         let Ok(client) = self.client_for_path(root, file).await else {
             return None;
         };
         let since = Instant::now();
         let uri = client.sync_file(file).ok()?;
-        let diags = client.wait_diagnostics(&uri, since, Duration::from_millis(1400)).await;
+        let Some(diags) = client.wait_diagnostics(&uri, since, Duration::from_millis(1400)).await else {
+            return Some("\n\n[LSP status unknown. No diagnostics for this edit version. Use package checks.]".into());
+        };
         let serious: Vec<&Diagnostic> = diags.iter().filter(|d| d.severity <= 2).collect();
         if serious.is_empty() {
             return None;
@@ -649,7 +707,9 @@ impl LspManager {
         let mut out = format!("\n\n[LSP diagnostics for {rel} ({} issue{})]\n", serious.len(), if serious.len() == 1 { "" } else { "s" });
         for d in serious.iter().take(15) {
             let src = if d.source.is_empty() { String::new() } else { format!(" · {}", d.source) };
-            out.push_str(&format!("- {}:{} [{}{src}] {}\n", d.line, d.col, d.severity_label(), d.message));
+            let known = self.baseline.lock().unwrap().get(&canonical_uri_key(&uri)).is_some_and(|old| old.iter().any(|b| identity(b) == identity(d)));
+            let label = if known { "pre-existing" } else { "new" };
+            out.push_str(&format!("- {}:{} [{label} {}{src}] {}\n", d.line, d.col, d.severity_label(), d.message));
         }
         if serious.len() > 15 {
             out.push_str(&format!("... (+{} more)\n", serious.len() - 15));
@@ -663,7 +723,7 @@ impl LspManager {
         let mut out = Vec::new();
         for c in clients {
             let map = c.diagnostics.lock().unwrap();
-            for (_, list) in map.values() {
+            for (_, list, _) in map.values() {
                 for d in list {
                     let mut item = d.clone();
                     item.path = crate::tools::display_path(root, Path::new(&d.path));
@@ -695,7 +755,9 @@ impl LspManager {
                         Ok(c) => {
                             let since = Instant::now();
                             if let Ok(uri) = c.sync_file(&file) {
-                                let diags = c.wait_diagnostics(&uri, since, Duration::from_secs(2)).await;
+                                let Some(diags) = c.wait_diagnostics(&uri, since, Duration::from_secs(2)).await else {
+                                    return (false, "Diagnostics unknown. Server timed out or omitted the current document version.".into());
+                                };
                                 if diags.is_empty() {
                                     return (true, format!("No LSP diagnostics for {} ({}).", crate::tools::display_path(root, &file), c.program_name));
                                 }
@@ -861,7 +923,7 @@ impl LspManager {
         let mut servers = Vec::new();
         for spec in SPECS {
             if let Some(c) = active.get(spec.id) {
-                let diag_count: usize = c.diagnostics.lock().unwrap().values().map(|(_, v)| v.len()).sum();
+                let diag_count: usize = c.diagnostics.lock().unwrap().values().map(|(_, v, _)| v.len()).sum();
                 servers.push(json!({
                     "id": c.server_id,
                     "program": c.program_name,
@@ -892,7 +954,7 @@ impl LspManager {
         lines.push("Language Servers (LSP):".to_string());
         for spec in SPECS {
             if let Some(c) = active.get(spec.id) {
-                let diag_count: usize = c.diagnostics.lock().unwrap().values().map(|(_, v)| v.len()).sum();
+                let diag_count: usize = c.diagnostics.lock().unwrap().values().map(|(_, v,_)| v.len()).sum();
                 lines.push(format!("  [ACTIVE]    {:<12} {} ({} cached diagnostic{})", c.server_id, c.program_name, diag_count, if diag_count == 1 { "" } else { "s" }));
             } else if let Some((found, _)) = spec.candidates.iter().find_map(|(b, _)| find_on_path(b).map(|p| (p, *b))) {
                 lines.push(format!("  [READY]     {:<12} {} (starts automatically on edit/query)", spec.id, found.display()));
@@ -1044,7 +1106,11 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
         Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
     });
     static TS_CONST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
+        Regex::new(r"^\s*(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)(?:\s*:\s*[^=;]+)?|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
+    });
+    // Keep local values out of the outline. Check arrows first so they retain their function kind.
+    static TS_EXPORT_BINDING_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*export\s+(?:declare\s+)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[:=,;]|$)").unwrap()
     });
     static TS_METHOD_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s{2,}(?:public\s+|private\s+|protected\s+|static\s+|readonly\s+|override\s+|async\s+|get\s+|set\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::\s*[^\{]+)?\{").unwrap()
@@ -1082,6 +1148,8 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = TS_CONST_FN_RE.captures(line) {
                     out.push(CodeSymbol { kind: "fn".to_string(), name: c[2].to_string(), line: line_no, detail: c[1].to_string() });
+                } else if let Some(c) = TS_EXPORT_BINDING_RE.captures(line) {
+                    out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = TS_METHOD_RE.captures(line) {
                     let name = &c[1];
                     if !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return" | "constructor") {
@@ -1298,6 +1366,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exported_bindings_keep_types_and_arrow_functions_distinct() {
+        let source = "export const registry: Registry<Item> = create();\n\
+                      export const accepts = (x: unknown): x is Item => valid(x);\n\
+                      export const pattern: RegExp = /abc/;\n\
+                      export declare const $token: unique symbol;\n\
+                      export let count = 0;\n\
+                      const local = 1;\n\
+                      export const enum State { Ready }\n\
+                      // export const commentedOut = 0;\n";
+        let symbols = extract_symbols_from_text("ts", source);
+        let names: Vec<_> = symbols.iter().map(|s| (s.kind.as_str(), s.name.as_str(), s.line)).collect();
+        assert_eq!(names, [
+            ("const", "registry", 1),
+            ("fn", "accepts", 2),
+            ("const", "pattern", 3),
+            ("const", "$token", 4),
+            ("let", "count", 5),
+        ]);
+        let js = extract_symbols_from_text("mjs", "export const version = 1;\nconst local = version;");
+        assert_eq!(js.len(), 1);
+        assert_eq!(js[0].name, "version");
+    }
+
+    #[test]
     fn extracts_structural_symbols_across_languages() {
         let rs = extract_symbols_from_text("rs", "pub struct Engine {}\npub async fn run_turn() {}\nimpl Engine {}\n");
         assert_eq!(rs.len(), 3);
@@ -1337,4 +1429,49 @@ mod tests {
             assert_eq!(canonical_uri_key("file:///tmp/my%20file.rs"), canonical_uri_key("file:///tmp/my file.rs"));
         }
     }
+}
+
+#[test]
+fn late_diagnostics_never_replace_clean_newer_versions() {
+    let map = DiagMap::default();
+    publish(&map, "a".into(), Some(2), Vec::new());
+    publish(&map, "a".into(), Some(1), vec![Diagnostic { path: "a".into(), line: 1, col: 1, severity: 1, message: "late".into(), source: String::new() }]);
+    assert!(map.lock().unwrap()["a"].1.is_empty());
+    publish(&map, "b".into(), None, vec![]);
+    assert_eq!(map.lock().unwrap()["b"].2, None);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn roadmap_diagnostics_timeout_unavailable_and_preexisting_errors() {
+    let root = std::env::temp_dir();
+    let file = root.join("diagnostic-fixture.rs");
+    let uri = path_to_uri(&file);
+    let key = canonical_uri_key(&uri);
+    let manager = LspManager::new();
+    let id = spec_for_path(&file).unwrap().id.to_string();
+    manager.unavailable.lock().await.insert(id.clone(), "Server unavailable".into());
+    let (ok, reason) = manager.run_tool(&root, &json!({"action":"diagnostics","path":"diagnostic-fixture.rs"})).await;
+    assert!(!ok && reason == "Server unavailable");
+    let (out, _reader) = mpsc::unbounded_channel();
+    let c = Arc::new(LspClient {
+        server_id: id.clone(), program_name: "fixture".into(), out, pending: Default::default(), diagnostics: Default::default(),
+        diag_notify: Default::default(), next_id: Default::default(), versions: Default::default(), child: Mutex::new(None),
+    });
+    manager.clients.lock().await.insert(id, c.clone());
+    let error = |message: &str| Diagnostic { path: file.display().to_string(), line: 1, col: 1, severity: 1, message: message.to_string(), source: "fixture".into() };
+    c.versions.lock().unwrap().insert(uri.clone(), (1, None));
+    publish(&c.diagnostics, key.clone(), Some(1), vec![error("old")]);
+    manager.baseline(std::iter::once(file.clone())).await;
+    c.versions.lock().unwrap().insert(uri.clone(), (2, None));
+    assert!(c.wait_diagnostics(&uri, Instant::now(), Duration::from_millis(20)).await.is_none());
+    publish(&c.diagnostics, key.clone(), Some(2), vec![error("old"), error("introduced")]);
+    let errors = manager.new_errors(std::slice::from_ref(&file)).await;
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].ends_with("introduced"));
+    c.versions.lock().unwrap().insert(uri.clone(), (3, None));
+    publish(&c.diagnostics, key.clone(), Some(3), Vec::new());
+    publish(&c.diagnostics, key, Some(2), vec![error("late")]);
+    assert!(c.wait_diagnostics(&uri, Instant::now(), Duration::from_millis(20)).await.unwrap().is_empty());
+    assert!(manager.new_errors(&[file]).await.is_empty());
 }

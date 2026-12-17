@@ -30,6 +30,8 @@ mod lock;
 mod lsp;
 mod marketplace;
 mod mcp;
+mod catalog;
+mod evidence;
 mod mcp_auth;
 mod mcp_serve;
 mod memory;
@@ -41,6 +43,7 @@ mod providers;
 mod qr;
 mod remote;
 mod rules;
+mod pilots;
 mod runbooks;
 mod schedule;
 mod crew;
@@ -90,6 +93,21 @@ struct Cli {
     /// not signed in, 4 when the budget was reached and 130 when it was stopped.
     #[arg(long, value_name = "FORMAT", requires = "print")]
     output: Option<String>,
+    /// Inputs for -p "/run NAME" declared in NAME.inputs.json.
+    #[arg(long,requires="print")]
+    input_json: Option<String>,
+    /// Require a final JSON answer matching this local schema.
+    #[arg(long,requires="print")]
+    output_schema: Option<std::path::PathBuf>,
+    /// Permit one local repair of a Markdown-fenced JSON answer.
+    #[arg(long,requires="output_schema")]
+    repair_output: bool,
+    /// Validate the template, inputs and schema locally, without a provider.
+    #[arg(long,requires="print")]
+    validate_only: bool,
+    /// Append content-free timing and usage data to this local JSONL file.
+    #[arg(long,requires="print")]
+    metrics: Option<std::path::PathBuf>,
 
     /// Model to use for this run (see /model inside lscode).
     #[arg(long)]
@@ -135,6 +153,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Sub {
+    /// Attach a local reference by name. Omit arguments to list, use --remove NAME to detach.
+    Reference {
+        name:Option<String>, root:Option<std::path::PathBuf>,
+        #[arg(long,requires="name",conflicts_with="root")] remove:bool,
+    },
+    /// Preview or run a check on selected files in a disposable offline Linux container.
+    Isolate(pilots::Runner),
     /// Sign this computer in to your LessStrict account.
     Login,
     /// Sign this computer out.
@@ -457,6 +482,8 @@ enum SkillsAction {
     },
     /// Approve and apply a pending skill proposal by ID.
     Approve { id: String },
+    /// Evaluate paired held-out examples from a local JSON file before approving a draft.
+    Trial { id: String, results: std::path::PathBuf },
     /// Dismiss a pending skill proposal by ID.
     Dismiss { id: String },
     /// Merge a duplicate custom skill into a target skill and combine telemetry.
@@ -1139,6 +1166,8 @@ async fn run() -> Result<()> {
         tokio::task::spawn_blocking(update::cleanup);
     }
     match cli.command {
+        Some(Sub::Reference{name,root,remove})=>pilots::reference(&std::env::current_dir()?,name,root,remove),
+        Some(Sub::Isolate(args))=>pilots::isolated(&std::env::current_dir()?,args).await,
         Some(Sub::Login) => Box::pin(auth::login()).await,
         Some(Sub::Logout) => Box::pin(async {
             // Background sessions hold the sign-in in memory; they end with it.
@@ -1343,15 +1372,18 @@ fn run_skills(action: Option<SkillsAction>) -> BoxFut {
                 println!("{}", skills::audit_skills(&cwd).format_report());
             }
             SkillsAction::Proposals { all } => {
-                let list = skills::list_proposals(all);
+                let list:Vec<_> = skills::list_proposals(all).into_iter().filter(|p|p.applies_to(&cwd)).collect();
                 if list.is_empty() {
                     println!("No {}skill proposals.", if all { "" } else { "pending " });
                     return Ok(());
                 }
                 for p in list {
                     println!("[{}] {:?} {:?} `{}` — {}", p.id, p.status, p.kind, p.skill_name, p.title);
-                    println!("    {}", p.reason);
+                    println!("    {}\n    {} source runs · {}\n{}", p.reason,p.source_runs.len(),p.trial.as_deref().unwrap_or("No comparative trial"),p.draft_body);
                 }
+            }
+            SkillsAction::Trial {id,results}=>{
+                println!("{}",skills::trial(&cwd,&id,&results).map_err(anyhow::Error::msg)?);
             }
             SkillsAction::Approve { id } => {
                 let msg = skills::approve_proposal(&cwd, &id).map_err(|e| anyhow!(e))?;
@@ -3020,6 +3052,20 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                 if task.trim().is_empty() {
                     bail!("There is no task. Give one after -p, or pipe one in with: lscode -p -");
                 }
+                let mut task=if let Some(name)=task.trim().strip_prefix("/run ") {
+                    runbooks::render(&cwd,name,cli.input_json.as_deref()).map_err(anyhow::Error::msg)?
+                } else {
+                    if cli.input_json.is_some(){bail!("--input-json requires a /run NAME task.");}
+                    task
+                };
+                let contract=cli.output_schema.as_deref().map(runbooks::schema).transpose().map_err(anyhow::Error::msg)?;
+                if cli.validate_only {
+                    println!("{}",serde_json::json!({"type":"preflight","ok":true,"schema_version":2,"capabilities":["runbook_inputs","output_schema","local_fence_repair"],"invoked":false}));
+                    return Ok("done");
+                }
+                if let Some((schema,_))=&contract{
+                    task.push_str(&format!("\nReturn only JSON matching this schema, without Markdown:\n{schema}"));
+                }
                 let mut s = connect().await?;
                 // When `-p` explicitly targets a `sub:*` model (or default model is `sub:*`) and
                 // subscription detection hasn't populated the disk cache yet, detect synchronously
@@ -3045,7 +3091,7 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                     }
                     bail!("{}", providers::gone(m));
                 }
-                headless(s, settings, cwd, task, goal, format).await
+                headless(s, settings, cwd, task, goal, format, contract.map(|(_,v)|v),cli.repair_output,cli.metrics.as_deref()).await
             }
             .await;
             let status = match outcome {
@@ -3179,6 +3225,8 @@ impl Output {
 /// What a `-p` run gathers for its JSON result.
 #[derive(Default)]
 struct Gathered {
+    checks: Vec<agent::Proof>,
+    structured:Option<serde_json::Value>,
     /// What is being said right now: the words since the last step.
     answer: String,
     /// What was said before each run of steps, in order.
@@ -3225,9 +3273,20 @@ impl Gathered {
             texts.push(self.answer.trim().to_string());
         }
         let u = self.usage.clone().unwrap_or_default();
+        let measured = u.measured();
         let session = Some(self.session.as_str()).filter(|s| !s.is_empty());
         serde_json::json!({
-            "type": "result",
+            "type": "result", "schema_version": 2, "role":"lead", "parent":null,
+            "verification": self.checks,"structured": self.structured,
+            "verified": agent::Proof::verified(status, &self.checks),
+            "measured_usage": measured,
+            "cache_write_tokens":u.cache_write_tokens,
+            "usage_known":measured["usage_known"],
+            "provider_value_usd":measured["cost_usd"],
+            "summaries":{"completed":u.summaries_completed,"discarded":u.summaries_discarded,"used":u.summaries_used,"wait_ms":u.summary_wait_ms},
+            "wallet_debit_usd": measured["wallet_debit_usd"],
+            "quota_value_usd": measured["quota_value_usd"],
+            "context_estimates":u.breakdown,
             "ok": status == "done",
             "status": status,
             "answer": texts.last().cloned().unwrap_or_default(),
@@ -3252,7 +3311,7 @@ impl Gathered {
 /// `lscode -p "task"`: no screen to ask on, so anything that would need a yes is refused unless the
 /// mode already allows it. Returns the word for how it ended (see `exit_code`); by then the result
 /// has been printed.
-async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, task: String, goal: bool, format: Output) -> Result<&'static str> {
+async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, task: String, goal: bool, format: Output, validator: Option<jsonschema::Validator>, repair:bool, metrics:Option<&std::path::Path>) -> Result<&'static str> {
     let text = format == Output::Text;
     // With json the steps still go to standard error, where a script's output is not; a stream has them as lines.
     let quiet = format == Output::StreamJson;
@@ -3288,6 +3347,11 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
     handle.send(if goal { Command::Goal(task) } else { Command::Submit(task) });
     let mut wrote_text = false;
     let mut cost = 0.0;
+    let mut first_text=None;
+    let mut first_tool=None;
+    let mut verification_started=None;
+    let mut verification_ms=0u128;
+
     // Whoever reads the output has gone (`| head -1`): stop the work and end without a word.
     macro_rules! out {
         ($text:expr) => {
@@ -3300,14 +3364,38 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
     macro_rules! line {
         ($value:expr) => {
             if format == Output::StreamJson {
-                out!(&format!("{}\n", $value));
+                let mut item=$value;
+                item["schema_version"]=serde_json::json!(2);
+                item["elapsed_ms"]=serde_json::json!(began.elapsed().as_millis());
+                item["role"]=serde_json::json!("lead");
+                out!(&format!("{}\n", item));
             }
         };
     }
     // Prints the result and ends the run with the given word.
     macro_rules! finish {
         ($status:expr) => {{
-            let status: &'static str = $status;
+            let mut status: &'static str = $status;
+            if status=="done" && let Some(schema)=&validator {
+                match runbooks::validate_answer(&got.answer,schema,repair){
+                    Ok(v)=>{if text {out!(&format!("{v}\n"));}got.structured=Some(v);}
+                    Err(e)=>{say!("{e}");got.errors.push(e);status="invalid_output";}
+                }
+            }
+            if let Some(path)=metrics{
+                use std::io::Write;
+                let usage=got.usage.as_ref().filter(|u|u.requests>0);
+                let mut record=serde_json::json!({"schema_version":2,"version":api::VERSION,"status":status,"elapsed_ms":began.elapsed().as_millis(),
+                    "role":"lead","parent":null,"model":model,"revision":got.checks.iter().map(|r|r.revision).max(),
+                    "adapter":if subscriptions::uses_cli(&model) {"cli"}else if local::is_local_id(&model) {"local"}else {"native"},
+                    "context_estimates":usage.and_then(|u|u.breakdown.as_ref()),
+                    "verified":agent::Proof::verified(status, &got.checks),
+                    "first_text_ms":first_text,"first_tool_ms":first_tool,"verification_ms":verification_ms,"steps":got.steps.len(),"refusals":got.refused.len(),
+                    "checks":got.checks.iter().map(|r|(&r.id,r.revision,&r.status)).collect::<Vec<_>>()});
+                let measured = got.usage.as_ref().cloned().unwrap_or_default().measured();
+                record.as_object_mut().unwrap().extend(measured.as_object().unwrap().clone());
+                writeln!(std::fs::OpenOptions::new().append(true).create(true).open(path)?,"{record}")?;
+            }
             if wrote_text {
                 out!("\n");
             }
@@ -3351,9 +3439,10 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
         }
         match ev {
             Event::Text(t) => {
+                first_text.get_or_insert(began.elapsed().as_millis());
                 got.answer.push_str(&t);
                 line!(serde_json::json!({ "type": "text", "text": t }));
-                if text {
+                if text && validator.is_none() {
                     wrote_text = true;
                     out!(&t);
                 }
@@ -3364,6 +3453,8 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
                 open!();
             }
             Event::ToolStarted { id, summary, .. } => {
+                first_tool.get_or_insert(began.elapsed().as_millis());
+                if id.starts_with("verify-"){verification_started=Some(std::time::Instant::now());}
                 say!("- {summary}");
                 // What was said so far is one piece of text; the answer is the last such piece.
                 got.end_block();
@@ -3372,6 +3463,7 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
             }
             Event::ToolFinished { id, ok, output } => {
                 // The engine's words for a refusal are written for someone at a screen. Here nobody was asked.
+                if id.starts_with("verify-") && let Some(t)=verification_started.take(){verification_ms+=t.elapsed().as_millis();}
                 let output = if !ok && output.trim() == "You said no." { "Refused: nobody was there to say yes.".to_string() } else { output };
                 if !ok {
                     say!("  failed: {}", tools::clip(output.lines().next().unwrap_or(""), 200));
@@ -3437,6 +3529,10 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
             Event::Usage(t) => {
                 cost = t.value_usd;
                 got.usage = Some(t);
+            }
+            Event::Verification(rows)=>{
+                line!(serde_json::json!({"type":"verification","checks":rows}));
+                got.checks=rows;
             }
             Event::TurnFinished(end) => finish!(got.status(&end)),
             _ => {}
@@ -3505,6 +3601,23 @@ mod print_tests {
             assert!(early.get(key).is_some(), "{key}");
         }
         assert!(anyhow::Error::new(NotSignedIn("x")).downcast_ref::<NotSignedIn>().is_some());
+    }
+
+    #[test]
+    fn mixed_metered_and_unknown_usage_preserves_legacy_fields_without_claiming_a_total() {
+        let mut totals = agent::Totals { requests: 2, input_tokens: 15, output_tokens: 3, cached_tokens: 5, cache_write_tokens: 4,
+            wallet_usd: 0.25, value_usd: 0.75, ..Default::default() };
+        let normal = totals.measured();
+        assert_eq!(normal["quota_value_usd"], 0.50);
+        assert_eq!(normal["cache_write_tokens"], 4);
+        totals.unmetered_requests = 1;
+        let result = Gathered { usage: Some(totals), ..Default::default() }.result("done", "m", 0.0);
+        assert_eq!(result["input_tokens"], 15);
+        assert_eq!(result["measured_usage"]["unknown_requests"], 1);
+        for key in ["cost_usd", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "wallet_debit_usd", "quota_value_usd"] {
+            assert!(result["measured_usage"].get(key).unwrap().is_null(), "{key}");
+        }
+        assert!(result["wallet_debit_usd"].is_null());
     }
 
     #[test]

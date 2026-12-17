@@ -40,7 +40,7 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
                     })
                 })
                 .collect();
-            let proposals = crate::skills::list_proposals(false);
+            let proposals: Vec<_> = crate::skills::list_proposals(false).into_iter().filter(|p|p.applies_to(cwd)).collect();
             let snapshots: Vec<_> = crate::skills::list_snapshots(None).into_iter().take(20).collect();
             let audit = crate::skills::audit_skills(cwd);
             json!({

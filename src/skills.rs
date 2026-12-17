@@ -565,7 +565,7 @@ pub fn save_skill(cwd: &Path, scope: &str, name: &str, description: &str, body: 
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create skill folder: {e}"))?;
     let file = dir.join("SKILL.md");
     if file.is_file() {
-        let _ = snapshot_skill_file(slug, scope, &file, "save");
+        snapshot_skill_file(slug, scope, &file, "save")?;
     }
     let escaped_desc = desc.replace('\\', "\\\\").replace('"', "\\\"");
     let content = format!("---\nname: {slug}\ndescription: \"{escaped_desc}\"\n---\n\n{body}\n");
@@ -605,7 +605,7 @@ pub fn delete_skill(cwd: &Path, name: &str) -> Result<String, String> {
     let skill_md = target.join("SKILL.md");
     if skill_md.is_file() {
         let scope = if skill.origin == "project" { "project" } else { "personal" };
-        let _ = snapshot_skill_file(&skill.name, scope, &skill_md, "delete");
+        snapshot_skill_file(&skill.name, scope, &skill_md, "delete")?;
     }
     std::fs::remove_dir_all(&target).map_err(|e| format!("Could not remove skill folder: {e}"))?;
     Ok(skill.name.clone())
@@ -1135,6 +1135,37 @@ pub struct SkillSnapshot {
     pub op: String,
     pub created_at: i64,
     pub bytes: u64,
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+// A skill is a package. A backup that omitted its templates or references
+// could not safely undo a delete. Reject an oversized package before mutation.
+fn skill_package(root: &Path) -> Result<crate::tools::Snapshot, String> {
+    let mut files = crate::tools::Snapshot::new();
+    let mut remaining = 8 * 1024 * 1024usize;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(path) = dirs.pop() {
+        for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+            let p = entry.map_err(|e| e.to_string())?.path();
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+            if meta.is_symlink() {
+                return Err("Cannot back up a linked skill asset.".into());
+            }
+            if meta.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            if !meta.is_file() || meta.len() > remaining as u64 || files.len() >= 256 {
+                return Err("Skill backup limit is 256 files and 8 MiB.".into());
+            }
+            let rel = p.strip_prefix(root).map_err(|e| e.to_string())?.to_owned();
+            let data = std::fs::read(p).map_err(|e| e.to_string())?;
+            remaining = remaining.checked_sub(data.len()).ok_or("Skill changed during backup")?;
+            files.insert(rel, Some(data));
+        }
+    }
+    Ok(files)
 }
 
 fn snapshot_skill_file(skill_name: &str, scope: &str, file: &Path, op: &str) -> Result<SkillSnapshot, String> {
@@ -1145,6 +1176,13 @@ fn snapshot_skill_file(skill_name: &str, scope: &str, file: &Path, op: &str) -> 
     let id = format!("{ts}-{op}-{short_uid}");
     let dir = backups_root().join(&slug).join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let package = skill_package(file.parent().ok_or("Missing skill folder")?)?;
+    let assets = dir.join("package");
+    for (rel, bytes) in &package {
+        let dst = assets.join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(dst, bytes.as_deref().unwrap_or_default()).map_err(|e| e.to_string())?;
+    }
     std::fs::write(dir.join("SKILL.md"), &raw).map_err(|e| e.to_string())?;
     let snap = SkillSnapshot {
         id: id.clone(),
@@ -1152,9 +1190,10 @@ fn snapshot_skill_file(skill_name: &str, scope: &str, file: &Path, op: &str) -> 
         scope: scope.to_string(),
         op: op.to_string(),
         created_at: ts,
-        bytes: raw.len() as u64,
+        bytes: package.values().flatten().map(|b| b.len() as u64).sum(),
+        owner: (scope == "project").then(|| project_key(file)),
     };
-    let _ = std::fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&snap).unwrap_or_default());
+    crate::mcp_auth::write_private(&dir.join("meta.json"), &serde_json::to_string_pretty(&snap).unwrap()).map_err(|e| e.to_string())?;
     // Retain at most 10 newest snapshots per skill.
     let skill_root = backups_root().join(&slug);
     if let Ok(rd) = std::fs::read_dir(&skill_root) {
@@ -1206,6 +1245,11 @@ pub fn rollback_skill(cwd: &Path, name: &str, snapshot_id: Option<&str>) -> Resu
         Some(wanted) => snaps.into_iter().find(|s| s.id == wanted).ok_or_else(|| format!("Snapshot \"{wanted}\" not found for skill \"{name}\"."))?,
         None => snaps.into_iter().next().ok_or_else(|| format!("No backup snapshots exist for skill \"{name}\"."))?,
     };
+    if let Some(owner) = &snap.owner
+        && owner != &project_key(&cwd.join(".lscode/skills").join(name).join("SKILL.md"))
+    {
+        return Err("This snapshot belongs to a different project.".into());
+    }
     let src = backups_root().join(&slug).join(&snap.id).join("SKILL.md");
     let content = std::fs::read_to_string(&src).map_err(|e| format!("Could not read snapshot {}: {e}", snap.id))?;
     let (hdr, body) = split(&content);
@@ -1215,7 +1259,33 @@ pub fn rollback_skill(cwd: &Path, name: &str, snapshot_id: Option<&str>) -> Resu
         .map(|s| s.trim().trim_matches('"').to_string())
         .unwrap_or_default();
     let target_scope = if snap.scope == "project" && cwd.is_dir() { "project" } else { "personal" };
-    save_skill(cwd, target_scope, &snap.skill_name, &desc, &body)?;
+    if !valid_skill_name(&snap.skill_name) || !snap.skill_name.eq_ignore_ascii_case(name) {
+        return Err("Invalid skill snapshot.".into());
+    }
+    let package = src.parent().unwrap().join("package");
+    if package.is_dir() {
+        let base = if target_scope == "project" { cwd.join(".lscode") } else { home_dir() };
+        let target = base.join("skills").join(&snap.skill_name);
+
+        let mut restored = crate::tools::Snapshot::new();
+        for (rel, body) in skill_package(&package)? {
+            let p = target.join(rel);
+            if !crate::tools::inside(&base, &p) {
+                return Err("Refused path outside the skill package.".into());
+            }
+            restored.insert(p, body);
+        }
+        if !restored.contains_key(&target.join("SKILL.md")) {
+            return Err("Incomplete skill backup.".into());
+        }
+        if target.join("SKILL.md").is_file() {
+            snapshot_skill_file(&snap.skill_name, target_scope, &target.join("SKILL.md"), "undo")?;
+        }
+        let before = crate::tools::snapshot(restored.keys().cloned())?;
+        crate::tools::commit(&before, &restored)?;
+    } else {
+        save_skill(cwd, target_scope, &snap.skill_name, &desc, &body)?;
+    }
     Ok(format!("Rolled back skill \"{}\" to snapshot {} ({}).", snap.skill_name, snap.id, snap.op))
 }
 
@@ -1251,6 +1321,12 @@ pub struct SkillProposal {
     pub draft_description: String,
     #[serde(default)]
     pub draft_body: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub source_runs: Vec<String>,
+    #[serde(default)]
+    pub trial: Option<String>,
     pub created_at: i64,
     pub status: ProposalStatus,
 }
@@ -1263,6 +1339,8 @@ struct MaintenanceStore {
     last_audit_at: i64,
     #[serde(default)]
     proposals: Vec<SkillProposal>,
+    #[serde(default)]
+    rejected: Vec<String>,
 }
 
 static MAINTENANCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1292,7 +1370,9 @@ fn save_maintenance_locked(st: &MaintenanceStore) {
 }
 
 /// Summary of one completed agent turn, fed into autonomous skill maintenance & crystallization.
+#[derive(Clone)]
 pub struct TurnSkillObservation {
+    pub run_id: String,
     pub ok: bool,
     pub user_prompt: String,
     pub turn_skills: Vec<String>,
@@ -1325,6 +1405,11 @@ fn slugify_proposal_name(prompt: &str) -> String {
 /// 3. Auto-crystallizes a reusable `Create` skill proposal after complex novel passing workflows.
 /// 4. Periodically audits skills (every 15 turns or 24h), prunes orphan stats, and proposes consolidations.
 pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option<String> {
+    let mut clean = obs.clone();
+    clean.last_error = obs.last_error.as_deref().map(|message| crate::secrets::redact(message).0);
+    clean.user_prompt = crate::secrets::redact(&obs.user_prompt).0;
+    clean.verification_cmds = obs.verification_cmds.iter().map(|c| crate::secrets::redact(c).0).collect();
+    let obs = &clean;
     // 1. Accurate per-turn telemetry attribution.
     for sk in &obs.turn_skills {
         record_outcome_detailed(sk, obs.ok, obs.tool_errors, obs.verify_retries, obs.last_error.as_deref());
@@ -1336,9 +1421,18 @@ pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option
     let mut notices: Vec<String> = Vec::new();
     let all = discover_all(cwd);
 
+    let project = Some(project_key(cwd));
+    let slug = slugify_proposal_name(&obs.user_prompt);
+    for p in store.proposals.iter_mut().filter(|p| p.project == project && p.status == ProposalStatus::Pending) {
+        let another = p.kind == ProposalKind::Create && p.skill_name == slug && obs.ok && !obs.verification_cmds.is_empty()
+            || p.kind == ProposalKind::Refine && obs.turn_skills.contains(&p.skill_name) && (!obs.ok || obs.tool_errors >= 2 || obs.verify_retries >= 1);
+        if another && !p.source_runs.contains(&obs.run_id) && p.source_runs.len() < 12 {
+            p.source_runs.push(obs.run_id.clone());
+        }
+    }
     let has_pending = |props: &[SkillProposal], kind: &ProposalKind, name: &str| {
         props.iter().any(|p| {
-            p.status == ProposalStatus::Pending
+            p.status == ProposalStatus::Pending && p.project==project
                 && p.kind == *kind
                 && p.skill_name.eq_ignore_ascii_case(name)
         })
@@ -1357,6 +1451,9 @@ pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option
                         crate::tools::clip(note, 180)
                     );
                     store.proposals.push(SkillProposal {
+                        project: project.clone(),
+                        source_runs: vec![obs.run_id.clone()],
+                        trial: None,
                         id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
                         kind: ProposalKind::Refine,
                         skill_name: sk.name.clone(),
@@ -1403,6 +1500,9 @@ pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option
                 verify_md
             );
             store.proposals.push(SkillProposal {
+                project: project.clone(),
+                source_runs: vec![obs.run_id.clone()],
+                trial: None,
                 id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
                 kind: ProposalKind::Create,
                 skill_name: slug.clone(),
@@ -1430,6 +1530,9 @@ pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option
         for dup in report.duplicates.iter().filter(|d| d.similarity >= 0.55).take(3) {
             if !has_pending(&store.proposals, &ProposalKind::Consolidate, &dup.a) {
                 store.proposals.push(SkillProposal {
+                    project: project.clone(),
+                    source_runs: vec![obs.run_id.clone()],
+                    trial: None,
                     id: format!("sp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
                     kind: ProposalKind::Consolidate,
                     skill_name: dup.a.clone(),
@@ -1447,6 +1550,11 @@ pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option
         }
     }
 
+    let before = store.proposals.len();
+    store.proposals.retain(|p| p.status != ProposalStatus::Pending || !store.rejected.contains(&proposal_hash(p)));
+    if store.proposals.len() != before && notices.len() == 1 {
+        notices.clear();
+    }
     // Keep queue bounded cleanly (newest 50 proposals).
     if store.proposals.len() > 50 {
         let drop_n = store.proposals.len() - 50;
@@ -1459,6 +1567,86 @@ pub fn record_turn_maintenance(cwd: &Path, obs: &TurnSkillObservation) -> Option
     } else {
         Some(format!("Skill maintenance: {} (review via `/skills proposals` or Settings → Skills).", notices.join("; ")))
     }
+}
+
+fn project_key(cwd: &Path) -> String {
+    crate::update::sha256_hex(cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()).to_string_lossy().as_bytes())
+}
+
+impl SkillProposal {
+    pub fn applies_to(&self, cwd: &Path) -> bool {
+        self.project.as_ref().is_none_or(|key| *key == project_key(cwd))
+    }
+}
+
+// Consume independent grader results. The proposal cannot execute commands or broaden its own permissions.
+#[derive(serde::Deserialize)]
+pub struct Trial {
+    example: String,
+    baseline: bool,
+    candidate: bool,
+    held_out: bool,
+    authority_changed: bool,
+    #[serde(default)]
+    before_corrections: u32,
+    #[serde(default)]
+    after_corrections: u32,
+}
+fn assess(sources: &[String], trials: &[Trial]) -> Result<String, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut wins = 0;
+    if sources.iter().collect::<std::collections::HashSet<_>>().len() < 2 {
+        return Err("At least two independent source runs are required.".into());
+    }
+    for t in trials {
+        if !t.held_out || t.example.trim().is_empty() || sources.contains(&t.example) || !seen.insert(&t.example) {
+            return Err("Use distinct held-out examples outside the source runs.".into());
+        }
+        if t.authority_changed || t.baseline && !t.candidate || t.after_corrections > t.before_corrections {
+            return Err("Trial rejected due to changed authority, a regression or extra corrections.".into());
+        }
+        if t.candidate && (!t.baseline || t.after_corrections < t.before_corrections) {
+            wins += 1;
+        }
+    }
+    if wins < 2 {
+        return Err("Two held-out wins required.".into());
+    }
+    Ok(format!("{wins} wins on {} held-out examples. No observed regressions or additional permissions.", seen.len()))
+}
+pub fn trial(cwd: &Path, id: &str, file: &Path) -> Result<String, String> {
+    let data = std::fs::read(file).map_err(|e| e.to_string())?;
+    let examples: Vec<Trial> = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    let _guard = MAINTENANCE_LOCK.lock().ok();
+    let mut store = load_maintenance();
+    let p = store.proposals.iter_mut().find(|p| p.id == id && p.applies_to(cwd) && p.status == ProposalStatus::Pending).ok_or("Unknown pending proposal")?;
+    let result = assess(&p.source_runs, &examples);
+    p.trial = Some(match &result {
+        Ok(note) => format!("Passed · {note}"),
+        Err(note) => format!("Rejected · {note}"),
+    });
+    save_maintenance_locked(&store);
+    result
+}
+
+#[test]
+fn trial_requires_distinct_held_out_wins() {
+    let sources = ["one".to_owned(), "two".to_owned()];
+    let case = |n: &str| Trial {
+        example: n.to_owned(),
+        held_out: true,
+        baseline: false,
+        candidate: true,
+        authority_changed: false,
+        before_corrections: 0,
+        after_corrections: 0,
+    };
+    let mut runs = [case("a"), case("b")];
+    assert!(assess(&sources, &runs).is_ok());
+    runs[0].authority_changed = true;
+    assert!(assess(&sources, &runs).is_err());
+    assert!(assess(&sources, &[case("one"), case("b")]).is_err());
+    assert!(assess(&sources, &[case("b"), case("b")]).is_err());
 }
 
 pub fn list_proposals(include_resolved: bool) -> Vec<SkillProposal> {
@@ -1484,6 +1672,12 @@ pub fn approve_proposal(cwd: &Path, id: &str) -> Result<String, String> {
             .ok_or_else(|| format!("Pending skill proposal \"{wanted}\" not found."))?
     };
 
+    if !proposal.applies_to(cwd) {
+        return Err("This proposal belongs to a different project.".into());
+    }
+    if proposal.trial.as_deref().is_some_and(|r| r.starts_with("Rejected")) {
+        return Err("This draft failed evaluation. Review it and rerun the trial.".into());
+    }
     let outcome = match proposal.kind {
         ProposalKind::Create => {
             let scope = if proposal.scope == "project" && cwd.is_dir() { "project" } else { "personal" };
@@ -1522,6 +1716,10 @@ pub fn approve_proposal(cwd: &Path, id: &str) -> Result<String, String> {
     Ok(outcome)
 }
 
+fn proposal_hash(p: &SkillProposal) -> String {
+    crate::update::sha256_hex(format!("{:?}|{:?}|{}|{}|{}|{}", p.project, p.kind, p.scope, p.skill_name, p.draft_description, p.draft_body).as_bytes())
+}
+
 pub fn dismiss_proposal(id: &str) -> Result<String, String> {
     let wanted = id.trim();
     let _guard = MAINTENANCE_LOCK.lock().ok();
@@ -1530,7 +1728,12 @@ pub fn dismiss_proposal(id: &str) -> Result<String, String> {
         return Err(format!("Skill proposal \"{wanted}\" not found."));
     };
     p.status = ProposalStatus::Dismissed;
+    let rejected = proposal_hash(p);
     let title = p.title.clone();
+    store.rejected.push(rejected);
+    if store.rejected.len() > 256 {
+        store.rejected.remove(0);
+    }
     save_maintenance_locked(&store);
     Ok(format!("Dismissed proposal \"{title}\"."))
 }
@@ -1780,16 +1983,21 @@ mod tests {
 
         // 1. Pre-mutation snapshots + rollback restore exact earlier content.
         save_skill(&cwd, "project", "release-flow", "Initial release flow", "# v1\nStep 1: build\n").unwrap();
+        let asset = cwd.join(".lscode/skills/release-flow/template.txt");
+        std::fs::write(&asset, "original").unwrap();
         save_skill(&cwd, "project", "release-flow", "Updated release flow", "# v2\nStep 1: broken\n").unwrap();
         let snaps = list_snapshots(Some("release-flow"));
         assert_eq!(snaps.len(), 1, "updating a custom skill must save a pre-mutation backup snapshot");
+        std::fs::write(&asset, "later").unwrap();
         let rb = rollback_skill(&cwd, "release-flow", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&asset).unwrap(), "original");
         assert!(rb.contains("Rolled back"), "{rb}");
         let restored = read_detail(&cwd, "release-flow", None).unwrap();
         assert!(restored.body.contains("# v1"), "rollback must restore v1 body: {}", restored.body);
 
         // 2. Complex novel passing turn crystallizes a reusable `Create` proposal automatically.
         let obs_create = TurnSkillObservation {
+            run_id: "create".into(),
             ok: true,
             user_prompt: "Migrate postgres billing schema with zero downtime".into(),
             turn_skills: Vec::new(),
@@ -1807,11 +2015,14 @@ mod tests {
         assert_eq!(props[0].kind, ProposalKind::Create);
         let create_id = props[0].id.clone();
         let create_slug = props[0].skill_name.clone();
+        assert!(approve_proposal(&cwd.join("elsewhere"), &create_id).is_err());
+        assert!(rollback_skill(&cwd.join("elsewhere"), "release-flow", None).is_err());
         approve_proposal(&cwd, &create_id).unwrap();
         assert!(read_detail(&cwd, &create_slug, None).is_ok(), "approving Create proposal must write SKILL.md");
 
         // 3. Error-correlated turn using a custom skill queues a `Refine` self-healing proposal (and attributes strictly to that skill!).
         let obs_refine = TurnSkillObservation {
+            run_id: "refine".into(),
             ok: false,
             user_prompt: "Run release flow".into(),
             turn_skills: vec!["release-flow".into()],

@@ -701,7 +701,7 @@ pub fn rebuilt(summary: &str, ledger: &Ledger, attachments: &[Attachment], skill
     }
     if let Some(p) = archive {
         s.push_str(&format!(
-            "\n\n---\nEverything that was summarized is saved word for word in {} (one message per line, as JSON). If you need an exact earlier detail, search that file with grep instead of guessing.",
+            "\n\n---\nAvailable earlier text records are in {} (one message per line, as JSON). If you need an exact earlier detail, search that file with grep instead of guessing.",
             p.display()
         ));
     }

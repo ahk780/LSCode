@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import pathlib
 import shutil
@@ -25,7 +26,7 @@ class PythonSDKIntegrationTests(unittest.TestCase):
     def test_sync_and_async_sdk_against_real_server(self) -> None:
         binary = resolve_binary()
         if not binary.is_file():
-            self.skipTest(f"Compiled binary not found at {binary}")
+            self.fail(f"Compiled binary not found at {binary}")
 
         tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="lscode-py-sdk-"))
         home_dir = tmp_root / "home"
@@ -121,6 +122,22 @@ class PythonSDKIntegrationTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status, 401)
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+class RecipeTests(unittest.TestCase):
+    def test_typed_inputs_without_provider(self):
+        from lscode_sdk import run_recipe
+        with tempfile.TemporaryDirectory() as root:
+            folder = pathlib.Path(root, ".lscode", "runbooks")
+            folder.mkdir(parents=True)
+            (folder / "check.md").write_text("Check the given package.")
+            (folder / "check.inputs.json").write_text(json.dumps({"type": "object", "required": ["package"]}))
+            kwargs = dict(binary=str(resolve_binary()), cwd=root, validate_only=True)
+            with self.assertRaisesRegex(ValueError, "package"):
+                run_recipe("check", {}, **kwargs)
+            result = run_recipe("check", {"package": "sdk"}, **kwargs)
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["invoked"])
 
 
 if __name__ == "__main__":

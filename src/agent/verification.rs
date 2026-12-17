@@ -1,0 +1,1000 @@
+//! One ledger for native, delegated and automatic checks. Selection is part of
+//! the command. A successful filtered run never covers an entire package.
+use super::*;
+use std::path::Path;
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct Proof {
+    pub id: String,
+    pub revision: u64,
+    pub cwd: String,
+    pub command: String,
+    pub files: Vec<String>,
+    pub status: String,
+    pub detail: String,
+    pub inputs: String,
+    pub previous: Option<u64>,
+    #[serde(default)]
+    pub changed: Vec<String>,
+}
+
+impl Proof {
+    /// Terminal result shared by the CLI, event metrics and waiting SDK clients.
+    /// Completion alone gives no credit, nor can passes from different revisions combine.
+    pub fn verified(status: &str, rows: &[Self]) -> bool {
+        status == "done"
+            && rows.first().is_some_and(|first| {
+                rows.iter()
+                    .all(|r| r.status == "passed" && r.revision == first.revision)
+            })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Checks {
+    revision: u64,
+    files: Vec<PathBuf>,
+    rows: Vec<Proof>,
+    required: Vec<(PathBuf, String, String)>,
+    initial: HashMap<PathBuf, String>,
+    last_pass: HashMap<(String, String), HashMap<PathBuf, String>>,
+}
+
+fn key(cmd: &str) -> &str {
+    match cmd.trim() {
+        "npm run test" | "npm t" => "npm test",
+        s => s,
+    }
+}
+
+// Some runners (unittest and node:test in particular) exit successfully when
+// every case was skipped. Count executed tests, not discovered suites. A
+// workspace may also contain an empty target alongside a non-empty target.
+fn empty_suite(output: &str) -> bool {
+    // A word boundary also occurs inside a package version. The last zero in
+    // npm's "> package@1.0.0 test" banner is not a count of executed tests.
+    static PASSES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?im)(?:^|[^\w.@])[1-9]\d* passed\b|\bpass(?:ed)?\s*:?\s+[1-9]\d*\b|^ok\s+\S+\s+(?:[0-9.]+s|\(cached\))").unwrap()
+    });
+    static ZERO: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?im)(?:^|[^\w.@])0 (?:tests?|passed)\b|\b(?:no tests? (?:ran|found|collected|files|to run)|tests(?: run)?\s*:?\s+0|pass(?:ed)?\s*:?\s+0)\b").unwrap()
+    });
+    static PY_COUNTS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?im)^\s*Ran (\d+) tests?\b|^\s*OK \(skipped=(\d+)\)").unwrap()
+    });
+    static SKIPPED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?im)^\s*(?:=+\s*)?[1-9]\d* skipped(?:\s+in\s+|\s*$)").unwrap()
+    });
+    if PASSES.is_match(output) {
+        return false;
+    }
+    let mut ran = 0u64;
+    let mut skipped = 0u64;
+    for m in PY_COUNTS.captures_iter(output) {
+        if let Some(n) = m.get(1) {
+            ran = ran.saturating_add(n.as_str().parse::<u64>().unwrap_or(0));
+        } else if let Some(n) = m.get(2) {
+            skipped = skipped.saturating_add(n.as_str().parse::<u64>().unwrap_or(0));
+        }
+    }
+    ran <= skipped && (skipped != 0 || ZERO.is_match(output) || SKIPPED.is_match(output))
+}
+
+fn result(ok: bool, blocked: bool, is_test: bool, output: &str) -> &'static str {
+    if blocked {
+        return "blocked";
+    }
+    if !ok {
+        return "failed";
+    }
+    if !is_test {
+        return "passed";
+    }
+
+    // npm echoes both the package and the command, including any counts in
+    // the command's arguments. Neither line is output from the test itself.
+    static ECHO: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?m)^> (?:\S+@\S+ [^\n]+|(?:pre|post)?test(?::\S+)?\r?$)(?:\n> [^\n]*)?",
+        )
+        .unwrap()
+    });
+    // A wrapper can exit successfully after a node:test or TAP failure.
+    // Look for the summary before considering passes or zero executed cases.
+    static NODE_FAILURE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^[ \t]*(?:#|ℹ)[ \t]+fail[ \t]+[1-9]\d*[ \t]*\r?$").unwrap()
+    });
+    let report = ECHO.replace_all(output, "");
+    let report = report.trim();
+    if report.is_empty() || report == tools::SHELL_NO_OUTPUT {
+        "uncovered"
+    } else if NODE_FAILURE.is_match(report) {
+        "failed"
+    } else if empty_suite(report) {
+        "empty"
+    } else {
+        "passed"
+    }
+}
+
+fn fingerprint(path: &Path) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => crate::update::sha256_hex(&bytes),
+        Err(err) => format!("{:?}", err.kind()),
+    }
+}
+
+fn package(root: &Path, p: &Path) -> PathBuf {
+    for dir in p.ancestors().skip(1).take_while(|d| d.starts_with(root)) {
+        if [
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "setup.py",
+            "go.mod",
+            "pytest.ini",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "gradlew",
+            "gradlew.bat",
+            "Justfile",
+            "Makefile",
+            "justfile",
+            ".lscode/checks.json",
+        ]
+        .iter()
+        .any(|f| dir.join(f).is_file())
+        {
+            return dir.into();
+        }
+    }
+    root.into()
+}
+
+fn no_exec(prompt: &str) -> bool {
+    let prompt = prompt.to_lowercase();
+    [
+        "do not run",
+        "don't run",
+        "don’t run",
+        "no execution",
+        "without running",
+        "do not execute",
+        "don't execute",
+        "skip tests",
+        "no commands",
+    ]
+    .iter()
+    .any(|s| prompt.contains(s))
+}
+
+impl Checks {
+    pub(super) fn edited(&mut self, root: &Path, path: PathBuf) {
+        if self.files.contains(&path) && self.initial.iter().all(|(p, h)| fingerprint(p) == *h) {
+            return;
+        }
+        self.revision += 1;
+        if !self.files.contains(&path) {
+            self.files.push(path);
+        }
+        self.required.clear();
+        self.initial.clear();
+        for row in &mut self.rows {
+            if row.status == "passed" {
+                row.previous = Some(row.revision);
+                row.status = "stale".into();
+            }
+        }
+        let mut dirs = Vec::new();
+        for p in &self.files {
+            let dir = package(root, p);
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+            }
+            self.initial.insert(p.clone(), fingerprint(p));
+        }
+        // Walk declared dependent packages once, including cycles. An invalid
+        // declaration must remain visible even if the direct package passed.
+        let mut index = 0;
+        while index < dirs.len() {
+            let dir = dirs[index].clone();
+            index += 1;
+            let spec = config(&dir);
+            let Some(deps) = spec.get("dependents") else {
+                continue;
+            };
+            let Some(list) = deps.as_array() else {
+                self.required
+                    .push((dir, "Invalid dependents list".into(), "uncovered".into()));
+                continue;
+            };
+            for (slot, value) in list.iter().enumerate() {
+                let target = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && Path::new(p).is_relative())
+                    .map(|dep| tools::resolve(root, dep))
+                    .filter(|target| {
+                        target.starts_with(root) && target.is_dir() && tools::inside(root, target)
+                    });
+                let Some(target) = target else {
+                    self.required.push((
+                        dir.clone(),
+                        format!(
+                            "Missing or invalid dependent #{}: {}",
+                            slot + 1,
+                            tools::clip(&value.to_string(), 160)
+                        ),
+                        "uncovered".into(),
+                    ));
+                    continue;
+                };
+                if !dirs.contains(&target) {
+                    if dirs.len() >= 256 {
+                        self.required.push((
+                            dir.clone(),
+                            "Dependency coverage limit reached".into(),
+                            "uncovered".into(),
+                        ));
+                        break;
+                    }
+                    dirs.push(target);
+                }
+            }
+        }
+        for dir in dirs {
+            let plan = detect_verification_plan_single(&dir);
+            let spec = config(&dir);
+            if dir.join(".lscode/checks.json").is_file() && !spec.is_object() {
+                self.required.push((
+                    dir,
+                    "Invalid .lscode/checks.json".into(),
+                    "uncovered".into(),
+                ));
+                continue;
+            }
+            for name in [
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lock",
+                "bun.lockb",
+                "poetry.lock",
+                "npm-shrinkwrap.json",
+                "setup.py",
+                "pytest.ini",
+                "pom.xml",
+                "build.gradle",
+                "build.gradle.kts",
+                "Makefile",
+                "justfile",
+                "Justfile",
+                "uv.lock",
+                "pyproject.toml",
+                "package.json",
+                "Cargo.toml",
+                "go.sum",
+                "go.mod",
+                "tsconfig.json",
+                ".lscode/checks.json",
+            ] {
+                let p = dir.join(name);
+                self.initial
+                    .entry(p.clone())
+                    .or_insert_with(|| fingerprint(&p));
+            }
+            for (field, detected) in [("static", plan.static_check), ("test", plan.test_cmd)] {
+                if let Some(value) = spec.get(field) {
+                    if let Some(cmd) = value.as_str().filter(|c| !c.trim().is_empty()) {
+                        self.required.push((
+                            dir.clone(),
+                            cmd.into(),
+                            format!("configured {field}"),
+                        ));
+                    } else if !value.is_null() {
+                        self.required.push((
+                            dir.clone(),
+                            format!("Invalid {field} definition"),
+                            "uncovered".into(),
+                        ));
+                    }
+                } else if let Some((cmd, label)) = detected {
+                    self.required.push((dir.clone(), cmd, label.into()));
+                }
+            }
+            let local: Vec<_> = self
+                .files
+                .iter()
+                .filter(|p| package(root, p) == dir)
+                .collect();
+            if local
+                .iter()
+                .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sql")))
+            {
+                if let Some(command) = spec["sql"].as_str().filter(|c| !c.trim().is_empty()) {
+                    self.required
+                        .push((dir.clone(), command.into(), "configured".into()));
+                } else {
+                    self.required.push((
+                        dir.clone(),
+                        "Local SQL validation missing".into(),
+                        "uncovered".into(),
+                    ));
+                }
+            }
+            for file in local {
+                if matches!(
+                    file.extension().and_then(|e| e.to_str()),
+                    Some(
+                        "html"
+                            | "htm"
+                            | "css"
+                            | "scss"
+                            | "tsx"
+                            | "jsx"
+                            | "vue"
+                            | "svelte"
+                            | "astro"
+                    )
+                ) && file.is_file()
+                {
+                    self.required.push((
+                        dir.clone(),
+                        format!("design_check {}", tools::display_path(root, file)),
+                        "design".into(),
+                    ));
+                }
+            }
+            if !self.required.iter().any(|(d, _, _)| *d == dir) {
+                self.required
+                    .push((dir, "No package check defined".into(), "uncovered".into()));
+            }
+        }
+        // Extra successful commands are informational, never obligations for the next revision.
+        // A failed or refused command remains until the same selection succeeds.
+        self.rows.retain(|r| {
+            !matches!(
+                r.status.as_str(),
+                "stale" | "pending" | "skipped" | "uncovered"
+            ) || self.required.iter().any(|(dir, c, _)| {
+                tools::display_path(root, dir) == r.cwd && key(c) == key(&r.command)
+            })
+        });
+        for r in &mut self.rows {
+            if let Some(prev) = self.last_pass.get(&(r.cwd.clone(), key(&r.command).into())) {
+                r.changed = changed_paths(root, prev, &self.initial);
+            }
+        }
+        for (d, c, _) in self.required.clone() {
+            if !self
+                .rows
+                .iter()
+                .any(|r| r.cwd == tools::display_path(root, &d) && key(&r.command) == key(&c))
+            {
+                self.record(root, &d, &c, "pending", "Waiting for verification.");
+            }
+        }
+    }
+
+    fn is_test(&self, dir: &Path, cmd: &str) -> bool {
+        classify_verification_shell_cmd(cmd) == VerifyKind::TestRun
+            || self
+                .required
+                .iter()
+                .any(|(d, c, label)| d == dir && key(c) == key(cmd) && label.ends_with(" test"))
+    }
+
+    fn current(&self, root: &Path, dir: &Path, cmd: &str) -> Option<&Proof> {
+        let cwd = tools::display_path(root, dir);
+        self.rows
+            .iter()
+            .find(|r| r.cwd == cwd && key(&r.command) == key(cmd) && r.revision == self.revision)
+    }
+
+    fn record_result(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        cmd: &str,
+        output: &ToolOutput,
+        blocked: bool,
+    ) -> &'static str {
+        let status = result(output.ok, blocked, self.is_test(dir, cmd), &output.content);
+        let detail = if status == "uncovered" {
+            "The test command exited successfully without reporting results. Enable test output to verify this check."
+        } else {
+            &output.content
+        };
+        self.record(root, dir, cmd, status, detail);
+        status
+    }
+
+    fn record(&mut self, root: &Path, dir: &Path, cmd: &str, status: &str, detail: &str) {
+        let cwd = tools::display_path(root, dir);
+        let files = self
+            .files
+            .iter()
+            .filter(|p| package(root, p) == dir)
+            .map(|p| tools::display_path(root, p))
+            .collect::<Vec<_>>();
+        let files = if files.is_empty() {
+            self.files
+                .iter()
+                .map(|p| tools::display_path(root, p))
+                .collect()
+        } else {
+            files
+        };
+        let mut inputs: Vec<_> = self.initial.iter().collect();
+        inputs.sort_by_key(|(p, _)| *p);
+        let digest = crate::update::sha256_hex(format!("{inputs:?}").as_bytes());
+        let i = self
+            .rows
+            .iter()
+            .position(|r| r.cwd == cwd && key(&r.command) == key(cmd));
+        let mut row = Proof {
+            id: format!(
+                "check-{}",
+                &crate::update::sha256_hex(format!("{cwd}\0{}", key(cmd)).as_bytes())[..16]
+            ),
+            revision: self.revision,
+            cwd,
+            command: cmd.into(),
+            files,
+            status: status.into(),
+            detail: crate::secrets::redact(&tools::clip_tail_heavy(detail, 900)).0,
+            inputs: digest,
+            previous: None,
+            changed: vec![],
+        };
+        let selector = (row.cwd.clone(), key(cmd).to_owned());
+        if let Some(previous) = self.last_pass.get(&selector) {
+            row.changed = changed_paths(root, previous, &self.initial);
+        }
+        if status == "passed" {
+            self.last_pass.insert(selector, self.initial.clone());
+        }
+        if let Some(i) = i {
+            row.previous = if self.rows[i].status == "passed" {
+                Some(self.rows[i].revision)
+            } else {
+                self.rows[i].previous
+            };
+            self.rows[i] = row;
+        } else {
+            self.rows.push(row);
+        }
+    }
+}
+
+fn changed_paths(
+    root: &Path,
+    previous: &HashMap<PathBuf, String>,
+    current: &HashMap<PathBuf, String>,
+) -> Vec<String> {
+    let mut names = previous
+        .keys()
+        .chain(current.keys())
+        .filter(|p| previous.get(*p) != current.get(*p))
+        .map(|p| tools::display_path(root, p))
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn config(dir: &Path) -> Value {
+    std::fs::read(dir.join(".lscode/checks.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+impl Engine {
+    pub(super) fn report_checks(&self, checks: &Checks) {
+        let mut rows = checks.rows.clone();
+        for r in &mut rows {
+            r.command = crate::secrets::redact(&r.command).0;
+        }
+        self.emit(Event::Verification(rows));
+    }
+
+    pub(super) fn note_check(&mut self, checks: &mut Checks, cmd: &str, output: &ToolOutput) {
+        if checks.files.is_empty() {
+            return;
+        }
+        let (dir, cmd) = if let Some((cd, cmd)) = cmd
+            .split_once("&&")
+            .filter(|(s, _)| s.trim().starts_with("cd "))
+        {
+            (
+                tools::resolve(&self.cwd, cd.trim()[3..].trim_matches(['\'', '"'])),
+                cmd.trim(),
+            )
+        } else {
+            (self.cwd.clone(), cmd)
+        };
+        if classify_verification_shell_cmd(cmd) == VerifyKind::None
+            && !checks
+                .required
+                .iter()
+                .any(|(d, c, _)| d == &dir && key(c) == key(cmd))
+        {
+            return;
+        }
+        let state = checks.record_result(&self.cwd, &dir, cmd, output, self.last_tool_rejected);
+        if state == "passed" {
+            self.turn_verify_cmds.push(tools::clip(cmd, 120));
+        }
+        self.report_checks(checks);
+    }
+
+    pub(super) async fn verify_changes(
+        &mut self,
+        checks: &mut Checks,
+        retry: u32,
+        cancel: &CancellationToken,
+    ) -> Option<VerifyOutcome> {
+        if checks.files.is_empty() {
+            return None;
+        }
+        self.last_checks = checks.files.clone();
+        let skip = self.settings.verify_on_finish_off || no_exec(&self.turn_prompt);
+        for (idx, (dir, cmd, label)) in checks.required.clone().into_iter().enumerate() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Some(row) = checks.current(&self.cwd, &dir, &cmd) {
+                // A new edit invalidates these rows. A manual rerun of this
+                // exact command can also replace them via note_check.
+                if matches!(
+                    row.status.as_str(),
+                    "passed" | "failed" | "blocked" | "empty" | "uncovered"
+                ) {
+                    continue;
+                }
+            }
+            if skip || label == "uncovered" {
+                checks.record(
+                    &self.cwd,
+                    &dir,
+                    &cmd,
+                    if skip { "skipped" } else { "uncovered" },
+                    "No automatic execution.",
+                );
+                continue;
+            }
+            if label == "design" {
+                let file = tools::resolve(&self.cwd, &cmd["design_check ".len()..]);
+                let report = crate::design_check::check(&file, &self.cwd);
+                checks.record(
+                    &self.cwd,
+                    &dir,
+                    &cmd,
+                    if report.files == 0 {
+                        "unavailable"
+                    } else if report.has_errors() {
+                        "failed"
+                    } else {
+                        "passed"
+                    },
+                    &crate::design_check::render(&report),
+                );
+                continue;
+            }
+            let rule = self.rules.evaluate("shell", &cmd).map(|m| m.effect);
+            if rule == Some(crate::rules::Effect::Deny) || !dir.starts_with(&self.cwd) {
+                checks.record(&self.cwd, &dir, &cmd, "blocked", "Denied by policy.");
+                continue;
+            }
+            let guarded = guard_holds(self.settings.guard_off, self.mode)
+                && crate::guard::command(&cmd, &dir).is_some();
+            let allowed = !guarded
+                && (self.mode == PermissionMode::Full
+                    || rule == Some(crate::rules::Effect::Allow)
+                    || (!label.starts_with("configured")
+                        && command_key(&cmd).is_some_and(|k| self.allowed_commands.contains(&k))));
+            if !allowed {
+                if retry == 0 {
+                    return Some(VerifyOutcome::NudgeModel(format!(
+                        "[Mandatory completion check] Run {cmd} in {} with permission and fix errors before finishing.",
+                        dir.display()
+                    )));
+                }
+                checks.record(&self.cwd, &dir, &cmd, "blocked", "Permission required.");
+                continue;
+            }
+            if let Ok(h) = crate::hooks::Hooks::load()
+                && !h.before_shell.is_empty()
+                && let Err(reason) = crate::hooks::before_shell(&h, &dir, &cmd, cancel).await
+            {
+                checks.record(&self.cwd, &dir, &cmd, "blocked", &reason);
+                continue;
+            }
+            let id = format!("verify-{}-{idx}", self.totals.requests);
+            self.emit(Event::ToolStarted {
+                id: id.clone(),
+                summary: format!("Verify ({label}): {}", tools::clip(&cmd, 72)),
+                detail: Some(format!("{}\n{cmd}", dir.display())),
+                access: Access::Shell,
+            });
+            let ctx = ToolContext {
+                cwd: dir.clone(),
+                api: self.api.clone(),
+                cancel: cancel.clone(),
+                jobs: self.jobs.clone(),
+                proxy: self.settings.proxy_mode,
+                progress: None,
+            };
+            let out =
+                tools::execute("shell", &json!({"command":cmd,"timeout_ms":90000}), &ctx).await;
+            let status = checks.record_result(&self.cwd, &dir, &cmd, &out, false);
+            self.emit(Event::ToolFinished {
+                id,
+                ok: status == "passed",
+                output: tools::clip_tail_heavy(&out.content, 4000),
+            });
+            if status == "passed" {
+                self.turn_verify_cmds.push(tools::clip(&cmd, 120));
+            }
+        }
+        for (d, c, _) in checks.required.clone() {
+            if checks.current(&self.cwd, &d, &c).is_none() {
+                checks.record(&self.cwd, &d, &c, "pending", "Waiting for prior checks.");
+            }
+        }
+        let changes: Vec<_> = checks
+            .initial
+            .iter()
+            .filter(|(p, h)| fingerprint(p) != **h)
+            .map(|(p, _)| p.clone())
+            .collect();
+        if !changes.is_empty() {
+            for r in &mut checks.rows {
+                if r.status == "passed" {
+                    r.status = "stale".into();
+                    r.detail = format!("Inputs changed during verification: {changes:?}");
+                }
+            }
+            // Re-read changed manifests as they may now require a different command.
+            checks.edited(&self.cwd, checks.files[0].clone());
+        }
+        let errors = self.lsp.new_errors(&checks.files).await;
+        checks.rows.retain(|r| r.command != "LSP diagnostics");
+        if !errors.is_empty() {
+            checks.record(
+                &self.cwd,
+                &self.cwd,
+                "LSP diagnostics",
+                "failed",
+                &errors.join("\n"),
+            );
+        }
+        self.report_checks(checks);
+        let failed = checks
+            .rows
+            .iter()
+            .filter(|r| {
+                r.status != "passed" && !matches!(r.status.as_str(), "skipped" | "uncovered")
+            })
+            .map(|r| {
+                format!(
+                    "{} {} [{}] {}",
+                    r.cwd,
+                    r.command,
+                    r.status,
+                    tools::clip_tail_heavy(&r.detail, 400)
+                )
+            })
+            .collect::<Vec<_>>();
+        let partial = checks.rows.iter().any(|r| r.status != "passed");
+        self.unverified = partial;
+        if !failed.is_empty() {
+            let summary = tools::clip(&failed.join("\n"), 1500);
+            return Some(VerifyOutcome::Failed {
+                feedback: format!(
+                    "[Mandatory completion check] Unresolved checks:\n{summary}\nFix the errors and rerun the same checks. Respect denied operations."
+                ),
+                summary,
+            });
+        }
+        if partial {
+            return Some(VerifyOutcome::Passed(
+                "Unverified. Some checks were skipped, unavailable or reported no results. See Diffs & files.".into(),
+            ));
+        }
+        Some(VerifyOutcome::Passed(format!(
+            "Mandatory completion check passed ({} checks).",
+            checks.rows.len()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn silent_tests_are_inconclusive_but_quiet_static_checks_can_pass() {
+        for output in [
+            "",
+            " \r\n\t",
+            tools::SHELL_NO_OUTPUT,
+            "\n> lessstrict@1.0.0 test\n> node test.js\n",
+            "> @scope/pkg@2.10.0 test:unit\r\n> node test-0.cjs \"1 passed\"\r\n \t",
+            "> test\n> node test-0.cjs \"0 tests\"",
+        ] {
+            assert_eq!(result(true, false, true, output), "uncovered", "{output}");
+            assert_eq!(result(true, false, false, output), "passed");
+            assert_eq!(result(false, false, true, output), "failed");
+            assert_eq!(result(true, true, true, output), "blocked");
+        }
+        let root = std::env::temp_dir();
+        let mut c = Checks::default();
+        for (output, expected) in [
+            ("1 passed", "passed"),
+            (tools::SHELL_NO_OUTPUT, "uncovered"),
+            ("all passed", "passed"),
+        ] {
+            let status = c.record_result(&root, &root, "npm test", &ToolOutput::ok(output), false);
+            assert_eq!(status, expected);
+            assert_eq!(c.rows.len(), 1);
+            assert_eq!(Proof::verified("done", &c.rows), expected == "passed");
+            if status == "uncovered" {
+                assert!(c.rows[0].detail.contains("without reporting results"));
+            }
+        }
+    }
+
+    #[test]
+    fn node_failure_summary_overrides_successful_wrapper_and_passes() {
+        for output in [
+            "# tests 1\n# pass 0\n# fail 1",
+            "ℹ tests 3\r\nℹ pass 1\r\nℹ fail 2\r\nℹ skipped 0",
+            "> pkg@1.0.0 test\n> node wrap.js\n# pass 1\n# fail 1\nall passed",
+        ] {
+            assert_eq!(result(true, false, true, output), "failed", "{output}");
+            assert_eq!(result(true, true, true, output), "blocked");
+        }
+        for (output, expected) in [
+            ("# tests 1\n# pass 1\n# fail 0", "passed"),
+            ("# pass 0\n# fail 0\n# skipped 1", "empty"),
+            ("runner output\n> 0 tests", "empty"),
+            ("> test\n> node run.js '1 passed'\n# pass 0", "empty"),
+            ("> test\n> node run.js '0 tests'\nall passed", "passed"),
+            ("ok 1 - should fail 1 validation\n# pass 1", "passed"),
+        ] {
+            assert_eq!(result(true, false, true, output), expected, "{output}");
+        }
+    }
+
+    #[test]
+    fn npm_versions_are_not_test_counts() {
+        let output = "> lessstrict@1.0.0 test\r\n> tsx scripts/test-transcript.ts\r\n\r\ntranscript merge tests: all passed";
+        assert_eq!(result(true, false, true, output), "passed");
+        assert_eq!(result(false, false, true, output), "failed");
+        assert_eq!(result(true, true, true, output), "blocked");
+        assert_eq!(
+            result(
+                true,
+                false,
+                true,
+                "> @org/pkg@12.10.0 test:unit\nassertions OK"
+            ),
+            "passed"
+        );
+        for counts in [
+            "0 tests",
+            "Ran 0 tests",
+            "0 passed",
+            "# tests 1\n# pass 0\n# skipped 1",
+        ] {
+            let empty = format!("{output}\n{counts}");
+            assert_eq!(result(true, false, true, &empty), "empty", "{empty}");
+        }
+        assert_eq!(result(true, false, true, "v1.0.1 passed\n0 tests"), "empty");
+    }
+
+    #[test]
+    fn zero_executed_tests_never_count_as_proof() {
+        for output in [
+            "Ran 0 tests in 0.000s\nOK",
+            "1 test suite, 0 tests",
+            "Ran 2 tests in 1s\nOK (skipped=2)",
+            "# tests 1\n# pass 0\n# skipped 1",
+            "running 2 tests\n0 passed; 0 failed; 2 ignored",
+            "=== 1 skipped in 0.02s ===",
+            "?   pkg   [no test files]",
+            "Tests run: 0, Failures: 0",
+        ] {
+            assert_eq!(result(true, false, true, output), "empty", "{output}");
+            assert_eq!(
+                result(true, false, false, output),
+                "passed",
+                "non-test: {output}"
+            );
+        }
+        for output in [
+            "Ran 2 tests in 0s\nOK (skipped=1)",
+            "0 passed\nrunning 1 test\n1 passed; 0 failed",
+            "running 0 tests\n1 passed",
+            "# tests 2\n# pass 1\n# skipped 1",
+            "? pkg [no test files]\nok  pkg/foo  0.02s",
+        ] {
+            assert_eq!(result(true, false, true, output), "passed", "{output}");
+        }
+    }
+
+    #[test]
+    fn configured_tests_and_transitive_dependents_cannot_disappear() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for (dir, deps) in [
+            ("a", r#"["b"]"#),
+            ("b", r#"["c"]"#),
+            ("c", r#"["a", "missing", "", 1]"#),
+        ] {
+            let cfg = root.join(dir).join(".lscode");
+            std::fs::create_dir_all(&cfg).unwrap();
+            std::fs::write(
+                cfg.join("checks.json"),
+                format!(r#"{{"test":"node run.js","sql":"  ","dependents":{deps}}}"#),
+            )
+            .unwrap();
+        }
+        let mut c = Checks::default();
+        c.edited(&root, root.join("a/step.SQL"));
+        assert!(c.is_test(&root.join("a"), "node run.js"));
+        assert_eq!(
+            c.required
+                .iter()
+                .filter(|(_, _, k)| k == "configured test")
+                .count(),
+            3
+        );
+        assert_eq!(
+            c.required
+                .iter()
+                .filter(|(_, _, k)| k == "uncovered")
+                .count(),
+            4
+        );
+        assert!(
+            c.rows
+                .iter()
+                .any(|p| p.command == "Local SQL validation missing")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checks_cover_mixed_sdks_and_local_overrides() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let ts = root.join("sdk/typescript");
+        let py = root.join("sdk/python");
+        std::fs::create_dir_all(&ts).unwrap();
+        std::fs::create_dir_all(py.join(".lscode")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        std::fs::write(
+            ts.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(py.join("pyproject.toml"), "").unwrap();
+        std::fs::write(
+            py.join(".lscode/checks.json"),
+            r#"{"test":"python -m unittest discover -s tests","static":null}"#,
+        )
+        .unwrap();
+        let mut checks = Checks::default();
+        checks.edited(&root, py.join("sdk.py"));
+        assert_eq!(checks.required.len(), 1);
+        assert_eq!(checks.required[0].1, "python -m unittest discover -s tests");
+        checks.edited(&root, ts.join("index.mjs"));
+        assert_eq!(checks.required.len(), 2);
+        assert!(checks.required.iter().all(|(d, _, _)| d != &root));
+        assert!(
+            checks
+                .required
+                .iter()
+                .any(|(d, c, _)| d == &ts && key(c) == "npm test")
+        );
+        checks.edited(&root, py.join("change.sql"));
+        assert!(checks.required.iter().any(|(_, _, k)| k == "uncovered"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn terminal_proof_requires_a_single_completed_revision() {
+        let root = std::env::temp_dir();
+        let mut c = Checks::default();
+        assert!(!Proof::verified("done", &c.rows));
+        c.record(&root, &root, "cargo check", "passed", "");
+        c.record(&root, &root, "cargo test", "passed", "");
+        assert!(Proof::verified("done", &c.rows));
+        for status in [
+            "steps_refused",
+            "failed",
+            "cancelled",
+            "stopped",
+            "budget_reached",
+            "timeout",
+        ] {
+            assert!(!Proof::verified(status, &c.rows));
+        }
+        c.rows[0].revision += 1;
+        assert!(!Proof::verified("done", &c.rows));
+        c.rows[1].revision += 1;
+        c.rows[1].status = "empty".into();
+        assert!(!Proof::verified("done", &c.rows));
+    }
+
+    #[test]
+    fn order_scope_selection_and_revision() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let sdk = root.join("sdk");
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        std::fs::write(
+            sdk.join("package.json"),
+            r#"{"scripts":{"typecheck":"tsc","test":"node test"}}"#,
+        )
+        .unwrap();
+        for first in [true, false] {
+            let mut c = Checks::default();
+            c.edited(&root, sdk.join("a.ts"));
+            assert_eq!(c.required.len(), 2);
+            for (cmd, ok) in if first {
+                [("npm run typecheck", false), ("npm test", true)]
+            } else {
+                [("npm test", true), ("npm run typecheck", false)]
+            } {
+                let output = if ok {
+                    ToolOutput::ok("1 passed")
+                } else {
+                    ToolOutput::err("type error")
+                };
+                c.record_result(&root, &sdk, cmd, &output, false);
+            }
+            c.record(&root, &root, "cargo test", "passed", "");
+            c.record(&root, &sdk, "npm run typecheck -- a", "passed", "");
+            assert_eq!(
+                c.current(&root, &sdk, "npm run typecheck").unwrap().status,
+                "failed"
+            );
+            assert_eq!(
+                c.current(&root, &sdk, "npm run test").unwrap().status,
+                "passed"
+            );
+            std::fs::write(sdk.join("a.css"), "a { color:red; }").unwrap();
+            c.edited(&root, sdk.join("a.css"));
+            assert!(c.current(&root, &sdk, "npm test").is_none());
+            assert!(c.required.iter().any(|(_, _, label)| label == "design"));
+            assert!(!c.rows.iter().any(|r| r.command == "cargo test"));
+            let proof = c
+                .rows
+                .iter()
+                .find(|r| key(&r.command) == "npm test")
+                .unwrap();
+            assert_eq!(proof.status, "stale");
+            assert!(proof.changed.iter().any(|p| p.ends_with("a.css")));
+            let prev = c.revision;
+            c.edited(&root, sdk.join("a.css"));
+            assert_eq!(prev, c.revision);
+            let lock = sdk.join("package-lock.json");
+            let update = format!(r#"{{"v":{first}}}"#);
+            std::fs::write(&lock, &update).unwrap();
+            c.edited(&root, sdk.join("a.css"));
+            assert!(c.revision > prev);
+            let current = c.revision;
+            std::fs::write(&lock, &update).unwrap();
+            c.edited(&root, sdk.join("a.css"));
+            assert_eq!(
+                current, c.revision,
+                "identical content must not trigger an extra check"
+            );
+        }
+        assert_eq!(result(true, false, true, "running 0 tests"), "empty");
+        assert_eq!(result(true, true, true, ""), "blocked");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

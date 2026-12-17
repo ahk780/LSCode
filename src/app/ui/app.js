@@ -880,6 +880,7 @@ function onEvent(ev) {
       if (t) { let p = t.card.querySelector(".tool-progress"); if (!p) { p = el("div", "tool-progress"); t.card.appendChild(p); } p.textContent = v.text; }
       break;
     }
+    case "Verification": window.updateChecks?.(v); break;
     case "ToolFinished": toolDone(v); break;
     case "PermissionNeeded": endThinking(); S.permission = v; drawSheet(); break;
     case "GoalReview": S.permission = { id: v.id, summary: "The task counts as finished only when every point below is verified:", detail: v.criteria.map((c, i) => `${i + 1}. ${c}`).join("\n"), access: "Read", title: "Work until a judge confirms all of this?" }; drawSheet(); break;
@@ -927,6 +928,7 @@ function onEvent(ev) {
       if (window.drawRepeatBar) window.drawRepeatBar();
       break;
     case "Cleared":
+      window.updateChecks?.([]);
       window.collaboration?.reset();
       // Either a new conversation, or a saved one that follows at once. Which of the two is known
       // a moment later, so the page is drawn then: an empty one is not flashed in between.
@@ -1050,6 +1052,16 @@ function closeMenus(restoreFocus = false) {
   if (opener && opener.offsetParent !== null) opener.focus({ preventScroll: true });
   return closed;
 }
+function modelCost(m) {
+  if (!m) return "Unavailable";
+  if (m.local) return "Local compute";
+  if (m.subscription) return "Subscription quota";
+  if (m.free) return "Free offer";
+  const p = m.pricing;
+  if (!p?.input_per_1m && !p?.output_per_1m) return "Price unavailable";
+  return "$" + p.input_per_1m + " in / $" + p.output_per_1m + " out per 1M tokens";
+}
+
 function modelBrand(m) {
   const hay = `${(m && m.id) || ""} ${(m && m.name) || ""} ${(m && m.subscription) || ""} ${(m && m.provider) || ""}`.toLowerCase();
   if (hay.includes("claude") || hay.includes("anthropic")) return { glyph: "C", cls: "b-claude" };
@@ -1309,18 +1321,7 @@ function buildModelPicker(menu, { current = null, chat = false, onPick, decorate
     else if (m.subscription) top.appendChild(el("span", "tag sub", "sub"));
     else if (m.local) top.appendChild(el("span", "tag local", m.local_runtime || "local"));
 
-    const priced = m.pricing && (m.pricing.input_per_1m || m.pricing.output_per_1m);
-    const price = m.subscription
-      ? `${m.subscription} · $0`
-      : m.local
-        ? [m.local_size, "local · $0"].filter(Boolean).join(" · ")
-        : m.team_provider
-          ? (priced ? `~$${+m.pricing.input_per_1m.toFixed(2)}/$${+m.pricing.output_per_1m.toFixed(2)} per 1M` : `via ${m.team_provider}`)
-          : m.provider
-            ? (priced ? `$${+m.pricing.input_per_1m.toFixed(2)}/$${+m.pricing.output_per_1m.toFixed(2)} per 1M` : `via ${m.provider}`)
-            : m.pricing
-              ? `$${m.pricing.input_per_1m}/$${m.pricing.output_per_1m} per 1M`
-              : "";
+    const price = modelCost(m);
     const holds = m.context_length >= 1e6 ? `${+(m.context_length / 1e6).toFixed(1)}M ctx` : m.context_length ? `${Math.round(m.context_length / 1000)}k ctx` : "";
     const meta = el("span", "d", [holds, price].filter(Boolean).join(" · "));
     main.append(top, meta);

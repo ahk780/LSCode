@@ -231,7 +231,10 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Optional relative subfolder." },
-                    "max_files": { "type": "integer", "description": "Maximum files to outline (default 40, max 120)." }
+                    "max_files": { "type": "integer", "minimum": 5, "maximum": 120, "default": 45 },
+                    "cursor": { "type":"string", "description":"Continue the same query at the returned cursor." },
+                    "query": { "type":"string", "description":"Prioritize this symbol, path or import." },
+                    "edited": { "type":"array", "items":{"type":"string"}, "description":"Relative paths to prioritize with their importers." }
                 }
             }
         },

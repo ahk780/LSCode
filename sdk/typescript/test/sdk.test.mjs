@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LSCodeClient } from "../index.mjs";
-import { createServer, connectOrSpawn, signWebhookBody } from "../server.mjs";
+import { runRecipe, createServer, connectOrSpawn, signWebhookBody } from "../server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..", "..");
@@ -13,7 +13,7 @@ const defaultBin = process.env.LSCODE_BIN || path.join(repoRoot, "target", "rele
 
 test("TypeScript SDK end-to-end against real lscode binary", async (t) => {
   if (!fs.existsSync(defaultBin)) {
-    t.skip(`Compiled binary not found at ${defaultBin}`);
+    assert.fail(`Compiled binary not found at ${defaultBin}`);
     return;
   }
 
@@ -132,4 +132,18 @@ test("TypeScript SDK end-to-end against real lscode binary", async (t) => {
     await server.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("typed runbook inputs are checked before inference", async (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ls-recipe-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const dir = path.join(cwd, ".lscode", "runbooks");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "check.md"), "Check the given package.");
+  fs.writeFileSync(path.join(dir, "check.inputs.json"), JSON.stringify({ type: "object", required: ["package"] }));
+  const opts = { cwd, binary: defaultBin, validateOnly: true };
+  await assert.rejects(runRecipe("check", {}, opts), /package/);
+  const result = await runRecipe("check", { package: "sdk" }, opts);
+  assert.equal(result.ok, true);
+  assert.equal(result.invoked, false);
 });

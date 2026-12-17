@@ -21,4 +21,49 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: git rev-parse HEAD
       - run: cargo test --locked
+      - name: List opt-in tests and requirements
+        run: |
+          echo "live_query uses a configured database"
+          echo "live_saved_servers needs saved MCP connections"
+          echo "a_tab_gets_its_pointer_only_while_it_is_showing needs a visible browser"
+          cargo test --locked -- --ignored --list
+      - run: cargo run --locked --bin lscode -- --version
+
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        surface: [python, typescript, browser, windows-engine]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: git rev-parse HEAD
+      - run: cargo build --locked --bin lscode
+      - if: matrix.surface == 'browser' || matrix.surface == 'windows-engine'
+        run: |
+          python -m pip install playwright
+          python -m playwright install chromium
+      - run: python dev/check-surface.py ${{ matrix.surface }}
+      - if: matrix.surface == 'windows-engine'
+        run: python dev/test-collaboration-webview.py
+      - if: matrix.surface == 'python'
+        run: |
+          python dev/check-surface.py self-test
+          python dev/paired-pilot.py self-test
+          python dev/verify-release.py target/debug/lscode.exe
+          python dev/test-isolate.py target/debug/lscode.exe
+          python dev/test-headless-replay.py target/debug/lscode.exe
+          python dev/test-evidence-replay.py target/debug/lscode.exe

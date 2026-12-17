@@ -1,6 +1,6 @@
 [package]
 name = "lscode"
-version = "0.56.0"
+version = "0.56.5"
 edition = "2024"
 description = "LS Code: an open-source AI coding agent for your desktop window and terminal, written in Rust"
 license = "Apache-2.0"
@@ -44,6 +44,7 @@ tokio-postgres = { version = "0.7", default-features = false, features = ["runti
 tokio-postgres-rustls = "0.14.0"
 webpki-roots = "1"
 mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls-ring"] }
+jsonschema = { version = "0.55.1", default-features = false }
 
 [dev-dependencies]
 # Exercise day-long collaboration schedules without delaying the test suite.

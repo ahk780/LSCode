@@ -783,6 +783,65 @@
     return `${g.branch || ""}|${g.ahead || 0}|${g.behind || 0}|${g.added || 0}|${g.removed || 0}|` + (g.files || []).map((f) => `${f.path}:${f.status}:${f.staged ? 1 : 0}:${f.unstaged ? 1 : 0}:${f.added || 0}:${f.removed || 0}:${f.staged_added || 0}:${f.unstaged_added || 0}`).join(",");
   }
 
+  // Keep the proof independently of Git refreshes and never execute a command
+  // supplied by a message. The engine owns the rerun plan.
+  let checks = [], expandedCheck = "", checkOpen = false;
+  window.updateChecks = (rows) => {
+    checks = Array.isArray(rows) ? rows : [];
+    if (!checks.length) { expandedCheck = ""; checkOpen = false; }
+    if (ST.insOpen && ST.insTab === "changes") drawInspector(true);
+  };
+  function checkPanel() {
+    const panel = el("details", "check-panel");
+    panel.open = checkOpen;
+    panel.addEventListener("toggle", () => { if (panel.isConnected) checkOpen = panel.open; });
+    const unresolved = checks.filter(r => r.status !== "passed");
+    const label = !checks.length ? "No verification recorded" : unresolved.length ?
+      unresolved.length + " of " + checks.length + " checks unresolved" : checks.length + " checks passed";
+    const header = el("summary", unresolved.length ? "check-warning" : "", label);
+    panel.append(header);
+    if (!checks.length) return panel;
+    const action = (text, fn) => {
+      const b = el("button", "ins-btn", text);
+      b.type = "button";
+      b.addEventListener("click", fn);
+      return b;
+    };
+    const check = checks.find(r => r.id === expandedCheck);
+    if (!check) {
+      for (const row of [...unresolved, ...checks.filter(r => r.status === "passed")]) {
+        const b = action(row.status + " · " + (row.cwd || ".") + " · " + row.command, () => {
+          expandedCheck = row.id; checkOpen = true;
+          const file = row.files.find(p => ST.git?.files?.some(f => f.path === p));
+          if (file) openDiffFor(file);
+          drawInspector(true);
+          $("ins-body").querySelector(".check-back")?.focus();
+        });
+        b.dataset.check = row.id;
+        b.classList.add("check-row");
+        panel.append(b);
+      }
+    } else {
+      const back = action("Back to changes", () => {
+        expandedCheck = "";
+        drawInspector(true);
+        [...$("ins-body").querySelectorAll(".check-row")].find(b => b.dataset.check === check.id)?.focus();
+      });
+      back.classList.add("check-back");
+      const proof = el("pre", "", check.command + "\n" + check.status + " · " + (check.cwd || ".") +
+        " · revision " + check.revision + (check.previous ? " · last pass " + check.previous : "") +
+      (check.changed?.length ? "\nChanged since the last pass\n" + check.changed.join("\n") : "") + "\n" + check.detail);
+      panel.append(back, action("Copy command", () => navigator.clipboard.writeText(check.command)
+        .then(() => toast("Command copied")).catch(() => toast("Select the command to copy it."))), proof);
+      for (const p of check.files) panel.append(action(p, () => openDiffFor(p)));
+    }
+    panel.append(action("Rerun affected checks", () => {
+      if (S.busy) return toast("Wait for the current task to finish.");
+      post({ t: "cmd", cmd: { Check: "--affected" } });
+    }));
+    return panel;
+  }
+
   function drawInspector(force) {
     if (!ST.insOpen) return;
     const body = $("ins-body");
@@ -810,7 +869,13 @@
       ST._insTab = "changes";
       ST._insGitSig = sig;
       ST._lastDiffPath = ST.diffPath;
-      body.textContent = "";
+      const oldCheck = body.querySelector(".check-panel");
+      const focused = oldCheck?.contains(document.activeElement);
+      const index = focused ? [...oldCheck.querySelectorAll("button, summary")].indexOf(document.activeElement) : -1;
+      const panel = checkPanel();
+      body.replaceChildren(panel);
+      panel.scrollTop = oldCheck?.scrollTop || 0;
+      if (focused) panel.querySelectorAll("button, summary")[index]?.focus({preventScroll:true});
 
       if (!ST.git || !ST.git.is_repo) {
         body.appendChild(el("div", "ins-empty", "This folder is not a git repository."));
@@ -2768,6 +2833,7 @@
         { kind: "Session", name: "Export conversation as HTML", about: "/export conversation.html", run: () => post({ t: "cmd", cmd: { Export: "conversation.html" } }) },
         { kind: "Session", name: "Usage analytics dashboard (tokens, cache & cost)", about: "Ctrl+Shift+U · /stats", run: () => openAnalyticsModal(null) },
         { kind: "Session", name: "Search across all past conversations (BM25)", about: "Ctrl+Shift+F · /search", run: () => openGlobalSearchModal("") },
+        { kind: "Workspace", name: "Attach read-only reference project", about: "Choose a folder for the lead to search by name", run: () => post({ t: "reference_folder" }) },
         { kind: "Workspace", name: "Run project checks / lint / build", about: "/check — auto-detect Cargo, npm, pytest, go", run: () => { if (S.busy) return toast("Wait for the current task to finish first."); post({ t: "cmd", cmd: { Check: "" } }); } },
         { kind: "Workspace", name: "Run project test suite", about: "/test — run tests and report failures", run: () => { if (S.busy) return toast("Wait for the current task to finish first."); post({ t: "cmd", cmd: { Check: "test" } }); } },
         { kind: "Session", name: "Undo last checkpoint (one-step rewind)", about: "/undo", run: () => { if (S.busy) return toast("Wait for the current task to finish first."); post({ t: "cmd", cmd: { Undo: null } }); } },

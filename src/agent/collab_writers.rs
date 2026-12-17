@@ -542,8 +542,10 @@ impl Engine {
         if let (Some(cp), Some(originals)) = (self.checkpoints.last_mut(), &tree.originals) {
             for (file, path) in changed.iter().zip(&paths) {
                 cp.files.entry(path.clone()).or_insert_with(|| originals[file].clone());
+                cp.after.insert(path.clone(), std::fs::read(path).ok());
             }
         }
+        self.persist_journal();
         self.emit_checkpoints();
         for (file, path) in changed.iter().zip(&paths) {
             self.invalidate_read_cache_path(path);

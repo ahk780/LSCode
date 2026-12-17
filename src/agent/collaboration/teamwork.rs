@@ -36,11 +36,18 @@ impl Engine {
         if members.len() < 2 || !r.live() || self.over_budget() {
             return;
         }
-        let mut reviewer = vec![0; r.team.len()];
+        // For focused teamwork an explicit question determines its recipient.
+        // Keep a deliberately requested full peer pass available.
+        let focused = std::env::var_os("LSCODE_FULL_ROTATION").is_none();
+        let mut reviewer = vec![None; r.team.len()];
         let shared = r.digest(9000);
         let mut tasks = Vec::new();
         for (&i, &author) in members.iter().zip(members.iter().cycle().skip(1)) {
-            reviewer[author] = i;
+            let author = questions.iter().find(|(_, to, _)| *to == i).map(|(from, _, _)| *from).unwrap_or(author);
+            if focused && incoming(&questions, i).is_empty() && !needs_review(&r.reports[author]) && r.team.len() > 3 {
+                continue;
+            }
+            reviewer[author] = Some(i);
             let asked = incoming(&questions, i);
             let work = tools::clip_middle(&r.reports[author], 2400);
             let prompt = format!(
@@ -84,12 +91,20 @@ impl Engine {
             let mut feedback = Vec::new();
             // An ASK can name a different person than the assigned reviewer.
             // Always deliver their answer back to the originator as well.
-            for j in std::iter::once(peer).chain(questions.iter().filter(|(from, to, _)| *from == i && *to != peer).map(|(_, to, _)| *to)) {
+            for j in peer.into_iter().chain(questions.iter().filter(|(from, to, _)| *from == i && Some(*to) != peer).map(|(_, to, _)| *to)) {
                 if !critiques[j].is_empty() {
                     feedback.push((j, tools::clip_middle(&critiques[j], 2400)));
                 }
             }
             let asked = incoming(&follow_ups, i);
+            if focused
+                && asked.is_empty()
+                && !feedback.iter().any(|(_, text)| needs_review(text))
+                && !questions.iter().chain(&follow_ups).any(|(from, _, _)| *from == i)
+                && files[i].is_empty()
+            {
+                continue;
+            }
             if feedback.is_empty() && asked.is_empty() {
                 continue;
             }
@@ -241,4 +256,9 @@ enum Focus {
     Verify,
     Challenge,
     Reconcile,
+}
+
+fn needs_review(text:&str)->bool{
+    let lower=text.to_lowercase();
+    ["ask #","disagree","contradict","counterexample","missing","unverified","failed","incorrect","conflict","please verify","recheck","unresolved","not checked","?"].iter().any(|s|lower.contains(s))
 }

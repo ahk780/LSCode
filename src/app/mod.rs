@@ -1091,7 +1091,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                 "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
                 "team": tp["team"], "teams": tp["teams"], "can_create_team": tp["can_create_team"],
                 "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"],
-                "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(),
+                "models": desktop_models(&startup.models), "settings": settings.session_part(), "cwd": cwd.display().to_string(),
                 "proxy": crate::settings::proxy_address().is_some(), "replaying": live.replaying, "store": crate::store::packaged(),
             }));
             if let Some(note) = startup.offline_note.take() {
@@ -1432,7 +1432,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     *last_sessions.lock().unwrap() = None;
                                     *last_crews.lock().unwrap() = None;
                                     let tp = team_payload(&startup);
-                                    page.send(json!({ "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "team": tp["team"], "teams": tp["teams"], "can_create_team": tp["can_create_team"], "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"], "models": startup.models, "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
+                                    page.send(json!({ "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "team": tp["team"], "teams": tp["teams"], "can_create_team": tp["can_create_team"], "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"], "models": desktop_models(&startup.models), "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
                                     if let Some(code) = restarted.take() {
                                         page.send(json!({ "t": "recovered", "code": code }));
                                     }
@@ -1568,6 +1568,18 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 }
                             }
                             // A new conversation in a project folder: the one given, or one chosen now.
+                            "reference_folder" => {
+                                let project=cwd.clone();
+                                let page=page.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let Some(dir)=rfd::FileDialog::new().set_title("Attach a read-only reference for this project").set_directory(&project).pick_folder() else {return;};
+                                    let alias:String=dir.file_name().unwrap_or_default().to_string_lossy().chars().map(|c|if c.is_ascii_alphanumeric(){c}else{'-'}).take(40).collect();
+                                    match crate::pilots::reference(&project,Some(alias.clone()),Some(dir),false) {
+                                        Ok(())=>page.toast(format!("Attached {alias} as a read-only reference. Detach with lscode reference --remove {alias}.")),
+                                        Err(e)=>page.toast(e.to_string()),
+                                    }
+                                });
+                            }
                             "new_in" | "folder" => {
                                 match msg["cwd"].as_str() {
                                     Some(given) => {
@@ -3506,7 +3518,24 @@ pub(crate) fn push_merged(batch: &mut Vec<Event>, e: Event) {
     }
 }
 
+fn desktop_models(models: &[crate::api::ModelInfo]) -> Vec<Value> {
+    models
+        .iter()
+        .map(|m| {
+            let mut model = json!(m);
+            model["helper_reader"] = json!(agent::helper_reader(m));
+            model["helper_cli"] = json!(crate::subscriptions::uses_cli(&m.id));
+            model
+        })
+        .collect()
+}
+
 pub(crate) fn desktop_event(event: &Event, collaboration: bool, collaboration_rounds: bool, collaboration_team: bool) -> Value {
+    if let Event::Refreshed { models, .. } = event {
+        let mut value = json!(event);
+        value["Refreshed"]["models"] = json!(desktop_models(models));
+        return value;
+    }
     if let Event::State(_) = event {
         let mut state = json!(event);
         state["State"]["collaboration"] = json!(collaboration);

@@ -695,6 +695,87 @@ class CollaborationWindow(unittest.TestCase):
         self.input.press("Enter")
         self.assertEqual(self.commands()[0]["Collaborate"]["execution"], "continuous")
 
+    def test_keyboard_scope_scale_and_contrast(self):
+        cdp = self.page.context.new_cdp_session(self.page)
+        for w, h, theme, scale in [(560, 480, "light", 1), (560, 480, "dark", 2),
+                                   (1180, 800, "dark", 1), (1180, 800, "light", 2)]:
+            with self.subTest(width=w, height=h, theme=theme, scale=scale):
+                cdp.send("Emulation.setDeviceMetricsOverride", dict(width=w, height=h, mobile=False, deviceScaleFactor=scale))
+                self.boot([*MODELS, model("sub:codex/coder", "Native" + " extra-long" * 15, subscription="Codex")])
+                self.page.evaluate("theme => document.documentElement.dataset.theme=theme", theme)
+                self.input.fill("Investigate @native")
+                self.input.press("Tab")
+                self.find("#collab-config").press("Enter")
+                control = self.find("#collab-workspace")
+                scope = self.find(".collab-scope")
+                expect(scope).to_contain_text("Subscription quota")
+                expect(scope).to_have_attribute("role", "status")
+                before = control.is_checked()
+                control.press("Space")
+                expect(control).to_be_focused()
+                self.assertNotEqual(control.is_checked(), before)
+                expect(scope).to_be_in_viewport(ratio=1)
+                expect(self.find("#modal-actions .primary")).to_be_in_viewport(ratio=1)
+                self.page.evaluate("() => Promise.all(document.querySelector('.modal-card').getAnimations().map(a => a.finished))")
+                for link in self.find(".collab-links .collab-link:visible, .collab-member .collab-remove:visible").all():
+                    self.assertGreaterEqual(link.bounding_box()["height"], 32)
+                contrast = scope.evaluate(r"""node => {
+                    const rgb = value => value.match(/[\d.]+/g).map(Number);
+                    const lum = color => {
+                        const [r,g,b] = rgb(color).map(n => n/255).map(v =>
+                            v <= 0.04045 ? v/12.92 : ((v+0.055)/1.055)**2.4);
+                        return .2126*r + .7152*g + .0722*b;
+                    };
+                    let bg = node;
+                    while (bg.parentElement && rgb(getComputedStyle(bg).backgroundColor)[3] === 0) bg = bg.parentElement;
+                    const a = lum(getComputedStyle(node).color), b = lum(getComputedStyle(bg).backgroundColor);
+                    return (Math.max(a,b)+0.05)/(Math.min(a,b)+0.05);
+                }""")
+                self.assertGreaterEqual(contrast, 4.5)
+                self.find("#modal-actions .primary").press("Enter")
+                expect(self.input).to_be_focused()
+                self.assertFalse(self.commands())
+
+    def test_check_handoff_narrow_and_wide(self):
+        self.boot()
+        for w,h in [(560,480),(1180,800)]:
+            self.page.set_viewport_size({"width":w,"height":h})
+            self.events({"Verification":[{"id":"check-1","revision":2,"previous":1,"cwd":"sdk","files":["value.js"],
+                     "status":"failed","command":"npm run typecheck","detail":"STATIC_FAILED","changed":["package-lock.json"]}]})
+            self.page.evaluate("window.openDiffInspector()")
+            panel=self.find(".check-panel")
+            expect(panel).to_contain_text("checks unresolved")
+            if not panel.evaluate("p => p.open"):
+                panel.locator("summary").press("Enter")
+            panel.locator(".check-row").press("Enter")
+            expect(panel).to_contain_text("STATIC_FAILED")
+            expect(panel).to_contain_text("package-lock.json")
+            expect(panel).to_contain_text("value.js")
+            panel.locator(".check-back").press("Enter")
+            expect(panel.locator(".check-row")).to_be_focused()
+            panel.get_by_text("Rerun affected checks").click()
+            self.assertEqual(self.commands()[-1],{"Check":"--affected"})
+
+    def test_eight_cli_helpers_and_mixed_reader_scope(self):
+        members = [model(f"sub:codex/native{i}", f"Scout{i}", subscription="Codex", helper_reader=False) for i in range(8)]
+        # The bridge's resolved capability wins over generic model metadata.
+        for count in (0, 2):
+            with self.subTest(count=count):
+                roster = members[:8-count] + [model(f"local:reader{i}", f"Scout{i+6}", helper_reader=True) for i in range(count)]
+                self.boot([*MODELS, *roster])
+                for member in roster:
+                    self.input.fill("@" + member["name"].lower())
+                    self.find(f'#mention-pop .mention-model[data-model="{member["id"]}"]').click()
+                self.find("#collab-config").click()
+                scope = self.find(".collab-scope")
+                expect(scope).to_contain_text(f"8 helpers · {count} with LS Code repository tools")
+                self.find("#collab-workspace").uncheck()
+                expect(scope).to_contain_text("0 with LS Code repository tools")
+                expect(scope).not_to_contain_text("Shared excerpts")
+                self.find("#collab-workspace").check()
+                expect(scope).to_contain_text(f"{count} with LS Code repository tools")
+                self.assertEqual(self.commands(), [])
+
     def test_cli_disclosure_and_permission_preview(self):
         self.boot([*MODELS, model("sub:codex/coder", "Native", subscription="Codex")])
         self.input.fill("Read @native")
@@ -703,6 +784,9 @@ class CollaborationWindow(unittest.TestCase):
         expect(self.find("#collab-bar")).to_contain_text("Native CLI permissions apply")
         self.find("#collab-config").click()
         expect(self.find(".collab-sharing .collab-cli")).to_be_visible()
+        expect(self.find(".collab-scope")).to_contain_text("0 with LS Code repository tools")
+        expect(self.find(".collab-scope")).to_contain_text("Subscription quota")
+        expect(self.find(".collab-links")).to_contain_text("Prepare source brief")
         expect(self.find("#collab-parallel")).to_be_disabled()
         self.find("#collab-workspace").uncheck()
         self.find(".collab-destinations summary").click()

@@ -228,6 +228,9 @@ impl Meter {
 }
 
 struct Round {
+    evidence: crate::evidence::Store,
+    claims: Vec<Vec<String>>,
+    latencies: Vec<Vec<Duration>>,
     budget: Option<f64>,
     number: u64,
     limit: Option<u64>,
@@ -279,6 +282,13 @@ impl Round {
         });
     }
 
+    fn room_for_review(&self, i: usize) -> bool {
+        let mut samples = self.latencies[i].clone();
+        samples.sort();
+        let estimate = samples.get((samples.len() * 9).saturating_sub(1) / 10).copied().unwrap_or(Duration::from_secs(3));
+        self.live() && self.end.is_none_or(|e| e.saturating_duration_since(tokio::time::Instant::now()) > estimate + Duration::from_secs(2))
+    }
+
     fn live(&self) -> bool {
         !self.stop.is_cancelled() && !self.expired()
     }
@@ -293,7 +303,12 @@ impl Round {
             .iter()
             .enumerate()
             .filter(|(_, text)| !text.is_empty())
-            .map(|(i, s)| format!("#{} ({})\n{}", i, self.team[i].model, tools::clip_middle(s, per)))
+            .map(|(i, s)| {
+                let header = format!("#{} ({})", i, self.team[i].model);
+                let meta = ranges(&self.claims[i], per / 3);
+                let room = per.saturating_sub(header.chars().count() + meta.chars().count() + 6);
+                format!("{header}\n{meta}\n{}", tools::clip_middle(s, room))
+            })
             .collect::<Vec<_>>()
             .join("\n\n")
     }
@@ -380,6 +395,8 @@ struct Task {
 }
 
 struct Outcome {
+    stage: &'static str,
+    duration: Duration,
     slot: usize,
     revision: bool,
     started: bool,
@@ -501,7 +518,7 @@ async fn cli_brief(job: ResearchJob) -> Research {
     }
 }
 
-fn plan_text(r: &Round, writable: &[usize]) -> String {
+fn plan_text(r: &Round, writable: &[usize],readers:&[usize],web:bool) -> String {
     let assignments = r
         .team
         .iter()
@@ -513,6 +530,7 @@ fn plan_text(r: &Round, writable: &[usize]) -> String {
     format!(
         r#"Coordinate the following task by splitting its coverage among the listed collaborators. Inspect relevant files first if you can. Do not solve it here.
 {}
+LS Code repository readers {readers:?}. Web available to readers: {web}. Others have only the brief and any explicitly shared excerpts. Nobody has a shell. A tester may suggest tests but cannot run them. If there is no reader the lead must collect source evidence.
 Team, with any user assignments:
 {}
 Return ONLY a JSON array with one object per listed member, using exactly the keys "member" (one-based integer), "task" (concise independent goal and acceptance check), "files" (array of exact workspace relative file paths owned for editing, forward slashes), "depends_on" (other member numbers whose completed work is strictly required first, usually empty).
@@ -630,8 +648,13 @@ impl Engine {
         crate::secrets::guard(prompt, false)
     }
 
+    pub(super) fn team_evidence(&mut self, args: &Value) -> Result<String, String> {
+        let r = self.collab_active.as_mut().filter(|a| !a.redirected).and_then(|a| a.review.as_mut()).ok_or("No live round.")?;
+        r.evidence.read(args)
+    }
+
     fn capable(&self, m: &Member) -> bool {
-        !crate::subscriptions::uses_cli(&m.model) && self.models.iter().any(|info| info.id == m.model && info.capabilities.tools)
+        self.models.iter().any(|info| info.id == m.model && super::helper_reader(info))
     }
 
     fn participant(&self, r: &Round, t: &Task, limit: Option<f64>) -> ResearchJob {
@@ -644,7 +667,7 @@ impl Engine {
         if brief_only {
             system.push_str("Only the supplied material is available. Do not use tools or claim to have checked files or sources.");
         } else if t.files.is_empty() {
-            system.push_str("Read-only investigation. Do not edit. Inspect the original sources before making claims.");
+            system.push_str("Read-only investigation. No shell or command execution. Do not claim to have run tests. Do not edit. Inspect the original sources before making claims.");
         } else {
             system.push_str("Implement only your assigned files. Inspect current contents first. Do not touch files outside your assignment.");
         }
@@ -658,6 +681,11 @@ impl Engine {
             (context_window as usize).clamp(3000, 48000)
         };
         let mut prompt = tools::clip_middle(&t.prompt, cap);
+        if brief_only && matches!(t.stage, "discussing" | "revising" | "reviewing") {
+            let locators = r.claims.iter().map(|claims| ranges(claims, 190)).filter(|v| !v.is_empty()).collect::<Vec<_>>().join("\n");
+            let budget = cap.saturating_sub(locators.chars().count() + 90);
+            prompt = format!("Report locators (supplied evidence only):\n{locators}\n{}", tools::clip_middle(&prompt, budget));
+        }
         prompt = crate::secrets::guard(prompt, false);
         ResearchJob {
             collaboration: true,
@@ -701,6 +729,16 @@ impl Engine {
         });
         let mut jobs = Vec::new();
         for t in tasks {
+            if matches!(t.stage, "revising" | "discussing") && !r.room_for_review(t.slot) {
+                r.completed[t.slot] = false;
+                r.reports[t.slot].push_str(&format!(
+                    "\n{} incomplete. Insufficient time before handoff. Pending: {}",
+                    t.stage,
+                    tools::clip_tail_heavy(&t.prompt, 320)
+                ));
+                r.event(t.slot, "failed", "Review incomplete. Returning completed findings before the deadline.");
+                continue;
+            }
             r.event(t.slot, "queued", &r.team[t.slot].assignment);
             let job = self.participant(r, &t, cap);
             jobs.push((t, job));
@@ -712,7 +750,7 @@ impl Engine {
             let exhausted = &spent;
             let mut stream=stream::iter(jobs).map(|(t,job)|async move{
                 let slot=t.slot;
-                let mut out=Outcome{slot,revision:t.stage == "revising",started:false,files:t.files,tree:None,result:failure("Stopped before starting.")};
+                let mut out=Outcome{stage:t.stage,duration:Duration::ZERO,slot,revision:t.stage == "revising",started:false,files:t.files,tree:None,result:failure("Stopped before starting.")};
                 let mut job=job;
                 if !group.live() || job.cancel.is_cancelled() {return out;}
                 if exhausted.load(std::sync::atomic::Ordering::Relaxed) || cap.is_some_and(|c|c<=0.) {out.result=failure("No collaboration budget remains.");return out;}
@@ -730,15 +768,17 @@ impl Engine {
                         }
                     }
                 }
-                if job.cancel.is_cancelled() {return out;}
+                if !group.live() || job.cancel.is_cancelled() {return out;}
                 let summary=if job.brief_only { "Reviewing the supplied brief only" } else if out.tree.is_some() {"Editing an isolated copy"} else {&group.team[slot].assignment};
                 group.event(slot,t.stage,summary);
+                let began=tokio::time::Instant::now();
                 out.started=true;
                 out.result=if crate::subscriptions::uses_cli(&job.model){
                     cli_brief(job).await
                 } else {
                     research(job,|text|group.event(slot,t.stage,&text)).await
                 };
+                out.duration=began.elapsed();
                 if out.tree.is_none() && !out.files.is_empty() {
                     out.result.ok=false;
                     out.result.text=format!("No patch applied. Read-only findings: {}",out.result.text);
@@ -768,7 +808,7 @@ impl Engine {
                         continue;
                     }
                 };
-                out.result.text = crate::secrets::guard(tools::clip_middle(&out.result.text, 9000), false);
+                out.result.text = crate::secrets::guard(out.result.text, false);
                 let i = out.slot;
                 if group.tokens[i].is_cancelled() {
                     out.result.ok = false;
@@ -809,8 +849,21 @@ impl Engine {
         let mut results = Vec::new();
         for out in completed {
             let i = out.slot;
+            if out.started {
+                let samples = &mut r.latencies[i];
+                if samples.len() >= 32 {
+                    samples.remove(0);
+                }
+                samples.push(out.duration);
+            }
             r.started[i] |= out.started;
             let mut report = out.result;
+            if out.started && matches!(out.stage, "working" | "discussing" | "revising") {
+                let handle = r.evidence.save(&report.text);
+                let meta = claim(&report.text, i, out.stage, report.ok, handle.as_deref());
+                r.claims[i].push(meta);
+                report.text = tools::clip_middle(&report.text, 9000);
+            }
             for usage in &report.usages {
                 r.meters[i].record(usage);
             }
@@ -848,6 +901,10 @@ impl Engine {
 
     async fn investigate(&mut self, r: &mut Round) {
         let count = r.team.len() - 1;
+        let readers: Vec<_> = (1..=count).filter(|i| r.workspace && self.capable(&r.team[*i])).collect();
+        if readers.is_empty() {
+            self.emit(Event::Notice(format!("{count} helpers · 0 with LS Code repository tools · Brief only. The lead checks original sources. For independent research choose a reader or prepare a source brief.")));
+        }
         let mut files = vec![Vec::new(); count + 1];
         let mut deps = vec![Vec::new(); count + 1];
         let writers: Vec<_> = (1..=count)
@@ -857,7 +914,7 @@ impl Engine {
             let planner = Task {
                 slot: 0,
                 stage: "planning",
-                prompt: plan_text(r, &writers),
+                prompt: plan_text(r, &writers, &readers, self.remote.features.web_fetch || self.remote.features.web_search),
                 files: vec![],
             };
             let planned = self.wave(r, vec![planner], 0.12).await;
@@ -1080,4 +1137,40 @@ fn question(text: &str, from: usize, count: usize) -> Option<(usize, String)> {
     let (to, q) = text.lines().find_map(|l| l.trim().strip_prefix("ASK #")?.split_once(':'))?;
     let i = to.trim().parse::<usize>().ok()?;
     (i != from && i <= count && !q.trim().is_empty()).then(|| (i, tools::clip(q.trim(), 500)))
+}
+
+fn ranges(entries: &[String], budget: usize) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let share = (budget / entries.len()).saturating_sub(2);
+    entries.iter().map(|s| tools::clip(s, share)).collect::<Vec<_>>().join("\n")
+}
+
+fn claim(body:&str,i:usize,stage:&str,ok:bool,id:Option<&str>)->String{
+    static LOCATOR: LazyLock<regex::Regex>=LazyLock::new(||regex::Regex::new(r"(?:https?://[^\s]+|[^\s]+(?:\.rs|\.py|\.js|\.ts|\.html|\.md):\d+|(?:SOURCE|Source|Evidence|Citation):[^\n]+)").unwrap());
+    let source=LOCATOR.find(body);
+    let loc=source.as_ref().map(|m|m.as_str()).unwrap_or("source unavailable");
+    let excerpt=source.map(|m|{
+        let a=body.ceil_char_boundary(m.start().saturating_sub(60));
+        let b=body.floor_char_boundary((m.end()+120).min(body.len()));
+        format!("bytes {a}..{b} {}",tools::clip_middle(&body[a..b],160))
+    }).unwrap_or_default();
+    let question=body.lines().find(|s|s.trim_start().starts_with("ASK #")).unwrap_or("");
+    format!("id={} #{i} {stage} {} {} {} {excerpt}",id.unwrap_or("unavailable"),if ok{"reported"}else{"incomplete"},tools::clip(loc,150),tools::clip(question,110))
+}
+
+#[test]
+fn nine_long_reports_keep_middle_locators() {
+    let mut store = crate::evidence::Store::default();
+    let mut total = 0;
+    for i in 0..9 {
+        let text = format!("{}\n資料{i}.rs:100\n{}\nASK #1: verify?", "界".repeat(7796), "ب".repeat(7796));
+        let id = store.save(&text).unwrap();
+        let meta = claim(&text, i, "working", true, Some(&id));
+        assert!(meta.contains(&format!("資料{i}.rs:100")));
+        assert!(store.read(&json!({"id":id,"search":"rs:100"})).unwrap().contains("rs:100"));
+        total += meta.chars().count();
+    }
+    assert!(total < 32000);
 }

@@ -24,6 +24,8 @@ use crate::skills::{self, Skill};
 use crate::settings::{PermissionMode, Settings};
 use crate::tools::{self, Access, ToolContext, ToolOutput};
 
+mod verification;
+pub use verification::Proof;
 mod collab_writers;
 mod collaboration;
 pub use collaboration::Collaboration;
@@ -302,6 +304,18 @@ pub struct Totals {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub summaries_completed: u64,
+    #[serde(default)]
+    pub summaries_used: u64,
+    #[serde(default)]
+    pub summaries_discarded: u64,
+    #[serde(default)]
+    pub summary_wait_ms: u64,
+    #[serde(default)]
+    pub unmetered_requests: u64,
     /// What the session's requests were worth so far, whichever way they were billed.
     pub value_usd: f64,
     /// The part of that charged to the wallet.
@@ -320,6 +334,23 @@ pub struct Totals {
 }
 
 impl Totals {
+    /// The legacy counters are running sums. They can be partial, so consumers
+    /// that need comparable totals use this projection instead.
+    pub fn measured(&self) -> Value {
+        let known = self.requests > 0 && self.unmetered_requests == 0;
+        let direct = known && !self.cli_context_estimate;
+        json!({
+            "requests": self.requests, "unknown_requests": self.unmetered_requests,
+            "usage_known": known, "input_tokens": known.then_some(self.input_tokens),
+            "output_tokens": known.then_some(self.output_tokens),
+            "cached_tokens": known.then_some(self.cached_tokens),
+            "cache_write_tokens": known.then_some(self.cache_write_tokens),
+            "cost_usd": (known && (direct || self.value_usd > 0.0)).then_some(self.value_usd),
+            "wallet_debit_usd": direct.then_some(self.wallet_usd),
+            "quota_value_usd": direct.then_some((self.value_usd - self.wallet_usd).max(0.0)),
+        })
+    }
+
     fn estimate_cli_context(&mut self, messages: &[Msg]) {
         self.context_tokens = compact::tokens_of_all(messages);
         self.breakdown = Some(ContextBreakdown { conversation: self.context_tokens, ..Default::default() });
@@ -341,9 +372,13 @@ impl Totals {
 
     fn record_request(&mut self, u: &Usage, main: bool, messages: &[Msg]) {
         self.requests += 1;
+        if u.input_tokens + u.output_tokens == 0 && u.value_usd() == 0.0 {
+            self.unmetered_requests += 1;
+        }
         self.input_tokens += u.input_tokens;
         self.output_tokens += u.output_tokens;
         self.cached_tokens += u.cached_tokens;
+        self.cache_write_tokens += u.cache_write_tokens;
         self.value_usd += u.value_usd();
         self.wallet_usd += u.charge_usd;
         if main {
@@ -430,6 +465,7 @@ pub enum Event {
     Repeat(Option<RepeatState>),
     Cleared,
     /// The points this session can be rewound to, oldest first.
+    Verification(Vec<Proof>),
     Checkpoints(Vec<CheckpointInfo>),
     /// The MCP servers and whether each one connected.
     Mcp(Vec<ServerInfo>),
@@ -451,7 +487,9 @@ pub struct CheckpointInfo {
 }
 
 /// What a task changed, so it can be undone: each file as it was before the task first touched it.
+#[derive(Serialize, Deserialize)]
 struct Checkpoint {
+    after: tools::Snapshot,
     id: u64,
     label: String,
     /// Length of the conversation before the task's message was added.
@@ -462,6 +500,18 @@ struct Checkpoint {
     summarized: bool,
 }
 
+type JournalDigests = std::collections::BTreeMap<PathBuf, (Option<String>, Option<String>)>;
+
+impl Checkpoint {
+    fn digests(&self) -> JournalDigests {
+        self.files.iter().map(|(path, before)| {
+            let old = before.as_deref().map(crate::update::sha256_hex);
+            let new = self.after.get(path).and_then(|v| v.as_deref()).map(crate::update::sha256_hex);
+            (path.clone(), (old, new))
+        }).collect()
+    }
+}
+
 /// What the last rewind took away, kept so it can be put back until the next task starts.
 struct Undone {
     label: String,
@@ -469,11 +519,8 @@ struct Undone {
     /// The conversation as it was before the rewind.
     messages: Vec<Msg>,
     /// Each file the rewind touched, as it was just before. None = it did not exist.
-    files: HashMap<PathBuf, Option<Vec<u8>>>,
+    files: tools::Snapshot,
 }
-
-/// Files larger than this are not kept for rewinding; the user is told when that happens.
-const MAX_CHECKPOINT_FILE: u64 = 20 * 1024 * 1024;
 
 /// Where a goal stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -757,14 +804,40 @@ struct BgCompactResult {
     prefix_hash: u64,
     prev_summary_hash: u64,
     summary: String,
-    usage: Usage,
 }
 
 #[derive(Default)]
 struct BgCompactSlot {
+    request: u64,
+    completed: Vec<(u64, Usage)>,
+    notified: Arc<tokio::sync::Notify>,
+    displaced: u64,
+    latency_ms: u64,
     in_flight: Option<(usize, u64, u64, CancellationToken)>,
     ready: Option<BgCompactResult>,
     failed_key: Option<(usize, u64)>,
+}
+
+impl BgCompactSlot {
+    fn drain_billing(&mut self) -> (Vec<(u64, Usage)>, u64) {
+        (std::mem::take(&mut self.completed), std::mem::take(&mut self.displaced))
+    }
+}
+
+#[test]
+fn speculative_summary_accounting_is_independent_of_reuse() {
+    let mut slot = BgCompactSlot::default();
+    for id in 1..=2 {
+        slot.completed.push((id, Usage { input_tokens: id * 4, ..Default::default() }));
+        if slot.ready.replace(BgCompactResult { cut: 2, prefix_hash: id, prev_summary_hash: 0, summary: id.to_string() }).is_some() {
+            slot.displaced += 1;
+        }
+    }
+    assert_eq!(slot.ready.take().unwrap().prefix_hash, 2);
+    let (bills, discarded) = slot.drain_billing();
+    assert_eq!(discarded, 1);
+    assert_eq!(bills.iter().map(|(_, u)| u.input_tokens).sum::<u64>(), 12);
+    assert_eq!(slot.drain_billing().0.len(), 0);
 }
 
 struct Engine {
@@ -894,6 +967,8 @@ struct Engine {
     /// What is remembered, as it was when the session started. Kept fixed during a session so the
     /// instructions (and the provider's cache of them) do not change with every new fact.
     memory_text: String,
+    recalled: String,
+    selected_connectors: HashSet<String>,
     /// The last rewind, for /redo.
     undone: Option<Undone>,
     /// The user's own agents (see custom.rs), read when the skills are.
@@ -916,6 +991,8 @@ struct Engine {
     turn_tool_errors: u64,
     turn_verify_retries: u64,
     turn_edited_files: Vec<String>,
+    last_checks: Vec<PathBuf>,
+    unverified: bool,
     turn_verify_cmds: Vec<String>,
     turn_last_error: Option<String>,
 }
@@ -1102,6 +1179,8 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         plugins,
         parent_session: None,
         skills: Vec::new(),
+        selected_connectors: HashSet::new(),
+        recalled: String::new(),
         memory_text: String::new(),
         agents: Vec::new(),
         undone: None,
@@ -1120,6 +1199,8 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         turn_tool_errors: 0,
         turn_verify_retries: 0,
         turn_edited_files: Vec::new(),
+        last_checks: Vec::new(),
+        unverified: false,
         turn_verify_cmds: Vec::new(),
         turn_last_error: None,
     };
@@ -1355,18 +1436,11 @@ fn review_brief(message: &str) -> Option<String> {
     ))
 }
 
-/// Why a file could not be written or removed, in plain words instead of the system's own text.
-fn plain_io(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::PermissionDenied => "it is read-only or open in another program",
-        std::io::ErrorKind::NotFound => "its folder is gone",
-        std::io::ErrorKind::StorageFull => "the disk is full",
-        _ if e.raw_os_error() == Some(32) => "another program has it open",
-        _ => "the system would not allow it",
-    }
+/// A CLI helper's native client permissions never grant LS Code tools.
+pub(crate) fn helper_reader(model: &ModelInfo) -> bool {
+    !crate::subscriptions::uses_cli(&model.id) && model.capabilities.tools
 }
 
-/// Structured project verification plan separating fast static/compile checks from executable tests.
 #[derive(Debug, Clone, Default)]
 pub struct VerificationPlan {
     pub static_check: Option<(String, &'static str)>,
@@ -2835,6 +2909,7 @@ impl Engine {
         }
         let on_disk = crate::history::stamp(&self.session);
         if on_disk.is_some() && on_disk != self.stamp {
+            self.reset_turn_cache();
             self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
             let _ = self.events.send(Event::Notice("This conversation was also opened in another window, and that one has carried on with it. What happens here from now on is kept as a session of its own, so neither overwrites the other. Both are listed under /resume.".to_string()));
         }
@@ -2940,6 +3015,7 @@ impl Engine {
         // own, so neither wipes out what the other did.
         let on_disk = crate::history::stamp(&self.session);
         if on_disk.is_some() && on_disk != self.stamp {
+            self.reset_turn_cache();
             self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
             let _ = self.events.send(Event::Notice("This conversation was also opened in another window, and that one has carried on with it. What happens here from now on is kept as a session of its own, so neither overwrites the other. Both are listed under /resume.".to_string()));
         }
@@ -3055,6 +3131,7 @@ impl Engine {
         // a clean session or overwrite its original `updated` timestamp just because we switched away.
         self.save_if_dirty();
         self.collab_checkpoint = None;
+        self.reset_turn_cache();
         self.session = saved.id;
         self.stamp = crate::history::stamp(&self.session);
         self.updated = saved.updated;
@@ -3105,6 +3182,7 @@ impl Engine {
         self.allowed_tabs.clear();
         self.allowed_js = false;
         self.task_no = saved.transcript.iter().filter(|e| matches!(e, Event::UserMessage(_))).count() as u64;
+        self.load_journal();
         self.totals = saved.totals;
         // A missing CLI may force an older session onto a different model.
         self.totals.cli_context_estimate |= crate::subscriptions::uses_cli(&saved.model);
@@ -3126,7 +3204,12 @@ impl Engine {
             self.emit(Event::Text(answer));
         }
         self.emit_checkpoints();
-        let _ = self.events.send(Event::Notice(format!("Resumed the session from {}. Carry on where you left off. (Files are as they are on disk now; /rewind starts fresh from here.)", crate::history::ago(saved.updated))));
+        let rewind = if self.checkpoints.is_empty() {
+            "No prior file checkpoints are available.".to_string()
+        } else {
+            format!("Restored {} file checkpoints. Rewind checks current contents before changing files. Shell effects remain.", self.checkpoints.len())
+        };
+        let _ = self.events.send(Event::Notice(format!("Resumed the session from {}. {rewind}", crate::history::ago(saved.updated))));
         let mut need_skills_refresh = false;
         if let Some(note) = moved {
             let _ = self.events.send(Event::Notice(note));
@@ -3906,6 +3989,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         s.push_str(&self.memory_text);
         s.push_str(&self.mcp.prompt_section());
+        s.push_str(&self.recalled);
         if self.settings.short_replies && !self.settings.worker && self.settings.seat.is_none() {
             s.push_str(SHORT_REPLIES_NOTE);
         }
@@ -4027,6 +4111,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 
     /// Runs the user's on_finish hooks for a task that just ended, and saves the session.
     fn finished(&mut self, end: &TurnEnd, took: Duration) {
+        self.settle_summaries();
         self.save();
         // If local auto-unload is set to "After each turn" (0), free GPU/RAM now that the turn is done.
         crate::local::on_turn_finished(&self.model);
@@ -4035,6 +4120,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if self.settings.seat.is_some() {
             return;
         }
+        self.turn_last_error = self.turn_last_error.take().map(|e| crate::secrets::redact(&e).0);
         let status = match end {
             TurnEnd::Done => "done",
             TurnEnd::Cancelled => "stopped",
@@ -4043,7 +4129,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         };
         if matches!(end, TurnEnd::Done | TurnEnd::Failed) && !self.settings.worker && !self.settings.one_shot {
             let obs = crate::skills::TurnSkillObservation {
-                ok: matches!(end, TurnEnd::Done),
+                run_id: format!("{}-{}", self.session, self.task_no),
+                ok: matches!(end, TurnEnd::Done) && !self.unverified,
                 user_prompt: self.turn_prompt.clone(),
                 turn_skills: std::mem::take(&mut self.turn_skills),
                 tool_calls: self.turn_tool_calls,
@@ -4051,7 +4138,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 verify_retries: self.turn_verify_retries,
                 edited_files: std::mem::take(&mut self.turn_edited_files),
                 verification_cmds: std::mem::take(&mut self.turn_verify_cmds),
-                last_error: self.turn_last_error.take(),
+                last_error: self.turn_last_error.clone(),
             };
             if let Some(note) = crate::skills::record_turn_maintenance(&self.cwd, &obs) {
                 self.emit(Event::Notice(note));
@@ -4230,6 +4317,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             // by the user it is only looked at. When they carry on in it, what follows is theirs, and is
             // kept as a conversation of its own from here on, so the two never write the same file.
             if crate::history::is_scheduled(&self.session) && !self.settings.one_shot && matches!(next, Command::Wake { .. } | Command::Submit(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Deploy { .. } | Command::Race { .. } | Command::Collaborate(_)) {
+                self.reset_turn_cache();
                 self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
                 self.stamp = None;
                 self.emit(Event::Notice("This was a run of a scheduled task. From here on it is a conversation of your own: it is listed with your conversations, and the task's next run does not change it.".to_string()));
@@ -4407,6 +4495,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.turn_verify_retries = 0;
                     self.turn_edited_files.clear();
                     self.turn_verify_cmds.clear();
+                    self.unverified = false;
                     self.turn_last_error = None;
                     self.messages.push(message);
                     let began = std::time::Instant::now();
@@ -4617,7 +4706,25 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 Command::Undo(steps) => self.undo_cmd(steps),
                 Command::Check(arg) => {
                     let cancel = self.fresh_cancel();
-                    self.check_cmd(arg.trim(), &cancel).await;
+                    if arg.trim() == "--affected" {
+                        if self.last_checks.is_empty() || self.mode == PermissionMode::Plan {
+                            self.emit(Event::Notice("No runnable change set in this session and mode.".into()));
+                            continue;
+                        }
+                        let mut checks = verification::Checks::default();
+                        for p in self.last_checks.clone() {
+                            checks.edited(&self.cwd, p);
+                        }
+                        self.emit(Event::TurnStarted);
+                        let end=match self.verify_changes(&mut checks,1,&cancel).await {
+                            Some(VerifyOutcome::Passed(note))=>{self.emit(Event::Notice(note)); TurnEnd::Done},
+                            Some(VerifyOutcome::Failed{summary,..})=>{self.emit(Event::Error(summary));TurnEnd::Failed},
+                            _=>TurnEnd::Failed,
+                        };
+                        self.end_turn(if cancel.is_cancelled() { TurnEnd::Cancelled } else { end });
+                    } else {
+                        self.check_cmd(arg.trim(), &cancel).await;
+                    }
                 }
                 Command::ReloadRules => {
                     self.rules = crate::rules::RuleSet::load(&self.cwd);
@@ -4658,6 +4765,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     fn start_task(&mut self, text: &str) -> CancellationToken {
+        self.lsp.reset_baseline();
+        self.selected_connectors.clear();
+        self.recalled = if self.settings.seat.is_none() && !self.settings.worker { crate::memory::recall_for_task(&self.cwd, text) } else { String::new() };
         self.collab_checkpoint = None;
         let cancel = self.fresh_cancel();
         self.task_no += 1;
@@ -4667,7 +4777,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // New work is built on the rewound state; what the rewind took away can no longer be put back.
         self.undone = None;
         let label = tools::clip(text.lines().next().unwrap_or("").trim(), 70);
-        self.checkpoints.push(Checkpoint { id: self.task_no, label, messages_len: self.messages.len(), files: HashMap::new(), summarized: false });
+        self.checkpoints.push(Checkpoint {
+            after: Default::default(),
+            id: self.task_no,
+            label,
+            messages_len: self.messages.len(),
+            files: HashMap::new(),
+            summarized: false,
+        });
         // Old checkpoints are dropped once there are many; their saved files go with them.
         if self.checkpoints.len() > 40 {
             self.checkpoints.remove(0);
@@ -4696,24 +4813,92 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     /// Remembers a file as it is now, the first time the current task is about to change it.
-    fn remember_file(&mut self, path: &std::path::Path) {
-        let Some(cp) = self.checkpoints.last_mut() else { return };
-        if cp.files.contains_key(path) {
+    fn record_patch(&mut self, before:tools::Snapshot) {
+        let Some(cp)=self.checkpoints.last_mut() else{return;};
+        let Ok(after)=tools::snapshot(before.keys().cloned()) else {
+            self.emit(Event::Error("Unable to capture changed files for rewind.".into())); return;
+        };
+        for (p,image) in before {
+            if after[&p]==image {continue;}
+            cp.files.entry(p.clone()).or_insert(image);
+            cp.after.insert(p.clone(), after[&p].clone());
+        }
+        self.persist_journal();
+        self.emit_checkpoints();
+    }
+
+    fn reset_turn_cache(&mut self) {
+        self.cancel_bg_compact();
+        self.settle_summaries();
+        self.bg_compact = Default::default();
+        self.recalled.clear();
+        self.selected_connectors.clear();
+        self.last_checks.clear();
+        self.jobs.clear_evidence();
+    }
+
+    fn journal_file(&self) -> Option<PathBuf> {
+        if std::env::var("LSCODE_REWIND_JOURNAL").as_deref() != Ok("1") || self.session.is_empty() {
+            return None;
+        }
+        Some(crate::history::journal_file(&self.session))
+    }
+
+    fn persist_journal(&self) {
+        let Some(path) = self.journal_file() else {
+            return;
+        };
+        if let Some(dir) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            self.emit(Event::Notice(format!("Rewind journal unavailable: {e}")));
             return;
         }
-        let before = match std::fs::metadata(path) {
-            Err(_) => None,
-            Ok(m) if m.len() > MAX_CHECKPOINT_FILE => {
-                let _ = self.events.send(Event::Notice(format!("{} is too large to keep a copy of, so /rewind will not restore it.", tools::display_path(&self.cwd, path))));
-                return;
+        let mut size = 0;
+        let mut recent = Vec::new();
+        for cp in self.checkpoints.iter().rev().take(40) {
+            size += cp.files.values().chain(cp.after.values()).flatten().map(Vec::len).sum::<usize>();
+            if size > 4 * 1024 * 1024 || !cp.files.keys().all(|p| p.starts_with(&self.cwd)) {
+                break;
             }
-            Ok(_) => match std::fs::read(path) {
-                Ok(bytes) => Some(bytes),
-                Err(_) => return,
-            },
+            recent.push(cp);
+        }
+        recent.reverse();
+        let hashes: Vec<_> = recent.iter().map(|c| c.digests()).collect();
+        if let Ok(text) = serde_json::to_string(&(&self.cwd, recent, hashes))
+            && let Err(e) = crate::mcp_auth::write_private(&path, &text)
+        {
+            self.emit(Event::Notice(format!("Rewind journal unavailable: {e}")));
+        }
+    }
+
+    fn load_journal(&mut self) {
+        let Some(path) = self.journal_file() else {
+            return;
         };
-        cp.files.insert(path.to_path_buf(), before);
-        self.emit_checkpoints();
+        if !path.metadata().is_ok_and(|m| m.len() <= 20 * 1024 * 1024) {
+            return;
+        }
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok((root, mut entries, hashes)) = serde_json::from_slice::<(PathBuf, Vec<Checkpoint>, Vec<JournalDigests>)>(&bytes)
+            && root == self.cwd
+            && entries.len() <= 40 && entries.len() == hashes.len()
+            && entries.iter().zip(hashes).all(|(entry, digest)| {
+                entry.files.len() == entry.after.len() && entry.files.keys().all(|p| entry.after.contains_key(p)) && entry.digests() == digest
+            })
+            && entries
+                .iter()
+                .flat_map(|c| c.files.keys().chain(c.after.keys()))
+                .all(|p| tools::inside(&root, p) && p.starts_with(&root) && !p.components().any(|c| matches!(c, std::path::Component::ParentDir)))
+        {
+            for cp in &mut entries {
+                cp.summarized = true;
+                self.task_no = self.task_no.max(cp.id);
+            }
+            self.checkpoints = entries;
+        } else {
+            self.emit(Event::Notice("Saved rewind data could not be verified. No file checkpoints were loaded.".into()));
+        }
     }
 
     /// Undoes everything since checkpoint `id` began: files first, then the conversation.
@@ -4722,59 +4907,41 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::Error("That point is no longer available to rewind to.".to_string()));
             return;
         };
+        let mut now = tools::Snapshot::new();
+        let mut target = tools::Snapshot::new();
+        for cp in &self.checkpoints[pos..] {
+            for (p, base) in &cp.files {
+                if now.get(p).is_some_and(|old| old != base) {
+                    self.emit(Event::Error(format!("Conflict between edits of {}. Rewind a single task first.", p.display())));
+                    return;
+                }
+                let Some(image) = cp.after.get(p) else {
+                    self.emit(Event::Error(format!("Missing after image for {}", p.display())));
+                    return;
+                };
+                now.insert(p.clone(), image.clone());
+                target.entry(p.clone()).or_insert_with(|| base.clone());
+            }
+        }
+        if let Err(e) = tools::commit(&now, &target) {
+            let preview = tools::merge_preview(&now, &target);
+            self.emit(Event::Error(format!("Rewind stopped. Chat preserved. Shell effects remain. {e}{preview}")));
+            return;
+        }
+        let restored = target.len();
         let undone: Vec<Checkpoint> = self.checkpoints.drain(pos..).collect();
         let label = undone[0].label.clone();
         let messages_len = undone[0].messages_len;
         let summarized = undone.iter().any(|c| c.summarized);
-        // How things are right now is kept, so the rewind itself can be taken back.
-        let mut now: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
-        // Files whose state right now could not be kept (too large, or open in another program):
-        // /redo leaves these alone rather than guess, and the user is told which.
-        let mut not_kept: Vec<String> = Vec::new();
-        for path in undone.iter().flat_map(|c| c.files.keys()) {
-            if now.contains_key(path) {
-                continue;
-            }
-            match std::fs::metadata(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    now.insert(path.clone(), None);
-                }
-                Ok(m) if m.len() <= MAX_CHECKPOINT_FILE => match std::fs::read(path) {
-                    Ok(bytes) => {
-                        now.insert(path.clone(), Some(bytes));
-                    }
-                    Err(_) => not_kept.push(tools::display_path(&self.cwd, path)),
-                },
-                _ => not_kept.push(tools::display_path(&self.cwd, path)),
-            }
-        }
-        not_kept.sort();
-        not_kept.dedup();
         let before_messages = self.messages.clone();
-        let (mut restored, mut failed) = (0usize, Vec::new());
-        // Newest task first, so a file touched by several tasks ends up as it was before the oldest of them.
-        for cp in undone.iter().rev() {
-            for (path, before) in &cp.files {
-                let result = match before {
-                    Some(bytes) => path.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(path, bytes)),
-                    None => match std::fs::remove_file(path) {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        other => other,
-                    },
-                };
-                match result {
-                    Ok(()) => restored += 1,
-                    Err(e) => failed.push(format!("{} ({})", tools::display_path(&self.cwd, path), plain_io(&e))),
-                }
-            }
-        }
+        self.persist_journal();
         self.external_sessions.clear();
         self.clear_read_cache();
         self.cancel_bg_compact();
         if summarized || messages_len > self.messages.len() {
             // The exact earlier conversation is gone; keep what there is and tell the model what happened.
             self.messages.push(Msg::User {
-                content: format!("Note: the user rewound the project's files to how they were before the task \"{label}\". Everything changed after that point has been undone. Read files again before relying on what you remember of them."),
+                content: format!("Note: the user rewound the project's files to how they were before the task \"{label}\". Changes made by commands outside those files may remain. Read the files again before relying on them."),
             });
         } else {
             self.messages.truncate(messages_len);
@@ -4782,16 +4949,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         let mut note = format!("Rewound to before \"{label}\": {restored} file{} restored.", if restored == 1 { "" } else { "s" });
         if summarized {
-            note.push_str(" The conversation had been summarized since then, so it was kept and the model was told about the rewind.");
+            note.push_str(" The conversation was kept because the checkpoint was restored or summarized. The model was told about the rewind.");
         }
         note.push_str(" Anything commands did outside those files (installed packages, databases, git history) is not undone. Changed your mind? /redo puts it all back, until you start the next task.");
-        if !not_kept.is_empty() {
-            note.push_str(&format!(" One exception: /redo cannot bring back {} (too large to keep a copy of, or open in another program).", not_kept.join(", ")));
-        }
         self.emit(Event::Notice(note));
-        if !failed.is_empty() {
-            self.emit(Event::Error(format!("Could not restore: {}", failed.join(", "))));
-        }
         self.undone = Some(Undone { label, checkpoints: undone, messages: before_messages, files: now });
         self.emit_checkpoints();
         self.emit(Event::Usage(self.totals.clone()));
@@ -4805,29 +4966,25 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::Notice("There is nothing to redo. /redo takes back the last /rewind, until the next task starts.".to_string()));
             return;
         };
-        let (mut restored, mut failed) = (0usize, Vec::new());
-        for (path, after) in &undone.files {
-            let result = match after {
-                Some(bytes) => path.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(path, bytes)),
-                None => match std::fs::remove_file(path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    other => other,
-                },
-            };
-            match result {
-                Ok(()) => restored += 1,
-                Err(e) => failed.push(format!("{} ({})", tools::display_path(&self.cwd, path), plain_io(&e))),
+        let mut expected = tools::Snapshot::new();
+        for cp in &undone.checkpoints {
+            for (p, before) in &cp.files {
+                expected.entry(p.clone()).or_insert_with(|| before.clone());
             }
         }
+        if let Err(e) = tools::commit(&expected, &undone.files) {
+            self.undone = Some(undone);
+            self.emit(Event::Error(format!("Redo stopped. Chat preserved. {e}")));
+            return;
+        }
+        let restored = undone.files.len();
         self.messages = undone.messages;
         self.clear_read_cache();
         self.cancel_bg_compact();
         self.recount_context();
         self.checkpoints.extend(undone.checkpoints);
         self.emit(Event::Notice(format!("Redone: the conversation and {restored} file{} are back as they were before the rewind to \"{}\".", if restored == 1 { "" } else { "s" }, undone.label)));
-        if !failed.is_empty() {
-            self.emit(Event::Error(format!("Could not put back: {}", failed.join(", "))));
-        }
+        self.persist_journal();
         self.emit_checkpoints();
         self.emit(Event::Usage(self.totals.clone()));
         self.save();
@@ -4851,6 +5008,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let replay = self.transcript.lock().unwrap().clone();
         let remaining_turns = replay.iter().filter(|e| matches!(e, Event::UserMessage(_))).count();
         self.task_no = remaining_turns as u64;
+        self.persist_journal();
 
         let skip = usize::from(self.summary.is_some());
         self.last_user_ask = self.messages.iter().skip(skip).rev().find_map(|m| match m {
@@ -5075,6 +5233,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
 
         self.parent_session = Some(parent_id);
+        self.reset_turn_cache();
         self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
         self.stamp = None;
         self.external_sessions.clear();
@@ -5557,6 +5716,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 // What was typed after /clear is still waiting behind it and belongs to the new conversation.
                 self.checkpoints.clear();
                 self.emit_checkpoints();
+                self.reset_turn_cache();
                 self.session = format!("s_{}", uuid::Uuid::new_v4().simple());
                 self.stamp = None;
                 self.updated = 0;
@@ -6064,6 +6224,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             ];
             defs.retain(|t| !REVIEW_DENIED.contains(&t.name.as_str()) && (!t.name.starts_with("plugin__") || self.plugins.is_read_only_tool(&t.name)));
         }
+        if !is_robot && !crate::subscriptions::uses_cli(&self.model) && std::env::var_os("LSCODE_FULL_TOOLS").is_none() {
+            crate::catalog::defer(&mut defs, &self.selected_connectors);
+        }
+        if !is_robot
+            && !self.settings.worker
+            && self.settings.seat.is_none()
+            && let Ok(refs) = crate::pilots::refs(&self.cwd)
+            && !refs.is_empty()
+        {
+            defs.push(ToolDef{
+                name:"reference_read".into(),description:"Read an explicitly attached reference without changing the working project. Returns pinned revision and freshness.".into(),
+                parameters:json!({"type":"object","required":["alias","action"],"properties":{
+                  "alias":{"type":"string","enum":refs.keys().collect::<Vec<_>>()},"action":{"type":"string","enum":["read_file","repo_map","grep","glob","list_dir"]},
+                  "path":{"type":"string"},"pattern":{"type":"string"},"query":{"type":"string"},"cursor":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}})
+            });
+        }
+        if !is_robot {
+            defs.push(ToolDef{
+                name:"read_evidence".into(),
+                description:"Read a retained log or source report by id, byte offset or literal search. Local only. Expires in 30 minutes or when its scope ends.".into(),
+                parameters:json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"},"search":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer"},"delete":{"type":"boolean"}}})
+            });
+        }
         if self.collab_active.is_some() {
             defs.retain(|d| !matches!(d.name.as_str(), "task" | "delegate" | "crew"));
             if let Some(tool) = self.team_consultation_tool() {
@@ -6133,7 +6316,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             .map(|s| (s.name.clone(), s.description.clone()))
             .collect();
         let tool_names: Vec<String> = bridge_tools.iter().map(|t| t.name.clone()).collect();
-        let system_context = crate::sub_bridge::build_subscription_context(&crate::sub_bridge::SubscriptionContextInput {
+        let mut system_context = crate::sub_bridge::build_subscription_context(&crate::sub_bridge::SubscriptionContextInput {
             kind,
             cwd: &self.cwd,
             mode: self.mode,
@@ -6149,6 +6332,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             is_robot: self.settings.seat.is_some(),
         });
 
+        system_context.push_str(&self.recalled);
         let mut bridge = match crate::sub_bridge::start_bridge(bridge_tools, cancel.clone()).await {
             Ok(b) => Some(b),
             Err(e) => {
@@ -6190,10 +6374,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 
         let seat_active = self.settings.seat.is_some();
         let mut bridge_seq: usize = 0;
-        let mut edited_code_files = self.collab_files();
-        let mut edited_code_at = (!edited_code_files.is_empty()).then_some(0usize);
-        let mut static_verified_at: Option<usize> = None;
-        let mut tests_verified_at: Option<usize> = None;
+        let mut checks = verification::Checks::default();
+        for file in self.collab_files() {
+            checks.edited(&self.cwd, file);
+        }
         let mut verify_retries: u32 = 0;
 
         loop {
@@ -6269,21 +6453,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 self.ledger.note(&tc.name, &call.arguments, out.ok);
                                 if tc.name == "shell" {
                                     if let Some(cmd) = call.arguments.get("command").and_then(Value::as_str) {
-                                        let vkind = classify_verification_shell_cmd(cmd);
-                                        if out.ok {
-                                            match vkind {
-                                                VerifyKind::TestRun => {
-                                                    tests_verified_at = Some(bridge_seq);
-                                                    static_verified_at = Some(bridge_seq);
-                                                    self.turn_verify_cmds.push(tools::clip(cmd.trim(), 120));
-                                                }
-                                                VerifyKind::StaticCheck => {
-                                                    static_verified_at = Some(bridge_seq);
-                                                    self.turn_verify_cmds.push(tools::clip(cmd.trim(), 120));
-                                                }
-                                                VerifyKind::None => {}
-                                            }
-                                        }
+                                        self.note_check(&mut checks,cmd,&out);
                                     }
                                 } else if out.ok {
                                     let paths: Vec<PathBuf> = if tc.name == "multi_edit" {
@@ -6303,10 +6473,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                             self.turn_edited_files.push(rel);
                                         }
                                         if is_code_file(&p) {
-                                            edited_code_at = Some(bridge_seq);
-                                            if !edited_code_files.contains(&p) {
-                                                edited_code_files.push(p);
-                                            }
+                                            checks.edited(&self.cwd,p);self.report_checks(&checks);
                                         }
                                     }
                                 }
@@ -6367,10 +6534,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 self.turn_edited_files.push(rel);
                             }
                             if is_code_file(&full) {
-                                edited_code_at = Some(bridge_seq);
-                                if !edited_code_files.contains(&full) {
-                                    edited_code_files.push(full);
-                                }
+                                checks.edited(&self.cwd, full);
+                                self.report_checks(&checks);
                             }
                         }
                     }
@@ -6381,53 +6546,38 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.add_usage(&res.usage, true);
                     // Mandatory completion check parity with `run_loop`: verify build & executable tests
                     // whenever code files were edited in this subscription turn.
-                    if !self.settings.verify_on_finish_off
-                        && self.mode != PermissionMode::Plan
-                        && !self.reviewing
-                        && self.settings.seat.is_none()
-                    {
-                        if let Some(edit_seq) = edited_code_at {
-                            let has_fresh_static = static_verified_at.is_some_and(|v| v >= edit_seq) || tests_verified_at.is_some_and(|v| v >= edit_seq);
-                            let has_fresh_tests = tests_verified_at.is_some_and(|v| v >= edit_seq);
-                            let plan = detect_verification_plan(&self.cwd);
-                            let still_needs_verify = (!has_fresh_tests && plan.test_cmd.is_some())
-                                || (!has_fresh_static && plan.static_check.is_some());
-                            if still_needs_verify {
-                                if let Some(v_outcome) = self
-                                    .run_mandatory_completion_check(&edited_code_files, &plan, has_fresh_static, has_fresh_tests, verify_retries, cancel)
-                                    .await
-                                {
-                                    match v_outcome {
-                                        VerifyOutcome::Passed(pass_note) => {
-                                            if !pass_note.is_empty() {
-                                                self.emit(Event::Notice(pass_note));
-                                            }
-                                        }
-                                        VerifyOutcome::NudgeModel(feedback) => {
-                                            verify_retries += 1;
-                                            self.turn_verify_retries += 1;
-                                            next_prompt = feedback;
-                                            continue;
-                                        }
-                                        VerifyOutcome::Failed { summary, feedback } => {
-                                            verify_retries += 1;
-                                            self.turn_verify_retries += 1;
-                                            self.turn_last_error = Some(summary.clone());
-                                            if verify_retries >= 2 {
-                                                self.emit(Event::Error(format!(
-                                                    "Mandatory verification failed {verify_retries} times after code edits: {summary}"
-                                                )));
-                                                return TurnEnd::Failed;
-                                            }
-                                            next_prompt = feedback;
-                                            continue;
-                                        }
+                    if self.mode != PermissionMode::Plan && !self.reviewing && self.settings.seat.is_none() {
+                        let outcome = self.verify_changes(&mut checks, verify_retries, cancel).await;
+                        if cancel.is_cancelled() {
+                            return TurnEnd::Cancelled;
+                        }
+                        if let Some(v_outcome) = outcome {
+                            match v_outcome {
+                                VerifyOutcome::Passed(pass_note) => {
+                                    if !pass_note.is_empty() {
+                                        self.emit(Event::Notice(pass_note));
                                     }
+                                }
+                                VerifyOutcome::NudgeModel(feedback) => {
+                                    verify_retries += 1;
+                                    self.turn_verify_retries += 1;
+                                    next_prompt = feedback;
+                                    continue;
+                                }
+                                VerifyOutcome::Failed { summary, feedback } => {
+                                    verify_retries += 1;
+                                    self.turn_verify_retries += 1;
+                                    self.turn_last_error = Some(summary.clone());
+                                    if verify_retries >= 2 {
+                                        self.emit(Event::Error(format!("Mandatory verification failed {verify_retries} times after code edits: {summary}")));
+                                        return TurnEnd::Failed;
+                                    }
+                                    next_prompt = feedback;
+                                    continue;
                                 }
                             }
                         }
                     }
-
                     if reviewing_draft {
                         let feedback = Box::pin(self.review_draft(&res.text)).await;
                         self.consume_review();
@@ -6476,12 +6626,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let mut loop_guard = DoomLoopGuard::default();
         let mut rejected_calls: HashMap<String, u32> = HashMap::new();
         let mut total_rejected = 0u32;
-        let mut tool_seq = 0usize;
-        let mut edited_code_files = self.collab_files();
-        let mut edited_code_at = (!edited_code_files.is_empty()).then_some(0usize);
-        let mut static_verified_at: Option<usize> = None;
-        let mut tests_verified_at: Option<usize> = None;
-        let mut last_verify_cmd_failed: Option<(usize, String)> = None;
+
+        let mut checks = verification::Checks::default();
+        for file in self.collab_files() {
+            checks.edited(&self.cwd, file);
+        }
         let mut verify_retries = 0u32;
         // The conversation is on disk from its first message, before the first reply has come.
         self.save();
@@ -6494,6 +6643,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if self.mcp.refresh().await {
                 self.emit(Event::Mcp(self.mcp.info()));
             }
+            self.settle_summaries();
             let defs = self.main_tools();
             // The conversation is on disk from its first message and saved periodically when dirty,
             // so closing the window, an update or a crash in the middle of a long task loses nothing.
@@ -6706,70 +6856,38 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 // Mandatory executable completion check: when code was modified in this turn without
                 // a subsequent passing check (both static/compile AND executable test suite when present),
                 // verify via live LSP diagnostics + project checks before accepting completion.
-                if !self.settings.verify_on_finish_off
-                    && self.mode != PermissionMode::Plan
-                    && !self.reviewing
-                    && self.settings.seat.is_none()
-                {
-                    if let Some(edit_seq) = edited_code_at {
-                        let has_fresh_static = static_verified_at.is_some_and(|v| v >= edit_seq) || tests_verified_at.is_some_and(|v| v >= edit_seq);
-                        let has_fresh_tests = tests_verified_at.is_some_and(|v| v >= edit_seq);
-                        let plan = detect_verification_plan(&self.cwd);
-                        let still_needs_verify = (!has_fresh_tests && plan.test_cmd.is_some())
-                            || (!has_fresh_static && plan.static_check.is_some())
-                            || (plan.static_check.is_none() && plan.test_cmd.is_none() && !has_fresh_static)
-                            || last_verify_cmd_failed.as_ref().is_some_and(|(fs, _)| *fs >= edit_seq);
-                        if still_needs_verify {
-                            let check_outcome = match self.run_mandatory_completion_check(&edited_code_files, &plan, has_fresh_static, has_fresh_tests, verify_retries, cancel).await {
-                                Some(o) => Some(o),
-                                None => {
-                                    if let Some((fail_seq, ref fail_summary)) = last_verify_cmd_failed {
-                                        if fail_seq >= edit_seq {
-                                            Some(VerifyOutcome::Failed {
-                                                summary: fail_summary.clone(),
-                                                feedback: format!(
-                                                    "[Mandatory completion check] Your last verification command failed ({fail_summary}) and has not passed since. Fix the failure and re-run verification before finishing."
-                                                ),
-                                            })
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
+                if self.mode != PermissionMode::Plan && !self.reviewing && self.settings.seat.is_none() {
+                    let outcome = self.verify_changes(&mut checks, verify_retries, cancel).await;
+                    if cancel.is_cancelled() {
+                        return TurnEnd::Cancelled;
+                    }
+                    if let Some(outcome) = outcome {
+                        match outcome {
+                            VerifyOutcome::Passed(pass_note) => {
+                                if !pass_note.is_empty() {
+                                    self.emit(Event::Notice(pass_note));
                                 }
-                            };
-                            if let Some(outcome) = check_outcome {
-                                match outcome {
-                                    VerifyOutcome::Passed(pass_note) => {
-                                        if !pass_note.is_empty() {
-                                            self.emit(Event::Notice(pass_note));
-                                        }
-                                    }
-                                    VerifyOutcome::NudgeModel(feedback) => {
-                                        verify_retries += 1;
-                                        self.turn_verify_retries += 1;
-                                        let msg = Msg::User { content: feedback };
-                                        self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
-                                        self.messages.push(msg);
-                                        continue;
-                                    }
-                                    VerifyOutcome::Failed { summary, feedback } => {
-                                        verify_retries += 1;
-                                        self.turn_verify_retries += 1;
-                                        self.turn_last_error = Some(summary.clone());
-                                        if verify_retries >= 2 {
-                                            self.emit(Event::Error(format!(
-                                                "Mandatory verification failed {verify_retries} times after code edits: {summary}"
-                                            )));
-                                            return TurnEnd::Failed;
-                                        }
-                                        let msg = Msg::User { content: feedback };
-                                        self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
-                                        self.messages.push(msg);
-                                        continue;
-                                    }
+                            }
+                            VerifyOutcome::NudgeModel(feedback) => {
+                                verify_retries += 1;
+                                self.turn_verify_retries += 1;
+                                let msg = Msg::User { content: feedback };
+                                self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
+                                self.messages.push(msg);
+                                continue;
+                            }
+                            VerifyOutcome::Failed { summary, feedback } => {
+                                verify_retries += 1;
+                                self.turn_verify_retries += 1;
+                                self.turn_last_error = Some(summary.clone());
+                                if verify_retries >= 2 {
+                                    self.emit(Event::Error(format!("Mandatory verification failed {verify_retries} times after code edits: {summary}")));
+                                    return TurnEnd::Failed;
                                 }
+                                let msg = Msg::User { content: feedback };
+                                self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
+                                self.messages.push(msg);
+                                continue;
                             }
                         }
                     }
@@ -6874,7 +6992,6 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             stopped = true;
                         }
                         for (call, output) in calls[i..j].iter().zip(outputs) {
-                            tool_seq += 1;
                             match loop_guard.record_action(&call.name, &call.arguments, output.ok) {
                                 LoopAction::None => {}
                                 LoopAction::Steer(hint) => loop_alert = Some(hint),
@@ -6889,7 +7006,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     }
                 }
                 let call = &calls[i];
-                tool_seq += 1;
+
                 let rej_key = rejected_call_key(&call.name, &call.arguments);
                 let mut already_rejected = false;
                 let output = if let Some(out) = research[i].take() {
@@ -6952,40 +7069,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         self.ledger.note(&call.name, &args, output.ok);
                         if call.name == "shell" {
                             if let Some(cmd) = args.get("command").and_then(Value::as_str) {
-                                match classify_verification_shell_cmd(cmd) {
-                                    VerifyKind::TestRun => {
-                                        if output.ok {
-                                            tests_verified_at = Some(tool_seq);
-                                            static_verified_at = Some(tool_seq);
-                                            last_verify_cmd_failed = None;
-                                            let c_trim = tools::clip(cmd.trim(), 120);
-                                            if !self.turn_verify_cmds.contains(&c_trim) {
-                                                self.turn_verify_cmds.push(c_trim);
-                                            }
-                                        } else if !self.last_tool_rejected {
-                                            last_verify_cmd_failed = Some((
-                                                tool_seq,
-                                                format!("`{cmd}` failed: {}", tools::clip_tail_heavy(&output.content, 300)),
-                                            ));
-                                        }
-                                    }
-                                    VerifyKind::StaticCheck => {
-                                        if output.ok {
-                                            static_verified_at = Some(tool_seq);
-                                            last_verify_cmd_failed = None;
-                                            let c_trim = tools::clip(cmd.trim(), 120);
-                                            if !self.turn_verify_cmds.contains(&c_trim) {
-                                                self.turn_verify_cmds.push(c_trim);
-                                            }
-                                        } else if !self.last_tool_rejected {
-                                            last_verify_cmd_failed = Some((
-                                                tool_seq,
-                                                format!("`{cmd}` failed: {}", tools::clip_tail_heavy(&output.content, 300)),
-                                            ));
-                                        }
-                                    }
-                                    VerifyKind::None => {}
-                                }
+                                self.note_check(&mut checks, cmd, &output);
                             }
                         } else if output.ok {
                             let touched: Vec<PathBuf> = match call.name.as_str() {
@@ -6999,14 +7083,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     self.turn_edited_files.push(rel);
                                 }
                                 if is_code_file(&p) {
-                                    edited_code_at = Some(tool_seq);
-                                    // Any subsequent code edit invalidates earlier verification runs.
-                                    static_verified_at = None;
-                                    tests_verified_at = None;
-                                    last_verify_cmd_failed = None;
-                                    if !edited_code_files.contains(&p) {
-                                        edited_code_files.push(p);
-                                    }
+                                    checks.edited(&self.cwd, p);
+                                    self.report_checks(&checks);
                                 }
                             }
                         }
@@ -7331,11 +7409,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             return Ok("It changed no files.".to_string());
         }
         // So /rewind can undo this like any other change.
-        for path in tree.project_paths(changes) {
-            self.remember_file(&path);
-        }
+        let before = tools::snapshot(tree.project_paths(changes))?;
         tree.apply(changes).await?;
-        self.emit_checkpoints();
+        self.record_patch(before);
         Ok(format!("{} file{} changed (+{} -{}): {}", changes.files.len(), if changes.files.len() == 1 { "" } else { "s" }, changes.added, changes.removed, tools::clip(&changes.files.join(", "), 300)))
     }
 
@@ -7808,6 +7884,42 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             }
         }
+        if who.is_none() && call.name == "reference_read" && !self.settings.worker && self.settings.seat.is_none() {
+            let alias = args["alias"].as_str().unwrap_or_default();
+            let action = args["action"].as_str().unwrap_or_default();
+            if !matches!(action, "read_file" | "repo_map" | "list_dir" | "grep" | "glob") {
+                return ToolOutput::err("Reference reads only.");
+            }
+            let Some(reference) = crate::pilots::refs(&self.cwd).ok().and_then(|mut r| r.remove(alias)) else {
+                return ToolOutput::err("Unknown reference.");
+            };
+            let mut scope = ctx.clone();
+            scope.cwd = reference.root.clone();
+            let rules = crate::rules::RuleSet::load(&scope.cwd);
+            let request = ToolCall { id: call.id.clone(), name: action.into(), arguments: args.to_string() };
+            let mut result = collab_writers::read(&request, &scope, &rules, &|_| {}).await;
+            result.content = format!("Reference {alias} · {}\n{}", reference.label(), result.content);
+            return result;
+        }
+        if who.is_none() && call.name == "tool_search" {
+            let mut tools = self.mcp.tool_defs();
+            tools.extend(self.plugins.tool_defs());
+            if self.mode == PermissionMode::Plan || self.reviewing {
+                tools.retain(|t| self.mcp.says_read_only(&t.name) || self.plugins.is_read_only_tool(&t.name));
+            }
+            let results = crate::catalog::find(tools, &args);
+            for t in &results {
+                self.selected_connectors.insert(t.name.clone());
+            }
+            return ToolOutput::ok(serde_json::to_string(&results).unwrap_or_default());
+        }
+        if who.is_none() && call.name == "read_evidence" {
+            let reply = self.team_evidence(&args).or_else(|_| self.jobs.evidence(&args));
+            return match reply {
+                Ok(body) => ToolOutput::ok(body),
+                Err(e) => ToolOutput::err(e),
+            };
+        }
         if who.is_none() && call.name == "consult_team" {
             self.emit(Event::ToolStarted { id: call.id.clone(), summary: "Consulting a team member".into(), detail: None, access: Access::Read });
             let out = Box::pin(self.consult_team(args)).await;
@@ -7825,6 +7937,16 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
             return ext_out;
         }
+        let paths = match call.name.as_str() {
+            "apply_patch" => tools::apply_patch_paths(&args, &self.cwd).0,
+            "multi_edit" => tools::multi_edit_paths(&args, &self.cwd),
+            "write_file" | "edit_file" => args["path"].as_str().map(|p| vec![tools::resolve(&self.cwd, p)]).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let before = match tools::snapshot(paths) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::err(e),
+        };
         let prepared = match tools::prepare(&call.name, &args, ctx) {
             Ok(p) => p,
             Err(msg) => {
@@ -7985,19 +8107,6 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
         }
 
-        if matches!(prepared.access, Access::Write { .. }) {
-            if call.name == "multi_edit" {
-                for p in tools::multi_edit_paths(&args, &self.cwd) {
-                    self.remember_file(&p);
-                }
-            } else if call.name == "apply_patch" {
-                for p in tools::apply_patch_paths(&args, &self.cwd).0 {
-                    self.remember_file(&p);
-                }
-            } else if let Some(p) = args.get("path").and_then(Value::as_str) {
-                self.remember_file(&tools::resolve(&self.cwd, p));
-            }
-        }
         self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: prepared.detail.clone(), access: prepared.access.clone() });
         let exec_ctx = if call.name == "shell" && !args.get("background").and_then(Value::as_bool).unwrap_or(false) {
             let ev = self.events.clone();
@@ -8036,6 +8145,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             }
         }
+        if !before.is_empty() {
+            // A later tool must not silently absorb a user edit into the same
+            // undo record. Require a fresh task boundary for conflicting files.
+            if let Some(cp) = self.checkpoints.last()
+                && let Some((p, _)) = before.iter().find(|(p, v)| cp.after.get(*p).is_some_and(|prev| prev != *v))
+            {
+                let e = format!("Conflict in {}. It changed after the last write. Start a new task to preserve those changes.", p.display());
+                self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: e.clone() });
+                return ToolOutput::err(e);
+            }
+            self.lsp.baseline(before.keys().cloned()).await;
+        }
+        if let Err(e) = tools::unchanged(&before) {
+            self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: e.clone() });
+            return ToolOutput::err(e);
+        }
         let mut out = if who.is_none() && call.name == "read_file" {
             if let Some(cached) = self.check_read_cache(&args) {
                 ToolOutput::ok(cached)
@@ -8056,6 +8181,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // Run user formatters/linters AND live LSP diagnostics on every file written/edited so the model
         // sees compiler/type errors immediately on the same turn.
         if out.ok && matches!(prepared.access, Access::Write { .. }) {
+            self.record_patch(before);
             let (all_touched, edited_paths): (Vec<PathBuf>, Vec<PathBuf>) = if call.name == "multi_edit" {
                 let ps = tools::multi_edit_paths(&args, &self.cwd);
                 (ps.clone(), ps)
@@ -8268,7 +8394,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return finish(self, "Audit skills".to_string(), Access::Read, ToolOutput::ok(report.format_report()));
             }
             if action == "proposals" {
-                let props = crate::skills::list_proposals(false);
+                let props: Vec<_> = crate::skills::list_proposals(false).into_iter().filter(|p| p.applies_to(&self.cwd)).collect();
                 if props.is_empty() {
                     return finish(self, "List skill proposals".to_string(), Access::Read, ToolOutput::ok("No pending skill maintenance proposals."));
                 }
@@ -9583,6 +9709,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     async fn work(&mut self, cancel: &CancellationToken) -> Result<String, TurnEnd> {
         self.goal_phase(GoalPhase::Working);
         match self.run_loop(cancel).await {
+            TurnEnd::Done if self.unverified => {
+                self.goal_phase(GoalPhase::Paused);
+                self.emit(Event::Notice("Goal paused. A required check remains unverified.".into()));
+                return Err(TurnEnd::Failed);
+            }
             TurnEnd::Done => {}
             other => {
                 self.goal_phase(GoalPhase::Paused);
@@ -9905,12 +10036,27 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     /// Cancels any in-flight speculative background compaction and clears cached results.
+    fn settle_summaries(&mut self) {
+        let (bills, discarded) = {
+            let mut slot = self.bg_compact.lock().unwrap();
+            slot.drain_billing()
+        };
+        self.totals.summaries_discarded += discarded;
+        for (_id, usage) in bills {
+            self.totals.summaries_completed += 1;
+            self.add_usage(&usage, false);
+        }
+    }
+
     fn cancel_bg_compact(&self) {
         let mut slot = self.bg_compact.lock().unwrap();
         if let Some((_, _, _, tok)) = slot.in_flight.take() {
             tok.cancel();
         }
-        slot.ready = None;
+        if slot.ready.take().is_some() {
+            slot.displaced += 1;
+        }
+        slot.notified.notify_one();
         slot.failed_key = None;
     }
 
@@ -9923,7 +10069,18 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if crate::subscriptions::uses_cli(&self.model) {
             return;
         }
-        let warm_at = at.saturating_sub(12);
+        // Do not speculate under a hard cap without a known cost reservation.
+        if self.turn_budget().is_some() {
+            return;
+        }
+        let warm_by = if self.totals.summaries_discarded > self.totals.summaries_used {
+            5
+        } else if self.bg_compact.lock().unwrap().latency_ms > 3000 {
+            15
+        } else {
+            12
+        };
+        let warm_at = at.saturating_sub(warm_by);
         if used * 100 < window * warm_at || used * 100 >= window * at {
             return;
         }
@@ -9933,7 +10090,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             return;
         }
         let (prefix_hash, prev_summary_hash) = hash_msgs_prefix(&self.messages[..cut], self.summary.as_deref());
-        let bg_cancel = {
+        let (bg_cancel, request) = {
             let mut slot = self.bg_compact.lock().unwrap();
             if slot.ready.as_ref().is_some_and(|r| r.cut == cut && r.prefix_hash == prefix_hash && r.prev_summary_hash == prev_summary_hash) {
                 return;
@@ -9948,8 +10105,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 old_tok.cancel();
             }
             let tok = CancellationToken::new();
+            if slot.ready.take().is_some() {
+                slot.displaced += 1;
+            }
+            slot.request += 1;
             slot.in_flight = Some((cut, prefix_hash, prev_summary_hash, tok.clone()));
-            tok
+            (tok, slot.request)
         };
 
         let old: Vec<Msg> = self.messages[..cut].to_vec();
@@ -9965,6 +10126,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let bg_slot = Arc::clone(&self.bg_compact);
 
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let req = build_summary_request(&old, previous.as_deref(), "");
             let done = match chat_retry(&api, &model, SUMMARIZE_SYSTEM, &req, &[], None, max_tokens, temp, &session, &task, false, &bg_cancel, |_| {}, |_| {}).await {
                 Ok(d) => Ok(d),
@@ -9984,11 +10146,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             };
             let mut slot = bg_slot.lock().unwrap();
-            let still_mine = slot
+            if let Ok(ref result) = done {
+                slot.completed.push((request, result.usage.clone()));
+                slot.latency_ms = started.elapsed().as_millis() as u64;
+            }
+            slot.notified.notify_one();
+            let still_mine = slot.request==request && slot
                 .in_flight
                 .as_ref()
                 .is_some_and(|(c, ph, sh, _)| *c == cut && *ph == prefix_hash && *sh == prev_summary_hash);
             if !still_mine {
+                if done.is_ok() {
+                    slot.displaced += 1;
+                }
                 return;
             }
             slot.in_flight = None;
@@ -9999,7 +10169,6 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         prefix_hash,
                         prev_summary_hash,
                         summary: d.text.trim().to_string(),
-                        usage: d.usage,
                     });
                 }
                 Err(ApiError::Cancelled) => {}
@@ -10014,142 +10183,6 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// 1. Live LSP error diagnostics on edited files (always safe & free).
     /// 2. Auto-detected fast static/type check (when not yet freshly verified).
     /// 3. Auto-detected executable test suite (so `cargo check` or `tsc` alone never skips behavioral tests!).
-    async fn run_mandatory_completion_check(
-        &mut self,
-        edited_files: &[PathBuf],
-        plan: &VerificationPlan,
-        has_fresh_static: bool,
-        has_fresh_tests: bool,
-        retry_idx: u32,
-        cancel: &CancellationToken,
-    ) -> Option<VerifyOutcome> {
-        let edited_rels: Vec<String> = edited_files.iter().map(|p| tools::display_path(&self.cwd, p)).collect();
-        // 1. Live LSP error diagnostics across edited files.
-        let lsp_errors: Vec<String> = self
-            .lsp
-            .all_diagnostics(&self.cwd)
-            .await
-            .into_iter()
-            .filter(|d| d.severity == 1 && (edited_rels.is_empty() || edited_rels.iter().any(|r| r.eq_ignore_ascii_case(&d.path))))
-            .take(15)
-            .map(|d| format!("- {}:{} [error] {}", d.path, d.line, d.message))
-            .collect();
-
-        if !lsp_errors.is_empty() {
-            let summary = format!(
-                "LSP reported {} error{} in edited files",
-                lsp_errors.len(),
-                if lsp_errors.len() == 1 { "" } else { "s" }
-            );
-            self.emit(Event::Notice(format!("Mandatory completion check caught {summary} — returning to the AI to fix.")));
-            return Some(VerifyOutcome::Failed {
-                summary,
-                feedback: format!(
-                    "[Mandatory completion check] LSP reported {} error{} in edited files:\n{}\n\nFix every error and verify before finishing.",
-                    lsp_errors.len(),
-                    if lsp_errors.len() == 1 { "" } else { "s" },
-                    lsp_errors.join("\n")
-                ),
-            });
-        }
-
-        // Build ordered verification steps still needed after the last code edit.
-        let mut steps: Vec<(String, &'static str)> = Vec::new();
-        if !has_fresh_static && !has_fresh_tests {
-            if let Some(ref sc) = plan.static_check {
-                steps.push(sc.clone());
-            }
-        }
-        if !has_fresh_tests {
-            if let Some(ref tc) = plan.test_cmd {
-                if !steps.iter().any(|(c, _)| c == &tc.0) {
-                    steps.push(tc.clone());
-                }
-            }
-        }
-        if steps.is_empty() {
-            return None;
-        }
-
-        let mut passed_notes: Vec<String> = Vec::new();
-        for (idx, (cmd, label)) in steps.into_iter().enumerate() {
-            let rule_match = self.rules.evaluate("shell", &cmd);
-            if rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Deny) {
-                continue;
-            }
-            let guarded = guard_holds(self.settings.guard_off, self.mode) && crate::guard::command(&cmd, &self.cwd).is_some();
-            let can_auto_run = !guarded
-                && (self.mode == PermissionMode::Full
-                    || rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow)
-                    || command_key(&cmd).is_some_and(|k| self.allowed_commands.contains(&k)));
-
-            if !can_auto_run {
-                if retry_idx == 0 {
-                    self.emit(Event::Notice(format!("Mandatory completion check: asking the AI to verify edited code with `{cmd}`.")));
-                    return Some(VerifyOutcome::NudgeModel(format!(
-                        "[Mandatory completion check] You modified code ({}) without running `{cmd}` afterward. Run `{cmd}` (and targeted behavioral tests covering every requirement) via the shell tool and fix any errors before finishing.",
-                        edited_rels.join(", ")
-                    )));
-                }
-                return None;
-            }
-
-            if let Ok(ref h) = crate::hooks::Hooks::load() {
-                if !h.before_shell.is_empty() && crate::hooks::before_shell(h, &self.cwd, &cmd, cancel).await.is_err() {
-                    continue;
-                }
-            }
-            let step_id = format!("verify-{}-{idx}", self.totals.requests);
-            let summary = format!("Verify ({label}): {}", tools::clip(&cmd, 72));
-            self.emit(Event::ToolStarted {
-                id: step_id.clone(),
-                summary,
-                detail: Some(format!("# Running mandatory completion check\n{cmd}")),
-                access: Access::Shell,
-            });
-            let ctx = ToolContext {
-                cwd: self.cwd.clone(),
-                api: self.api.clone(),
-                cancel: cancel.clone(),
-                jobs: self.jobs.clone(),
-                proxy: self.settings.proxy_mode,
-                progress: None,
-            };
-            let out = tools::execute(
-                "shell",
-                &json!({
-                    "command": cmd,
-                    "description": format!("Running mandatory {label} verification"),
-                    "timeout_ms": 90_000
-                }),
-                &ctx,
-            )
-            .await;
-            let shown = tools::clip_tail_heavy(&out.content, 4_000);
-            self.emit(Event::ToolFinished { id: step_id, ok: out.ok, output: shown });
-            if !out.ok {
-                self.emit(Event::Notice(format!("Mandatory completion check failed ({label}) — returning errors to the AI.")));
-                return Some(VerifyOutcome::Failed {
-                    summary: format!("`{cmd}` ({label}) failed: {}", tools::clip_tail_heavy(&out.content, 400)),
-                    feedback: format!(
-                        "[Mandatory completion check] `{cmd}` failed after your edits to {}:\n\n{}\n\nFix the failure and re-verify before finishing.",
-                        edited_rels.join(", "),
-                        tools::clip_tail_heavy(&out.content, 6_000)
-                    ),
-                });
-            }
-            passed_notes.push(format!("{label}: `{cmd}`"));
-        }
-
-        if passed_notes.is_empty() {
-            None
-        } else {
-            Some(VerifyOutcome::Passed(format!("Mandatory completion check passed ({}).", passed_notes.join(" + "))))
-        }
-    }
-
-    /// Folds the older part of the conversation into the running summary, keeps the newest part word
-    /// for word, and puts back what the work depends on. `focus` is what the user asked to be kept in full.
     async fn summarize(&mut self, cancel: &CancellationToken, focus: &str) -> Result<(), ApiError> {
         if self.messages.len() < 2 {
             self.emit(Event::Notice("There is nothing to summarize yet.".to_string()));
@@ -10186,27 +10219,32 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     })
                 };
                 if waiting_match {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-                    while std::time::Instant::now() < deadline {
+                    let began = std::time::Instant::now();
+                    let notified = self.bg_compact.lock().unwrap().notified.clone();
+                    loop {
+                        let ready = notified.notified();
                         if let Some(hit) = take_ready() {
                             bg_hit = Some(hit);
                             break;
                         }
                         if self.bg_compact.lock().unwrap().in_flight.is_none() {
+                            bg_hit = take_ready();
                             break;
                         }
                         tokio::select! {
-                            _ = cancel.cancelled() => return Err(ApiError::Cancelled),
-                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            _ = cancel.cancelled()=>return Err(ApiError::Cancelled),
+                            _ = ready=>{}
                         }
                     }
+                    self.totals.summary_wait_ms += began.elapsed().as_millis() as u64;
                 }
             }
         }
         self.cancel_bg_compact();
 
+        self.settle_summaries();
         let (used_bg, cut, summary) = if let Some(hit) = bg_hit {
-            self.add_usage(&hit.usage, false);
+            self.totals.summaries_used += 1;
             (true, hit.cut, hit.summary)
         } else {
             // In a short conversation the whole of it fits inside that allowance, which would leave
@@ -10253,8 +10291,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let old: Vec<Msg> = self.messages[..cut].to_vec();
         let tail: Vec<Msg> = self.messages[cut..].to_vec();
 
-        // Nothing is lost: what is summarized away is first written down word for word.
-        let archive = crate::history::archive(&self.session, &old).ok();
+        // Capture only confirmed archive ranges. Size limits and write errors are explicit.
+        let (archive, coverage) = match crate::history::archive(&self.session, &old) {
+            Ok((path, note)) => (Some(path), note),
+            Err(note) => (None, note),
+        };
         let visible = !self.settings.secrets_hidden;
         let window_chars = if window > 0 { (window as usize).saturating_mul(4) } else { usize::MAX };
         let file_budget = 40_000usize.min(window_chars / 6);
@@ -10265,6 +10306,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         attached.extend(files);
         let criteria = self.goal.as_ref().map(|g| g.criteria.clone());
         let mut text = compact::rebuilt(&summary, &self.ledger, &attached, &left_out, archive.as_deref(), criteria.as_deref(), !tail.is_empty());
+        text.push_str(&format!("\n{coverage}"));
         let running = self.jobs.running_note();
         if !running.is_empty() {
             text.push_str(&running);
@@ -10310,7 +10352,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if used_bg { "Compacted instantly using background summary." } else { "Summarized the older part of the conversation." },
             if kept > 0 { format!(" The last {kept} message{} are kept word for word.", if kept == 1 { "" } else { "s" }) } else { String::new() },
             if back.is_empty() { String::new() } else { format!(" Put back for the model: {}.", back.join(", ")) },
-            if archive.is_some() { " The full earlier conversation is saved and the model can look things up in it." } else { "" },
+            format_args!(" {coverage}"),
         )));
         if let Ok(h) = crate::hooks::Hooks::load() {
             if !h.on_compact.is_empty() {
@@ -10475,12 +10517,20 @@ enum VerifyOutcome {
 }
 
 fn is_code_file(p: &std::path::Path) -> bool {
+    if p.ends_with(".lscode/checks.json") { return true; }
+    if matches!(
+        p.file_name().and_then(|p| p.to_str()),
+        Some("Cargo.toml" | "pyproject.toml" | "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "tsconfig.json" | "go.mod"
+            | "go.sum" | "bun.lockb" | "npm-shrinkwrap.json" | "pom.xml" | "build.gradle" | "Makefile" | "justfile" | "Justfile" | "pytest.ini")
+    ) {
+        return true;
+    }
     let Some(ext) = p.extension().and_then(|e| e.to_str()) else { return false };
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "kts"
             | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "zig"
-            | "svelte" | "vue" | "astro" | "scala" | "ex" | "exs" | "dart" | "lua"
+            | "svelte" | "vue" | "astro" | "html" | "htm" | "css" | "scss" | "sql" | "lock" | "scala" | "ex" | "exs" | "dart" | "lua"
     )
 }
 
@@ -12894,5 +12944,68 @@ mod tests {
         assert!(saw_passed_cargo_test, "second pass should verify cargo test passes cleanly");
         assert_eq!(end, TurnEnd::Done);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_typecheck_then_passing_tests_stays_failed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        std::fs::write(proj.join("value.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(proj.join("check.js"), "console.error('STATIC_FAILED'); process.exit(1);").unwrap();
+        std::fs::write(proj.join("test.js"), "require('node:assert').strictEqual(require('./value'),2); console.log('TEST_PASSED');").unwrap();
+        std::fs::write(proj.join("package.json"), r#"{"name":"fixture","scripts":{"test":"node test.js","typecheck":"node check.js"}}"#).unwrap();
+        let (addr, _) = spawn_scripted_llm(vec![
+            sse_tools(vec![("e1", "edit_file", json!({"path":"value.js","old_string":"= 1","new_string":"= 2"}))]),
+            sse_tools(vec![("s1", "shell", json!({"command":"npm run typecheck"}))]),
+            sse_tools(vec![("t1", "shell", json!({"command":"npm test"}))]),
+            sse_text("Done."),
+        ])
+        .await;
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-model".into());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(format!("http://127.0.0.1:{}", addr.port()), Some("tok".into())),
+            cwd: proj.clone(),
+            settings: Settings {
+                permission_mode: PermissionMode::Full,
+                proxy_mode: crate::settings::ProxyMode::Off,
+                sounds_off: true,
+                mcp_off: vec!["*".into()],
+                verify_on_finish_off: false,
+                ..Settings::default()
+            },
+            remote,
+            models: vec![test_model_info("test-model")],
+        })
+        .unwrap();
+
+        handle.send(Command::Submit("Set value to two and run both checks".into()));
+        let mut proofs = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(90), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    Event::Verification(rows) => proofs = rows,
+                    Event::TurnFinished(end) => return Some(end),
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await
+        .unwrap();
+        assert_eq!(end, Some(TurnEnd::Failed));
+        assert!(proofs.iter().any(|r| r.status == "failed" && r.detail.contains("STATIC_FAILED")), "{proofs:?}");
+        assert!(proofs.iter().any(|r| r.status == "passed" && r.detail.contains("TEST_PASSED")), "{proofs:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
