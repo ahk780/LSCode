@@ -52,6 +52,82 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&git_bytes(dir, args).await?).trim().to_string())
 }
 
+/// Git with an index of its own (so the user's is not touched) and, if wanted, something to read.
+async fn git_aside(dir: &Path, index: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.quiet()
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_INDEX_FILE", index)
+        // The commit made here is seen by nobody; it must not fail for want of a name in the user's settings.
+        .envs([("GIT_AUTHOR_NAME", "LS Code"), ("GIT_AUTHOR_EMAIL", "lscode@localhost"), ("GIT_COMMITTER_NAME", "LS Code"), ("GIT_COMMITTER_EMAIL", "lscode@localhost")])
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|_| "Git is not installed, or not on the PATH.".to_string())?;
+    let stdin = child.stdin.take();
+    let write = async move {
+        use tokio::io::AsyncWriteExt;
+        if let (Some(mut stdin), Some(bytes)) = (stdin, input) {
+            let _ = stdin.write_all(bytes).await;
+        }
+    };
+    let (_, out) = tokio::join!(write, child.wait_with_output());
+    let out = out.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// New files larger than this are not copied for a worker, nor more of them than these limits: a
+/// folder of recordings or data that Git was never told to ignore must not be copied into the
+/// repository's store for the sake of a worker.
+const NEW_FILE_MAX: u64 = 20 * 1024 * 1024;
+const NEW_FILES_MAX: usize = 20_000;
+const NEW_FILES_TOTAL_MAX: u64 = 300 * 1024 * 1024;
+
+/// Removes the copies that a stopped LS Code left behind: its workers' checkouts stayed on disk and
+/// stayed listed in the user's repository (`git worktree list`) for good. A copy older than a day
+/// belongs to no running worker.
+pub fn sweep_left_behind() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = home_dir().join("worktrees");
+        std::thread::spawn(move || {
+            let Ok(entries) = std::fs::read_dir(&dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let old = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > std::time::Duration::from_secs(24 * 3600));
+                if !old {
+                    continue;
+                }
+                // An index left by a stopped run.
+                if name.starts_with("index-") && path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if !(path.is_dir() && name.len() == 10 && name.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    continue;
+                }
+                // The copy says which repository it belongs to: "gitdir: <repo>/.git/worktrees/<name>".
+                let repo_git = std::fs::read_to_string(path.join(".git")).ok().and_then(|t| t.trim().strip_prefix("gitdir:").map(|g| PathBuf::from(g.trim()))).and_then(|g| g.parent().and_then(Path::parent).map(Path::to_path_buf));
+                if let Some(git_dir) = repo_git.filter(|g| g.is_dir()) {
+                    let _ = std::process::Command::new("git").quiet().arg("--git-dir").arg(&git_dir).args(["worktree", "remove", "--force"]).arg(&path).stdin(Stdio::null()).output();
+                    if path.exists() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                    let _ = std::process::Command::new("git").quiet().arg("--git-dir").arg(&git_dir).args(["worktree", "prune"]).stdin(Stdio::null()).output();
+                } else {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        });
+    });
+}
+
 /// True when `cwd` is inside a git repository. Cheap: it only looks for a `.git` entry going up.
 pub fn in_repo(cwd: &Path) -> bool {
     cwd.ancestors().any(|d| d.join(".git").exists())
@@ -81,14 +157,69 @@ impl Base {
     }
 
     pub async fn prepare(cwd: &Path) -> Result<Base, String> {
+        sweep_left_behind();
         let mut snap = Self::head(cwd).await?;
-        // A commit holding the uncommitted changes too, made without touching the working folder.
-        if let Ok(stash) = git(&snap.repo, &["stash", "create"]).await {
-            if !stash.is_empty() {
-                snap.base = stash;
+        // A commit holding the project as it is on disk, made without touching the working folder.
+        match snap.as_it_is().await {
+            Ok(Some(commit)) => snap.base = commit,
+            // No new files, or they could not be taken along: the changes to known files at least.
+            _ => {
+                if let Ok(stash) = git(&snap.repo, &["stash", "create"]).await {
+                    if !stash.is_empty() {
+                        snap.base = stash;
+                    }
+                }
             }
         }
         Ok(snap)
+    }
+
+    /// A commit of the project as it stands, with the files Git has not been told about yet (and
+    /// does not ignore). `None` when there are no such files.
+    ///
+    /// `git stash create` leaves them out. A file the main agent had just written, or the user had
+    /// not yet added, was then missing from every worker's copy: the worker could not read it or
+    /// build with it, and one that wrote a file of the same name made a change that did not fit
+    /// the project when it came back.
+    async fn as_it_is(&self) -> Result<Option<String>, String> {
+        let listed = git_bytes(&self.repo, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+        let mut new_files: Vec<&[u8]> = Vec::new();
+        let mut total = 0u64;
+        for entry in listed.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            // A folder that is a repository of its own is listed with a slash. It is not ours to copy.
+            if entry.ends_with(b"/") {
+                continue;
+            }
+            let Ok(rel) = std::str::from_utf8(entry) else { continue };
+            let Ok(meta) = std::fs::metadata(self.repo.join(rel)) else { continue };
+            if !meta.is_file() || meta.len() > NEW_FILE_MAX || total + meta.len() > NEW_FILES_TOTAL_MAX || new_files.len() >= NEW_FILES_MAX {
+                continue;
+            }
+            total += meta.len();
+            new_files.push(entry);
+        }
+        if new_files.is_empty() {
+            return Ok(None);
+        }
+        let dir = home_dir().join("worktrees");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let index = dir.join(format!("index-{}", uuid::Uuid::new_v4().simple()));
+        // The user's index is copied, not read afresh, so Git still knows which files it need not read again.
+        let theirs = git(&self.repo, &["rev-parse", "--git-path", "index"]).await.map(|p| self.repo.join(p));
+        let made = async {
+            if !theirs.as_ref().is_ok_and(|p| std::fs::copy(p, &index).is_ok()) {
+                git_aside(&self.repo, &index, &["read-tree", &self.base], None).await?;
+            }
+            git_aside(&self.repo, &index, &["add", "-u"], None).await?;
+            let names: Vec<u8> = new_files.iter().flat_map(|f| f.iter().copied().chain(std::iter::once(0))).collect();
+            git_aside(&self.repo, &index, &["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&names)).await?;
+            let tree = git_aside(&self.repo, &index, &["write-tree"], None).await?;
+            git_aside(&self.repo, &index, &["commit-tree", &tree, "-p", &self.base, "-m", "LS Code: the project as it was for a worker"], None).await
+        }
+        .await;
+        let _ = std::fs::remove_file(&index);
+        let _ = std::fs::remove_file(index.with_extension("lock"));
+        made.map(|commit| Some(commit).filter(|c| !c.is_empty()))
     }
 }
 
@@ -391,6 +522,29 @@ mod tests {
         assert!(tree.apply(&changes).await.is_err(), "the same patch does not fit twice");
         tree.remove().await;
         assert!(!tree.cwd.exists());
+
+        // Files Git has not been told about are in the copy too; ignored ones are not. Nothing of
+        // the user's is touched to get them there: not their index, not their files.
+        std::fs::write(repo.join(".gitignore"), "secret.env\n").unwrap();
+        std::fs::write(repo.join("secret.env"), "KEY=1\n").unwrap();
+        std::fs::create_dir_all(repo.join("src/fresh")).unwrap();
+        std::fs::write(repo.join("src/fresh/helper.txt"), "written a moment ago\n").unwrap();
+        std::fs::write(repo.join("src/a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        let status = git(&repo, &["status", "--porcelain"]).await.unwrap();
+        let tree = Tree::create(&repo.join("src")).await.unwrap();
+        assert_eq!(std::fs::read_to_string(tree.cwd.join("fresh/helper.txt")).unwrap(), "written a moment ago\n", "a new file is in the worker's copy");
+        assert_eq!(std::fs::read_to_string(tree.cwd.join("a.txt")).unwrap(), "one\ntwo\nthree\nfour\nfive\n");
+        assert!(!tree.root.join("secret.env").exists(), "an ignored file is not copied");
+        assert_eq!(git(&repo, &["status", "--porcelain"]).await.unwrap(), status, "the user's own state is as it was");
+        assert!(tree.changes().await.unwrap().files.is_empty(), "the new file is where the worker starts from, not a change of its own");
+        // The worker changes the new file. That change fits the project when it comes back.
+        std::fs::write(tree.cwd.join("fresh/helper.txt"), "written a moment ago\nand carried on by the worker\n").unwrap();
+        let changes = tree.changes().await.unwrap();
+        assert_eq!(changes.files, vec!["src/fresh/helper.txt"]);
+        tree.apply(&changes).await.unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("src/fresh/helper.txt")).unwrap(), "written a moment ago\nand carried on by the worker\n");
+        tree.remove().await;
+        assert!(std::fs::read_dir(crate::settings::home_dir().join("worktrees")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("index-")), "no index is left behind");
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

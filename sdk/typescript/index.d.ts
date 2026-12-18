@@ -63,17 +63,51 @@ export interface SessionDetail {
   busy: boolean;
   pending: number | null;
   title: string;
+  last_event_id?: number;
   state: JsonObject | null;
   usage: JsonObject | null;
   checkpoints: JsonArray | null;
 }
 
+/** What a session is waiting for, when a turn stops to ask. Answer by `id`. */
+export interface PendingInput {
+  kind: "permission" | "question" | "goal_review";
+  id: number;
+  /** Permission: what it wants to do. */
+  summary?: string;
+  detail?: string | null;
+  /** Question: what it asks, and the answers it offers (may be empty). */
+  question?: string;
+  options?: string[];
+  /** Goal review: the finish line it proposes. */
+  criteria?: string[];
+}
+
+export type TurnStatus = "done" | "cancelled" | "budget_reached" | "failed" | "timeout" | "needs_input" | "idle";
+
 export interface SendAndWaitResult {
   session_id: string;
-  status: "done" | "cancelled" | "budget_reached" | "failed" | "timeout";
+  /**
+   * `needs_input`: the turn asked for permission or asked a question (see `pending`). Answer with
+   * `respondPermission` / `answerQuestion`, then call `waitTurn`. `idle` (from `waitTurn` only):
+   * no turn is under way.
+   */
+  status: TurnStatus;
   answer: string;
   errors: string[];
-  usage: JsonObject | null;
+  usage?: JsonObject | null;
+  pending?: PendingInput;
+  /** What each check of the finished work found, and whether they amount to proof. */
+  verification?: JsonArray;
+  verified?: boolean;
+  measured_usage?: JsonObject;
+  schema_version?: number;
+}
+
+export interface WaitOptions {
+  /** `"return"` (default) hands a question back as `needs_input`; `"wait"` waits for somebody else to answer it. */
+  onQuestion?: "return" | "wait";
+  signal?: AbortSignal;
 }
 
 export interface PermissionNeededPayload {
@@ -88,7 +122,8 @@ export interface PermissionNeededPayload {
 export interface QuestionPayload {
   id: number;
   question: string;
-  choices: string[];
+  /** The answers the session offers. Empty for an open question. */
+  options: string[];
 }
 
 export interface SSEEvent {
@@ -101,9 +136,13 @@ export interface StreamEventsOptions {
   signal?: AbortSignal;
   lastEventId?: string | number;
   after?: string | number;
+  /** Open the stream again when it breaks or the server cannot be reached, carrying on after the last event received. */
   reconnect?: boolean;
+  /** How many tries in a row may bring nothing before giving up (default 5). Any event received starts the count again. */
   maxReconnects?: number;
+  /** The first pause between tries; it doubles up to 30 s (default 1500). */
   retryMs?: number;
+  onOpen?: (res: Response) => void;
 }
 
 export interface CollectTurnOptions {
@@ -112,13 +151,21 @@ export interface CollectTurnOptions {
   onEvent?: (ev: SSEEvent) => void | Promise<void>;
   onPermission?: (req: PermissionNeededPayload) => PermissionDecision | Promise<PermissionDecision>;
   onQuestion?: (req: QuestionPayload) => string | Promise<string>;
+  /**
+   * What to do with a question no handler above is given for. `"return"` (default) resolves with
+   * `status: "needs_input"` and the question in `pending`; `"wait"` keeps waiting for somebody
+   * else to answer it.
+   */
+  unanswered?: "return" | "wait";
 }
 
 export interface CollectTurnResult {
-  status: string;
+  status: "done" | "cancelled" | "budget_reached" | "failed" | "needs_input";
   answer: string;
   errors: string[];
   events: SSEEvent[];
+  /** With `needs_input`: what the session is waiting for. */
+  pending?: PendingInput;
 }
 
 export interface MemoryHit {
@@ -328,7 +375,9 @@ export class LSCodeClient {
   searchSessions(opts: { query: string; project_only?: boolean; role?: "user" | "assistant" | "tool"; file?: string; max_age_days?: number; limit?: number; cwd?: string }): Promise<{ hits: SessionSearchHit[] }>;
   getSessionExcerpt(sessionId: string, opts?: { query?: string; maxChars?: number }): Promise<{ session_id: string; excerpt: string }>;
   sendMessage(sessionId: string, content: string): Promise<{ accepted: boolean; session_id: string }>;
-  sendAndWait(sessionId: string, content: string, timeoutSecs?: number): Promise<SendAndWaitResult>;
+  sendAndWait(sessionId: string, content: string, timeoutSecs?: number, opts?: WaitOptions): Promise<SendAndWaitResult>;
+  /** Waits for the turn under way to finish or to need input: after answering a question, or after `sendMessage`. */
+  waitTurn(sessionId: string, timeoutSecs?: number, opts?: WaitOptions): Promise<SendAndWaitResult>;
   respondPermission(sessionId: string, id: number, decision: PermissionDecision): Promise<{ ok: boolean; id: number }>;
   answerQuestion(sessionId: string, id: number, answer: string): Promise<{ ok: boolean; answered: number }>;
   cancelSession(sessionId: string): Promise<{ ok: boolean; cancelled: string }>;

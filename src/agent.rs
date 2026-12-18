@@ -997,6 +997,10 @@ struct Engine {
     turn_last_error: Option<String>,
 }
 
+/// A message that makes the engine fail on purpose, so a test can see what the screens are told.
+#[cfg(test)]
+const TEST_FAULT: &str = "\u{0}fault-for-a-test";
+
 /// The model to start with: the user's saved choice, else what the server suggests.
 pub fn starting_model(settings: &Settings, remote: &RemoteConfig, models: &[ModelInfo]) -> Option<String> {
     let known = |slug: &String| models.is_empty() || models.iter().any(|m| &m.id == slug);
@@ -1019,11 +1023,16 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
     let jobs = crate::background::Jobs::default();
     let repeat: Arc<Mutex<RepeatSlot>> = Arc::new(Mutex::new(RepeatSlot::default()));
     let collab_controls = collaboration::Controls::default();
+    // Set when the engine's task has ended, however it ended.
+    let engine_gone = CancellationToken::new();
     {
         let control = collab_controls.clone();
         let (jobs, repeat, events) = (jobs.clone(), repeat.clone(), evt_tx.clone());
+        let gone = engine_gone.clone();
         tokio::spawn(async move {
-            while let Some(c) = asked.recv().await {
+            // Ends with the engine, so that the last holder of the event stream lets go of it and
+            // every screen learns the session is over.
+            while let Some(c) = tokio::select! { c = asked.recv() => c, _ = gone.cancelled() => None } {
                 match c {
                     Command::CollabControl { run, member } => {
                         control.stop(&run, member);
@@ -1206,7 +1215,26 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
     };
     engine.fix_effort();
     engine.refresh_context_window();
-    tokio::spawn(async move { engine.run().await });
+    // The engine runs in a task of its own, watched by this one. A fault inside it used to end the
+    // task without a word: the screen kept showing "working" for good, a scheduled run waited out
+    // its whole time limit, and the background service never let the session go. Now the turn ends
+    // as failed, with the reason, and the session closes like one that was ended on purpose.
+    let events = engine.events.clone();
+    tokio::spawn(async move {
+        let run = tokio::spawn(async move { engine.run().await });
+        if let Err(fault) = run.await {
+            if fault.is_panic() {
+                let what = fault.into_panic();
+                let what = what.downcast_ref::<String>().map(String::as_str).or_else(|| what.downcast_ref::<&str>().copied()).unwrap_or("unknown fault");
+                let _ = events.send(Event::Error(format!(
+                    "LS Code hit an internal fault and this session stopped ({}). Everything up to the last step is saved: open the session again to carry on.",
+                    crate::tools::clip(what, 300)
+                )));
+                let _ = events.send(Event::TurnFinished(TurnEnd::Failed));
+            }
+        }
+        engine_gone.cancel();
+    });
     Ok((EngineHandle { wire: Wire::Local { commands: cmd_tx, cancel: cancel_slot } }, evt_rx))
 }
 
@@ -1378,6 +1406,11 @@ fn delegate_tool() -> ToolDef {
 /// What a worker is told on top of its task.
 const WORKER_BRIEF: &str = "You are working alone in your own copy of the project. Make the changes directly in the files; nobody can answer questions, so decide sensibly and say what you decided. Check your work as far as the project allows (build, tests). Finish with a short summary: what you changed and how you checked it.";
 
+/// What one of `count` workers may spend, when `spent` of `budget` is gone already.
+fn worker_share(budget: f64, spent: f64, count: usize) -> f64 {
+    ((budget - spent) / count.max(1) as f64).max(0.01)
+}
+
 struct WorkerJob {
     /// The tool row this worker reports under.
     id: String,
@@ -1544,26 +1577,16 @@ fn detect_verification_plan_single(cwd: &std::path::Path) -> VerificationPlan {
             }
         }
     }
-    let has_py_tests = cwd.join("tests").is_dir()
-        || std::fs::read_dir(cwd)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| {
-                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                (n.starts_with("test_") || n.ends_with("_test.py")) && n.ends_with(".py")
-            });
-    if cwd.join("pyproject.toml").is_file() || cwd.join("pytest.ini").is_file() || cwd.join("setup.py").is_file() || has_py_tests {
-        let static_check = if cwd.join("ruff.toml").is_file() || cwd.join(".ruff.toml").is_file() {
+    let python_plan = |dir: &std::path::Path| VerificationPlan {
+        static_check: if dir.join("ruff.toml").is_file() || dir.join(".ruff.toml").is_file() {
             Some(("ruff check .".to_string(), "Python ruff"))
         } else {
             None
-        };
-        return VerificationPlan {
-            static_check,
-            test_cmd: Some(detect_python_test_cmd(cwd)),
-        };
+        },
+        test_cmd: Some(detect_python_test_cmd(dir)),
+    };
+    if cwd.join("pyproject.toml").is_file() || cwd.join("pytest.ini").is_file() || cwd.join("setup.py").is_file() {
+        return python_plan(cwd);
     }
     if cwd.join("go.mod").is_file() {
         return VerificationPlan {
@@ -1637,6 +1660,38 @@ fn detect_verification_plan_single(cwd: &std::path::Path) -> VerificationPlan {
         if plan.static_check.is_some() || plan.test_cmd.is_some() {
             return plan;
         }
+    }
+    // Only fall back to bare Python test discovery after every explicit project manifest
+    // (`Cargo.toml`, `package.json`, `go.mod`, `pom.xml`, Gradle, `.csproj`, `justfile`, `Makefile`)
+    // so e.g. a Go repo with a `tests/` folder is never mistaken for Python, and require actual `.py` files.
+    fn dir_has_py(dir: &std::path::Path, depth: usize) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else { return false };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("py")) {
+                    return true;
+                }
+            } else if depth > 0 && p.is_dir() {
+                if dir_has_py(&p, depth - 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    let has_py_tests = (cwd.join("tests").is_dir() && dir_has_py(&cwd.join("tests"), 2))
+        || std::fs::read_dir(cwd)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                (n.starts_with("test_") || n.ends_with("_test.py")) && n.ends_with(".py")
+            });
+    if has_py_tests {
+        return python_plan(cwd);
     }
     VerificationPlan::default()
 }
@@ -2023,6 +2078,12 @@ impl DoomLoopGuard {
         while self.recent.len() > 10 {
             self.recent.pop_front();
         }
+        // Looking at a background job again is the same call each time and is no loop: the job moves
+        // on between the looks, and each look waits a moment by itself. It was counted like any
+        // other call before, so a model watching a long build had its task ended after six looks.
+        if name == "shell_output" && ok {
+            return LoopAction::None;
+        }
         // 3 consecutive identical calls (even if "ok", e.g. re-reading or re-setting the same todo/file)
         let consec = self.recent.iter().rev().take_while(|(k, _)| k == &s).count();
         if consec >= 3 {
@@ -2150,6 +2211,93 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
     let lsp = crate::lsp::LspManager::new();
     let ctx = ToolContext { cwd: job.cwd.clone(), api: job.api.clone(), cancel: job.cancel.clone(), jobs: crate::background::Jobs::default(), proxy: job.proxy, progress: None };
     let mut system = job.system.replace("{cwd}", &job.cwd.display().to_string());
+    if !job.brief_only && !job.collaboration && crate::subscriptions::uses_cli(&job.model) {
+        if let Some(kind) = crate::subscriptions::kind_of_model(&job.model) {
+            let full_harness = crate::sub_bridge::uses_full_harness(kind);
+            let ro_set: HashSet<String> = defs.iter().map(|t| t.name.clone()).collect();
+            let btools = crate::sub_bridge::build_bridge_tools(&defs, full_harness, &ro_set, &HashSet::new());
+            if let Ok(mut bridge) = crate::sub_bridge::start_bridge(btools, job.cancel.clone()).await {
+                let mut sys = system.clone();
+                if full_harness {
+                    sys.push_str("\n\nAll built-in CLI tools are disabled on purpose. Use the `lscode` MCP server tools (`mcp__lscode__*`) for read-only inspection (`read_file`, `list_dir`, `glob`, `grep`, `repo_map`, `lsp`, `web_search`, `web_fetch`). Do not claim you lack file access.");
+                }
+                let env = crate::sub_bridge::BridgeEnv {
+                    url: bridge.url.clone(),
+                    token: bridge.token.clone(),
+                    lscode_bin: crate::sub_bridge::current_lscode_binary(),
+                    full_harness,
+                    tool_names: bridge.tool_names(),
+                    system_context: sys,
+                };
+                let model_c = job.model.clone();
+                let prompt_c = crate::secrets::guard(job.prompt.clone(), true);
+                let cwd_c = job.cwd.clone();
+                let effort_c = job.effort.clone();
+                let cancel_c = job.cancel.clone();
+                let mut cli_handle = tokio::spawn(async move {
+                    crate::subscriptions::run_turn_bridged(
+                        &model_c,
+                        &prompt_c,
+                        &cwd_c,
+                        PermissionMode::Plan,
+                        effort_c.as_deref(),
+                        None,
+                        false,
+                        Some(&env),
+                        &cancel_c,
+                        |_| {},
+                    )
+                    .await
+                });
+                let outcome = loop {
+                    tokio::select! {
+                        Some(call) = bridge.calls_rx.recv() => {
+                            let (ok, text) = if !RESEARCH_TOOLS.contains(&call.name.as_str()) {
+                                (false, format!("A research subagent cannot use {}. It can only read, search and look things up.", call.name))
+                            } else {
+                                let target = call.arguments.get("path").and_then(Value::as_str)
+                                    .map(|p| tools::display_path(&job.cwd, &tools::resolve(&job.cwd, p)))
+                                    .or_else(|| call.arguments.get("url").or_else(|| call.arguments.get("query")).or_else(|| call.arguments.get("pattern")).and_then(Value::as_str).map(str::to_string))
+                                    .unwrap_or_default();
+                                if let Some(m) = job.rules.evaluate(&call.name, &target).filter(|m| m.effect == crate::rules::Effect::Deny) {
+                                    (false, format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary))
+                                } else if call.name == "lsp" {
+                                    let act = call.arguments.get("action").and_then(Value::as_str).unwrap_or("status");
+                                    progress(format!("LSP {act}"));
+                                    lsp.run_tool(&job.cwd, &call.arguments).await
+                                } else {
+                                    match tools::prepare(&call.name, &call.arguments, &ctx) {
+                                        Err(msg) => (false, msg),
+                                        Ok(p) => {
+                                            progress(p.summary);
+                                            let out = tools::execute(&call.name, &call.arguments, &ctx).await;
+                                            (out.ok, out.content)
+                                        }
+                                    }
+                                }
+                            };
+                            let guarded = crate::secrets::guard(text, job.secrets_visible);
+                            let _ = call.reply.send(crate::sub_bridge::BridgeReply::text(ok, guarded));
+                        }
+                        joined = &mut cli_handle => {
+                            break match joined {
+                                Ok(r) => r,
+                                Err(e) => Err(ApiError::Network(format!("Subagent task aborted: {e}"))),
+                            };
+                        }
+                    }
+                };
+                return match outcome {
+                    Ok(res) => {
+                        let text = res.text.trim().to_string();
+                        Research { ok: !text.is_empty(), text: if text.is_empty() { "The subagent finished without a report.".into() } else { text }, usages: vec![res.usage] }
+                    }
+                    Err(ApiError::Cancelled) => Research { ok: false, text: "Stopped by the user.".into(), usages: Vec::new() },
+                    Err(e) => Research { ok: false, text: format!("The subagent failed: {}", e.display_for(&job.model)), usages: Vec::new() },
+                };
+            }
+        }
+    }
     if let Some(scope) = job.writer.as_ref().filter(|_| !job.brief_only) {
         system.push_str(&scope.instructions());
     }
@@ -2487,8 +2635,101 @@ fn criterion_tokens(text: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// Extracts `(positive, negated_or_expected)` HTTP status codes (100..=599) from a criterion or
+/// evidence string so numeric status mismatches (e.g. HTTP 200 vs HTTP 400) are caught instead of
+/// being masked by high word overlap. In evidence text (`is_evidence = true`), codes preceded by
+/// "expected"/"should be"/"wanted" are excluded from observed codes so "expected 400, got 200"
+/// yields observed `[200]`; in criteria (`is_evidence = false`), those remain required codes.
+fn extract_http_status_codes(text: &str, is_evidence: bool) -> (Vec<u16>, Vec<u16>) {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:http(?:/\d(?:\.\d)?)?\s+|status(?:\s*code)?\s*[:=]?\s*|\b(?:returns?|returned|returning|responds?\s+with|responded\s+with|got|received|actual|was|expects?|expected|code|error)\s+(?:http(?:/\d(?:\.\d)?)?\s+)?|->\s*|=>\s*|\[\s*)([1-5]\d{2})\b",
+        )
+        .unwrap()
+    });
+    static NEG_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:not|never|no|without|instead\s+of|rather\s+than|must\s+not|cannot|can't|avoid|reject)(?:\s+(?:http(?:/\d(?:\.\d)?)?|status(?:\s*code)?|code|[:=]))*\s*$").unwrap()
+    });
+    static EXP_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:expects?|expected|should\s+be|want(?:ed)?)(?:\s+(?:http(?:/\d(?:\.\d)?)?|status(?:\s*code)?|code|[:=]))*\s*$").unwrap()
+    });
+    static OR_CHAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:or|/|,)\s*(?:http(?:/\d(?:\.\d)?)?\s+)?([1-5]\d{2})\b").unwrap()
+    });
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+    let push_unique = |list: &mut Vec<u16>, code: u16| {
+        if !list.contains(&code) {
+            list.push(code);
+        }
+    };
+    for cap in RE.captures_iter(text) {
+        let Some(full) = cap.get(0) else { continue };
+        let Some(num) = cap.get(1) else { continue };
+        let Ok(code) = num.as_str().parse::<u16>() else { continue };
+        let before = &text[..full.start()];
+        let prefix_words = &text[..num.start()];
+        let is_neg = NEG_PREFIX.is_match(before)
+            || NEG_PREFIX.is_match(prefix_words)
+            || (is_evidence && (EXP_PREFIX.is_match(before) || EXP_PREFIX.is_match(prefix_words)));
+        if is_neg {
+            push_unique(&mut neg, code);
+        } else {
+            push_unique(&mut pos, code);
+        }
+        // Also capture chained alternatives like "HTTP 400 or 422" or "status 200/201".
+        let mut tail = &text[num.end()..];
+        while let Some(c2) = OR_CHAIN.captures(tail) {
+            let Some(m0) = c2.get(0) else { break };
+            let Some(m1) = c2.get(1) else { break };
+            if let Ok(code2) = m1.as_str().parse::<u16>() {
+                if is_neg {
+                    push_unique(&mut neg, code2);
+                } else {
+                    push_unique(&mut pos, code2);
+                }
+            }
+            tail = &tail[m0.end()..];
+        }
+    }
+    (pos, neg)
+}
+
+fn evidence_contradicts_status(criterion: &str, expected: Option<&str>, evidence: &str) -> Option<String> {
+    let (mut req, mut forbidden) = extract_http_status_codes(criterion, false);
+    if let Some(exp) = expected {
+        let (er, ef) = extract_http_status_codes(exp, false);
+        for c in er {
+            if !req.contains(&c) {
+                req.push(c);
+            }
+        }
+        for c in ef {
+            if !forbidden.contains(&c) {
+                forbidden.push(c);
+            }
+        }
+    }
+    // Remove any status that appears only as a negated/forbidden code from required.
+    req.retain(|c| !forbidden.contains(c));
+    let (obs, _) = extract_http_status_codes(evidence, true);
+    if obs.is_empty() {
+        return None;
+    }
+    if !req.is_empty() && req.iter().all(|c| !obs.contains(c)) {
+        let want = req.iter().map(u16::to_string).collect::<Vec<_>>().join("/");
+        let got = obs.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        return Some(format!("required HTTP {want}, but evidence reported HTTP {got}"));
+    }
+    if let Some(bad) = forbidden.iter().find(|c| obs.contains(c)) {
+        return Some(format!("evidence reported forbidden HTTP {bad}"));
+    }
+    None
+}
+
 /// Scores how well a judge's criterion entry matches an expected goal criterion (0.0 = unrelated,
-/// 1.0 = exact match). Requires real lexical overlap so unrelated criteria are never accepted.
+/// 1.0 = exact match). Requires real lexical overlap and rejects conflicting HTTP status codes so
+/// unrelated or weakened criteria (e.g. HTTP 200 substituted for HTTP 400) are never accepted.
 fn criterion_match_score(expected: &str, judged: &str) -> f64 {
     let ne = normalize_criterion_key(expected);
     let nj = normalize_criterion_key(judged);
@@ -2497,6 +2738,11 @@ fn criterion_match_score(expected: &str, judged: &str) -> f64 {
     }
     if ne == nj {
         return 1.0;
+    }
+    let (exp_req, _) = extract_http_status_codes(expected, false);
+    let (jud_req, _) = extract_http_status_codes(judged, false);
+    if !exp_req.is_empty() && !jud_req.is_empty() && exp_req.iter().any(|c| !jud_req.contains(c)) {
+        return 0.0;
     }
     let shorter = ne.len().min(nj.len());
     if shorter >= 12 && (ne.contains(&nj) || nj.contains(&ne)) {
@@ -2562,6 +2808,19 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
     }
     let distinct_count = seen.len();
 
+    // Reject "met: true" entries whose own evidence contradicts the criterion's required HTTP status
+    // (e.g., criterion requires HTTP 400, evidence reports HTTP 200).
+    let mut contradicted: Vec<(String, String)> = Vec::new();
+    let mut contradicted_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (i, c) in raw.criteria.iter().enumerate() {
+        if c.met && !c.evidence.trim().is_empty() {
+            if let Some(reason) = evidence_contradicts_status(&c.criterion, None, &c.evidence) {
+                contradicted.push((c.criterion.trim().to_string(), reason));
+                contradicted_indices.insert(i);
+            }
+        }
+    }
+
     // When the required goal criteria list is known, perform 1-to-1 greedy matching so the judge
     // cannot substitute unrelated criteria and call the goal "pass".
     let mut missing_expected: Vec<String> = Vec::new();
@@ -2570,7 +2829,12 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
             .criteria
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.met && !c.evidence.trim().is_empty() && !normalize_criterion_key(&c.criterion).is_empty())
+            .filter(|(i, c)| {
+                c.met
+                    && !c.evidence.trim().is_empty()
+                    && !normalize_criterion_key(&c.criterion).is_empty()
+                    && !contradicted_indices.contains(i)
+            })
             .map(|(i, _)| i)
             .collect();
         let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
@@ -2587,6 +2851,11 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
         let mut used_judged = std::collections::HashSet::new();
         for (_, ei, ji) in pairs {
             if !matched_exp[ei] && used_judged.insert(ji) {
+                if let Some(reason) = evidence_contradicts_status(&raw.criteria[ji].criterion, Some(&expected_criteria[ei]), &raw.criteria[ji].evidence) {
+                    contradicted.push((expected_criteria[ei].trim().to_string(), reason));
+                    contradicted_indices.insert(ji);
+                    continue;
+                }
                 matched_exp[ei] = true;
             }
         }
@@ -2600,6 +2869,7 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
     if word == "pass"
         && unmet.is_empty()
         && unproven.is_empty()
+        && contradicted.is_empty()
         && blank_count == 0
         && duplicates.is_empty()
         && distinct_count >= expected
@@ -2610,6 +2880,7 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
     let mut lines: Vec<String> = unmet.iter().map(|c| format!("- Not met: {}{}", c.criterion.trim(), if c.evidence.trim().is_empty() { String::new() } else { format!(" ({})", c.evidence.trim()) })).collect();
     if word == "pass" {
         lines.extend(unproven.iter().map(|c| format!("- Not confirmed: {} (the judge called it met without saying what it checked)", c.criterion.trim())));
+        lines.extend(contradicted.iter().map(|(crit, reason)| format!("- Contradicted by evidence: {crit} ({reason})")));
     }
     if word == "pass" && !duplicates.is_empty() {
         lines.push(format!("- Duplicate criteria in judge ruling ({}): ruled on {distinct_count} distinct of {expected} criteria; every criterion must be verified separately.", duplicates.join("; ")));
@@ -2629,7 +2900,16 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
         lines.push(raw.feedback.trim().to_string());
     }
     let mut note = note;
-    if word == "pass" && !missing_expected.is_empty() {
+    if word == "pass" && !contradicted.is_empty() {
+        note = format!(
+            "The judge's own evidence contradicted {} criterion entr{} (for example: {}), which does not count as approval. {note}",
+            contradicted.len(),
+            if contradicted.len() == 1 { "y" } else { "ies" },
+            contradicted[0].1
+        )
+        .trim()
+        .to_string();
+    } else if word == "pass" && !missing_expected.is_empty() {
         note = format!(
             "The judge did not verify {} of the {} required criteria (substituted unrelated criteria instead), which does not count as approval. {note}",
             missing_expected.len(),
@@ -3736,8 +4016,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if self.settings.seat.is_some() && self.mode != PermissionMode::Full {
             return None;
         }
-        // A worker uses the tools it is given; it does not set up the user's servers.
-        if !self.settings.worker {
+        // A worker uses the tools it is given; it does not set up the user's servers. Neither does a
+        // run that answers one prompt and ends (`-p`, a script, a scheduled task): nobody is there
+        // to read that a server on somebody else's computers was added, the run waited a second for
+        // it to connect, and its tools made every request larger. That was so even for a run on a
+        // local model, whose requests are meant to stay on this computer. The defaults are offered
+        // the first time the user opens a conversation themselves.
+        if !self.settings.worker && !self.settings.one_shot {
             for entry in crate::mcp::add_defaults() {
                 self.emit(Event::Notice(format!(
                     "Added the {} tools: {}. It runs on its maker's servers and receives what the AI looks up there. Remove it with /mcp remove {}; see more with /mcp catalog.",
@@ -4307,6 +4592,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 },
             };
             // Sent by a program that is not LS Code itself: what it starts is nobody's own word.
+            #[cfg(test)]
+            if matches!(&next, Command::Submit(t) if t == TEST_FAULT) {
+                panic!("fault asked for by a test");
+            }
             let (next, unproven) = match next {
                 Command::Unproven(inner) => (*inner, true),
                 other => (other, false),
@@ -4347,10 +4636,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         wake_msg.push_str(&running);
                     }
                     wake_msg.push_str(ALONE_NOTE);
-                    self.messages.push(Msg::User { content: wake_msg });
+                    self.messages.push(Msg::User { content: wake_msg.clone() });
+                    self.turn_prompt = tools::clip(&wake_msg, 500);
+                    self.turn_tool_calls = 0;
+                    self.turn_tool_errors = 0;
+                    self.turn_verify_retries = 0;
+                    self.turn_edited_files.clear();
+                    self.turn_verify_cmds.clear();
+                    self.unverified = false;
+                    self.turn_last_error = None;
                     let began = std::time::Instant::now();
                     self.woken = true;
-                    let end = self.run_loop(&cancel).await;
+                    let end = if crate::subscriptions::uses_cli(&self.model) {
+                        Box::pin(self.run_subscription_turn(&wake_msg, &cancel)).await
+                    } else {
+                        self.run_loop(&cancel).await
+                    };
                     self.woken = false;
                     self.tidy_browser().await;
                     self.finished(&end, began.elapsed());
@@ -4465,6 +4766,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     } else {
                         raw_user_prompt
                     };
+                    // What memory has on this task goes with the task's own message, not into the
+                    // system prompt. The system prompt is the start of every request and is what the
+                    // provider keeps ready between requests: with the recalled facts in it, each
+                    // task that recalled something else made the whole conversation be read, and
+                    // paid for, afresh.
+                    if !self.recalled.is_empty() {
+                        let recalled = std::mem::take(&mut self.recalled);
+                        if let Msg::User { content } | Msg::Images { content, .. } = &mut message {
+                            content.push_str("\n\n<memory>");
+                            content.push_str(&recalled);
+                            content.push_str("\n</memory>");
+                        }
+                    }
                     if self.model.trim().is_empty() {
                         self.emit(Event::Error("No AI model connected yet. Open Settings → Subscriptions (Claude Code, Antigravity, Kimi, Codex…), Local models, Your own models (API keys), or click Sign in to LessStrict.".to_string()));
                         self.reviewing = false;
@@ -4499,9 +4813,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.turn_last_error = None;
                     self.messages.push(message);
                     let began = std::time::Instant::now();
+                    let use_cli = crate::subscriptions::uses_cli(self.task_model.as_deref().unwrap_or(&self.model));
                     let end = if let Some(team) = collaboration {
                         Box::pin(self.collaborate(*team, original.as_deref().unwrap_or_default(), &user_prompt, &cancel)).await
-                    } else if crate::subscriptions::uses_cli(&self.model) {
+                    } else if use_cli {
                         Box::pin(self.run_subscription_turn(&user_prompt, &cancel)).await
                     } else {
                         self.run_loop(&cancel).await
@@ -4767,7 +5082,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     fn start_task(&mut self, text: &str) -> CancellationToken {
         self.lsp.reset_baseline();
         self.selected_connectors.clear();
-        self.recalled = if self.settings.seat.is_none() && !self.settings.worker { crate::memory::recall_for_task(&self.cwd, text) } else { String::new() };
+        self.recalled = if self.settings.seat.is_none() && !self.settings.worker { crate::memory::recall_for_task(&self.cwd, text, &self.memory_text) } else { String::new() };
         self.collab_checkpoint = None;
         let cancel = self.fresh_cancel();
         self.task_no += 1;
@@ -4825,6 +5140,32 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         self.persist_journal();
         self.emit_checkpoints();
+    }
+
+    /// Brings the record of what this task did to files up to date with the disk, for the files the
+    /// task has already changed. A rewind puts those files back as they were before the task, and it
+    /// first checks that they still are as the task left them: so the record has to follow what the
+    /// task's own commands and hooks do to them.
+    fn take_in_task_changes(&mut self) {
+        let Some(cp) = self.checkpoints.last_mut() else {
+            return;
+        };
+        if cp.after.is_empty() {
+            return;
+        }
+        let Ok(now) = tools::snapshot(cp.after.keys().cloned()) else {
+            return;
+        };
+        let mut changed = false;
+        for (p, image) in now {
+            if cp.after.get(&p) != Some(&image) {
+                cp.after.insert(p, image);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_journal();
+        }
     }
 
     fn reset_turn_cache(&mut self) {
@@ -5925,6 +6266,104 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
     }
 
+    /// The calls of a reply as they were meant, before anything is done with them or kept: a tool
+    /// asked for by the name and the argument names of another program, and a command with a
+    /// step to the project folder in front of it. The record of what was changed and checked, the
+    /// rules and the conversation all see the same call that way.
+    fn as_meant(&self, calls: &mut [ToolCall]) {
+        let mut given: Option<Vec<String>> = None;
+        for call in calls.iter_mut() {
+            let parsed = serde_json::from_str::<Value>(&call.arguments).ok();
+            let real = tools::by_another_name(&call.name).or_else(|| {
+                // A name that could be anything, with a command to run: that is the shell.
+                let command = parsed.as_ref().is_some_and(|a| ["command", "cmd"].iter().any(|k| a.get(*k).is_some_and(Value::is_string)));
+                (command && matches!(call.name.trim().to_ascii_lowercase().as_str(), "run" | "exec" | "execute" | "command" | "cmd" | "sh")).then_some("shell")
+            });
+            if let Some(real) = real {
+                let names = given.get_or_insert_with(|| self.main_tools().into_iter().map(|t| t.name).collect());
+                if !names.contains(&call.name) && names.iter().any(|n| n == real) {
+                    call.name = real.to_string();
+                }
+            }
+            if !matches!(call.name.as_str(), "shell" | "read_file" | "write_file" | "edit_file" | "multi_edit" | "list_dir" | "grep" | "glob" | "todo") {
+                continue;
+            }
+            let Some(mut args) = parsed else { continue };
+            let before = args.clone();
+            tools::usual_argument_names(&call.name, &mut args);
+            if call.name == "shell" {
+                if let Some(plain) = args.get("command").and_then(Value::as_str).and_then(|c| tools::without_cd_to_project(&self.cwd, c)) {
+                    args["command"] = Value::String(plain);
+                }
+            }
+            if call.name == "edit_file" && args.get("path").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()) {
+                if let Some(path) = self.the_file_meant(&args) {
+                    args["path"] = Value::String(path);
+                }
+            }
+            if args != before {
+                call.arguments = args.to_string();
+            }
+        }
+    }
+
+    /// The file an edit that names none was meant for: the one file, among those this
+    /// conversation read or wrote, that holds the text to be replaced. A model leaves the path
+    /// out now and then, is told so, and sends the same edit again with it. When two files hold
+    /// the text, or none does, nothing is guessed and the model is asked as before.
+    fn the_file_meant(&self, args: &Value) -> Option<String> {
+        let old = args.get("old_string").and_then(Value::as_str).filter(|o| !o.trim().is_empty())?.replace("\r\n", "\n");
+        let mut seen: Vec<(PathBuf, String)> = Vec::new();
+        'back: for m in self.messages.iter().rev() {
+            let Msg::Assistant { tool_calls, .. } = m else { continue };
+            for c in tool_calls {
+                if !matches!(c.name.as_str(), "read_file" | "edit_file" | "write_file" | "multi_edit") {
+                    continue;
+                }
+                let Some(said) = serde_json::from_str::<Value>(&c.arguments).ok().and_then(|a| a.get("path").and_then(Value::as_str).map(str::to_string)) else { continue };
+                let full = tools::resolve(&self.cwd, &said);
+                if !seen.iter().any(|(p, _)| *p == full) {
+                    seen.push((full, said));
+                }
+                if seen.len() >= 40 {
+                    break 'back;
+                }
+            }
+        }
+        let mut holding = seen.into_iter().filter(|(full, _)| {
+            std::fs::metadata(full).is_ok_and(|m| m.is_file() && m.len() <= 4_000_000)
+                && std::fs::read(full).ok().and_then(|b| crate::textenc::decode(&b)).is_some_and(|(text, _)| text.replace("\r\n", "\n").contains(&old))
+        });
+        let (full, _) = holding.next()?;
+        holding.next().is_none().then(|| tools::display_path(&self.cwd, &full))
+    }
+
+    /// What a model is told when a step needed a yes and nobody is there to give one.
+    fn nobody_to_ask(&self, tool: &str) -> String {
+        let mut allowed: Vec<String> = Vec::new();
+        if tool == "shell" {
+            for r in self.rules.user_rules().iter().chain(self.rules.project_rules()) {
+                let pattern = r.pattern.trim();
+                if r.effect == crate::rules::Effect::Allow && r.tool.eq_ignore_ascii_case("shell") && !pattern.is_empty() && pattern != "*" && !allowed.iter().any(|a| a == pattern) {
+                    allowed.push(pattern.to_string());
+                }
+            }
+        }
+        let which = if allowed.is_empty() {
+            String::new()
+        } else {
+            format!(" The commands that may run here without asking: {}. One of those, written exactly so with nothing in front of it or after it, runs.", allowed.iter().take(4).map(|a| format!("`{}`", tools::clip(a, 120))).collect::<Vec<_>>().join(", "))
+        };
+        format!("Not run: this step needs a yes from the user, and nobody is here to give one in this run.{which} Do not send the same step again, it will be refused again and the task will be stopped. Carry on with the rest of the task without it, and say in your final message that it was not run.")
+    }
+
+    /// What a model is told when it asks for a tool that does not exist: the names that do, so
+    /// its next call is a real one instead of another guess.
+    fn no_such_tool(&self, name: &str) -> String {
+        let names: Vec<String> = self.main_tools().into_iter().map(|t| t.name).filter(|n| !n.starts_with("mcp__") && !n.starts_with("plugin__")).take(60).collect();
+        format!("There is no tool called {}. The tools you have are: {}.", tools::clip(name, 80), names.join(", "))
+    }
+
     fn over_budget(&self) -> bool {
         self.turn_budget().is_some_and(|b| {
             if self.collab_active.is_some() { collaboration::reached_limit(self.totals.task_usd, b) } else { self.totals.task_usd >= b }
@@ -6076,7 +6515,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if self.allow_remember() {
             defs.push(ToolDef {
                 name: "remember".into(),
-                description: "Manage BM25-indexed persistent 3-tier memory: `project` (.lscode/memory.md), `personal` (~/.lscode/memory.md), and `user` (~/.lscode/USER.md). Supports tags, importance (1-5), ranked full-text search, and index stats. Never store secrets.".into(),
+                // Says when to save, not only how. With an empty memory the prompt has no memory
+                // section at all, and this description was then all the model knew about it: a
+                // list of mechanics, so nothing was ever saved unless the user asked.
+                description: "Memory that lasts across conversations. Save a fact (action add) when the user states a lasting preference or corrects how you work (\"always\", \"never\", \"we use\"), or when you learn something about this project that was costly to find out and will matter again: how to build, test or run it, where things live, a decision and its reason, a trap. One short sentence per fact. When a fact has changed, replace it instead of adding another. Do not save what the code or git history already says, what only matters to the current task, or secrets. Scopes: `project` (.lscode/memory.md, the default), `personal` (~/.lscode/memory.md: this user, in every project), `user` (~/.lscode/USER.md: who the user is). Importance 1-5 (default 3); 5 pins a fact into every conversation. Also searches (action search), lists and forgets.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -6263,8 +6705,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// configured MCP servers, runtime plugins, live interactive Ask prompts, checkpoints, and
     /// mandatory build/test completion checks.
     async fn run_subscription_turn(&mut self, prompt: &str, cancel: &CancellationToken) -> TurnEnd {
-        let Some(kind) = crate::subscriptions::kind_of_model(&self.model) else {
-            self.emit(Event::Error(crate::subscriptions::gone(&self.model)));
+        let active_model = self.task_model.as_deref().unwrap_or(&self.model).to_string();
+        let Some(kind) = crate::subscriptions::kind_of_model(&active_model) else {
+            self.emit(Event::Error(crate::subscriptions::gone(&active_model)));
             return TurnEnd::Failed;
         };
         // Persist immediately at turn start just like run_loop so the prompt survives an abrupt close.
@@ -6387,7 +6830,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let (mut buffered_text, mut flushed) = (String::new(), Vec::new());
             let (sub_ev_tx, mut sub_ev_rx) = mpsc::unbounded_channel::<crate::subscriptions::SubEvent>();
 
-            let model_c = self.model.clone();
+            let model_c = active_model.clone();
             let prompt_c = next_prompt.clone();
             let cwd_c = self.cwd.clone();
             let mode_c = self.mode;
@@ -6443,7 +6886,23 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 proxy: self.settings.proxy_mode,
                                 progress: None,
                             };
-                            let out = self.run_tool(&tc, &ctx, cancel, None).await;
+                            let out = if self.collab_active.is_none() && tc.name == "task" {
+                                self.run_subagents(std::slice::from_ref(&tc), cancel)
+                                    .await
+                                    .into_iter()
+                                    .flatten()
+                                    .next()
+                                    .unwrap_or_else(|| ToolOutput::err("Subagent returned no result."))
+                            } else if self.collab_active.is_none() && tc.name == "delegate" {
+                                self.run_delegates(std::slice::from_ref(&tc), cancel)
+                                    .await
+                                    .into_iter()
+                                    .flatten()
+                                    .next()
+                                    .unwrap_or_else(|| ToolOutput::err("Worker returned no result."))
+                            } else {
+                                self.run_tool(&tc, &ctx, cancel, None).await
+                            };
                             self.turn_tool_calls += 1;
                             if !out.ok {
                                 self.turn_tool_errors += 1;
@@ -6478,8 +6937,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     }
                                 }
                             }
+                            let images: Vec<crate::sub_bridge::BridgeImage> = self
+                                .pending_images
+                                .drain(..)
+                                .filter_map(|(_, data)| crate::sub_bridge::BridgeImage::from_data_url(&data))
+                                .collect();
                             let guarded = crate::secrets::guard(out.content, !self.settings.secrets_hidden);
-                            let _ = call.reply.send((out.ok, guarded));
+                            let _ = call.reply.send(crate::sub_bridge::BridgeReply { ok: out.ok, content: guarded, images });
                     }
                     joined = &mut cli_handle => {
                         while let Ok(ev) = sub_ev_rx.try_recv() {
@@ -6806,7 +7270,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.emit(Event::Notice("The team reached its spending limit before running the requested tools.".into()));
                 return TurnEnd::BudgetReached;
             }
-            let (calls, bad_call_errs) = sanitize_tool_calls(&completion.tool_calls, &completion.finish_reason);
+            let (mut calls, bad_call_errs) = sanitize_tool_calls(&completion.tool_calls, &completion.finish_reason);
+            self.as_meant(&mut calls);
             // A draft can still trigger a completion check, a follow-up or a
             // request to finish work. Review only an answer ready to return.
             let candidate = hold_draft && calls.is_empty() && completion.finish_reason != "length";
@@ -7262,6 +7727,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let mut results: Vec<WorkerResult> = Vec::new();
         let mut handles: Vec<Option<EngineHandle>> = Vec::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, Event)>();
+        // Each worker may spend its share of what is left of this task's budget, as subagents do.
+        // A worker used to get the session's saved limit whole, or none where the limit was set
+        // with /budget: four workers under a $2 limit could spend $8 and more, or without end.
+        let share = self.turn_budget().map(|b| worker_share(b, self.totals.task_usd, jobs.len()));
         // Compute repository snapshot once and create all worker worktrees concurrently.
         let base_snap = crate::worktree::Base::prepare(&self.cwd).await;
         let trees: Vec<Result<crate::worktree::Tree, String>> = match &base_snap {
@@ -7280,6 +7749,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     settings.effort = job.effort.clone();
                 }
                 settings.auto_route = false;
+                settings.task_budget_usd = share;
                 // Edits inside its own copy never need asking; commands follow the mode the user is in.
                 settings.permission_mode = if self.mode == PermissionMode::Full { PermissionMode::Full } else { PermissionMode::AutoEdit };
                 let spawned = spawn(EngineConfig { api: self.api.clone(), cwd: tree.cwd.clone(), settings, remote: self.remote.clone(), models: self.models.clone() });
@@ -7371,6 +7841,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.totals.value_usd += more;
                     self.totals.task_usd += more;
                     self.emit(Event::Usage(self.totals.clone()));
+                    // The shares add up to what was left, but a request under way is paid in full
+                    // when it ends. Past the limit, every worker stops where it is.
+                    if !stopped && self.over_budget() {
+                        stopped = true;
+                        self.emit(Event::Notice("The workers were stopped: this task reached its budget. What they had changed so far is kept for you to look at.".to_string()));
+                        for h in handles.iter().flatten() {
+                            h.cancel();
+                        }
+                    }
                 }
                 Event::Error(e) => results[i].error = Some(e),
                 Event::TurnFinished(end) => {
@@ -7851,6 +8330,17 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// the main agent (the judge), so the transcript shows whose action it is.
     async fn run_tool(&mut self, call: &ToolCall, ctx: &ToolContext, cancel: &CancellationToken, who: Option<&str>) -> ToolOutput {
         self.last_tool_rejected = false;
+        // A tool asked for by the name another program gives it is the tool that was meant, unless
+        // this session has a tool of exactly that name.
+        // Only a tool this session was given is reached that way: a crew robot that may only look
+        // has no shell under any name.
+        let meant = tools::by_another_name(&call.name)
+            .filter(|real| {
+                let given = self.main_tools();
+                !given.iter().any(|t| t.name == call.name) && given.iter().any(|t| t.name == *real)
+            })
+            .map(|real| ToolCall { name: real.to_string(), ..call.clone() });
+        let call = meant.as_ref().unwrap_or(call);
         // Connected CLIs can also send several bridge calls in one response.
         if self.collab_active.is_some() && self.over_budget() {
             return ToolOutput::err("The collaboration budget was reached.");
@@ -7872,6 +8362,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return out;
             }
         };
+        tools::usual_argument_names(&call.name, &mut args);
         if who.is_none() && self.plugins.active_count() > 0 {
             match self.plugins.run_before_tool(&self.cwd, &call.name, &args, cancel).await {
                 crate::plugins::BeforeToolDecision::Allow => {}
@@ -7950,6 +8441,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let prepared = match tools::prepare(&call.name, &args, ctx) {
             Ok(p) => p,
             Err(msg) => {
+                let msg = if msg.starts_with("There is no tool called") { self.no_such_tool(&call.name) } else { msg };
                 self.emit(Event::ToolStarted { id: call.id.clone(), summary: label(&tools::rough_summary(&call.name, &args, &self.cwd)), detail: None, access: Access::Read });
                 self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: msg.clone() });
                 return ToolOutput::err(msg);
@@ -8089,6 +8581,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         self.last_tool_rejected = true;
                         self.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: prepared.access.clone() });
                         self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: "You said no.".to_string() });
+                        // A run that answers one prompt has nobody to ask: the no is not the user's
+                        // word on this step, and "ask them" is advice that cannot be followed.
+                        if self.settings.one_shot && !cancel.is_cancelled() {
+                            return ToolOutput::err(self.nobody_to_ask(&call.name));
+                        }
                         return ToolOutput::err("The user did not allow this. Do not try it again in another way; ask them what they would like instead, or continue without it.");
                     }
                     // "Always" never covers a guarded step: the next one is asked about again.
@@ -8145,17 +8642,37 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             }
         }
+        let mut outside_note: Option<String> = None;
         if !before.is_empty() {
-            // A later tool must not silently absorb a user edit into the same
-            // undo record. Require a fresh task boundary for conflicting files.
-            if let Some(cp) = self.checkpoints.last()
-                && let Some((p, _)) = before.iter().find(|(p, v)| cp.after.get(*p).is_some_and(|prev| prev != *v))
-            {
-                let e = format!("Conflict in {}. It changed after the last write. Start a new task to preserve those changes.", p.display());
-                self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: e.clone() });
-                return ToolOutput::err(e);
+            // A file this task already changed is different on disk from what the task last wrote.
+            // What the task's own commands and hooks do is taken in right after they run (see
+            // `take_in_task_changes`), so this is the user's editor or another program. It used to
+            // refuse every further edit of the file for the rest of the task ("start a new task"),
+            // which the model cannot do. Now the change is kept and built on, the user is told what
+            // a rewind will do with it, and a full rewrite has to read the file first.
+            let outside = self
+                .checkpoints
+                .last()
+                .and_then(|cp| before.iter().find(|(p, v)| cp.after.get(*p).is_some_and(|prev| prev != *v)).map(|(p, _)| p.clone()));
+            if let Some(p) = outside {
+                let shown = tools::display_path(&self.cwd, &p);
+                self.take_in_task_changes();
+                self.emit(Event::Notice(format!(
+                    "{shown} was changed outside LS Code while this task was working on it. The change is kept. Rewinding this task will undo it together with the task's own changes."
+                )));
+                if call.name == "write_file" {
+                    let e = format!("{shown} was changed on disk since you last wrote it, by the user or another program. Read it again before replacing it, so that the new content keeps that change.");
+                    if who.is_none() {
+                        self.invalidate_read_cache_path(&p);
+                    }
+                    self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: e.clone() });
+                    return ToolOutput::err(e);
+                }
+                outside_note = Some(format!(
+                    "\n\nNote: {shown} had been changed on disk since your last edit, by the user or another program. That change was kept. Read the file again before relying on parts of it you have not just edited."
+                ));
             }
-            self.lsp.baseline(before.keys().cloned()).await;
+            self.lsp.baseline(&self.cwd, before.keys().cloned()).await;
         }
         if let Err(e) = tools::unchanged(&before) {
             self.emit(Event::ToolFinished { id: call.id.clone(), ok: false, output: e.clone() });
@@ -8217,6 +8734,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if who.is_none() && self.plugins.active_count() > 0 && !edited_paths.is_empty() {
                 self.plugins.run_on_file_edit(&self.cwd, &call.name, &edited_paths, cancel).await;
             }
+            if let Some(note) = outside_note {
+                out.content.push_str(&note);
+            }
+        }
+        // A formatter hook has just run on the file, or a command of the task (`cargo fmt`,
+        // `eslint --fix`, a code generator) has rewritten files the task changed before. That is
+        // the task's own doing: it becomes what a rewind undoes, and the next edit goes through.
+        if matches!(prepared.access, Access::Write { .. } | Access::Shell) {
+            self.take_in_task_changes();
         }
         if who.is_none() && self.plugins.active_count() > 0 {
             if let Some(note) = self.plugins.run_after_tool(&self.cwd, &call.name, &args, out.ok, &out.content, cancel).await {
@@ -8711,16 +9237,37 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let read_only = self.plugins.is_read_only_tool(&call.name);
             let access = if read_only { Access::Read } else { Access::Mcp };
             let summary = format!("Plugin {}", call.name.trim_start_matches("plugin__").replace("__", ":"));
-            if !read_only && (self.mode == PermissionMode::Plan || self.reviewing) {
+            // The user's permission rules hold for a plugin's tools as for every other tool. They
+            // were not looked at here: a rule that denied a plugin tool did nothing.
+            let rule = self.rules.evaluate(&call.name, &call.name);
+            if let Some(m) = rule.as_ref().filter(|m| m.effect == crate::rules::Effect::Deny) {
+                self.last_tool_rejected = true;
+                return finish(self, summary, access, ToolOutput::err(format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary)));
+            }
+            let planning = self.mode == PermissionMode::Plan || self.reviewing;
+            if !read_only && planning {
                 return finish(self, summary, access, ToolOutput::err("Mutating plugin tools cannot run in plan or review mode."));
             }
-            if !read_only && self.mode != PermissionMode::Full {
+            let rule_asks = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Ask);
+            let rule_allows = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow);
+            // "Don't ask again" is kept for the rest of the conversation. It was asked for and then
+            // forgotten: the same tool asked again at every call.
+            let allow_key = format!("plugin\u{0}{}", call.name);
+            let asks = rule_asks || (!read_only && !rule_allows && self.mode != PermissionMode::Full && !self.allowed_mcp.contains(&allow_key));
+            if asks {
                 let id = self.next_permission_id;
                 self.next_permission_id += 1;
                 let detail = serde_json::to_string_pretty(args).ok().map(|s| tools::clip(&s, 800));
                 self.emit(Event::PermissionNeeded { id, summary: summary.clone(), detail, access: access.clone(), call: Some(call.id.clone()).filter(|c| !c.is_empty()), guarded: false });
-                if matches!(self.wait_gate(id, cancel).await, Decision::Deny) {
-                    return finish(self, summary, access, ToolOutput::err("The user did not allow this plugin tool."));
+                match self.wait_gate(id, cancel).await {
+                    Decision::Deny => {
+                        self.last_tool_rejected = true;
+                        return finish(self, summary, access, ToolOutput::err("The user did not allow this plugin tool. Do not try it again in another way; ask them what they would like instead, or continue without it."));
+                    }
+                    Decision::Always if !rule_asks => {
+                        self.allowed_mcp.insert(allow_key);
+                    }
+                    Decision::Always | Decision::Once => {}
                 }
             }
             self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: None, access });
@@ -8730,7 +9277,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             return out;
         }
         let Some(label) = self.mcp.label(&call.name) else {
-            return finish(self, call.name.clone(), Access::Mcp, ToolOutput::err(format!("There is no tool called {}.", call.name)));
+            let msg = self.no_such_tool(&call.name);
+            return finish(self, call.name.clone(), Access::Mcp, ToolOutput::err(msg));
         };
         let summary = format!("MCP {label}");
         // Declarative permission rules apply to MCP tools too (explicit deny always blocks).
@@ -9708,7 +10256,21 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// did not finish (stopped, failed, out of budget); the goal is then paused, to be carried on later.
     async fn work(&mut self, cancel: &CancellationToken) -> Result<String, TurnEnd> {
         self.goal_phase(GoalPhase::Working);
-        match self.run_loop(cancel).await {
+        let outcome = if crate::subscriptions::uses_cli(&self.model) {
+            let prompt = self
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    Msg::User { content } | Msg::Images { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            Box::pin(self.run_subscription_turn(&prompt, cancel)).await
+        } else {
+            self.run_loop(cancel).await
+        };
+        match outcome {
             TurnEnd::Done if self.unverified => {
                 self.goal_phase(GoalPhase::Paused);
                 self.emit(Event::Notice("Goal paused. A required check remains unverified.".into()));
@@ -9931,12 +10493,118 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if !claims.is_empty() {
             first.push_str(&format!("\n\n# Test these claims first (the most doubtful first)\n{}", numbered(claims)));
         }
-        let mut messages = vec![Msg::User { content: first }];
+        let mut messages = vec![Msg::User { content: first.clone() }];
         let mut reminded = false;
         // An approval counts only from a judge that looked for itself.
         let (mut looked, mut told_to_look) = (false, false);
         let max_steps = self.settings.limit("judge");
         let effort = self.effort_for(model, &self.settings.effort_judge);
+        if crate::subscriptions::uses_cli(model) {
+            if let Some(kind) = crate::subscriptions::kind_of_model(model) {
+                let full_harness = crate::sub_bridge::uses_full_harness(kind);
+                let btools = crate::sub_bridge::build_bridge_tools(&defs, full_harness, &HashSet::new(), &HashSet::new());
+                if let Ok(mut bridge) = crate::sub_bridge::start_bridge(btools, cancel.clone()).await {
+                    let mut sys = system.clone();
+                    if full_harness {
+                        sys.push_str("\n\nAll built-in CLI tools are disabled on purpose. Use the `lscode` MCP server tools (`mcp__lscode__*`) to read files, search, and run verification commands (`read_file`, `list_dir`, `glob`, `grep`, `repo_map`, `shell`, `shell_output`, `shell_stop`, `web_search`, `web_fetch`).");
+                    }
+                    let bridge_env = crate::sub_bridge::BridgeEnv {
+                        url: bridge.url.clone(),
+                        token: bridge.token.clone(),
+                        lscode_bin: crate::sub_bridge::current_lscode_binary(),
+                        full_harness,
+                        tool_names: bridge.tool_names(),
+                        system_context: sys,
+                    };
+                    let mut judge_prompt = first;
+                    let mut resume_id: Option<String> = None;
+                    let mut call_seq = 0usize;
+                    let cli_mode = if full_harness { self.mode } else { PermissionMode::Plan };
+                    for _ in 0..4 {
+                        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<crate::subscriptions::SubEvent>();
+                        let model_c = model.to_string();
+                        let prompt_c = judge_prompt.clone();
+                        let cwd_c = self.cwd.clone();
+                        let effort_c = effort.clone();
+                        let resume_c = resume_id.clone();
+                        let env_c = bridge_env.clone();
+                        let cancel_c = cancel.clone();
+                        let mut cli_handle = tokio::spawn(async move {
+                            crate::subscriptions::run_turn_bridged(
+                                &model_c,
+                                &prompt_c,
+                                &cwd_c,
+                                cli_mode,
+                                effort_c.as_deref(),
+                                resume_c.as_deref(),
+                                false,
+                                Some(&env_c),
+                                &cancel_c,
+                                move |ev| {
+                                    let _ = ev_tx.send(ev);
+                                },
+                            )
+                            .await
+                        });
+                        let res = loop {
+                            tokio::select! {
+                                Some(ev) = ev_rx.recv() => {
+                                    if matches!(ev, crate::subscriptions::SubEvent::ToolStarted { .. }) {
+                                        looked = true;
+                                    }
+                                }
+                                Some(call) = bridge.calls_rx.recv() => {
+                                    self.pump();
+                                    call_seq += 1;
+                                    let tc = ToolCall { id: format!("judge-bridge-{call_seq}"), name: call.name.clone(), arguments: call.arguments.to_string() };
+                                    looked |= JUDGE_TOOLS.contains(&tc.name.as_str());
+                                    let out = if JUDGE_TOOLS.contains(&tc.name.as_str()) {
+                                        self.run_tool(&tc, &ctx, cancel, Some("Judge")).await
+                                    } else {
+                                        ToolOutput::err("The judge cannot change anything. It can read, search and run commands that check the work.")
+                                    };
+                                    let guarded = crate::secrets::guard(out.content, !self.settings.secrets_hidden);
+                                    let _ = call.reply.send(crate::sub_bridge::BridgeReply::text(out.ok, guarded));
+                                }
+                                joined = &mut cli_handle => {
+                                    while let Ok(ev) = ev_rx.try_recv() {
+                                        if matches!(ev, crate::subscriptions::SubEvent::ToolStarted { .. }) {
+                                            looked = true;
+                                        }
+                                    }
+                                    break match joined {
+                                        Ok(r) => r,
+                                        Err(e) => Err(ApiError::Network(format!("Judge task aborted: {e}"))),
+                                    };
+                                }
+                            }
+                        }?;
+                        if let Some(sid) = res.session_id.filter(|s| !s.is_empty()) {
+                            resume_id = Some(sid);
+                        }
+                        self.add_usage(&res.usage, false);
+                        let text = res.text;
+                        if let Some(v) = parse_verdict_for_criteria(&text, criteria) {
+                            if v.kind != VerdictKind::Pass || looked {
+                                return Ok(v);
+                            }
+                            if told_to_look {
+                                return Ok(Verdict::plain(VerdictKind::Fail, "The judge approved without checking anything itself, which does not count as an approval. Re-check every point yourself, by running it, before you say you are done."));
+                            }
+                            told_to_look = true;
+                            judge_prompt = "You approved without reading a file or running a command, so nothing in that ruling was checked by you. Go through every point now with your tools, then give the JSON verdict again.".to_string();
+                            continue;
+                        }
+                        if reminded {
+                            return Ok(Verdict::plain(VerdictKind::Fail, if text.trim().is_empty() { "The judge gave no ruling. Re-check every criterion yourself.".to_string() } else { text.trim().to_string() }));
+                        }
+                        reminded = true;
+                        judge_prompt = "Reply with only the JSON verdict object described in your instructions, nothing else.".to_string();
+                    }
+                    return Ok(Verdict::plain(VerdictKind::Fail, "The judge ran out of rounds before it could finish checking."));
+                }
+            }
+        }
         for _ in 0..max_steps {
             let done = self.request(&system, model, &messages, &defs, effort.as_deref(), false, true, cancel).await?;
             self.add_usage(&done.usage, false);
@@ -10606,7 +11274,11 @@ fn classify_segment_verification(seg: &str) -> VerifyKind {
     }
     if raw_tokens.iter().skip(1).any(|t| {
         let tl = t.to_ascii_lowercase();
-        *t == "-V" || matches!(tl.as_str(), "--version" | "--help" | "-h" | "--showconfig" | "--collect-only" | "--co")
+        *t == "-V"
+            || matches!(
+                tl.as_str(),
+                "--version" | "--help" | "-h" | "--showconfig" | "--collect-only" | "--co" | "--list" | "--list-tests" | "--listtests" | "--dry-run" | "--fixtures"
+            )
     }) {
         return VerifyKind::None;
     }
@@ -10615,14 +11287,94 @@ fn classify_segment_verification(seg: &str) -> VerifyKind {
         .iter()
         .map(|t| t.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase())
         .collect();
+    let before_dd = rest.split(|t| t == "--").next().unwrap_or(&[]);
     let sub1 = rest.first().map(String::as_str).unwrap_or("");
     let sub2 = rest.get(1).map(String::as_str).unwrap_or("");
+
+    if exec == "python"
+        || exec == "py"
+        || exec.strip_prefix("python").is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    {
+        // Skip Python interpreter flags before `-m` (e.g. `python -B -m unittest`, `py -3 -u -m pytest`),
+        // stopping before `-c`, scripts, `-`, or `--`.
+        let mut i = 0usize;
+        let mut module: Option<&str> = None;
+        while i < rest.len() {
+            let tok = rest[i].as_str();
+            if tok == "-m" {
+                module = rest.get(i + 1).map(String::as_str);
+                break;
+            }
+            if let Some(attached) = tok.strip_prefix("-m") {
+                if !attached.is_empty() {
+                    module = Some(attached);
+                }
+                break;
+            }
+            if tok == "-c" || tok.starts_with("-c") || tok == "-" || tok == "--" {
+                break;
+            }
+            if matches!(tok, "-w" | "-x" | "--check-hash-based-pycs") {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with("-w") || tok.starts_with("-x") || tok.starts_with("--check-hash-based-pycs=") {
+                i += 1;
+                continue;
+            }
+            if let Some(flags) = tok.strip_prefix('-') {
+                if !flags.is_empty() && !flags.starts_with('-') {
+                    let mut chars = flags.char_indices();
+                    let mut ok = true;
+                    while let Some((idx, ch)) = chars.next() {
+                        if ch == 'c' {
+                            ok = false;
+                            break;
+                        }
+                        if ch == 'm' {
+                            let tail = &flags[idx + 1..];
+                            module = if !tail.is_empty() { Some(tail) } else { rest.get(i + 1).map(String::as_str) };
+                            ok = false;
+                            break;
+                        }
+                        if ch == 'w' || ch == 'x' {
+                            if idx + 1 == flags.len() {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        if !matches!(ch, 'b' | 'd' | 'e' | 'i' | 'o' | 'p' | 'q' | 'r' | 's' | 't' | 'u' | 'v' | '0'..='9' | '.' | '-') {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if module.is_some() || !ok {
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        return match module {
+            Some("pytest" | "unittest") => VerifyKind::TestRun,
+            Some("py_compile" | "mypy" | "compileall" | "ruff" | "flake8" | "pyright") => VerifyKind::StaticCheck,
+            _ => VerifyKind::None,
+        };
+    }
 
     match exec.as_str() {
         "cargo" => {
             let sub = if sub1.starts_with('+') { sub2 } else { sub1 };
             match sub {
-                "test" => VerifyKind::TestRun,
+                "test" => {
+                    if before_dd.iter().any(|t| t == "--no-run") {
+                        VerifyKind::StaticCheck
+                    } else {
+                        VerifyKind::TestRun
+                    }
+                }
                 "check" | "clippy" | "build" => VerifyKind::StaticCheck,
                 _ => VerifyKind::None,
             }
@@ -10637,27 +11389,23 @@ fn classify_segment_verification(seg: &str) -> VerifyKind {
                 VerifyKind::None
             }
         }
-        "vitest" | "jest" | "pytest" => VerifyKind::TestRun,
+        "vitest" => if sub1 == "list" { VerifyKind::None } else { VerifyKind::TestRun },
+        "jest" | "pytest" => VerifyKind::TestRun,
         "tsc" | "mypy" | "pyright" | "eslint" | "oxlint" | "flake8" => VerifyKind::StaticCheck,
         "biome" | "ruff" => if matches!(sub1, "check" | "lint" | "ci") { VerifyKind::StaticCheck } else { VerifyKind::None },
         "go" => match sub1 {
-            "test" => VerifyKind::TestRun,
+            "test" => {
+                if before_dd.iter().any(|t| t == "-list" || t.starts_with("-list=")) {
+                    VerifyKind::None
+                } else if before_dd.iter().any(|t| t == "-c") {
+                    VerifyKind::StaticCheck
+                } else {
+                    VerifyKind::TestRun
+                }
+            }
             "vet" | "build" => VerifyKind::StaticCheck,
             _ => VerifyKind::None,
         },
-        "python" | "python3" | "py" => {
-            if sub1 == "-m" {
-                if matches!(sub2, "pytest" | "unittest") {
-                    VerifyKind::TestRun
-                } else if matches!(sub2, "py_compile" | "mypy" | "compileall") {
-                    VerifyKind::StaticCheck
-                } else {
-                    VerifyKind::None
-                }
-            } else {
-                VerifyKind::None
-            }
-        }
         "node" => {
             if rest.iter().any(|t| t == "--test") {
                 VerifyKind::TestRun
@@ -10695,12 +11443,14 @@ fn classify_segment_verification(seg: &str) -> VerifyKind {
 /// (compiler/typecheck/lint), or `None` (ordinary shell command, config read, or masked failure).
 fn classify_verification_shell_cmd(cmd: &str) -> VerifyKind {
     let low = cmd.to_ascii_lowercase();
+    let trimmed_end = low.trim_end();
     if low.contains("|| true")
         || low.contains("|| :")
         || low.contains("|| echo")
         || low.contains("|| exit 0")
-        || low.trim_end().ends_with("; true")
-        || low.trim_end().ends_with("; exit 0")
+        || trimmed_end.ends_with("; true")
+        || trimmed_end.ends_with("; exit 0")
+        || (trimmed_end.ends_with('&') && !trimmed_end.ends_with("&&") && !trimmed_end.ends_with(">&") && !trimmed_end.ends_with("|&"))
     {
         return VerifyKind::None;
     }
@@ -10735,6 +11485,22 @@ fn classify_verification_shell_cmd(cmd: &str) -> VerifyKind {
 #[cfg(test)]
 fn is_verification_shell_cmd(cmd: &str) -> bool {
     classify_verification_shell_cmd(cmd) != VerifyKind::None
+}
+
+#[cfg(test)]
+mod worker_budget_tests {
+    #[test]
+    fn workers_share_what_is_left_of_the_budget_between_them() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(super::worker_share(10.0, 0.0, 4), 2.5), "four workers, nothing spent");
+        assert!(near(super::worker_share(10.0, 4.0, 3), 2.0), "what the lead spent is not theirs");
+        assert!(near(super::worker_share(10.0, 4.0, 1), 6.0));
+        // All of them at their share spend no more than the task may.
+        assert!(4.0 + 3.0 * super::worker_share(10.0, 4.0, 3) <= 10.0 + 1e-9);
+        // Nothing left, or no workers: a cent each, so a worker stops at its first step and not never.
+        assert!(near(super::worker_share(10.0, 12.0, 5), 0.01));
+        assert!(near(super::worker_share(1.0, 0.0, 0), 1.0));
+    }
 }
 
 /// Identifies synthetic `Msg::User` / `Msg::Images` entries injected by LS Code itself (compaction
@@ -11416,6 +12182,33 @@ mod tests {
 
         let ids: Vec<String> = crate::history::conversations().into_iter().map(|s| s.id).collect();
         assert_eq!(ids, vec!["s_old_b".to_string(), "s_old_a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_fault_in_the_engine_ends_the_turn_and_closes_the_session() {
+        let tmp = std::env::temp_dir().join(format!("lscode_fault_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (handle, mut events) = spawn(EngineConfig { api: Api::new(None).unwrap(), cwd: tmp.clone(), settings: Settings::default(), remote: RemoteConfig::guest(), models: Vec::new() }).unwrap();
+        handle.send(Command::Submit(TEST_FAULT.to_string()));
+        let (mut told, mut finished, mut closed) = (false, false, false);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(Event::Error(e)) if e.contains("internal fault") && e.contains("fault asked for by a test") => told = true,
+                    Some(Event::TurnFinished(TurnEnd::Failed)) => finished = told,
+                    Some(_) => {}
+                    None => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(told, "the screen is told what happened");
+        assert!(finished, "the turn is reported as failed, after the reason");
+        assert!(closed, "the event stream ends, so the session can be let go");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Tiny mock SSE chat endpoint so Repeat Prompt tests exercise the real Engine turn loop end to end.
@@ -13007,5 +13800,130 @@ mod tests {
         assert!(proofs.iter().any(|r| r.status == "failed" && r.detail.contains("STATIC_FAILED")), "{proofs:?}");
         assert!(proofs.iter().any(|r| r.status == "passed" && r.detail.contains("TEST_PASSED")), "{proofs:?}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn python_flags_cargo_no_run_and_background_classification() {
+        for test_cmd in [
+            "python -B -m unittest",
+            "python -B -m unittest discover -s tests -v",
+            "python -Bu -m unittest",
+            "python -Bm unittest",
+            "python -Bmunittest",
+            "python3.12 -B -W ignore -X dev -m pytest -q",
+            "py -3 -B -m unittest",
+            "C:\\Python312\\python.exe -B -m unittest",
+            "cargo test --locked",
+            "go test ./...",
+        ] {
+            assert_eq!(classify_verification_shell_cmd(test_cmd), VerifyKind::TestRun, "expected TestRun for: {test_cmd}");
+        }
+        for static_cmd in [
+            "cargo test --no-run",
+            "cargo test --all-targets --no-run",
+            "go test -c ./...",
+            "python -B -m py_compile app.py",
+        ] {
+            assert_eq!(classify_verification_shell_cmd(static_cmd), VerifyKind::StaticCheck, "expected StaticCheck for: {static_cmd}");
+        }
+        for non_cmd in [
+            "cargo test -- --list",
+            "go test -list . ./...",
+            "vitest list",
+            "python -c \"import unittest\"",
+            "python script.py -m unittest",
+            "python -B -m pytest --collect-only",
+            "python -B -m unittest &",
+            "cargo test >out.log 2>&1 &",
+        ] {
+            assert_eq!(classify_verification_shell_cmd(non_cmd), VerifyKind::None, "expected None for: {non_cmd}");
+        }
+    }
+
+    #[test]
+    fn go_project_with_tests_dir_uses_go_not_python() {
+        let base = std::env::temp_dir().join(format!("lscode-detect-{}", uuid::Uuid::new_v4().simple()));
+        let go_dir = base.join("go_proj");
+        std::fs::create_dir_all(go_dir.join("tests")).unwrap();
+        std::fs::write(go_dir.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+        std::fs::write(go_dir.join("tests/integration_test.go"), "package tests\n").unwrap();
+        let gp = detect_verification_plan_single(&go_dir);
+        assert_eq!(gp.test_cmd.as_ref().map(|(c, _)| c.as_str()), Some("go test ./..."));
+        assert_eq!(gp.static_check.as_ref().map(|(c, _)| c.as_str()), Some("go vet ./..."));
+
+        // Even a Go repo with a helper `.py` inside `tests/` must still be detected as Go.
+        std::fs::write(go_dir.join("tests/helper.py"), "x = 1\n").unwrap();
+        let gp2 = detect_verification_plan_single(&go_dir);
+        assert_eq!(gp2.test_cmd.as_ref().map(|(c, _)| c.as_str()), Some("go test ./..."));
+
+        // A bare folder with `tests/notes.txt` (no `.py` files) must not claim Python.
+        let txt_dir = base.join("txt_proj");
+        std::fs::create_dir_all(txt_dir.join("tests")).unwrap();
+        std::fs::write(txt_dir.join("tests/notes.txt"), "hello\n").unwrap();
+        assert!(detect_verification_plan_single(&txt_dir).test_cmd.is_none());
+
+        // A Python-only folder with `tests/test_app.py` still detects Python unittest.
+        let py_dir = base.join("py_proj");
+        std::fs::create_dir_all(py_dir.join("tests")).unwrap();
+        std::fs::write(py_dir.join("tests/test_app.py"), "import unittest\n").unwrap();
+        assert_eq!(
+            detect_verification_plan_single(&py_dir).test_cmd.as_ref().map(|(c, _)| c.as_str()),
+            Some("python -m unittest discover")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn judge_rejects_http_status_mismatch_in_criterion_or_evidence() {
+        let required = vec!["GET /items?limit=0 returns HTTP 400 with validation error".to_string()];
+
+        // 1. Judge substitutes HTTP 200 in the criterion text itself -> FAIL.
+        let sub_200 = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items?limit=0 returns HTTP 200 with validation error","met":true,"evidence":"curl returned 200"}
+        ]}"#;
+        let v1 = parse_verdict_for_criteria(sub_200, &required).unwrap();
+        assert_eq!(v1.kind, VerdictKind::Fail, "HTTP 200 criterion must not satisfy HTTP 400: {v1:?}");
+
+        // 2. Judge copies criterion verbatim, but evidence reports HTTP 200 -> FAIL.
+        let ev_200 = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items?limit=0 returns HTTP 400 with validation error","met":true,"evidence":"curl /items?limit=0 returned HTTP 200"}
+        ]}"#;
+        let v2 = parse_verdict_for_criteria(ev_200, &required).unwrap();
+        assert_eq!(v2.kind, VerdictKind::Fail, "HTTP 200 evidence must contradict HTTP 400: {v2:?}");
+        assert!(v2.feedback.contains("Contradicted by evidence"), "{v2:?}");
+
+        // 3. Even without expected_criteria, contradictory evidence fails.
+        let v3 = parse_verdict(ev_200, 1).unwrap();
+        assert_eq!(v3.kind, VerdictKind::Fail, "{v3:?}");
+
+        // 4. Evidence saying "expected 400, got 200" must still FAIL.
+        let ev_exp = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items?limit=0 returns HTTP 400","met":true,"evidence":"expected HTTP 400, got HTTP 200"}
+        ]}"#;
+        assert_eq!(parse_verdict(ev_exp, 1).unwrap().kind, VerdictKind::Fail);
+
+        // 5. Evidence checking both valid (200) and invalid (400) requests passes.
+        let ev_both = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items?limit=0 returns HTTP 400 with validation error","met":true,"evidence":"valid request returned 200; limit=0 returned 400"}
+        ]}"#;
+        assert_eq!(parse_verdict_for_criteria(ev_both, &required).unwrap().kind, VerdictKind::Pass);
+
+        // 6. Criterion phrased with "expects HTTP 400" treats 400 as required, not forbidden.
+        let ev_expects = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items?limit=0 expects HTTP 400","met":true,"evidence":"returned HTTP 400"}
+        ]}"#;
+        assert_eq!(parse_verdict(ev_expects, 1).unwrap().kind, VerdictKind::Pass);
+
+        // 7. Forbidden status code ("must not return HTTP 500") fails when 500 is reported.
+        let ev_500 = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items must not return HTTP 500","met":true,"evidence":"returned HTTP 500"}
+        ]}"#;
+        assert_eq!(parse_verdict(ev_500, 1).unwrap().kind, VerdictKind::Fail);
+
+        // 8. Alternative status codes ("HTTP 400 or 422") pass when 422 is observed.
+        let ev_422 = r#"{"verdict":"pass","achieved":"done","criteria":[
+            {"criterion":"GET /items?limit=0 returns HTTP 400 or 422","met":true,"evidence":"returned HTTP 422"}
+        ]}"#;
+        assert_eq!(parse_verdict(ev_422, 1).unwrap().kind, VerdictKind::Pass);
     }
 }

@@ -141,6 +141,7 @@ function layoutSettings() {
   $("settings-title").textContent = cur ? cur.title : "Settings";
 }
 function showSettingsPage(key) {
+  if (typeof closeFloatingModelPicker === "function") closeFloatingModelPicker(false);
   S.settingsPage = key;
   const part = document.querySelector(`#settings-body details.part[data-part="${key}"]`);
   // A section that is fetched when opened is opened here, which is what fetches it.
@@ -159,7 +160,11 @@ window.moreSettings = function (body) {
   layoutSettings();
 };
 // Clicking beside the settings window closes it, as with any dialog.
-$("settings").addEventListener("mousedown", (e) => { if (e.target === $("settings")) $("settings").hidden = true; });
+$("settings").addEventListener("mousedown", (e) => {
+  if (e.target !== $("settings")) return;
+  if (typeof closeFloatingModelPicker === "function" && closeFloatingModelPicker(false)) return;
+  $("settings").hidden = true;
+});
 
 // ---------- Code blocks: the language named, the code coloured ----------
 // The colouring works on the raw text and escapes each piece itself, so nothing in a code block

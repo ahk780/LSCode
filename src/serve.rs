@@ -117,9 +117,13 @@ pub async fn start_server(
     });
     let stop = cancel.clone();
     let handle = tokio::spawn(async move {
+        let mut tidy = tokio::time::interval(Duration::from_secs(300));
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
+                _ = tidy.tick() => {
+                    drop_idle_sessions(&state.sessions, IDLE_SESSION);
+                }
                 accepted = listener.accept() => {
                     let Ok((stream, _peer)) = accepted else { continue };
                     let st = Arc::clone(&state);
@@ -306,6 +310,44 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::i
     stream.flush().await
 }
 
+/// `host` or `host:port` (or `[::1]:port`) naming this computer itself.
+fn is_this_computer(authority: &str) -> bool {
+    let a = authority.trim().to_ascii_lowercase();
+    let host = match a.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => match a.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+            _ => a.as_str(),
+        },
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// With `--no-auth` there is no token: the only thing that says who is asking is where the request
+/// comes from. This turns away the requests that do not come from a program on this computer.
+///
+/// Without it, any web page open in the user's browser could send requests to
+/// `http://127.0.0.1:<port>`: start a session in full access and have it run commands. The
+/// browser says which page a request comes from (`Origin`), and under which name the server was
+/// reached (`Host`: a page can give its own name this computer's address). Both must be this
+/// computer. A program that is not a browser sends no `Origin`, and is let through as before.
+fn not_from_here(state: &ServerState, req: &HttpRequest) -> Option<&'static str> {
+    if state.token.is_some() {
+        return None;
+    }
+    if !req.headers.get("host").is_some_and(|h| is_this_computer(h)) {
+        return Some("This server runs without a token and answers only requests addressed to 127.0.0.1 or localhost.");
+    }
+    if let Some(origin) = req.headers.get("origin") {
+        let o = origin.trim().to_ascii_lowercase();
+        let local = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).is_some_and(is_this_computer);
+        if !local {
+            return Some("This server runs without a token and does not answer requests from web pages of other sites. Start it with a token to use it from one.");
+        }
+    }
+    None
+}
+
 fn check_auth(state: &ServerState, req: &HttpRequest) -> bool {
     let Some(ref expected) = state.token else {
         return true;
@@ -372,37 +414,98 @@ fn event_kind(ev: &Event) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SseCursor {
+    FromStart,
+    After(u64),
+    Live,
+}
+
+/// Ends a session: its work stops, and everyone reading its events is told there are no more.
+/// Only the work was stopped before. A reader's stream stayed open, and as long as it did the
+/// session behind it stayed in memory.
+fn close_session(s: &crate::daemon::Session) {
+    s.handle.cancel();
+    s.handle.leave(true);
+    let mut sh = s.shared.lock().unwrap();
+    sh.ended = true;
+    sh.subs.clear();
+}
+
+/// How long a session nobody reads and nothing runs in is kept by `lscode serve`.
+const IDLE_SESSION: Duration = Duration::from_secs(6 * 3600);
+
+/// Lets go of the sessions that are over, or that nobody has used for hours. `lscode serve` kept
+/// every session it was ever asked for until it was stopped.
+fn drop_idle_sessions(sessions: &Sessions, idle: Duration) -> usize {
+    let mut map = sessions.lock().unwrap();
+    let gone: Vec<String> = map
+        .iter()
+        .filter(|(_, s)| {
+            let mut sh = s.shared.lock().unwrap();
+            sh.subs.retain(|tx| !tx.is_closed());
+            sh.ended || (!sh.busy && sh.pending.is_none() && sh.subs.is_empty() && sh.last_active.elapsed() > idle)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &gone {
+        if let Some(s) = map.remove(id) {
+            close_session(&s);
+        }
+    }
+    gone.len()
+}
+
 async fn stream_session_sse(
     stream: &mut TcpStream,
     state: &ServerState,
     session_id: &str,
-    after_seq: u64,
+    cursor: SseCursor,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
     let session = state.sessions.lock().unwrap().get(session_id).cloned();
     let Some(sess) = session else {
         return write_json(stream, 404, &json!({ "error": format!("Session \"{session_id}\" not found.") })).await;
     };
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\n\r\nretry: 2000\n\n";
-    stream.write_all(head.as_bytes()).await?;
-    stream.flush().await?;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
-    // Subscribe & snapshot atomically under the shared lock so reconnects using `Last-Event-ID` or `?after=`
-    // replay every missed event without drops or duplicates.
+    // Subscribe & snapshot atomically under the shared lock BEFORE writing HTTP 200 headers so a
+    // client opening `?after=live` and awaiting response headers before posting a message never
+    // misses the first event of the new turn and never receives replayed events from prior turns.
     let (initial_snaps, missed_log, replayed_up_to): (Vec<Event>, Vec<(u64, Arc<Event>)>, u64) = {
         let mut sh = sess.shared.lock().unwrap();
         sh.subs.push(tx);
-        let snaps = if after_seq == 0 { sh.current.all() } else { Vec::new() };
-        let missed: Vec<(u64, Arc<Event>)> = sh
-            .log
-            .iter()
-            .filter(|(seq, _)| *seq > after_seq)
-            .map(|(seq, ev)| (*seq, Arc::clone(ev)))
-            .collect();
-        let hi = missed.last().map(|(s, _)| *s).unwrap_or(after_seq).max(sh.seq.min(after_seq));
-        (snaps, missed, hi)
+        match cursor {
+            SseCursor::FromStart => {
+                let snaps = sh.current.all();
+                let missed: Vec<(u64, Arc<Event>)> = sh
+                    .log
+                    .iter()
+                    .filter(|(seq, _)| *seq > 0)
+                    .map(|(seq, ev)| (*seq, Arc::clone(ev)))
+                    .collect();
+                let hi = missed.last().map(|(s, _)| *s).unwrap_or(0);
+                (snaps, missed, hi)
+            }
+            SseCursor::After(after_seq) => {
+                let missed = crate::daemon::unseen(&sh.log, &sh.cuts, after_seq);
+                let hi = missed.last().map(|(s, _)| *s).unwrap_or(after_seq).max(sh.seq.min(after_seq));
+                (Vec::new(), missed, hi)
+            }
+            SseCursor::Live => {
+                let hi = sh.log.last().map(|(s, _)| *s).unwrap_or(0).max(sh.seq);
+                (Vec::new(), Vec::new(), hi)
+            }
+        }
     };
+
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\n\r\nretry: 2000\n\n";
+    stream.write_all(head.as_bytes()).await?;
+    if cursor == SseCursor::Live && replayed_up_to > 0 {
+        let marker = format!("id: {replayed_up_to}\n: live\n\n");
+        stream.write_all(marker.as_bytes()).await?;
+    }
+    stream.flush().await?;
     for ev in initial_snaps {
         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
         let frame = format!("id: 0\nevent: {}\ndata: {data}\n\n", event_kind(&ev));
@@ -456,6 +559,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, stop:
         Err((code, msg)) => return write_json(&mut stream, code, &json!({ "error": msg })).await,
     };
 
+    // The endpoints that carry their own proof (a signature) and are called by other services,
+    // which may reach this computer under any name.
+    let signed = req.method == "POST" && (req.path.starts_with("/v1/webhooks/") || req.path.starts_with("/v1/channels/"));
+    if !signed && let Some(why) = not_from_here(&state, &req) {
+        return write_json(&mut stream, 403, &json!({ "error": why })).await;
+    }
+
     if req.method == "OPTIONS" {
         let head = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, X-LSCode-Signature-256, X-Hub-Signature-256, Stripe-Signature, Sentry-Hook-Signature\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nConnection: close\r\n\r\n";
         stream.write_all(head.as_bytes()).await?;
@@ -464,7 +574,13 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, stop:
 
     // Public endpoints (health, OpenAPI schema, HMAC-authenticated webhooks, channel webhooks).
     if req.method == "GET" && req.path == "/v1/health" {
-        return write_json(&mut stream, 200, &health_payload(&state)).await;
+        // Anyone may ask whether the server is up. Where on this computer it works is told only
+        // to a caller who may use it.
+        let mut health = health_payload(&state);
+        if !check_auth(&state, &req) {
+            health.as_object_mut().map(|h| h.remove("cwd"));
+        }
+        return write_json(&mut stream, 200, &health).await;
     }
     if req.method == "GET" && req.path == "/v1/openapi.json" {
         return write_json(&mut stream, 200, &openapi_spec()).await;
@@ -496,18 +612,132 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, stop:
     if req.method == "GET" && req.path.starts_with("/v1/sessions/") && req.path.ends_with("/events") {
         let mid = &req.path["/v1/sessions/".len()..req.path.len() - "/events".len()];
         if !mid.is_empty() && !mid.contains('/') {
-            let after_seq = req
+            let cursor = match req
                 .headers
                 .get("last-event-id")
                 .or_else(|| req.query.get("after"))
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            return stream_session_sse(&mut stream, &state, mid, after_seq, stop).await;
+                .map(|s| s.trim())
+            {
+                Some(s) if s.eq_ignore_ascii_case("live") || s.eq_ignore_ascii_case("latest") || s.eq_ignore_ascii_case("now") => {
+                    SseCursor::Live
+                }
+                Some(s) => match s.parse::<u64>() {
+                    Ok(n) if n > 0 => SseCursor::After(n),
+                    _ => SseCursor::FromStart,
+                },
+                None => SseCursor::FromStart,
+            };
+            return stream_session_sse(&mut stream, &state, mid, cursor, stop).await;
         }
     }
 
     let (status, payload) = route_api(&state, &req).await;
     write_json(&mut stream, status, &payload).await
+}
+
+/// What a question the session is waiting on looks like to a caller of `wait`.
+fn pending_of(ev: &Event) -> Option<Value> {
+    match ev {
+        Event::PermissionNeeded { id, summary, detail, .. } => Some(json!({ "kind": "permission", "id": id, "summary": summary, "detail": detail })),
+        Event::Question { id, question, options } => Some(json!({ "kind": "question", "id": id, "question": question, "options": options })),
+        Event::GoalReview { id, criteria } => Some(json!({ "kind": "goal_review", "id": id, "criteria": criteria })),
+        _ => None,
+    }
+}
+
+/// Sends `content` (if any) and answers when its turn is over, or when the session needs something
+/// from the caller.
+///
+/// Two things were wrong with waiting. A message sent while another turn was running came back
+/// with that turn's answer, because the first "turn finished" was taken for its own. And a turn
+/// that asked for permission, or asked a question, could not be answered by the caller, who was
+/// still inside this request: it sat until the time ran out and came back as "timeout". Now the
+/// answer is `status: "needs_input"` with the question in `pending`; answer it with
+/// `POST .../permissions`, then call `POST .../wait` for the rest. `"on_question": "wait"` keeps
+/// waiting instead, for when somebody else answers.
+async fn wait_for_turn(s: &Arc<crate::daemon::Session>, id: &str, body: &Value, content: Option<&str>) -> (u16, Value) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
+    let return_on_question = body.get("on_question").and_then(Value::as_str) != Some("wait");
+    let (busy, open) = {
+        let mut sh = s.shared.lock().unwrap();
+        sh.subs.push(tx);
+        // A question that is open already, asked before this call.
+        let open = sh.pending.and_then(|p| sh.log.iter().rev().find_map(|(_, ev)| pending_of(ev).filter(|v| v["id"] == p)));
+        (sh.busy, open)
+    };
+    if content.is_none() {
+        if !busy {
+            return (200, json!({ "session_id": id, "status": "idle", "answer": "", "errors": [], "schema_version": 2 }));
+        }
+        if let Some(pending) = open.filter(|_| return_on_question) {
+            return (200, json!({ "session_id": id, "status": "needs_input", "pending": pending, "answer": "", "errors": [], "schema_version": 2 }));
+        }
+    }
+    // While another turn runs, this message waits its turn. What is seen until it starts is not its answer.
+    let mut mine = content.is_none() || !busy;
+    if let Some(content) = content {
+        s.handle.send(Command::Submit(content.to_string()));
+    }
+    let mut answer = String::new();
+    let mut clear_on_next_text = false;
+    let mut checks = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut pending: Option<Value> = None;
+    let timeout_secs = body.get("timeout_secs").and_then(Value::as_u64).unwrap_or(300).clamp(5, 1800);
+    let res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        while let Some((_, ev)) = rx.recv().await {
+            if !mine {
+                mine = matches!(ev.as_ref(), Event::UserMessage(t) if content.is_some_and(|c| t.trim() == c));
+                continue;
+            }
+            match ev.as_ref() {
+                Event::Text(t) => {
+                    if clear_on_next_text {
+                        answer.clear();
+                        clear_on_next_text = false;
+                    }
+                    answer.push_str(t);
+                }
+                Event::ToolStarted { id: tool_id, .. } => {
+                    if tool_id.starts_with("verify-") {
+                        // Automatic post-turn verification must not wipe the model's final answer
+                        // when verification passes; only replace it if a follow-up text reply arrives.
+                        clear_on_next_text = true;
+                    } else {
+                        answer.clear();
+                        clear_on_next_text = false;
+                    }
+                }
+                Event::Verification(rows) => checks = rows.clone(),
+                Event::Error(e) => errors.push(e.clone()),
+                Event::TurnFinished(end) => return Some(*end),
+                other => {
+                    if return_on_question && let Some(asked) = pending_of(other) {
+                        pending = Some(asked);
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    })
+    .await;
+    let status = match (&res, &pending) {
+        (_, Some(_)) => "needs_input",
+        (Ok(Some(TurnEnd::Done)), _) => "done",
+        (Ok(Some(TurnEnd::Cancelled)), _) => "cancelled",
+        (Ok(Some(TurnEnd::BudgetReached)), _) => "budget_reached",
+        (Ok(Some(TurnEnd::Failed)) | Ok(None), _) => "failed",
+        (Err(_), _) => "timeout",
+    };
+    let usage = s.shared.lock().unwrap().current.usage().cloned();
+    let measured = usage.clone().unwrap_or_default().measured();
+    let mut out = json!({ "session_id": id, "status": status, "answer": answer.trim(), "errors": errors, "usage": usage, "schema_version": 2, "verification": checks, "verified": crate::agent::Proof::verified(status, &checks), "measured_usage": measured });
+    if let Some(pending) = pending {
+        out["pending"] = pending;
+        out["next"] = json!(format!("Answer with POST /v1/sessions/{id}/permissions, then POST /v1/sessions/{id}/wait."));
+    }
+    (200, out)
 }
 
 fn health_payload(state: &ServerState) -> Value {
@@ -586,6 +816,7 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
             };
             let sh = s.shared.lock().unwrap();
+            let last_event_id = sh.log.last().map(|(seq, _)| *seq).unwrap_or(0).max(sh.seq);
             (
                 200,
                 json!({
@@ -594,6 +825,7 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                     "busy": sh.busy,
                     "pending": sh.pending,
                     "title": sh.title,
+                    "last_event_id": last_event_id,
                     "state": sh.current.state(),
                     "usage": sh.current.usage(),
                     "checkpoints": sh.current.checkpoints(),
@@ -605,7 +837,7 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             let removed = state.sessions.lock().unwrap().remove(id);
             match removed {
                 Some(s) => {
-                    s.handle.cancel();
+                    close_session(&s);
                     (200, json!({ "ok": true, "closed": id }))
                 }
                 None => (404, json!({ "error": format!("Session \"{id}\" not found.") })),
@@ -627,59 +859,25 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
             };
             if !wait {
+                let after_seq = {
+                    let sh = s.shared.lock().unwrap();
+                    sh.log.last().map(|(seq, _)| *seq).unwrap_or(0).max(sh.seq)
+                };
                 s.handle.send(Command::Submit(content.to_string()));
-                return (202, json!({ "accepted": true, "session_id": id }));
+                return (202, json!({ "accepted": true, "session_id": id, "after_seq": after_seq }));
             }
-            let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
-            s.shared.lock().unwrap().subs.push(tx);
-            s.handle.send(Command::Submit(content.to_string()));
-            let mut answer = String::new();
-            let mut clear_on_next_text = false;
-            let mut checks = Vec::new();
-            let mut errors: Vec<String> = Vec::new();
-            let timeout_secs = body.get("timeout_secs").and_then(Value::as_u64).unwrap_or(300).clamp(5, 1800);
-            let res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-                while let Some((_, ev)) = rx.recv().await {
-                    match ev.as_ref() {
-                        Event::Text(t) => {
-                            if clear_on_next_text {
-                                answer.clear();
-                                clear_on_next_text = false;
-                            }
-                            answer.push_str(t);
-                        }
-                        Event::ToolStarted { id: tool_id, .. } => {
-                            if tool_id.starts_with("verify-") {
-                                // Automatic post-turn verification must not wipe the model's final answer
-                                // when verification passes; only replace it if a follow-up text reply arrives.
-                                clear_on_next_text = true;
-                            } else {
-                                answer.clear();
-                                clear_on_next_text = false;
-                            }
-                        }
-                        Event::Verification(rows) => checks = rows.clone(),
-                        Event::Error(e) => errors.push(e.clone()),
-                        Event::TurnFinished(end) => return Some(*end),
-                        _ => {}
-                    }
-                }
-                None
-            })
-            .await;
-            let status = match res {
-                Ok(Some(TurnEnd::Done)) => "done",
-                Ok(Some(TurnEnd::Cancelled)) => "cancelled",
-                Ok(Some(TurnEnd::BudgetReached)) => "budget_reached",
-                Ok(Some(TurnEnd::Failed)) | Ok(None) => "failed",
-                Err(_) => "timeout",
+            wait_for_turn(&s, id, &body, Some(content)).await
+        }
+        // Waits for the turn that is under way: after answering a question that `wait` returned
+        // with, or after sending a message without `wait`.
+        ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/wait") => {
+            let id = &p["/v1/sessions/".len()..p.len() - "/wait".len()];
+            let body = if req.body.is_empty() { json!({}) } else { parse_json_body(&req.body).unwrap_or_else(|_| json!({})) };
+            let sess = state.sessions.lock().unwrap().get(id).cloned();
+            let Some(s) = sess else {
+                return (404, json!({ "error": format!("Session \"{id}\" not found.") }));
             };
-            let usage = s.shared.lock().unwrap().current.usage().cloned();
-        let measured = usage.clone().unwrap_or_default().measured();
-            (
-                200,
-                json!({ "session_id": id, "status": status, "answer": answer.trim(), "errors": errors, "usage": usage, "schema_version":2, "verification":checks,"verified":crate::agent::Proof::verified(status, &checks),"measured_usage":measured }),
-            )
+            wait_for_turn(&s, id, &body, None).await
         }
         ("POST", p) if p.starts_with("/v1/sessions/") && p.ends_with("/permissions") => {
             let id = &p["/v1/sessions/".len()..p.len() - "/permissions".len()];
@@ -968,9 +1166,13 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             let folder = effective_cwd(state, &req.query, Some(&body));
             let task = body.get("task").or_else(|| body.get("prompt")).and_then(Value::as_str).unwrap_or("");
             let mode = body.get("mode").and_then(Value::as_str).and_then(PermissionMode::from_arg).unwrap_or(PermissionMode::Ask);
-            let when = if let Some(cron_expr) = body.get("cron").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let when = if let Some(cron_expr) = body.get("cron").and_then(Value::as_str).map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').trim()).filter(|s| !s.is_empty()) {
                 let tz = body.get("timezone").and_then(Value::as_str).map(str::to_string);
-                crate::schedule::When::Cron { expr: crate::schedule::expand_cron_macro(cron_expr).to_string(), tz }
+                let expanded = crate::schedule::expand_cron_macro(cron_expr).to_string();
+                if let Err(e) = crate::schedule::parse_cron_expr(&expanded) {
+                    return (400, json!({ "error": e }));
+                }
+                crate::schedule::When::Cron { expr: expanded, tz }
             } else if let Some(when_str) = body.get("when").and_then(Value::as_str) {
                 let words: Vec<&str> = when_str.split_whitespace().collect();
                 match crate::schedule::parse_when(&words) {
@@ -993,6 +1195,8 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 deliver_to: body.get("deliver_to").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
                 on_success: body.get("on_success").and_then(|v| serde_json::from_value(v.clone()).ok()),
                 on_failure: body.get("on_failure").and_then(|v| serde_json::from_value(v.clone()).ok()),
+                // `"enabled": false` was not looked at: a task made to be switched on later was on at once.
+                off: body.get("enabled").and_then(Value::as_bool) == Some(false),
             };
             match crate::schedule::add_with_options(when, &folder, task, mode, opts) {
                 Ok(job) => (201, json!({ "schedule": job })),
@@ -1297,8 +1501,12 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             let notify = body.get("notify").and_then(Value::as_bool).unwrap_or(true);
             let secret = body.get("secret").and_then(Value::as_str).map(str::to_string);
             let timezone = body.get("timezone").and_then(Value::as_str).map(str::to_string);
-            let schedule = if let Some(cron_s) = body.get("cron").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                Some(crate::schedule::When::Cron { expr: crate::schedule::expand_cron_macro(cron_s).to_string(), tz: timezone.clone() })
+            let schedule = if let Some(cron_s) = body.get("cron").and_then(Value::as_str).map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').trim()).filter(|s| !s.is_empty()) {
+                let expanded = crate::schedule::expand_cron_macro(cron_s).to_string();
+                if let Err(e) = crate::schedule::parse_cron_expr(&expanded) {
+                    return (400, json!({ "error": e }));
+                }
+                Some(crate::schedule::When::Cron { expr: expanded, tz: timezone.clone() })
             } else if let Some(sched_s) = body.get("schedule").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                 let words: Vec<&str> = sched_s.split_whitespace().collect();
                 match crate::schedule::parse_when(&words) {
@@ -1523,58 +1731,467 @@ async fn handle_jsonrpc(state: &ServerState, req: &Value) -> Value {
 }
 
 pub fn openapi_spec() -> Value {
+    let ref_s = |name: &str| json!({ "$ref": format!("#/components/schemas/{name}") });
+    let json_ct = |schema: Value| json!({ "application/json": { "schema": schema } });
+    let err_resp = |desc: &str| json!({ "description": desc, "content": json_ct(ref_s("ErrorResponse")) });
+    let p_path = |name: &str, desc: &str, ty: &str| {
+        json!({ "name": name, "in": "path", "required": true, "description": desc, "schema": { "type": ty } })
+    };
+    let p_query = |name: &str, desc: &str, ty: &str| {
+        json!({ "name": name, "in": "query", "required": false, "description": desc, "schema": { "type": ty } })
+    };
+    let p_id = || vec![p_path("id", "Resource identifier", "string")];
+    let p_cwd = || vec![p_query("cwd", "Workspace directory override", "string")];
+
+    let op = |summary: &str,
+              public: bool,
+              params: Vec<Value>,
+              req_schema: Option<(&str, bool)>,
+              ok_code: &str,
+              ok_desc: &str,
+              ok_schema: Value|
+     -> Value {
+        let mut responses = serde_json::Map::new();
+        responses.insert(ok_code.to_string(), json!({ "description": ok_desc, "content": json_ct(ok_schema) }));
+        if !public {
+            responses.insert("401".to_string(), err_resp("Missing or invalid Bearer token"));
+        }
+        if req_schema.is_some() {
+            responses.insert("400".to_string(), err_resp("Invalid request payload"));
+        }
+        if params.iter().any(|p| p.get("in").and_then(Value::as_str) == Some("path")) {
+            responses.insert("404".to_string(), err_resp("Resource not found"));
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("summary".to_string(), json!(summary));
+        if public {
+            m.insert("security".to_string(), json!([]));
+        }
+        if !params.is_empty() {
+            m.insert("parameters".to_string(), Value::Array(params));
+        }
+        if let Some((schema_name, required)) = req_schema {
+            m.insert(
+                "requestBody".to_string(),
+                json!({ "required": required, "content": json_ct(ref_s(schema_name)) }),
+            );
+        }
+        m.insert("responses".to_string(), Value::Object(responses));
+        Value::Object(m)
+    };
+
+    let mut post_messages = op(
+        "Submit a prompt (async or wait=true)",
+        false,
+        p_id(),
+        Some(("SendMessageRequest", true)),
+        "200",
+        "Completed turn result when wait=true",
+        ref_s("SendMessageResult"),
+    );
+    post_messages["responses"]["202"] = json!({
+        "description": "Prompt accepted for asynchronous execution (wait=false)",
+        "content": json_ct(ref_s("SendMessageAccepted"))
+    });
+
+    let events_op = json!({
+        "summary": "Server-Sent Events live stream with Last-Event-ID / ?after= gapless replay (pass after=live to skip prior events)",
+        "parameters": [
+            p_path("id", "Live session identifier", "string"),
+            p_query("after", "Numeric event cursor or `live` to stream only new events", "string"),
+            { "name": "Last-Event-ID", "in": "header", "required": false, "description": "Last seen numeric SSE event ID for replay", "schema": { "type": "string" } }
+        ],
+        "responses": {
+            "200": { "description": "SSE event stream", "content": { "text/event-stream": { "schema": { "type": "string" } } } },
+            "401": err_resp("Missing or invalid Bearer token"),
+            "404": err_resp("Session not found")
+        }
+    });
+
     let mut paths = serde_json::Map::new();
     let entries: &[(&str, Value)] = &[
-        ("/v1/health", json!({ "get": { "summary": "Server health & capability counts", "security": [] } })),
-        ("/v1/openapi.json", json!({ "get": { "summary": "OpenAPI 3.1 schema", "security": [] } })),
-        ("/v1/sessions", json!({ "get": { "summary": "List active and saved sessions" }, "post": { "summary": "Create a live LS Code session" } })),
-        ("/v1/sessions/{id}", json!({ "get": { "summary": "Inspect live session state, usage, and checkpoints" }, "patch": { "summary": "Update model, effort, permission mode, budget, or title" }, "delete": { "summary": "Cancel and close a live session" } })),
-        ("/v1/sessions/search", json!({ "post": { "summary": "Indexed BM25+ full-text search across past sessions" } })),
-        ("/v1/sessions/{id}/excerpt", json!({ "get": { "summary": "Read match-anchored conversation excerpt" } })),
-        ("/v1/sessions/{id}/messages", json!({ "get": { "summary": "List events or messages in a live or saved session" }, "post": { "summary": "Submit a prompt (async or wait=true)" } })),
-        ("/v1/sessions/{id}/diff", json!({ "get": { "summary": "Inspect uncommitted or staged git diff in session workspace" } })),
-        ("/v1/sessions/{id}/checkpoints", json!({ "get": { "summary": "List rewindable task checkpoints" } })),
-        ("/v1/sessions/{id}/rewind", json!({ "post": { "summary": "Rewind session files and context to a checkpoint" } })),
-        ("/v1/sessions/{id}/undo", json!({ "post": { "summary": "Undo latest checkpoint(s)" } })),
-        ("/v1/sessions/{id}/redo", json!({ "post": { "summary": "Redo last undone rewind" } })),
-        ("/v1/sessions/{id}/compact", json!({ "post": { "summary": "Compact conversation context into a summary" } })),
-        ("/v1/sessions/{id}/events", json!({ "get": { "summary": "Server-Sent Events live stream with Last-Event-ID / ?after= gapless replay" } })),
-        ("/v1/sessions/{id}/permissions", json!({ "post": { "summary": "Approve/deny permission or answer a question" } })),
-        ("/v1/sessions/{id}/cancel", json!({ "post": { "summary": "Cancel the active turn" } })),
-        ("/v1/models", json!({ "get": { "summary": "List available local, BYOK, and subscription models" } })),
-        ("/v1/config", json!({ "get": { "summary": "Read LS Code settings" }, "patch": { "summary": "Update LS Code settings" } })),
-        ("/v1/rules", json!({ "get": { "summary": "List declarative permission rules" }, "post": { "summary": "Add a user permission rule" } })),
-        ("/v1/rules/{index}", json!({ "delete": { "summary": "Remove a user permission rule by 1-based index" } })),
-        ("/v1/schedules", json!({ "get": { "summary": "List cron & recurring schedules with upcoming fire times" }, "post": { "summary": "Create a scheduled task (5-field cron, retries, delivery, chaining)" } })),
-        ("/v1/schedules/{id}", json!({ "patch": { "summary": "Enable/pause a scheduled task" }, "delete": { "summary": "Remove a scheduled task" } })),
-        ("/v1/schedules/{id}/run", json!({ "post": { "summary": "Trigger a scheduled task immediately" } })),
-        ("/v1/memory", json!({ "get": { "summary": "List all 3 memory tiers and BM25 index statistics" }, "post": { "summary": "Add, update, forget, or reindex memory facts" } })),
-        ("/v1/memory/search", json!({ "post": { "summary": "BM25 ranked full-text search across persistent memory" } })),
-        ("/v1/skills", json!({ "get": { "summary": "List installed skills and telemetry" } })),
-        ("/v1/skills/audit", json!({ "post": { "summary": "Run automatic skill maintenance audit (duplicates, stale, failures)" } })),
-        ("/v1/skills/consolidate", json!({ "post": { "summary": "Consolidate two overlapping custom skills" } })),
-        ("/v1/skills/prune", json!({ "post": { "summary": "Prune orphaned skill telemetry entries" } })),
-        ("/v1/skills/snapshots", json!({ "get": { "summary": "List automatic pre-mutation skill backup snapshots" } })),
-        ("/v1/skills/rollback", json!({ "post": { "summary": "Rollback a skill to a previous snapshot" } })),
-        ("/v1/skills/proposals", json!({ "get": { "summary": "List autonomous skill crystallization/refinement/consolidation proposals" } })),
-        ("/v1/skills/proposals/{id}", json!({ "post": { "summary": "Approve or dismiss a skill proposal" } })),
-        ("/v1/plugins", json!({ "get": { "summary": "List discovered plugins, hooks, tools, and commands" }, "post": { "summary": "Create a scaffold plugin or install one from a local folder" } })),
-        ("/v1/plugins/{id}", json!({ "delete": { "summary": "Remove an installed plugin" } })),
-        ("/v1/plugins/{id}/test", json!({ "post": { "summary": "Validate a plugin manifest and executables" } })),
-        ("/v1/plugins/{id}/toggle", json!({ "post": { "summary": "Enable or disable a plugin" } })),
-        ("/v1/plugins/{id}/trust", json!({ "post": { "summary": "Trust or untrust a project-scoped plugin" } })),
-        ("/v1/workflows", json!({ "get": { "summary": "List webhook/cron workflows and run history" }, "post": { "summary": "Create a webhook or cron-triggered workflow" } })),
-        ("/v1/workflows/{id}", json!({ "delete": { "summary": "Delete a workflow" } })),
-        ("/v1/workflows/{id}/toggle", json!({ "post": { "summary": "Enable or disable a workflow" } })),
-        ("/v1/workflows/{id}/trigger", json!({ "post": { "summary": "Manually trigger or dry-run a workflow" } })),
-        ("/v1/workflows/{id}/rotate-secret", json!({ "post": { "summary": "Rotate a workflow's HMAC signing secret" } })),
-        ("/v1/webhooks/{slug}", json!({ "post": { "summary": "Inbound HMAC-SHA256 verified webhook trigger", "security": [] } })),
-        ("/v1/channels/teams/events", json!({ "post": { "summary": "Inbound Microsoft Teams Outgoing Webhook (HMAC-verified)", "security": [] } })),
-        ("/v1/channels/gchat/events", json!({ "post": { "summary": "Inbound Google Chat App Webhook (token-verified)", "security": [] } })),
-        ("/v1/rpc", json!({ "post": { "summary": "JSON-RPC 2.0 single & batch endpoint" } })),
+        ("/v1/health", json!({ "get": op("Server health & capability counts", true, vec![], None, "200", "Health status", ref_s("HealthResponse")) })),
+        ("/v1/openapi.json", json!({ "get": op("OpenAPI 3.1 schema", true, vec![], None, "200", "OpenAPI 3.1 document", ref_s("JsonObject")) })),
+        ("/v1/sessions", json!({
+            "get": op("List active and saved sessions", false, vec![], None, "200", "Live and saved sessions", ref_s("SessionListResponse")),
+            "post": op("Create a live LS Code session", false, vec![], Some(("CreateSessionRequest", false)), "201", "Created session", ref_s("CreateSessionResponse"))
+        })),
+        ("/v1/sessions/{id}", json!({
+            "get": op("Inspect live session state, usage, and checkpoints", false, p_id(), None, "200", "Session details", ref_s("SessionDetail")),
+            "patch": op("Update model, effort, permission mode, budget, or title", false, p_id(), Some(("UpdateSessionRequest", true)), "200", "Session updated", ref_s("SessionOkResponse")),
+            "delete": op("Cancel and close a live session", false, p_id(), None, "200", "Session closed", ref_s("OkResponse"))
+        })),
+        ("/v1/sessions/search", json!({ "post": op("Indexed BM25+ full-text search across past sessions", false, vec![], Some(("SessionSearchRequest", true)), "200", "Matching session excerpts", ref_s("JsonObject")) })),
+        ("/v1/sessions/{id}/excerpt", json!({ "get": op("Read match-anchored conversation excerpt", false, vec![p_path("id", "Session ID", "string"), p_query("query", "Anchor search query", "string"), p_query("max_chars", "Maximum characters to return", "integer")], None, "200", "Conversation excerpt", ref_s("JsonObject")) })),
+        ("/v1/sessions/{id}/messages", json!({
+            "get": op("List events or messages in a live or saved session", false, p_id(), None, "200", "Session events or saved messages", ref_s("SessionMessagesResponse")),
+            "post": post_messages
+        })),
+        ("/v1/sessions/{id}/diff", json!({ "get": op("Inspect uncommitted or staged git diff in session workspace", false, vec![p_path("id", "Session ID", "string"), p_query("staged", "Return staged diff when true", "boolean")], None, "200", "Git diff text", ref_s("SessionDiffResponse")) })),
+        ("/v1/sessions/{id}/checkpoints", json!({ "get": op("List rewindable task checkpoints", false, p_id(), None, "200", "Checkpoint list", ref_s("JsonObject")) })),
+        ("/v1/sessions/{id}/rewind", json!({ "post": op("Rewind session files and context to a checkpoint", false, p_id(), Some(("RewindRequest", true)), "200", "Rewind requested", ref_s("SessionOkResponse")) })),
+        ("/v1/sessions/{id}/undo", json!({ "post": op("Undo latest checkpoint(s)", false, p_id(), Some(("UndoRequest", false)), "200", "Undo requested", ref_s("SessionOkResponse")) })),
+        ("/v1/sessions/{id}/redo", json!({ "post": op("Redo last undone rewind", false, p_id(), None, "200", "Redo requested", ref_s("SessionOkResponse")) })),
+        ("/v1/sessions/{id}/compact", json!({ "post": op("Compact conversation context into a summary", false, p_id(), Some(("CompactRequest", false)), "200", "Compaction requested", ref_s("SessionOkResponse")) })),
+        ("/v1/sessions/{id}/events", json!({ "get": events_op })),
+        ("/v1/sessions/{id}/permissions", json!({ "post": op("Approve/deny permission or answer a question", false, p_id(), Some(("PermissionRequest", true)), "200", "Decision recorded", ref_s("OkResponse")) })),
+        ("/v1/sessions/{id}/wait", json!({ "post": op("Wait for the turn that is under way to finish, or to need input (after answering a question, or after a message sent without `wait`)", false, p_id(), Some(("WaitRequest", false)), "200", "The turn's result, `needs_input` with the open question, or `idle`", ref_s("SendMessageResult")) })),
+        ("/v1/sessions/{id}/cancel", json!({ "post": op("Cancel the active turn", false, p_id(), None, "200", "Cancellation requested", ref_s("OkResponse")) })),
+        ("/v1/models", json!({ "get": op("List available local, BYOK, and subscription models", false, vec![], None, "200", "Available models", ref_s("ModelsResponse")) })),
+        ("/v1/config", json!({
+            "get": op("Read LS Code settings", false, vec![], None, "200", "Current settings", ref_s("JsonObject")),
+            "patch": op("Update LS Code settings", false, vec![], Some(("JsonObject", true)), "200", "Updated settings", ref_s("JsonObject"))
+        })),
+        ("/v1/rules", json!({
+            "get": op("List declarative permission rules", false, p_cwd(), None, "200", "Permission rules", ref_s("JsonObject")),
+            "post": op("Add a user permission rule", false, vec![], Some(("CreateRuleRequest", true)), "201", "Created rule", ref_s("JsonObject"))
+        })),
+        ("/v1/rules/{index}", json!({ "delete": op("Remove a user permission rule by 1-based index", false, vec![p_path("index", "1-based rule index", "integer")], None, "200", "Removed rule", ref_s("OkResponse")) })),
+        ("/v1/schedules", json!({
+            "get": op("List cron & recurring schedules with upcoming fire times", false, vec![], None, "200", "Schedules list", ref_s("ScheduleListResponse")),
+            "post": op("Create a scheduled task (5-field cron, retries, delivery, chaining)", false, vec![], Some(("CreateScheduleRequest", true)), "201", "Created schedule", ref_s("ScheduleResponse"))
+        })),
+        ("/v1/schedules/{id}", json!({
+            "patch": op("Enable/pause a scheduled task", false, p_id(), Some(("ToggleRequest", true)), "200", "Updated schedule", ref_s("OkResponse")),
+            "delete": op("Remove a scheduled task", false, p_id(), None, "200", "Deleted schedule", ref_s("OkResponse"))
+        })),
+        ("/v1/schedules/{id}/run", json!({ "post": op("Trigger a scheduled task immediately", false, p_id(), None, "200", "Schedule triggered", ref_s("OkResponse")) })),
+        ("/v1/memory", json!({
+            "get": op("List all 3 memory tiers and BM25 index statistics", false, p_cwd(), None, "200", "Memory entries and stats", ref_s("JsonObject")),
+            "post": op("Add, update, forget, or reindex memory facts", false, vec![], Some(("MemoryActionRequest", true)), "200", "Memory mutation result", ref_s("JsonObject"))
+        })),
+        ("/v1/memory/search", json!({ "post": op("BM25 ranked full-text search across persistent memory", false, vec![], Some(("MemorySearchRequest", true)), "200", "Search results", ref_s("JsonObject")) })),
+        ("/v1/skills", json!({ "get": op("List installed skills and telemetry", false, p_cwd(), None, "200", "Installed skills", ref_s("JsonObject")) })),
+        ("/v1/skills/audit", json!({ "post": op("Run automatic skill maintenance audit (duplicates, stale, failures)", false, vec![], Some(("CwdRequest", false)), "200", "Audit report", ref_s("JsonObject")) })),
+        ("/v1/skills/consolidate", json!({ "post": op("Consolidate two overlapping custom skills", false, vec![], Some(("SkillConsolidateRequest", true)), "200", "Consolidation result", ref_s("JsonObject")) })),
+        ("/v1/skills/prune", json!({ "post": op("Prune orphaned skill telemetry entries", false, vec![], Some(("CwdRequest", false)), "200", "Prune summary", ref_s("JsonObject")) })),
+        ("/v1/skills/snapshots", json!({ "get": op("List automatic pre-mutation skill backup snapshots", false, vec![p_query("name", "Filter by skill name", "string")], None, "200", "Snapshots list", ref_s("JsonObject")) })),
+        ("/v1/skills/rollback", json!({ "post": op("Rollback a skill to a previous snapshot", false, vec![], Some(("SkillRollbackRequest", true)), "200", "Rollback result", ref_s("JsonObject")) })),
+        ("/v1/skills/proposals", json!({ "get": op("List autonomous skill crystallization/refinement/consolidation proposals", false, p_cwd(), None, "200", "Proposals list", ref_s("JsonObject")) })),
+        ("/v1/skills/proposals/{id}", json!({ "post": op("Approve or dismiss a skill proposal", false, p_id(), Some(("ProposalDecisionRequest", true)), "200", "Decision applied", ref_s("JsonObject")) })),
+        ("/v1/plugins", json!({
+            "get": op("List discovered plugins, hooks, tools, and commands", false, p_cwd(), None, "200", "Plugins list", ref_s("JsonObject")),
+            "post": op("Create a scaffold plugin or install one from a local folder", false, vec![], Some(("CreatePluginRequest", true)), "201", "Plugin created or installed", ref_s("JsonObject"))
+        })),
+        ("/v1/plugins/{id}", json!({ "delete": op("Remove an installed plugin", false, p_id(), None, "200", "Plugin removed", ref_s("OkResponse")) })),
+        ("/v1/plugins/{id}/test", json!({ "post": op("Validate a plugin manifest and executables", false, p_id(), Some(("CwdRequest", false)), "200", "Validation report", ref_s("JsonObject")) })),
+        ("/v1/plugins/{id}/toggle", json!({ "post": op("Enable or disable a plugin", false, p_id(), Some(("ToggleRequest", true)), "200", "Plugin state updated", ref_s("OkResponse")) })),
+        ("/v1/plugins/{id}/trust", json!({ "post": op("Trust or untrust a project-scoped plugin", false, p_id(), Some(("TrustPluginRequest", true)), "200", "Plugin trust updated", ref_s("OkResponse")) })),
+        ("/v1/workflows", json!({
+            "get": op("List webhook/cron workflows and run history", false, vec![], None, "200", "Workflows list", ref_s("JsonObject")),
+            "post": op("Create a webhook or cron-triggered workflow", false, vec![], Some(("CreateWorkflowRequest", true)), "201", "Created workflow and webhook secret", ref_s("JsonObject"))
+        })),
+        ("/v1/workflows/{id}", json!({ "delete": op("Delete a workflow", false, p_id(), None, "200", "Workflow deleted", ref_s("OkResponse")) })),
+        ("/v1/workflows/{id}/toggle", json!({ "post": op("Enable or disable a workflow", false, p_id(), Some(("ToggleRequest", true)), "200", "Workflow toggled", ref_s("OkResponse")) })),
+        ("/v1/workflows/{id}/trigger", json!({ "post": op("Manually trigger or dry-run a workflow", false, p_id(), Some(("TriggerWorkflowRequest", false)), "200", "Trigger result", ref_s("JsonObject")) })),
+        ("/v1/workflows/{id}/rotate-secret", json!({ "post": op("Rotate a workflow's HMAC signing secret", false, p_id(), None, "200", "New webhook secret", ref_s("JsonObject")) })),
+        ("/v1/webhooks/{slug}", json!({ "post": op("Inbound HMAC-SHA256 verified webhook trigger", true, vec![p_path("slug", "Workflow webhook slug", "string")], Some(("JsonObject", true)), "200", "Webhook delivery result", ref_s("JsonObject")) })),
+        ("/v1/channels/teams/events", json!({ "post": op("Inbound Microsoft Teams Outgoing Webhook (HMAC-verified)", true, vec![], Some(("JsonObject", true)), "200", "Adaptive Card or text reply", ref_s("JsonObject")) })),
+        ("/v1/channels/gchat/events", json!({ "post": op("Inbound Google Chat App Webhook (token-verified)", true, vec![], Some(("JsonObject", true)), "200", "Chat reply payload", ref_s("JsonObject")) })),
+        ("/v1/rpc", json!({ "post": op("JSON-RPC 2.0 single & batch endpoint", false, vec![], Some(("JsonRpcPayload", true)), "200", "JSON-RPC 2.0 response or batch array", ref_s("JsonRpcResult")) })),
     ];
     for (k, v) in entries {
         paths.insert((*k).to_string(), v.clone());
+    }
+    let mut schemas = serde_json::Map::new();
+    let schema_entries: &[(&str, Value)] = &[
+        ("JsonObject", json!({ "type": "object", "additionalProperties": true })),
+        ("OkResponse", json!({ "type": "object", "required": ["ok"], "properties": { "ok": { "type": "boolean" } }, "additionalProperties": true })),
+        ("ErrorResponse", json!({ "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } })),
+        ("CwdRequest", json!({ "type": "object", "properties": { "cwd": { "type": "string" } } })),
+        ("ToggleRequest", json!({ "type": "object", "required": ["enabled"], "properties": { "enabled": { "type": "boolean" }, "cwd": { "type": "string" } } })),
+        ("HealthResponse", json!({
+            "type": "object",
+            "required": ["ok", "service", "version", "uptime_secs", "cwd", "active_sessions"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "service": { "type": "string" },
+                "version": { "type": "string" },
+                "uptime_secs": { "type": "integer" },
+                "cwd": { "type": "string" },
+                "active_sessions": { "type": "integer" },
+                "plugins_active": { "type": "integer" },
+                "workflows_enabled": { "type": "integer" }
+            }
+        })),
+        ("CreateSessionRequest", json!({
+            "type": "object",
+            "properties": {
+                "cwd": { "type": "string" },
+                "model": { "type": "string" },
+                "effort": { "type": "string" },
+                "mode": { "type": "string", "enum": ["plan", "ask", "auto-edit", "full"] }
+            }
+        })),
+        ("CreateSessionResponse", json!({
+            "type": "object",
+            "required": ["session", "events_url"],
+            "properties": { "session": ref_s("JsonObject"), "events_url": { "type": "string" } }
+        })),
+        ("SessionListResponse", json!({
+            "type": "object",
+            "required": ["live", "saved"],
+            "properties": {
+                "live": { "type": "array", "items": ref_s("JsonObject") },
+                "saved": { "type": "array", "items": ref_s("JsonObject") }
+            }
+        })),
+        ("SessionDetail", json!({
+            "type": "object",
+            "required": ["id", "cwd", "busy", "title", "last_event_id"],
+            "properties": {
+                "id": { "type": "string" },
+                "cwd": { "type": "string" },
+                "busy": { "type": "boolean" },
+                "pending": { "type": ["integer", "null"] },
+                "title": { "type": "string" },
+                "last_event_id": { "type": "integer" },
+                "state": { "type": ["object", "null"] },
+                "usage": { "type": ["object", "null"] },
+                "checkpoints": { "type": ["array", "null"] }
+            }
+        })),
+        ("UpdateSessionRequest", json!({
+            "type": "object",
+            "properties": {
+                "model": { "type": "string" },
+                "effort": { "type": ["string", "null"] },
+                "mode": { "type": "string", "enum": ["plan", "ask", "auto-edit", "full"] },
+                "budget_usd": { "type": ["number", "null"] },
+                "title": { "type": "string" }
+            }
+        })),
+        ("SessionOkResponse", json!({
+            "type": "object",
+            "required": ["ok", "session_id"],
+            "properties": { "ok": { "type": "boolean" }, "session_id": { "type": "string" } },
+            "additionalProperties": true
+        })),
+        ("SessionMessagesResponse", json!({
+            "type": "object",
+            "required": ["session_id", "source"],
+            "properties": {
+                "session_id": { "type": "string" },
+                "source": { "type": "string", "enum": ["live", "saved"] },
+                "events": { "type": "array", "items": ref_s("JsonObject") },
+                "messages": { "type": "array", "items": ref_s("JsonObject") }
+            }
+        })),
+        ("SessionDiffResponse", json!({
+            "type": "object",
+            "required": ["session_id", "staged", "diff"],
+            "properties": { "session_id": { "type": "string" }, "staged": { "type": "boolean" }, "diff": { "type": "string" } }
+        })),
+        ("SendMessageRequest", json!({
+            "type": "object",
+            "required": ["content"],
+            "properties": {
+                "content": { "type": "string" },
+                "prompt": { "type": "string" },
+                "wait": { "type": "boolean", "default": false },
+                "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 1800, "default": 300 },
+                "on_question": { "type": "string", "enum": ["return", "wait"], "default": "return", "description": "With `wait`: what to do when the turn asks for permission or asks a question. `return` answers at once with status `needs_input` and the question in `pending`; `wait` keeps waiting for somebody else to answer it." }
+            }
+        })),
+        ("WaitRequest", json!({
+            "type": "object",
+            "properties": {
+                "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 1800, "default": 300 },
+                "on_question": { "type": "string", "enum": ["return", "wait"], "default": "return" }
+            }
+        })),
+        ("SendMessageAccepted", json!({
+            "type": "object",
+            "required": ["accepted", "session_id"],
+            "properties": { "accepted": { "type": "boolean" }, "session_id": { "type": "string" }, "after_seq": { "type": "integer" } }
+        })),
+        ("SendMessageResult", json!({
+            "type": "object",
+            "required": ["session_id", "status", "answer", "errors"],
+            "properties": {
+                "session_id": { "type": "string" },
+                "status": { "type": "string", "enum": ["done", "cancelled", "budget_reached", "failed", "timeout", "needs_input", "idle"] },
+                "pending": { "type": "object", "description": "With status `needs_input`: what the session is waiting for. `kind` is `permission`, `question` or `goal_review`; answer by its `id` with POST /v1/sessions/{id}/permissions, then POST /v1/sessions/{id}/wait.", "properties": { "kind": { "type": "string" }, "id": { "type": "integer" }, "summary": { "type": "string" }, "detail": { "type": ["string", "null"] }, "question": { "type": "string" }, "options": { "type": "array", "items": { "type": "string" } }, "criteria": { "type": "array", "items": { "type": "string" } } } },
+                "next": { "type": "string" },
+                "answer": { "type": "string" },
+                "errors": { "type": "array", "items": { "type": "string" } },
+                "usage": { "type": ["object", "null"] },
+                "schema_version": { "type": "integer" },
+                "verification": { "type": "array", "items": ref_s("JsonObject") },
+                "verified": { "type": "boolean" },
+                "measured_usage": ref_s("JsonObject")
+            }
+        })),
+        ("PermissionRequest", json!({
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": { "type": "integer" },
+                "decision": { "type": "string", "enum": ["once", "allow", "always", "deny"] },
+                "answer": { "type": "string" }
+            }
+        })),
+        ("SessionSearchRequest", json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": { "query": { "type": "string" }, "limit": { "type": "integer" }, "cwd": { "type": "string" } }
+        })),
+        ("RewindRequest", json!({
+            "type": "object",
+            "required": ["checkpoint"],
+            "properties": { "checkpoint": { "type": "integer" }, "id": { "type": "integer" } }
+        })),
+        ("UndoRequest", json!({ "type": "object", "properties": { "steps": { "type": "integer", "minimum": 1 } } })),
+        ("CompactRequest", json!({ "type": "object", "properties": { "focus": { "type": "string" } } })),
+        ("ModelsResponse", json!({
+            "type": "object",
+            "required": ["models"],
+            "properties": { "models": { "type": "array", "items": ref_s("JsonObject") } }
+        })),
+        ("CreateRuleRequest", json!({
+            "type": "object",
+            "required": ["effect", "tool", "pattern"],
+            "properties": {
+                "effect": { "type": "string", "enum": ["allow", "ask", "deny"] },
+                "tool": { "type": "string" },
+                "pattern": { "type": "string" },
+                "note": { "type": "string" }
+            }
+        })),
+        ("CreateScheduleRequest", json!({
+            "type": "object",
+            "required": ["task"],
+            "properties": {
+                "name": { "type": "string" },
+                "task": { "type": "string" },
+                "cron": { "type": "string", "description": "5-field cron expression or macro (@daily, @hourly, @weekdays)" },
+                "when": { "type": ["string", "object"], "description": "Natural timing string (e.g. `daily 09:00`, `cron \"0 9 * * 1-5\"`) or When object" },
+                "timezone": { "type": "string" },
+                "mode": { "type": "string", "enum": ["plan", "ask", "auto-edit", "full"] },
+                "cwd": { "type": "string" },
+                "model": { "type": "string" },
+                "effort": { "type": "string" },
+                "max_retries": { "type": "integer", "minimum": 0 },
+                "retry_backoff_secs": { "type": "integer", "minimum": 1 }
+            }
+        })),
+        ("ScheduleListResponse", json!({
+            "type": "object",
+            "required": ["schedules"],
+            "properties": { "schedules": { "type": "array", "items": ref_s("JsonObject") } }
+        })),
+        ("ScheduleResponse", json!({
+            "type": "object",
+            "required": ["schedule"],
+            "properties": { "schedule": ref_s("JsonObject") },
+            "additionalProperties": true
+        })),
+        ("MemoryActionRequest", json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["add", "replace", "forget", "reindex"] },
+                "fact": { "type": "string" },
+                "old_text": { "type": "string" },
+                "scope": { "type": "string", "enum": ["project", "personal", "user"] },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "importance": { "type": "integer", "minimum": 1, "maximum": 5 },
+                "cwd": { "type": "string" }
+            }
+        })),
+        ("MemorySearchRequest", json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": { "type": "string" },
+                "scope": { "type": "string" },
+                "tag": { "type": "string" },
+                "limit": { "type": "integer" },
+                "cwd": { "type": "string" }
+            }
+        })),
+        ("SkillConsolidateRequest", json!({
+            "type": "object",
+            "required": ["keep", "merge"],
+            "properties": { "keep": { "type": "string" }, "merge": { "type": "string" }, "cwd": { "type": "string" } }
+        })),
+        ("SkillRollbackRequest", json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": { "name": { "type": "string" }, "snapshot_id": { "type": "string" }, "cwd": { "type": "string" } }
+        })),
+        ("ProposalDecisionRequest", json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": { "action": { "type": "string", "enum": ["approve", "dismiss"] }, "cwd": { "type": "string" } }
+        })),
+        ("CreatePluginRequest", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "scope": { "type": "string", "enum": ["personal", "project"] },
+                "description": { "type": "string" },
+                "source": { "type": "string" },
+                "cwd": { "type": "string" }
+            }
+        })),
+        ("TrustPluginRequest", json!({
+            "type": "object",
+            "required": ["trusted"],
+            "properties": { "trusted": { "type": "boolean" }, "cwd": { "type": "string" } }
+        })),
+        ("CreateWorkflowRequest", json!({
+            "type": "object",
+            "required": ["slug", "name", "prompt_template"],
+            "properties": {
+                "slug": { "type": "string" },
+                "name": { "type": "string" },
+                "source": { "type": "string" },
+                "events": { "type": "array", "items": { "type": "string" } },
+                "prompt_template": { "type": "string" },
+                "cron": { "type": "string" },
+                "schedule": { "type": ["string", "object"] },
+                "timezone": { "type": "string" },
+                "mode": { "type": "string", "enum": ["plan", "ask", "auto-edit", "full"] },
+                "cwd": { "type": "string" },
+                "cooldown_secs": { "type": "integer" },
+                "notify": { "type": "boolean" }
+            },
+            "additionalProperties": true
+        })),
+        ("TriggerWorkflowRequest", json!({
+            "type": "object",
+            "properties": {
+                "event": { "type": "string" },
+                "payload": ref_s("JsonObject"),
+                "dry_run": { "type": "boolean" }
+            }
+        })),
+        ("JsonRpcRequest", json!({
+            "type": "object",
+            "required": ["jsonrpc", "method"],
+            "properties": {
+                "jsonrpc": { "const": "2.0" },
+                "id": { "type": ["integer", "string", "null"] },
+                "method": { "type": "string" },
+                "params": { "type": ["object", "array", "null"] }
+            }
+        })),
+        ("JsonRpcResponse", json!({
+            "type": "object",
+            "required": ["jsonrpc"],
+            "properties": {
+                "jsonrpc": { "const": "2.0" },
+                "id": { "type": ["integer", "string", "null"] },
+                "result": {},
+                "error": { "type": "object", "properties": { "code": { "type": "integer" }, "message": { "type": "string" } } }
+            }
+        })),
+        ("JsonRpcPayload", json!({ "oneOf": [ref_s("JsonRpcRequest"), { "type": "array", "items": ref_s("JsonRpcRequest") }] })),
+        ("JsonRpcResult", json!({ "oneOf": [ref_s("JsonRpcResponse"), { "type": "array", "items": ref_s("JsonRpcResponse") }] })),
+    ];
+    for (k, v) in schema_entries {
+        schemas.insert((*k).to_string(), v.clone());
     }
     json!({
         "openapi": "3.1.0",
@@ -1586,7 +2203,8 @@ pub fn openapi_spec() -> Value {
         "components": {
             "securitySchemes": {
                 "bearerAuth": { "type": "http", "scheme": "bearer" }
-            }
+            },
+            "schemas": Value::Object(schemas)
         },
         "security": [{ "bearerAuth": [] }],
         "paths": Value::Object(paths)
@@ -1910,6 +2528,7 @@ mod tests {
             title: String::new(),
             last_active: Instant::now(),
             ended: false,
+            cuts: Default::default(),
             current: crate::daemon::Current::default(),
         }));
         let sh_pump = Arc::clone(&shared);
@@ -1986,6 +2605,239 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A server over hand-made sessions, as the tests below need it.
+    async fn serve_state(state: Arc<ServerState>) -> (SocketAddr, CancellationToken) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let stop_c = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_c.cancelled() => break,
+                    acc = listener.accept() => {
+                        let Ok((stream, _)) = acc else { continue };
+                        let (st, cs) = (Arc::clone(&state), stop_c.clone());
+                        tokio::spawn(async move { let _ = handle_connection(stream, st, cs).await; });
+                    }
+                }
+            }
+        });
+        (addr, stop)
+    }
+
+    fn made_session(id: &str, cwd: &std::path::Path) -> (Arc<crate::daemon::Session>, mpsc::UnboundedReceiver<Command>) {
+        let (handle, commands) = crate::agent::EngineHandle::detached();
+        let shared = Arc::new(std::sync::Mutex::new(crate::daemon::Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, cuts: Default::default(), current: Default::default() }));
+        let startup = Arc::new(std::sync::Mutex::new(crate::daemon::AttachedStartup { signed_in: false, remote: crate::api::RemoteConfig::guest(), models: Vec::new(), offline_note: None }));
+        (Arc::new(crate::daemon::Session { id: id.into(), robot: false, cwd: cwd.to_path_buf(), handle, shared, startup }), commands)
+    }
+
+    /// What the session's engine would do: an event goes into the history and to everyone reading.
+    fn happen(s: &crate::daemon::Session, ev: Event) {
+        let mut sh = s.shared.lock().unwrap();
+        match &ev {
+            Event::TurnStarted => sh.busy = true,
+            Event::TurnFinished(_) => {
+                sh.busy = false;
+                sh.pending = None;
+            }
+            Event::PermissionNeeded { id, .. } | Event::Question { id, .. } => sh.pending = Some(*id),
+            _ => {}
+        }
+        sh.seq += 1;
+        let (seq, ev) = (sh.seq, Arc::new(ev));
+        let sh = &mut *sh;
+        crate::daemon::record_cut(&mut sh.log, &mut sh.cuts, seq, &ev);
+        sh.subs.retain(|tx| tx.send((seq, Arc::clone(&ev))).is_ok());
+    }
+
+    #[tokio::test]
+    async fn without_a_token_only_this_computer_is_answered_and_health_does_not_say_where_it_works() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-serve-local-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+        let _guard = HomeGuard;
+        let open = Arc::new(ServerState { cwd: root.clone(), token: None, sessions: Sessions::default(), started: Instant::now(), webhook_dry_dispatch: true });
+        let (addr, stop) = serve_state(open).await;
+        let client = reqwest::Client::new();
+        let get = |path: &str| client.get(format!("http://{addr}{path}"));
+
+        // A program on this computer: as before.
+        assert_eq!(get("/v1/sessions").send().await.unwrap().status(), 200);
+        assert_eq!(get("/v1/sessions").header("Origin", "http://localhost:5173").send().await.unwrap().status(), 200);
+        // A page of another site, open in the user's browser. It could start a session and run commands.
+        let page = client.post(format!("http://{addr}/v1/sessions")).header("Origin", "https://evil.example").header("Content-Type", "text/plain").body(r#"{"mode":"full"}"#).send().await.unwrap();
+        assert_eq!(page.status(), 403);
+        assert!(page.text().await.unwrap().contains("web pages of other sites"));
+        assert_eq!(client.request(reqwest::Method::OPTIONS, format!("http://{addr}/v1/sessions")).header("Origin", "https://evil.example").send().await.unwrap().status(), 403, "the browser's question beforehand is refused too");
+        // A page that gave its own name this computer's address.
+        assert_eq!(get("/v1/sessions").header("Host", format!("evil.example:{}", addr.port())).send().await.unwrap().status(), 403);
+        assert_eq!(get("/v1/health").header("Host", "evil.example").send().await.unwrap().status(), 403);
+        // A signed webhook is another matter: it proves itself, and comes under whatever name the tunnel has.
+        let hook = client.post(format!("http://{addr}/v1/webhooks/none")).header("Host", "my-tunnel.example").body("{}").send().await.unwrap();
+        assert_eq!(hook.status(), 404, "an unknown workflow, not a refused caller");
+        for (name, local) in [("127.0.0.1:8080", true), ("localhost", true), ("[::1]:9000", true), ("LOCALHOST:1", true), ("127.0.0.1.evil.example", false), ("evil.example:127", false), ("localhost.evil.example:80", false), ("", false)] {
+            assert_eq!(is_this_computer(name), local, "{name}");
+        }
+        stop.cancel();
+
+        // With a token: anyone may ask whether it is up, and only who has the token is told the folder.
+        let closed = Arc::new(ServerState { cwd: root.clone(), token: Some("tok-1".into()), sessions: Sessions::default(), started: Instant::now(), webhook_dry_dispatch: true });
+        let (addr, stop) = serve_state(closed).await;
+        let health: Value = client.get(format!("http://{addr}/v1/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["ok"], true);
+        assert!(health.get("cwd").is_none(), "{health}");
+        let health: Value = client.get(format!("http://{addr}/v1/health")).bearer_auth("tok-1").send().await.unwrap().json().await.unwrap();
+        assert!(health["cwd"].is_string(), "{health}");
+        // A token is its own proof: a page of another site that has it is answered, under any name.
+        assert_eq!(client.get(format!("http://{addr}/v1/sessions")).bearer_auth("tok-1").header("Origin", "https://app.example").header("Host", "api.example").send().await.unwrap().status(), 200);
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn waiting_returns_the_right_turn_and_hands_a_question_to_the_caller() {
+        let root = std::env::temp_dir().join(format!("lscode-serve-wait-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (s, mut commands) = made_session("w-1", &root);
+
+        // A turn is running when the message comes. Its end is not the answer to this message.
+        happen(&s, Event::TurnStarted);
+        happen(&s, Event::Text("the answer to an earlier message".into()));
+        let waiting = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move { wait_for_turn(&s, "w-1", &json!({ "timeout_secs": 20 }), Some("what is 6 times 7?")).await })
+        };
+        assert!(matches!(commands.recv().await, Some(Command::Submit(t)) if t == "what is 6 times 7?"));
+        happen(&s, Event::Text(" ...and its last words".into()));
+        happen(&s, Event::TurnFinished(TurnEnd::Done));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the earlier turn's end was taken for this message's");
+        happen(&s, Event::UserMessage("what is 6 times 7?".into()));
+        happen(&s, Event::TurnStarted);
+        happen(&s, Event::Text("42".into()));
+        happen(&s, Event::TurnFinished(TurnEnd::Done));
+        let (code, out) = waiting.await.unwrap();
+        assert_eq!((code, out["status"].as_str(), out["answer"].as_str()), (200, Some("done"), Some("42")), "{out}");
+
+        // A turn that asks for a yes. The caller is told, instead of sitting out the time.
+        let waiting = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move { wait_for_turn(&s, "w-1", &json!({ "timeout_secs": 20 }), Some("delete the build folder")).await })
+        };
+        assert!(matches!(commands.recv().await, Some(Command::Submit(_))));
+        happen(&s, Event::UserMessage("delete the build folder".into()));
+        happen(&s, Event::TurnStarted);
+        happen(&s, Event::PermissionNeeded { id: 7, summary: "Run rm -rf build".into(), detail: Some("rm -rf build".into()), access: crate::tools::Access::Shell, call: None, guarded: false });
+        let (_, out) = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("answers at once").unwrap();
+        assert_eq!(out["status"], "needs_input", "{out}");
+        assert_eq!((out["pending"]["kind"].as_str(), out["pending"]["id"].as_u64(), out["pending"]["summary"].as_str()), (Some("permission"), Some(7), Some("Run rm -rf build")));
+        assert!(out["next"].as_str().unwrap().contains("/v1/sessions/w-1/wait"));
+        // Asked again before answering: the same question, at once.
+        let (_, again) = wait_for_turn(&s, "w-1", &json!({}), None).await;
+        assert_eq!((again["status"].as_str(), again["pending"]["id"].as_u64()), (Some("needs_input"), Some(7)), "{again}");
+        // Answered (as POST /permissions does), then the rest is waited for.
+        s.shared.lock().unwrap().pending = None;
+        let rest = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move { wait_for_turn(&s, "w-1", &json!({ "timeout_secs": 20 }), None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        happen(&s, Event::Text("Deleted build.".into()));
+        happen(&s, Event::TurnFinished(TurnEnd::Done));
+        let (_, out) = rest.await.unwrap();
+        assert_eq!((out["status"].as_str(), out["answer"].as_str()), (Some("done"), Some("Deleted build.")), "{out}");
+        // Nothing under way: said so at once.
+        assert_eq!(wait_for_turn(&s, "w-1", &json!({}), None).await.1["status"], "idle");
+        // "on_question": "wait" keeps waiting through a question, for whoever else answers it.
+        let patient = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move { wait_for_turn(&s, "w-1", &json!({ "timeout_secs": 20, "on_question": "wait" }), Some("ask me")).await })
+        };
+        assert!(matches!(commands.recv().await, Some(Command::Submit(_))));
+        happen(&s, Event::TurnStarted);
+        happen(&s, Event::Question { id: 8, question: "Which one?".into(), options: vec!["a".into(), "b".into()] });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!patient.is_finished());
+        happen(&s, Event::Text("Took a.".into()));
+        happen(&s, Event::TurnFinished(TurnEnd::Done));
+        assert_eq!(patient.await.unwrap().1["answer"], "Took a.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_ends_its_streams_and_idle_sessions_are_let_go() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-serve-close-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sessions = Sessions::default();
+        let (s, _commands) = made_session("c-1", &root);
+        sessions.lock().unwrap().insert("c-1".into(), Arc::clone(&s));
+        let state = Arc::new(ServerState { cwd: root.clone(), token: Some("tok".into()), sessions: sessions.clone(), started: Instant::now(), webhook_dry_dispatch: true });
+        let (addr, stop) = serve_state(state).await;
+
+        // A reader in the middle of an answer comes back: it is sent the rest, not the start again.
+        happen(&s, Event::Text("Hello".into()));
+        happen(&s, Event::Text(", wor".into()));
+        happen(&s, Event::Text("ld.".into()));
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(b"GET /v1/sessions/c-1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\nLast-Event-ID: 2\r\n\r\n").await.unwrap();
+        let mut seen = String::new();
+        let mut buf = vec![0u8; 4096];
+        for _ in 0..10 {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(300), raw.read(&mut buf)).await {
+                if n == 0 { break; }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if seen.contains("ld.") { break; }
+            }
+        }
+        assert!(seen.contains(r#"data: {"text":"ld."}"#) || seen.contains(r#""ld.""#), "{seen}");
+        assert!(!seen.contains("Hello"), "what the reader had is not sent again: {seen}");
+
+        // The session is closed. The reader's stream ends; it used to stay open, holding the session.
+        let closed = reqwest::Client::new().delete(format!("http://{addr}/v1/sessions/c-1")).bearer_auth("tok").send().await.unwrap();
+        assert_eq!(closed.status(), 200);
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match raw.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the stream of a closed session ends");
+        assert!(s.shared.lock().unwrap().ended);
+
+        // Sessions nobody uses are let go; one that is at work, or waits for an answer, or is read, is kept.
+        let add = |id: &str, f: &dyn Fn(&mut crate::daemon::Shared)| {
+            let (s, commands) = made_session(id, &root);
+            std::mem::forget(commands);
+            {
+                let mut sh = s.shared.lock().unwrap();
+                sh.last_active = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap();
+                f(&mut sh);
+            }
+            sessions.lock().unwrap().insert(id.into(), s);
+        };
+        add("unused", &|_| {});
+        add("working", &|sh| sh.busy = true);
+        add("asking", &|sh| sh.pending = Some(1));
+        add("over", &|sh| { sh.ended = true; sh.last_active = Instant::now(); });
+        add("fresh", &|sh| sh.last_active = Instant::now());
+        let (reader, _keep) = mpsc::unbounded_channel();
+        add("read", &move |sh| sh.subs.push(reader.clone()));
+        assert_eq!(drop_idle_sessions(&sessions, Duration::from_secs(600)), 2);
+        let mut left: Vec<String> = sessions.lock().unwrap().keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["asking", "fresh", "read", "working"]);
+        stop.cancel();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn wave6_sse_last_event_id_replay_and_jsonrpc_batch_endpoints() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -2013,6 +2865,7 @@ mod tests {
             title: "SSE Test".into(),
             last_active: Instant::now(),
             ended: false,
+            cuts: Default::default(),
             current: Default::default(),
         }));
         let startup_meta = Arc::new(std::sync::Mutex::new(crate::daemon::AttachedStartup {
@@ -2044,13 +2897,14 @@ mod tests {
             webhook_dry_dispatch: true,
         });
         let stop_c = stop.clone();
+        let state_srv = Arc::clone(&state);
         let srv = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = stop_c.cancelled() => break,
                     acc = listener.accept() => {
                         let Ok((stream, _)) = acc else { continue };
-                        let st = Arc::clone(&state);
+                        let st = Arc::clone(&state_srv);
                         let cs = stop_c.clone();
                         tokio::spawn(async move { let _ = handle_connection(stream, st, cs).await; });
                     }
@@ -2097,6 +2951,67 @@ mod tests {
         assert_eq!(arr[0]["result"]["ok"], true);
         assert!(arr[1]["result"]["schedules"].is_array());
         assert!(arr[2]["result"]["proposals"].is_array());
+
+        // 3. SSE with `?after=live` skips prior events (ev-one..ev-three) and streams only new ones.
+        let mut live_raw = TcpStream::connect(addr).await.unwrap();
+        let live_req = "GET /v1/sessions/sse-1/events?after=live HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer w6-tok-999\r\n\r\n";
+        live_raw.write_all(live_req.as_bytes()).await.unwrap();
+        let mut live_buf = vec![0u8; 4096];
+        let mut live_out = String::new();
+        for _ in 0..5 {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(200), live_raw.read(&mut live_buf)).await {
+                if n == 0 { break; }
+                live_out.push_str(&String::from_utf8_lossy(&live_buf[..n]));
+                if live_out.contains(": live") { break; }
+            }
+        }
+        assert!(live_out.contains("retry: 2000"), "{live_out}");
+        assert!(!live_out.contains("ev-one") && !live_out.contains("ev-two") && !live_out.contains("ev-three"), "live stream must skip history: {live_out}");
+        {
+            let sess = state.sessions.lock().unwrap().get("sse-1").cloned().unwrap();
+            let mut sh = sess.shared.lock().unwrap();
+            sh.seq = 4;
+            let ev4 = Arc::new(Event::Notice("ev-four".into()));
+            sh.log.push((4, Arc::clone(&ev4)));
+            sh.subs.retain(|tx| tx.send((4, Arc::clone(&ev4))).is_ok());
+        }
+        for _ in 0..5 {
+            if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(300), live_raw.read(&mut live_buf)).await {
+                if n == 0 { break; }
+                live_out.push_str(&String::from_utf8_lossy(&live_buf[..n]));
+                if live_out.contains("ev-four") { break; }
+            }
+        }
+        assert!(live_out.contains("id: 4") && live_out.contains("ev-four"), "{live_out}");
+
+        // 4. Quoted cron example from help succeeds (not HTTP 400).
+        let sched_res = client
+            .post(format!("http://{addr}/v1/schedules"))
+            .bearer_auth("w6-tok-999")
+            .json(&json!({ "when": "cron \"0 9 * * 1-5\"", "task": "weekday digest" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sched_res.status().as_u16(), 201, "quoted cron from help must return 201");
+
+        // 5. OpenAPI 3.1 spec defines components.schemas and responses/requestBody schemas on every operation.
+        let spec = openapi_spec();
+        assert!(spec["components"]["schemas"].as_object().is_some_and(|s| s.len() >= 20));
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            for (method, op) in item.as_object().unwrap() {
+                let responses = op["responses"].as_object().unwrap_or_else(|| panic!("{method} {path} missing responses"));
+                assert!(!responses.is_empty(), "{method} {path} has empty responses");
+                let has_2xx = responses.keys().any(|k| k.starts_with('2'));
+                assert!(has_2xx, "{method} {path} missing 2xx response");
+                for (code, resp) in responses {
+                    let content = resp["content"].as_object().unwrap_or_else(|| panic!("{method} {path} {code} missing content"));
+                    assert!(content.values().all(|c| c.get("schema").is_some()), "{method} {path} {code} missing schema");
+                }
+                if let Some(rb) = op.get("requestBody") {
+                    assert!(rb["content"]["application/json"].get("schema").is_some(), "{method} {path} requestBody missing schema");
+                }
+            }
+        }
 
         stop.cancel();
         let _ = srv.await;

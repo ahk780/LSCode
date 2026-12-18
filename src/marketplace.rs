@@ -2504,10 +2504,58 @@ pub fn install_plugin_from_preview(
         prepared_mcps.push((m.name.clone(), scfg));
     }
 
+    let prepared_mcps: Vec<(String, ServerConfig)> = prepared_mcps
+        .into_iter()
+        .map(|(mname, scfg)| (if crate::mcp::valid_name(&mname) { mname } else { mcp_slug(&preview.item.name) }, scfg))
+        .collect();
+
+    // Nothing of the user's own is replaced. An install used to write over a skill, command, agent
+    // or MCP server that happened to have the same name, and then counted it as the plugin's:
+    // removing the plugin deleted it. What an earlier install of this same plugin put there is its
+    // own, and is renewed.
+    let own = load_state().plugins.get(&preview.item.id).cloned().filter(|p| plugin_base_dir(p) == base_root);
+    let mine = |list: fn(&InstalledPlugin) -> &Vec<String>, name: &str| own.as_ref().is_some_and(|p| list(p).iter().any(|x| x.eq_ignore_ascii_case(name)));
+    let mut in_the_way: Vec<String> = Vec::new();
+    if !prepared_mcps.is_empty() {
+        let have = McpConfig::read()?;
+        for (name, _) in &prepared_mcps {
+            if have.servers.contains_key(name) && !mine(|p| &p.mcp_servers, name) {
+                in_the_way.push(format!("the MCP server \"{name}\""));
+            }
+        }
+    }
+    for sk in &preview.skills {
+        if let Some(slug) = sanitize_path_segment(&sk.slug) {
+            if base_root.join("skills").join(&slug).exists() && !mine(|p| &p.skills, &slug) {
+                in_the_way.push(format!("the skill \"{slug}\""));
+            }
+        }
+    }
+    for (folder, what, docs, list) in [
+        ("commands", "the command", &preview.commands, (|p| &p.commands) as fn(&InstalledPlugin) -> &Vec<String>),
+        ("agents", "the agent", &preview.agents, |p| &p.agents),
+    ] {
+        for doc in docs {
+            if let Some(slug) = sanitize_path_segment(&doc.slug) {
+                let dir = base_root.join(folder);
+                if (dir.join(format!("{slug}.md")).exists() || dir.join(format!("{slug}.md.disabled")).exists()) && !mine(list, &slug) {
+                    in_the_way.push(format!("{what} \"{slug}\""));
+                }
+            }
+        }
+    }
+    if !in_the_way.is_empty() {
+        return Err(format!(
+            "Not installed: you already have {}. Installing would replace {}, and removing the plugin later would delete {}. Rename or remove yours first, then install again.",
+            in_the_way.join(", "),
+            if in_the_way.len() == 1 { "it" } else { "them" },
+            if in_the_way.len() == 1 { "it" } else { "them" },
+        ));
+    }
+
     if !prepared_mcps.is_empty() {
         let mut mcp_cfg = McpConfig::read()?;
-        for (mname, scfg) in prepared_mcps {
-            let final_name = if crate::mcp::valid_name(&mname) { mname } else { mcp_slug(&preview.item.name) };
+        for (final_name, scfg) in prepared_mcps {
             mcp_cfg.servers.insert(final_name.clone(), scfg);
             owned_mcps.push(final_name);
         }
@@ -3136,7 +3184,25 @@ mod tests {
             security: SecurityReport::compute(Vec::new(), Vec::new()),
         };
 
+        // The user has a command and a skill of their own under the same names. Nothing is written
+        // over them and nothing else of the plugin is put in: the install says what is in the way.
+        std::fs::create_dir_all(home.join("commands")).unwrap();
+        std::fs::create_dir_all(home.join("skills/demo-skill")).unwrap();
+        std::fs::write(home.join("commands/demo-cmd.md"), "my own command").unwrap();
+        std::fs::write(home.join("skills/demo-skill/SKILL.md"), "my own skill").unwrap();
+        let refused = install_plugin_from_preview(&preview, "personal", &home, &BTreeMap::new(), &BTreeMap::new()).unwrap_err();
+        assert!(refused.contains("the skill \"demo-skill\"") && refused.contains("the command \"demo-cmd\""), "{refused}");
+        assert_eq!(std::fs::read_to_string(home.join("commands/demo-cmd.md")).unwrap(), "my own command");
+        assert_eq!(std::fs::read_to_string(home.join("skills/demo-skill/SKILL.md")).unwrap(), "my own skill");
+        assert!(!home.join("agents/demo-agent.md").exists() && !McpConfig::load().servers.contains_key("demo-mcp"), "nothing was half installed");
+        assert!(load_state().plugins.is_empty());
+        std::fs::remove_file(home.join("commands/demo-cmd.md")).unwrap();
+        std::fs::remove_dir_all(home.join("skills/demo-skill")).unwrap();
+
         let installed = install_plugin_from_preview(&preview, "personal", &home, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        // The same plugin again (an update): what it put there itself is renewed, not refused.
+        let again = install_plugin_from_preview(&preview, "personal", &home, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(again.commands, installed.commands);
         assert_eq!(installed.mcp_servers, vec!["demo-mcp"]);
         assert_eq!(installed.skills, vec!["demo-skill"]);
         assert_eq!(installed.commands, vec!["demo-cmd"]);

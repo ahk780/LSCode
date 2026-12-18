@@ -228,6 +228,12 @@ pub struct CliCaps {
     pub supports_auto: bool,
     #[serde(default)]
     pub supports_additional_mcp_config: bool,
+    #[serde(default)]
+    pub supports_system_prompt_file: bool,
+    #[serde(default)]
+    pub supports_allow_bypass: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_aliases: Vec<String>,
 }
 
 /// One dynamically discovered (or user-pinned) model exposed by a connected subscription.
@@ -639,6 +645,15 @@ fn read_disk_cache_items(path: &Path) -> Option<Vec<DetectedSub>> {
     let cfg = load_config();
     for s in disk.items.iter_mut() {
         if let Some(kind) = SubKind::from_id(&s.id) {
+            #[cfg(not(test))]
+            if kind == SubKind::Claude && s.installed && s.models.iter().filter(|m| !m.custom).count() <= 4 {
+                if let Some(home) = dirs::home_dir() {
+                    let catalog = load_claude_catalog_models_in(&home, &s.cli_caps);
+                    if !catalog.is_empty() {
+                        s.models = build_claude_models_list(&s.cli_caps, &[], catalog);
+                    }
+                }
+            }
             append_custom_models(&mut s.models, kind, &cfg, &s.cli_caps);
             apply_config_state(s, kind, &cfg);
             refresh_sub_cap_flags(s);
@@ -1051,7 +1066,7 @@ fn placeholder_sub(kind: SubKind, cfg: &SubConfig) -> DetectedSub {
 
 fn default_efforts_for(kind: SubKind) -> Vec<String> {
     match kind {
-        SubKind::Claude => vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        SubKind::Claude => vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
         SubKind::Antigravity => vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
         SubKind::Codex => vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
         SubKind::Copilot => vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
@@ -1581,7 +1596,7 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
                 sub.auth_method = "ANTHROPIC_API_KEY".to_string();
                 sub.plan_label = "API Key".to_string();
             }
-            sub.models = default_models_for(kind, &sub.cli_caps);
+            sub.models = discover_claude_models(&sub.cli_caps);
         }
 
         SubKind::Antigravity => {
@@ -1835,23 +1850,85 @@ pub fn parse_cli_help(help: &str) -> CliCaps {
     let supports_ephemeral = low.contains("--ephemeral");
     let supports_auto = low.contains(" --auto") || low.contains("\n      --auto") || low.contains("\n  --auto");
     let supports_additional_mcp_config = low.contains("--additional-mcp-config");
+    let supports_system_prompt_file = low.contains("--system-prompt-file") || low.contains("--system-prompt[-file]");
+    let supports_allow_bypass = low.contains("--allow-dangerously-skip-permissions");
 
-    // Extract inline effort choices like `(none|low|medium|high|xhigh|max)` or `(low, medium, high, max)`.
+    // Collect an option line together with its indented continuation lines so wrapped help blocks
+    // (e.g. Claude Code's `--effort <level>\n  (low, medium, high, xhigh, max)` and `--model <model>`)
+    // are parsed accurately across CLI versions.
+    let lines: Vec<&str> = help.lines().collect();
+    let option_block = |flag: &str| -> String {
+        let mut out = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line.to_ascii_lowercase().contains(flag) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(line.trim());
+                for cont in lines.iter().skip(i + 1) {
+                    let ct = cont.trim();
+                    if ct.is_empty() || ct.starts_with('-') {
+                        break;
+                    }
+                    // Stop if another option header starts on this line (e.g. `  -m, --model`).
+                    let lead = cont.len().saturating_sub(cont.trim_start().len());
+                    if lead < 10 {
+                        break;
+                    }
+                    out.push(' ');
+                    out.push_str(ct);
+                }
+            }
+        }
+        out
+    };
+
+    // Extract inline effort choices like `(none|low|medium|high|xhigh|max)` or `(low, medium, high, xhigh, max)`.
     let mut effort_choices = Vec::new();
-    for line in help.lines() {
-        if line.to_ascii_lowercase().contains("--effort") {
-            let known = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
-            if let (Some(open), Some(close)) = (line.rfind('('), line.rfind(')')) {
-                if close > open {
-                    let inside = &line[open + 1..close];
-                    for part in inside.split(['|', ',', '/', ' ']) {
-                        let tok = part.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
-                        if known.contains(&tok.as_str()) && !effort_choices.contains(&tok) {
-                            effort_choices.push(tok);
+    let effort_text = option_block("--effort");
+    if !effort_text.is_empty() {
+        let known = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+        let mut rest = effort_text.as_str();
+        while let Some(open) = rest.find('(') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find(')') else { break };
+            let inside = &after[..close];
+            for part in inside.split(['|', ',', '/', ' ']) {
+                let tok = part.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+                if known.contains(&tok.as_str()) && !effort_choices.contains(&tok) {
+                    effort_choices.push(tok);
+                }
+            }
+            rest = &after[close + 1..];
+        }
+    }
+
+    // Extract single-quoted model aliases mentioned in `--model` help (e.g. `'fable', 'opus', or 'sonnet'`).
+    let mut model_aliases = Vec::new();
+    let model_text = option_block("--model");
+    if !model_text.is_empty() {
+        let bytes = model_text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                if prev_ok {
+                    if let Some(rel_end) = model_text[i + 1..].find('\'') {
+                        let cand = model_text[i + 1..i + 1 + rel_end].trim();
+                        if (2..=24).contains(&cand.len())
+                            && cand.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                            && cand.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                            && !matches!(cand, "default" | "auto" | "none" | "model" | "name" | "latest")
+                            && !model_aliases.iter().any(|a: &String| a == cand)
+                        {
+                            model_aliases.push(cand.to_string());
                         }
+                        i += rel_end + 2;
+                        continue;
                     }
                 }
             }
+            i += 1;
         }
     }
 
@@ -1868,6 +1945,9 @@ pub fn parse_cli_help(help: &str) -> CliCaps {
         supports_ephemeral,
         supports_auto,
         supports_additional_mcp_config,
+        supports_system_prompt_file,
+        supports_allow_bypass,
+        model_aliases,
     }
 }
 
@@ -2401,6 +2481,383 @@ struct ClaudeAuthInfo {
     plan_label: String,
 }
 
+struct ClaudeCatalogEntry {
+    id: String,
+    name: String,
+    description: String,
+    section: String,
+    family: String,
+    context_length: u64,
+    max_output_tokens: u64,
+    vision: bool,
+    video: bool,
+    audio: bool,
+    reasoning: bool,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+}
+
+/// Parses Claude Code's cached account model catalog JSON (`~/.claude/cache/model-catalog/*-cc.json`),
+/// skipping disabled and deprecated entries and preserving exact context windows, outputs, efforts,
+/// and capabilities with zero hardcoded model versions.
+fn parse_claude_catalog_json(raw: &str, caps: &CliCaps) -> Vec<ClaudeCatalogEntry> {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = v
+        .pointer("/catalog/config/models")
+        .or_else(|| v.pointer("/config/models"))
+        .or_else(|| v.get("models"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let fallback_efforts = if !caps.effort_choices.is_empty() {
+        caps.effort_choices.clone()
+    } else {
+        default_efforts_for(SubKind::Claude)
+    };
+    let mut main_entries = Vec::new();
+    let mut overflow_entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for item in arr {
+        if item.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let section = item.get("section").and_then(Value::as_str).unwrap_or("main").trim().to_ascii_lowercase();
+        if section == "deprecated" {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let raw_name = item.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let display_name = if raw_name.is_empty() {
+            prettify_model_name(id)
+        } else if raw_name.to_ascii_lowercase().starts_with("claude") {
+            raw_name.to_string()
+        } else {
+            format!("Claude {raw_name}")
+        };
+        let description = item.get("description").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+        let rt = item.get("runtime");
+        let family = rt
+            .and_then(|r| r.get("family"))
+            .and_then(Value::as_str)
+            .or_else(|| item.get("short_name").and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                id.strip_prefix("claude-")
+                    .unwrap_or(id)
+                    .split('-')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            });
+        let context_length = rt.and_then(|r| r.get("max_input_tokens")).and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(200_000);
+        let max_output_tokens = rt.and_then(|r| r.get("max_output_tokens")).and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(64_000);
+
+        let mut efforts: Vec<String> = rt
+            .and_then(|r| r.get("effort_levels"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if efforts.is_empty() {
+            efforts = item
+                .pointer("/thinking/effort_options")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|o| o.get("id").and_then(Value::as_str))
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        // Only fall back to default efforts when the model omits an explicit runtime block or advertises thinking.
+        let has_thinking = item.get("thinking").is_some_and(|t| !t.is_null());
+        if efforts.is_empty() && (rt.is_none() || has_thinking) {
+            efforts = fallback_efforts.clone();
+        }
+        let default_effort = rt
+            .and_then(|r| r.get("default_effort"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && efforts.iter().any(|e| e == s))
+            .or_else(|| {
+                ["medium", "high", "low"]
+                    .iter()
+                    .find(|e| efforts.iter().any(|x| x == *e))
+                    .map(|s| (*s).to_string())
+            });
+
+        let has_cap = |key: &str| -> bool {
+            if item.pointer(&format!("/capabilities/{key}")).and_then(Value::as_bool) == Some(true) {
+                return true;
+            }
+            rt.and_then(|r| r.get("capabilities"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|c| c == key))
+        };
+        let vision = item.pointer("/capabilities/mm_images").and_then(Value::as_bool).unwrap_or_else(|| has_cap("mm_images") || rt.is_none());
+        let video = has_cap("mm_video");
+        let audio = has_cap("mm_audio");
+        let reasoning = has_thinking || !efforts.is_empty();
+
+        let entry = ClaudeCatalogEntry {
+            id: id.to_string(),
+            name: display_name,
+            description,
+            section: section.clone(),
+            family,
+            context_length,
+            max_output_tokens,
+            vision,
+            video,
+            audio,
+            reasoning,
+            efforts,
+            default_effort,
+        };
+        if section == "main" {
+            main_entries.push(entry);
+        } else {
+            overflow_entries.push(entry);
+        }
+    }
+    main_entries.extend(overflow_entries);
+    main_entries
+}
+
+/// Reads the newest Claude Code `*-cc.json` catalog under `<home>/.claude/cache/model-catalog`.
+fn load_claude_catalog_models_in(home: &Path, caps: &CliCaps) -> Vec<ClaudeCatalogEntry> {
+    let dir = home.join(".claude").join("cache").join("model-catalog");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut best: Option<(u128, std::time::SystemTime, Vec<ClaudeCatalogEntry>)> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if !fname.ends_with("-cc.json") || fname.ends_with(".badges.json") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        if !meta.is_file() || meta.len() > 2_000_000 {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else { continue };
+        let parsed = parse_claude_catalog_json(&raw, caps);
+        if parsed.is_empty() {
+            continue;
+        }
+        let fetched = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("fetchedAt").and_then(Value::as_u64))
+            .map(u128::from)
+            .unwrap_or(0);
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let replace = match &best {
+            None => true,
+            Some((bf, bm, _)) => fetched > *bf || (fetched == *bf && mtime > *bm),
+        };
+        if replace {
+            best = Some((fetched, mtime, parsed));
+        }
+    }
+    best.map(|(_, _, list)| list).unwrap_or_default()
+}
+
+fn build_claude_models_list(caps: &CliCaps, extra_aliases: &[String], catalog: Vec<ClaudeCatalogEntry>) -> Vec<DiscoveredModel> {
+    if catalog.is_empty() && extra_aliases.is_empty() && caps.model_aliases.is_empty() {
+        return default_models_for(SubKind::Claude, caps);
+    }
+    let fallback_efforts = if !caps.effort_choices.is_empty() {
+        caps.effort_choices.clone()
+    } else {
+        default_efforts_for(SubKind::Claude)
+    };
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    // 1. Evergreen `default` entry enriched from the primary main catalog model when available.
+    let primary = catalog.iter().find(|e| e.section == "main").or_else(|| catalog.first());
+    let default_ctx = primary.map(|e| e.context_length).unwrap_or(200_000);
+    let default_max_out = primary.map(|e| e.max_output_tokens).unwrap_or(64_000);
+    let default_efforts = primary
+        .filter(|e| !e.efforts.is_empty())
+        .map(|e| e.efforts.clone())
+        .unwrap_or_else(|| fallback_efforts.clone());
+    out.push(DiscoveredModel {
+        id: "sub:claude/default".into(),
+        cli_model: String::new(),
+        name: "Claude Code · Default".into(),
+        description: "Follows your Claude Code CLI's active default model automatically.".into(),
+        context_length: default_ctx,
+        max_output_tokens: default_max_out,
+        vision: true,
+        video: primary.is_some_and(|e| e.video),
+        audio: primary.is_some_and(|e| e.audio),
+        reasoning: true,
+        efforts: default_efforts,
+        default_effort: primary.and_then(|e| e.default_effort.clone()).or_else(|| Some("medium".into())),
+        effort_models: BTreeMap::new(),
+        custom: false,
+    });
+    seen_ids.insert("sub:claude/default".to_string());
+
+    // 2. Concrete `main` catalog models first (e.g. Claude Opus 5.5, Claude Fable 5.2, Sonnet 5.5, Haiku 5.5).
+    for e in catalog.iter().filter(|e| e.section == "main") {
+        let id = format!("sub:claude/{}", e.id);
+        if seen_ids.insert(id.clone()) {
+            let desc = if e.description.is_empty() {
+                "Via your Claude Code subscription.".to_string()
+            } else {
+                format!("{} · Via your Claude Code subscription.", e.description)
+            };
+            out.push(DiscoveredModel {
+                id,
+                cli_model: e.id.clone(),
+                name: e.name.clone(),
+                description: desc,
+                context_length: e.context_length,
+                max_output_tokens: e.max_output_tokens,
+                vision: e.vision,
+                video: e.video,
+                audio: e.audio,
+                reasoning: e.reasoning,
+                efforts: e.efforts.clone(),
+                default_effort: e.default_effort.clone(),
+                effort_models: BTreeMap::new(),
+                custom: false,
+            });
+        }
+    }
+
+    // 3. Evergreen family aliases (keeps saved sessions & pins like `sub:claude/opus`, `sub:claude/sonnet`,
+    //    `sub:claude/haiku`, and adds newly discovered families like `sub:claude/fable`).
+    let mut families: Vec<String> = Vec::new();
+    let mut push_family = |f: &str| {
+        let clean = f.trim().to_ascii_lowercase();
+        if !clean.is_empty() && !families.iter().any(|x| x == &clean) {
+            families.push(clean);
+        }
+    };
+    for e in catalog.iter().filter(|e| e.section == "main") {
+        push_family(&e.family);
+    }
+    for a in &caps.model_aliases {
+        push_family(a);
+    }
+    for a in extra_aliases {
+        push_family(a);
+    }
+    for base in ["opus", "sonnet", "haiku"] {
+        push_family(base);
+    }
+
+    let has_catalog = !catalog.is_empty();
+    for fam in families {
+        let id = format!("sub:claude/{fam}");
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let latest = catalog.iter().find(|e| e.section == "main" && e.family == fam)
+            .or_else(|| catalog.iter().find(|e| e.family == fam));
+        let label = prettify_model_name(&fam);
+        let name = if has_catalog && latest.is_some() {
+            format!("Claude {label} (Latest)")
+        } else {
+            format!("Claude {label}")
+        };
+        let description = match latest {
+            Some(m) => format!("Evergreen {label} alias (currently {}) via your Claude Code subscription.", m.name),
+            None => format!("Evergreen Anthropic {label} alias via your Claude Code subscription."),
+        };
+        let efforts = latest
+            .map(|m| m.efforts.clone())
+            .unwrap_or_else(|| {
+                if fam == "haiku" {
+                    fallback_efforts.iter().filter(|e| e.as_str() != "max").cloned().collect()
+                } else {
+                    fallback_efforts.clone()
+                }
+            });
+        let default_effort = latest
+            .and_then(|m| m.default_effort.clone())
+            .or_else(|| match fam.as_str() {
+                "haiku" => Some("low".into()),
+                "opus" => Some("high".into()),
+                _ => Some("medium".into()),
+            });
+        out.push(DiscoveredModel {
+            id,
+            cli_model: fam,
+            name,
+            description,
+            context_length: latest.map(|m| m.context_length).unwrap_or(200_000),
+            max_output_tokens: latest.map(|m| m.max_output_tokens).unwrap_or(64_000),
+            vision: true,
+            video: latest.is_some_and(|m| m.video),
+            audio: latest.is_some_and(|m| m.audio),
+            reasoning: latest.map(|m| m.reasoning).unwrap_or(true),
+            efforts,
+            default_effort,
+            effort_models: BTreeMap::new(),
+            custom: false,
+        });
+    }
+
+    // 4. Non-deprecated `overflow` (earlier/previous-generation) catalog models.
+    for e in catalog.iter().filter(|e| e.section != "main") {
+        let id = format!("sub:claude/{}", e.id);
+        if seen_ids.insert(id.clone()) {
+            let desc = if e.description.is_empty() {
+                "Via your Claude Code subscription.".to_string()
+            } else {
+                format!("{} · Via your Claude Code subscription.", e.description)
+            };
+            out.push(DiscoveredModel {
+                id,
+                cli_model: e.id.clone(),
+                name: e.name.clone(),
+                description: desc,
+                context_length: e.context_length,
+                max_output_tokens: e.max_output_tokens,
+                vision: e.vision,
+                video: e.video,
+                audio: e.audio,
+                reasoning: e.reasoning,
+                efforts: e.efforts.clone(),
+                default_effort: e.default_effort.clone(),
+                effort_models: BTreeMap::new(),
+                custom: false,
+            });
+        }
+    }
+
+    out
+}
+
+fn discover_claude_models(caps: &CliCaps) -> Vec<DiscoveredModel> {
+    let catalog = dirs::home_dir()
+        .map(|h| load_claude_catalog_models_in(&h, caps))
+        .unwrap_or_default();
+    build_claude_models_list(caps, &[], catalog)
+}
+
 fn parse_claude_auth_status(raw: &str) -> Option<ClaudeAuthInfo> {
     let trimmed = raw.trim();
     let start = trimmed.find('{')?;
@@ -2452,7 +2909,13 @@ fn accepts_effort(kind: SubKind, caps: &CliCaps, level: &str) -> bool {
     match kind {
         SubKind::Kimi | SubKind::Gemini => caps.supports_effort,
         SubKind::OpenCode => caps.supports_variant,
-        SubKind::Claude => matches!(level, "low" | "medium" | "high" | "max"),
+        SubKind::Claude => {
+            if !caps.effort_choices.is_empty() {
+                caps.effort_choices.iter().any(|c| c == level)
+            } else {
+                matches!(level, "low" | "medium" | "high" | "xhigh" | "max")
+            }
+        }
         SubKind::Antigravity => matches!(level, "none" | "low" | "medium" | "high" | "xhigh" | "max"),
         _ => true,
     }
@@ -3683,7 +4146,7 @@ pub fn build_turn_invocation_with_bridge(
             if !target_model.is_empty() {
                 args.extend(["--model".into(), target_model]);
             }
-            if let Some(e) = eff.filter(|e| matches!(*e, "low" | "medium" | "high" | "max")) {
+            if let Some(e) = eff.filter(|e| accepts_effort(SubKind::Claude, cli_caps, e) || model.efforts.iter().any(|m| m == e)) {
                 args.extend(["--effort".into(), e.into()]);
             }
             if let Some(sid) = resume {
@@ -3696,6 +4159,11 @@ pub fn build_turn_invocation_with_bridge(
                     // Full LS Code harness: disable Claude Code's built-in tools so EVERY tool call
                     // executes live inside LS Code's own Engine (real Ask prompts, diffs, checkpoints,
                     // saved servers, databases, browser, channels, memory, skills, MCP, and plugins).
+                    // Because `--tools ""` removes all built-in CLI tools and `--strict-mcp-config`
+                    // loads ONLY LS Code's bridge (where LS Code's Engine strictly enforces Plan, Ask,
+                    // Auto-edit, Full, RuleSet, Guard, and hooks), bypass Claude Code's own headless
+                    // permission gate so a user's ~/.claude/settings.json defaultMode cannot silently
+                    // block `mcp__lscode__*` calls before LS Code sees them.
                     args.extend([
                         "--tools".into(),
                         String::new(),
@@ -3704,7 +4172,12 @@ pub fn build_turn_invocation_with_bridge(
                         mcp_path.display().to_string(),
                         "--allowedTools".into(),
                         "mcp__lscode__*".into(),
+                        "--permission-mode".into(),
+                        "bypassPermissions".into(),
                     ]);
+                    if cli_caps.supports_allow_bypass {
+                        args.push("--allow-dangerously-skip-permissions".into());
+                    }
                     if !br.system_context.trim().is_empty() {
                         let clipped = tools::clip(br.system_context.trim(), 12_000);
                         args.extend(["--system-prompt".into(), clipped]);
@@ -3807,11 +4280,14 @@ pub fn build_turn_invocation_with_bridge(
                     // Auto-approve LS Code's bridge MCP tools inside Codex's non-interactive exec
                     // runner so Codex forwards them straight to LS Code's live Engine (where LS Code
                     // enforces Plan/Ask/AutoEdit/Full and pops real interactive Ask prompts!).
-                    for tname in br.tool_names.iter().take(64) {
-                        args.extend([
-                            "-c".into(),
-                            format!("mcp_servers.lscode.tools.{}.approval_mode=\"approve\"", toml_key_segment(tname)),
-                        ]);
+                    let mut approve_bytes = 0usize;
+                    for tname in br.tool_names.iter().take(180) {
+                        let entry = format!("mcp_servers.lscode.tools.{}.approval_mode=\"approve\"", toml_key_segment(tname));
+                        approve_bytes += entry.len() + 6;
+                        if approve_bytes > 16_000 {
+                            break;
+                        }
+                        args.extend(["-c".into(), entry]);
                     }
                     if mode != PermissionMode::Full {
                         args.extend(["-c".into(), "approvals_reviewer=\"auto_review\"".into()]);
@@ -4059,7 +4535,7 @@ where
         effective_prompt.clone()
     };
 
-    let (args, send_stdin) = build_turn_invocation_with_bridge(
+    let (mut args, send_stdin) = build_turn_invocation_with_bridge(
         route.kind,
         &route.model,
         &route.cli_caps,
@@ -4071,6 +4547,24 @@ where
         bridge,
         mcp_cfg_path.as_deref(),
     );
+
+    // When Claude Code supports `--system-prompt-file`, pass full harness context via a temp file
+    // (up to 48 KB) instead of clipping to 12 KB on argv, avoiding Windows command-line escaping/length limits.
+    if route.kind == SubKind::Claude && !no_tools && route.cli_caps.supports_system_prompt_file {
+        if let Some(br) = bridge.filter(|b| b.full_harness && !b.system_context.trim().is_empty()) {
+            let full_ctx = tools::clip(br.system_context.trim(), 48_000);
+            let sp = std::env::temp_dir().join(format!("lscode-sysprompt-{}.txt", uuid::Uuid::new_v4().simple()));
+            if std::fs::write(&sp, full_ctx).is_ok() {
+                if let Some(pos) = args.iter().position(|a| a == "--system-prompt") {
+                    if pos + 1 < args.len() {
+                        args[pos] = "--system-prompt-file".into();
+                        args[pos + 1] = sp.display().to_string();
+                        temp_files.0.push(sp);
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(windows)]
     if route.kind == SubKind::Antigravity {
@@ -5580,6 +6074,7 @@ mod tests {
         assert!(c_args.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()), "{c_args:?}");
         assert!(c_args.contains(&"--strict-mcp-config".to_string()), "{c_args:?}");
         assert!(c_args.windows(2).any(|w| w[0] == "--allowedTools" && w[1] == "mcp__lscode__*"), "{c_args:?}");
+        assert!(c_args.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions"), "{c_args:?}");
         assert!(c_args.windows(2).any(|w| w[0] == "--system-prompt" && w[1].contains("LS Code")), "{c_args:?}");
 
         // 2. Codex injects `mcp_servers.lscode`, per-tool `approval_mode="approve"`, `notify=[]`, and `approvals_reviewer`.
@@ -5632,5 +6127,137 @@ mod tests {
         assert_eq!(p_codex.edited_paths, vec!["src/main.rs".to_string()]);
         // Only the file_change card should have been emitted, NOT the duplicate `lscode` MCP card.
         assert!(!evs.iter().any(|e| matches!(e, SubEvent::ToolStarted { summary, .. } if summary.contains("server_exec"))));
+    }
+
+    #[test]
+    fn parses_claude_model_catalog_and_wrapped_help_flags() {
+        let help = "\
+  --allow-dangerously-skip-permissions  Enable bypassing all permission checks
+  --bare                                Explicitly provide context via:
+                                        --system-prompt[-file]
+  --effort <level>                      Effort level for the current session
+                                        (low, medium, high, xhigh, max)
+  --model <model>                       Model for the current session. Use an
+                                        alias for the latest model (e.g.
+                                        'fable', 'opus', or 'sonnet') or a
+                                        model's full name.
+  --output-format <format>              (choices: \"text\", \"json\", \"stream-json\")
+";
+        let caps = parse_cli_help(help);
+        assert!(caps.supports_effort);
+        assert!(caps.supports_system_prompt_file);
+        assert!(caps.supports_allow_bypass);
+        assert_eq!(caps.effort_choices, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(caps.model_aliases, vec!["fable", "opus", "sonnet"]);
+        assert!(accepts_effort(SubKind::Claude, &caps, "xhigh"));
+        assert!(!accepts_effort(SubKind::Claude, &caps, "ultra"));
+
+        let catalog_raw = r#"{
+            "version": 2,
+            "fetchedAt": 1797548689814,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "models": [
+                        {
+                            "id": "claude-opus-5-5",
+                            "name": "Opus 5.5",
+                            "short_name": "Opus",
+                            "description": "For complex work",
+                            "section": "main",
+                            "runtime": {
+                                "max_input_tokens": 1000000,
+                                "max_output_tokens": 128000,
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "medium",
+                                "family": "opus",
+                                "capabilities": ["mm_images"]
+                            }
+                        },
+                        {
+                            "id": "claude-fable-5-2",
+                            "name": "Fable 5.2",
+                            "short_name": "Fable",
+                            "description": "For your toughest challenges",
+                            "section": "main",
+                            "runtime": {
+                                "max_input_tokens": 1000000,
+                                "max_output_tokens": 128000,
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "medium",
+                                "family": "fable",
+                                "capabilities": ["mm_images"]
+                            }
+                        },
+                        {
+                            "id": "claude-fable-5-1",
+                            "name": "Fable 5.1",
+                            "section": "overflow",
+                            "runtime": {
+                                "max_input_tokens": 1000000,
+                                "max_output_tokens": 128000,
+                                "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+                                "default_effort": "high",
+                                "family": "fable"
+                            }
+                        },
+                        {
+                            "id": "claude-old-deprecated",
+                            "name": "Old",
+                            "section": "deprecated",
+                            "disabled": true
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let parsed = parse_claude_catalog_json(catalog_raw, &caps);
+        assert_eq!(parsed.len(), 3, "disabled/deprecated model must be skipped");
+        let list = build_claude_models_list(&caps, &[], parsed);
+        let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "sub:claude/default");
+        assert!(ids.contains(&"sub:claude/claude-fable-5-2"), "{ids:?}");
+        assert!(ids.contains(&"sub:claude/claude-opus-5-5"), "{ids:?}");
+        assert!(ids.contains(&"sub:claude/fable"), "{ids:?}");
+        assert!(ids.contains(&"sub:claude/opus"), "{ids:?}");
+        assert!(ids.contains(&"sub:claude/claude-fable-5-1"), "{ids:?}");
+        assert!(!ids.contains(&"sub:claude/claude-old-deprecated"), "{ids:?}");
+        let fable = list.iter().find(|m| m.id == "sub:claude/claude-fable-5-2").unwrap();
+        assert_eq!(fable.name, "Claude Fable 5.2");
+        assert_eq!(fable.context_length, 1_000_000);
+        assert_eq!(fable.max_output_tokens, 128_000);
+        assert!(fable.efforts.contains(&"xhigh".to_string()));
+        let fable_alias = list.iter().find(|m| m.id == "sub:claude/fable").unwrap();
+        assert_eq!(fable_alias.context_length, 1_000_000);
+        assert!(fable_alias.description.contains("Claude Fable 5.2"));
+
+        // Verify `--effort xhigh` and `--allow-dangerously-skip-permissions` are emitted in full-harness mode.
+        let bridge = crate::sub_bridge::BridgeEnv {
+            url: "http://127.0.0.1:45123".into(),
+            token: "tok".into(),
+            lscode_bin: r"C:\bin\lscode.exe".into(),
+            full_harness: true,
+            tool_names: vec!["shell".into()],
+            system_context: "LS Code".into(),
+        };
+        let (args, _) = build_turn_invocation_with_bridge(
+            SubKind::Claude,
+            fable,
+            &caps,
+            "hi",
+            PermissionMode::Ask,
+            Some("xhigh"),
+            None,
+            false,
+            Some(&bridge),
+            Some(Path::new(r"C:\tmp\mcp.json")),
+        );
+        assert!(args.windows(2).any(|w| w[0] == "--effort" && w[1] == "xhigh"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions"), "{args:?}");
+        assert!(args.contains(&"--allow-dangerously-skip-permissions".to_string()), "{args:?}");
+
+        // Fallback when no catalog exists still picks up `fable` alias from `--help`.
+        let fallback = build_claude_models_list(&caps, &[], Vec::new());
+        assert!(fallback.iter().any(|m| m.id == "sub:claude/fable"), "{fallback:?}");
     }
 }

@@ -192,12 +192,35 @@ export class LSCodeClient {
     });
   }
 
-  sendAndWait(sessionId, content, timeoutSecs = 300) {
+  /**
+   * Sends a message and resolves when its turn is over, or when the session needs something:
+   * `status: "needs_input"` with the open question in `pending`. Answer it with
+   * `respondPermission` / `answerQuestion`, then call `waitTurn` for the rest.
+   * `opts.onQuestion: "wait"` keeps waiting instead, for when somebody else answers.
+   */
+  sendAndWait(sessionId, content, timeoutSecs = 300, opts = {}) {
+    const body = { content, wait: true, timeout_secs: timeoutSecs };
+    if (opts.onQuestion) body.on_question = opts.onQuestion;
     return this._request(
       "POST",
       `/v1/sessions/${encodeURIComponent(sessionId)}/messages`,
-      { content, wait: true, timeout_secs: timeoutSecs },
-      { timeoutMs: (timeoutSecs + 15) * 1000 },
+      body,
+      { timeoutMs: (timeoutSecs + 15) * 1000, signal: opts.signal },
+    );
+  }
+
+  /**
+   * Waits for the turn that is under way: after answering a question `sendAndWait` returned
+   * with, or after `sendMessage`. Resolves like `sendAndWait`; `status: "idle"` when nothing runs.
+   */
+  waitTurn(sessionId, timeoutSecs = 300, opts = {}) {
+    const body = { timeout_secs: timeoutSecs };
+    if (opts.onQuestion) body.on_question = opts.onQuestion;
+    return this._request(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(sessionId)}/wait`,
+      body,
+      { timeoutMs: (timeoutSecs + 15) * 1000, signal: opts.signal },
     );
   }
 
@@ -228,32 +251,66 @@ export class LSCodeClient {
     const reconnect = opts.reconnect === true;
     const maxReconnects = opts.maxReconnects ?? 5;
     const retryMs = opts.retryMs ?? 1_500;
-    let attempts = 0;
+    // Tries in a row that brought nothing. Anything the server sends sets it back to none, so a
+    // long-lived stream may reconnect any number of times, and a server that is gone is given up
+    // on after `maxReconnects` tries.
+    let failures = 0;
+    const pause = () =>
+      new Promise((resolve) => {
+        const ms = Math.min(retryMs * 2 ** Math.max(failures - 1, 0), 30_000);
+        const timer = setTimeout(resolve, ms);
+        opts.signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
 
     while (true) {
       const headers = {};
       if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
-      if (lastId) headers["Last-Event-ID"] = lastId;
+      if (lastId && lastId !== "live") headers["Last-Event-ID"] = lastId;
       const qs = lastId ? `?after=${encodeURIComponent(lastId)}` : "";
-      const res = await this._fetch(
-        `${this.baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/events${qs}`,
-        { method: "GET", headers, signal: opts.signal },
-      );
+      let res;
+      try {
+        res = await this._fetch(
+          `${this.baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/events${qs}`,
+          { method: "GET", headers, signal: opts.signal },
+        );
+      } catch (err) {
+        // The server cannot be reached. With `reconnect` this is the very case to try again in:
+        // it used to end the stream at once, so a restart of the server was never ridden out.
+        if (opts.signal?.aborted || !reconnect || failures >= maxReconnects) throw err;
+        failures += 1;
+        await pause();
+        continue;
+      }
       if (!res.ok || !res.body) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // nothing to release
+        }
+        // A session that is gone, or a token that is wrong, stays so however often it is asked.
+        if (reconnect && res.status >= 500 && failures < maxReconnects && !opts.signal?.aborted) {
+          failures += 1;
+          await pause();
+          continue;
+        }
         throw new LSCodeApiError(res.status, `Failed to open SSE stream (HTTP ${res.status})`, null);
       }
-      attempts = 0;
+      if (opts.onOpen) opts.onOpen(res);
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buf = "";
-      let streamClosedNormally = false;
+      let failed = null;
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) {
-            streamClosedNormally = true;
-            break;
-          }
+          if (done) break;
           buf += decoder.decode(value, { stream: true });
           let idx;
           while ((idx = buf.indexOf("\n\n")) !== -1) {
@@ -269,6 +326,7 @@ export class LSCodeClient {
               else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
             }
             if (id && id !== "0") lastId = id;
+            failures = 0;
             if (dataLines.length > 0) {
               const raw = dataLines.join("\n");
               let data = raw;
@@ -282,17 +340,27 @@ export class LSCodeClient {
           }
         }
       } catch (err) {
-        if (opts.signal?.aborted || !reconnect || attempts >= maxReconnects) {
-          throw err;
-        }
+        failed = err;
       } finally {
-        reader.releaseLock();
+        // Also when the caller stops reading before the end: the connection is closed. It was
+        // only let go of, and stayed open on the server for as long as the session lived.
+        try {
+          await reader.cancel();
+        } catch {
+          // already closed
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // already released
+        }
       }
-      if (!reconnect || opts.signal?.aborted || (streamClosedNormally && attempts >= maxReconnects)) {
+      if (opts.signal?.aborted || !reconnect || failures >= maxReconnects) {
+        if (failed) throw failed;
         break;
       }
-      attempts += 1;
-      await new Promise((r) => setTimeout(r, retryMs));
+      failures += 1;
+      await pause();
     }
   }
 
@@ -302,17 +370,59 @@ export class LSCodeClient {
    */
   async collectTurn(sessionId, content, opts = {}) {
     const ctrl = new AbortController();
-    const onAbort = () => ctrl.abort();
-    if (opts.signal) opts.signal.addEventListener("abort", onAbort, { once: true });
+    let finished = false;
+    let sent = false;
+    // The caller gives up: the turn is stopped too. Only the reading stopped before, and the
+    // turn went on working (and spending) on the server with nobody waiting for it.
+    const onAbort = () => {
+      ctrl.abort();
+      if (sent && !finished) this.cancelSession(sessionId).catch(() => {});
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) throw opts.signal.reason ?? new Error("Aborted");
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     let answer = "";
     let clearOnNextText = false;
     const errors = [];
     const events = [];
     let status = "failed";
+    let pending = null;
+    // The same words the HTTP API uses ("budget_reached", not "budgetreached").
+    const ENDS = { Done: "done", Cancelled: "cancelled", BudgetReached: "budget_reached", Failed: "failed" };
+    // A question nobody is set to answer ends the wait with `status: "needs_input"`, unless
+    // `unanswered: "wait"` says somebody else will answer it. It used to wait for ever.
+    const handBack = (kind, payload) => {
+      if (opts.unanswered === "wait") return false;
+      status = "needs_input";
+      pending = { kind, ...payload };
+      finished = true;
+      ctrl.abort();
+      return true;
+    };
+
+    // Default to `after: "live"` so subsequent turns on the same session never replay and resolve
+    // with the previous turn's `text` and `turn_finished` events. Await `onOpen` so the server
+    // attaches the SSE subscriber before `sendMessage` submits the prompt.
+    const cursor = opts.after !== undefined ? opts.after : "live";
+    let resolveOpen;
+    let isOpen = false;
+    const opened = new Promise((r) => {
+      resolveOpen = () => {
+        if (!isOpen) {
+          isOpen = true;
+          r();
+        }
+      };
+    });
 
     const streamPromise = (async () => {
-      for await (const ev of this.streamEvents(sessionId, { signal: ctrl.signal, after: opts.after })) {
+      for await (const ev of this.streamEvents(sessionId, {
+        signal: ctrl.signal,
+        after: cursor,
+        onOpen: resolveOpen,
+      })) {
         events.push(ev);
         if (opts.onEvent) await opts.onEvent(ev);
         if (ev.event === "text" && ev.data && typeof ev.data.Text === "string") {
@@ -328,17 +438,28 @@ export class LSCodeClient {
             answer = "";
             clearOnNextText = false;
           }
-        } else if (ev.event === "permission_needed" && opts.onPermission && ev.data?.PermissionNeeded) {
-          const decision = await opts.onPermission(ev.data.PermissionNeeded);
-          await this.respondPermission(sessionId, ev.data.PermissionNeeded.id, decision);
-        } else if (ev.event === "question" && opts.onQuestion && ev.data?.Question) {
-          const ans = await opts.onQuestion(ev.data.Question);
-          await this.answerQuestion(sessionId, ev.data.Question.id, ans);
+        } else if (ev.event === "permission_needed" && ev.data?.PermissionNeeded) {
+          if (opts.onPermission) {
+            const decision = await opts.onPermission(ev.data.PermissionNeeded);
+            await this.respondPermission(sessionId, ev.data.PermissionNeeded.id, decision);
+          } else if (handBack("permission", ev.data.PermissionNeeded)) {
+            break;
+          }
+        } else if (ev.event === "question" && ev.data?.Question) {
+          if (opts.onQuestion) {
+            const ans = await opts.onQuestion(ev.data.Question);
+            await this.answerQuestion(sessionId, ev.data.Question.id, ans);
+          } else if (handBack("question", ev.data.Question)) {
+            break;
+          }
+        } else if (ev.event === "goal_review" && ev.data?.GoalReview) {
+          if (handBack("goal_review", ev.data.GoalReview)) break;
         } else if (ev.event === "error" && ev.data && typeof ev.data.Error === "string") {
           errors.push(ev.data.Error);
         } else if (ev.event === "turn_finished") {
           const rawEnd = ev.data?.TurnFinished;
-          status = typeof rawEnd === "string" ? rawEnd.toLowerCase() : "done";
+          status = typeof rawEnd === "string" ? (ENDS[rawEnd] ?? rawEnd.toLowerCase()) : "done";
+          finished = true;
           ctrl.abort();
           break;
         }
@@ -346,14 +467,28 @@ export class LSCodeClient {
     })();
 
     try {
+      await Promise.race([opened, streamPromise]);
+      if (!isOpen) {
+        // Stream ended cleanly before delivering response headers (unexpected); avoid hanging.
+        throw new Error("SSE stream closed before opening.");
+      }
       await this.sendMessage(sessionId, content);
+      sent = true;
+      // Given up on while the message was on its way.
+      if (opts.signal?.aborted) this.cancelSession(sessionId).catch(() => {});
       await streamPromise;
     } catch (err) {
-      if (!ctrl.signal.aborted || opts.signal?.aborted) throw err;
+      ctrl.abort();
+      await streamPromise.catch(() => {});
+      if (!finished) throw err;
     } finally {
       if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
     }
-    return { status, answer: answer.trim(), errors, events };
+    // The stream was closed under the turn (the session was closed, or the server stopped).
+    if (!finished) throw new Error("The event stream ended before the turn did.");
+    const result = { status, answer: answer.trim(), errors, events };
+    if (pending) result.pending = pending;
+    return result;
   }
 
   // ---- Schedules (Cron, Retries, Delivery & Chaining) ----

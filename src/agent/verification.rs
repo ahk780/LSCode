@@ -38,12 +38,122 @@ pub(super) struct Checks {
     required: Vec<(PathBuf, String, String)>,
     initial: HashMap<PathBuf, String>,
     last_pass: HashMap<(String, String), HashMap<PathBuf, String>>,
+    /// The words a check was last run with in this task, by folder and name: the spelling the
+    /// user's rules let through, which is the one to use when the check is run again.
+    said: HashMap<(String, String), String>,
 }
 
-fn key(cmd: &str) -> &str {
-    match cmd.trim() {
-        "npm run test" | "npm t" => "npm test",
-        s => s,
+/// The name a check goes by in the ledger.
+///
+/// A run of a project's whole test suite has one name, however it is spelled:
+/// `python -B -m unittest -q` is `python -m unittest discover`. Only the exact words of the check
+/// LS Code would have run itself used to count. A task that allowed one test command, which the
+/// model ran after its edit and which passed, still ended "failed": LS Code then wanted its own
+/// spelling of the same tests, nobody had allowed that one, and the check was "blocked".
+///
+/// A run that leaves something out (a file, a test name, a filter, one package) keeps its own
+/// words as its name, as before: it never stands for the whole suite.
+fn key(cmd: &str) -> String {
+    let cmd = cmd.trim();
+    whole_suite(cmd).map(str::to_string).unwrap_or_else(|| cmd.to_string())
+}
+
+/// The name shared by the spellings of a whole, unfiltered run of a test suite. None for anything else.
+fn whole_suite(cmd: &str) -> Option<&'static str> {
+    // One plain command: nothing joined on, piped, redirected or substituted.
+    if cmd.contains(['&', ';', '|', '>', '<', '`', '$', '\n', '\r', '(', ')', '%']) {
+        return None;
+    }
+    let words: Vec<&str> = cmd.split_whitespace().map(|w| w.trim_matches(['"', '\''])).collect();
+    let (first, rest) = words.split_first()?;
+    let exe = normalize_exec_basename(first);
+    // `(flag, value)` pairs and single switches that change how a run is shown or paced, never what runs.
+    let only = |args: &[&str], single: &[&str], with_value: &[&str], prefixed: &[&str]| -> bool {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if single.contains(&a) || prefixed.iter().any(|p| a.strip_prefix(p).is_some_and(|v| !v.is_empty())) {
+                i += 1;
+            } else if with_value.contains(&a) && args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                i += 2;
+            } else {
+                return false;
+            }
+        }
+        true
+    };
+    const PYTEST_SINGLE: [&str; 19] = ["-q", "-qq", "-v", "-vv", "-x", "--exitfirst", "-s", "-l", "--showlocals", "-ra", "-rA", "-rf", "-rs", "--no-header", "--no-summary", "--disable-warnings", "--disable-pytest-warnings", "--strict-markers", "--strict-config"];
+    const PYTEST_PREFIXED: [&str; 5] = ["--tb=", "--color=", "--maxfail=", "--durations=", "--capture="];
+    let pytest = |args: &[&str]| only(args, &PYTEST_SINGLE, &["--tb", "--color", "--maxfail", "--durations", "--capture"], &PYTEST_PREFIXED);
+    match exe.as_str() {
+        "npm" => matches!(rest, ["test"] | ["t"] | ["run", "test"] | ["run-script", "test"]).then_some("npm test"),
+        "pnpm" => matches!(rest, ["test"] | ["t"] | ["run", "test"]).then_some("pnpm test"),
+        "yarn" => matches!(rest, ["test"] | ["run", "test"]).then_some("yarn test"),
+        "mvn" => matches!(rest, ["test"] | ["-q", "test"] | ["test", "-q"] | ["--quiet", "test"]).then_some("mvn -q test"),
+        "dotnet" => (rest.first() == Some(&"test") && only(&rest[1..], &["--nologo"], &["-v", "--verbosity"], &["--verbosity=", "-v:"])).then_some("dotnet test"),
+        "cargo" => {
+            if rest.first() != Some(&"test") {
+                return None;
+            }
+            let mut parts = rest[1..].splitn(2, |a| *a == "--");
+            let (cargo, harness) = (parts.next().unwrap_or(&[]), parts.next().unwrap_or(&[]));
+            (only(cargo, &["--locked", "--offline", "--frozen", "-q", "--quiet", "-v", "--verbose", "--no-fail-fast"], &["-j", "--jobs", "--color"], &["--jobs=", "--color=", "-j"])
+                && only(harness, &["--nocapture", "--no-capture", "--show-output", "-q", "--quiet"], &["--test-threads", "--color"], &["--test-threads=", "--color="]))
+            .then_some("cargo test")
+        }
+        "go" => {
+            if rest.first() != Some(&"test") {
+                return None;
+            }
+            let (places, flags): (Vec<&str>, Vec<&str>) = rest[1..].iter().partition(|a| !a.starts_with('-'));
+            // A value that follows its flag (`-timeout 30s`) is not a place to test.
+            let mut values = 0;
+            let mut i = 1;
+            while i < rest.len() {
+                if ["-timeout", "-p", "-parallel"].contains(&rest[i]) && rest.get(i + 1).is_some_and(|v| !v.starts_with('-') && *v != "./...") {
+                    values += 1;
+                    i += 1;
+                }
+                i += 1;
+            }
+            let all = places.iter().filter(|p| **p == "./...").count() == 1 && places.len() == 1 + values;
+            (all && flags.iter().all(|f| ["-v", "-race", "-cover", "-failfast", "-count=1", "-timeout", "-p", "-parallel"].contains(f) || ["-timeout=", "-p=", "-parallel="].iter().any(|p| f.starts_with(p)))).then_some("go test ./...")
+        }
+        "pytest" | "py.test" => pytest(rest).then_some("pytest"),
+        _ if exe == "python" || exe == "py" || exe.strip_prefix("python").is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')) => {
+            // The launcher's version (`py -3.12`) and switches that change nothing about which tests
+            // run. `-O` is not among them: it takes the `assert`s out.
+            let at = rest.iter().position(|a| *a == "-m")?;
+            let quiet_switch = |a: &&str| {
+                a.strip_prefix('-').is_some_and(|f| !f.is_empty() && (f.chars().all(|c| c.is_ascii_digit() || c == '.') || f.chars().all(|c| matches!(c, 'B' | 'u' | 'E' | 's' | 'I' | 'q'))))
+            };
+            if !rest[..at].iter().all(quiet_switch) {
+                return None;
+            }
+            match rest.get(at + 1).copied()? {
+                "pytest" => pytest(&rest[at + 2..]).then_some("pytest"),
+                "unittest" => {
+                    let mut args = &rest[at + 2..];
+                    let discover = args.first() == Some(&"discover");
+                    if discover {
+                        args = &args[1..];
+                    }
+                    let mut i = 0;
+                    while i < args.len() {
+                        match (args[i], args.get(i + 1).copied()) {
+                            ("-q" | "--quiet" | "-v" | "--verbose" | "-b" | "--buffer" | "-f" | "--failfast" | "-c" | "--catch" | "--locals", _) => i += 1,
+                            // Saying the default out loud: from here, the usual file names.
+                            ("-s" | "--start-directory" | "-t" | "--top-level-directory", Some("." | "./")) if discover => i += 2,
+                            ("-p" | "--pattern", Some("test*.py")) if discover => i += 2,
+                            _ => return None,
+                        }
+                    }
+                    Some("python -m unittest discover")
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -86,6 +196,11 @@ fn result(ok: bool, blocked: bool, is_test: bool, output: &str) -> &'static str 
     }
     if !ok {
         return "failed";
+    }
+    // A command launched in the background has not exited yet (and may fail seconds later),
+    // so neither a test nor a static check may be marked verified from its launch notice.
+    if output.trim_start().starts_with(tools::SHELL_BACKGROUND_PREFIX) {
+        return "pending";
     }
     if !is_test {
         return "passed";
@@ -402,8 +517,13 @@ impl Checks {
         blocked: bool,
     ) -> &'static str {
         let status = result(output.ok, blocked, self.is_test(dir, cmd), &output.content);
+        if !blocked {
+            self.said.insert((tools::display_path(root, dir), key(cmd)), cmd.trim().to_string());
+        }
         let detail = if status == "uncovered" {
             "The test command exited successfully without reporting results. Enable test output to verify this check."
+        } else if status == "pending" {
+            "Started in the background; cannot be marked verified until it finishes in the foreground."
         } else {
             &output.content
         };
@@ -531,6 +651,34 @@ impl Engine {
         self.report_checks(checks);
     }
 
+    /// The words to run a required check with. Its own, when those may be run. Otherwise another
+    /// spelling of the same whole test run that may: the one the model used in this task, or one a
+    /// permission rule of the user's allows by name. When none may be run either, its own again,
+    /// and what follows asks or says no as it always did.
+    fn words_to_run(&self, checks: &Checks, dir: &Path, cmd: String, label: &str) -> String {
+        let may = |c: &str| {
+            let rule = self.rules.evaluate("shell", c).map(|m| m.effect);
+            rule != Some(crate::rules::Effect::Deny)
+                && !(guard_holds(self.settings.guard_off, self.mode) && crate::guard::command(c, dir).is_some())
+                && (self.mode == PermissionMode::Full
+                    || rule == Some(crate::rules::Effect::Allow)
+                    || (!label.starts_with("configured") && command_key(c).is_some_and(|k| self.allowed_commands.contains(&k))))
+        };
+        if may(&cmd) {
+            return cmd;
+        }
+        let name = key(&cmd);
+        let said = checks.said.get(&(tools::display_path(&self.cwd, dir), name.clone())).cloned();
+        let ruled = self
+            .rules
+            .user_rules()
+            .iter()
+            .chain(self.rules.project_rules())
+            .filter(|r| r.effect == crate::rules::Effect::Allow && (r.tool.eq_ignore_ascii_case("shell") || r.tool == "*"))
+            .map(|r| r.pattern.trim().to_string());
+        said.into_iter().chain(ruled).find(|c| *c != cmd && key(c) == name && may(c)).unwrap_or(cmd)
+    }
+
     pub(super) async fn verify_changes(
         &mut self,
         checks: &mut Checks,
@@ -584,6 +732,8 @@ impl Engine {
                 );
                 continue;
             }
+            // The same check in words that may be run, when its usual words may not.
+            let cmd = self.words_to_run(checks, &dir, cmd, &label);
             let rule = self.rules.evaluate("shell", &cmd).map(|m| m.effect);
             if rule == Some(crate::rules::Effect::Deny) || !dir.starts_with(&self.cwd) {
                 checks.record(&self.cwd, &dir, &cmd, "blocked", "Denied by policy.");
@@ -715,6 +865,71 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_run_of_the_tests_has_one_name_and_a_part_of_them_keeps_its_own() {
+        let same = |name: &str, spellings: &[&str]| {
+            for s in spellings {
+                assert_eq!(key(s), name, "{s}");
+            }
+        };
+        same(
+            "python -m unittest discover",
+            &[
+                "python -m unittest discover",
+                "python -m unittest",
+                "python -B -m unittest -q",
+                "python3 -m unittest -v",
+                "py -3 -B -m unittest discover -q",
+                "C:\\Python312\\python.exe -Bu -m unittest --failfast",
+                "python -m unittest discover -s . -p test*.py",
+                "  python -B -m unittest -q  ",
+            ],
+        );
+        same("pytest", &["pytest", "pytest -q", "python -m pytest -x --tb=short", "py.test -ra", "pytest --maxfail=1 -q"]);
+        same("cargo test", &["cargo test", "cargo test --locked", "cargo test -q -- --nocapture", "cargo test --locked -- --test-threads=1", "cargo test -j 4"]);
+        same("go test ./...", &["go test ./...", "go test -v ./...", "go test ./... -race -count=1", "go test -timeout 60s ./..."]);
+        same("npm test", &["npm test", "npm run test", "npm t"]);
+        same("pnpm test", &["pnpm test", "pnpm run test"]);
+        // Anything that leaves tests out, changes what is built, hides the result or is more than
+        // one command is its own check: it never stands for the whole suite.
+        for part in [
+            "python -m unittest test_memo",
+            "python -m unittest test_memo.TestCache.test_one",
+            "python -m unittest -k cache",
+            "python -m unittest discover -s tests/unit",
+            "python -m unittest discover -p '*_fast.py'",
+            "python -O -m unittest",
+            "python -c \"import unittest\"",
+            "python run.py -m unittest",
+            "pytest tests/test_a.py",
+            "pytest -k cache",
+            "pytest -m slow",
+            "pytest --lf",
+            "pytest --deselect tests/test_a.py::test_x",
+            "cargo test parse",
+            "cargo test -p core",
+            "cargo test --lib",
+            "cargo test --no-run",
+            "cargo test --features x",
+            "cargo test --workspace",
+            "cargo test -- --ignored",
+            "cargo test -- parse",
+            "go test ./pkg/...",
+            "go test -run TestOne ./...",
+            "go test -short ./...",
+            "go test .",
+            "npm test -- --watch=false",
+            "npm run test:unit",
+            "python -m unittest -q || true",
+            "python -m unittest -q; echo done",
+            "cd sub && python -m unittest",
+            "python -m unittest -q > out.txt",
+            "python -m unittest -q | tail -1",
+        ] {
+            assert_eq!(key(part), part, "{part}");
+        }
+    }
     #[test]
     fn silent_tests_are_inconclusive_but_quiet_static_checks_can_pass() {
         for output in [
@@ -995,6 +1210,17 @@ mod tests {
         }
         assert_eq!(result(true, false, true, "running 0 tests"), "empty");
         assert_eq!(result(true, true, true, ""), "blocked");
+        let bg = format!(
+            "{}1. Read more of its output with shell_output, and stop it with shell_stop when the task no longer needs it.\n(no output yet)",
+            tools::SHELL_BACKGROUND_PREFIX
+        );
+        assert_eq!(result(true, false, true, &bg), "pending");
+        assert_eq!(result(true, false, false, &bg), "pending");
+        let mut c = Checks::default();
+        c.edited(&root, root.join("src/lib.rs"));
+        let st = c.record_result(&root, &root, "python -B -m unittest", &ToolOutput::ok(bg), false);
+        assert_eq!(st, "pending");
+        assert!(!Proof::verified("done", &c.rows), "background test must never mark verification passed");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

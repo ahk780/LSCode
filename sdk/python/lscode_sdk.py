@@ -12,15 +12,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import http.client
 import json
 import os
+import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
 
 
 class LSCodeApiError(RuntimeError):
@@ -227,11 +230,36 @@ class LSCodeClient:
             {"content": content, "wait": False},
         )
 
-    def send_and_wait(self, session_id: str, content: str, timeout_secs: int = 300) -> Dict[str, Any]:
+    def send_and_wait(self, session_id: str, content: str, timeout_secs: int = 300, on_question: Optional[str] = None) -> Dict[str, Any]:
+        """Sends a message and returns when its turn is over, or when the session needs something.
+
+        `status` is then `"needs_input"` and `pending` holds the open question (`kind` is
+        `permission`, `question` or `goal_review`). Answer it with `respond_permission` or
+        `answer_question`, then call `wait_turn` for the rest. `on_question="wait"` keeps waiting
+        instead, for when somebody else answers.
+        """
+        body: Dict[str, Any] = {"content": content, "wait": True, "timeout_secs": timeout_secs}
+        if on_question:
+            body["on_question"] = on_question
         return self._request(
             "POST",
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/messages",
-            {"content": content, "wait": True, "timeout_secs": timeout_secs},
+            body,
+            timeout=float(timeout_secs + 15),
+        )
+
+    def wait_turn(self, session_id: str, timeout_secs: int = 300, on_question: Optional[str] = None) -> Dict[str, Any]:
+        """Waits for the turn that is under way: after answering a question, or after `send_message`.
+
+        Returns like `send_and_wait`; `status` is `"idle"` when nothing runs.
+        """
+        body: Dict[str, Any] = {"timeout_secs": timeout_secs}
+        if on_question:
+            body["on_question"] = on_question
+        return self._request(
+            "POST",
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/wait",
+            body,
             timeout=float(timeout_secs + 15),
         )
 
@@ -261,43 +289,136 @@ class LSCodeClient:
         session_id: str,
         last_event_id: Optional[Union[str, int]] = None,
         after: Optional[Union[str, int]] = None,
+        *,
+        reconnect: bool = False,
+        max_reconnects: int = 5,
+        retry_secs: float = 1.5,
+        read_timeout: Optional[float] = 60.0,
+        stop: Optional[threading.Event] = None,
+        _on_open: Optional[Callable[[Any], None]] = None,
     ) -> Iterator[SSEEvent]:
-        """Yields live SSEEvent frames from `/v1/sessions/<id>/events` with gapless Last-Event-ID replay."""
+        """Yields live SSEEvent frames from `/v1/sessions/<id>/events` with gapless Last-Event-ID replay.
+
+        `reconnect=True` opens the stream again when it breaks or the server cannot be reached,
+        carrying on after the last event received; it gives up after `max_reconnects` tries in a
+        row that bring nothing. `read_timeout` is how long the stream may be silent before the
+        connection counts as lost (the server sends a sign of life every 15 seconds). Set `stop`
+        from another thread to end the stream.
+        """
         resume = last_event_id if last_event_id is not None else after
-        qs = f"?after={urllib.parse.quote(str(resume), safe='')}" if resume is not None else ""
-        url = f"{self.base_url}/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events{qs}"
-        hdrs: Dict[str, str] = {}
-        if self.token:
-            hdrs["Authorization"] = f"Bearer {self.token}"
-        if resume is not None:
-            hdrs["Last-Event-ID"] = str(resume)
-        req = urllib.request.Request(url, headers=hdrs, method="GET")
-        with urllib.request.urlopen(req, timeout=None) as resp:
-            ev_id = ""
-            ev_type = "message"
-            data_lines: List[str] = []
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line:
-                    if data_lines:
-                        joined = "\n".join(data_lines)
-                        try:
-                            parsed: Any = json.loads(joined)
-                        except json.JSONDecodeError:
-                            parsed = joined
-                        yield SSEEvent(id=ev_id, event=ev_type, data=parsed)
-                        ev_id = ""
-                        ev_type = "message"
-                        data_lines = []
+        path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events"
+        failures = 0
+
+        def pause() -> None:
+            wait = min(retry_secs * (2 ** max(failures - 1, 0)), 30.0)
+            if stop is not None:
+                stop.wait(wait)
+            else:
+                time.sleep(wait)
+
+        while True:
+            if stop is not None and stop.is_set():
+                return
+            qs = f"?after={urllib.parse.quote(str(resume), safe='')}" if resume is not None else ""
+            hdrs: Dict[str, str] = {}
+            if self.token:
+                hdrs["Authorization"] = f"Bearer {self.token}"
+            if resume is not None and str(resume) != "live":
+                hdrs["Last-Event-ID"] = str(resume)
+            req = urllib.request.Request(f"{self.base_url}{path}{qs}", headers=hdrs, method="GET")
+            try:
+                resp = urllib.request.urlopen(req, timeout=read_timeout)
+            except urllib.error.HTTPError as err:
+                code = err.code
+                err.close()
+                # A session that is gone, or a wrong token, stays so however often it is asked.
+                if reconnect and code >= 500 and failures < max_reconnects:
+                    failures += 1
+                    pause()
                     continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("id:"):
-                    ev_id = line[3:].strip()
-                elif line.startswith("event:"):
-                    ev_type = line[6:].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].strip())
+                raise LSCodeApiError(code, f"Failed to open SSE stream (HTTP {code})", None) from err
+            except (urllib.error.URLError, OSError):
+                if not reconnect or failures >= max_reconnects:
+                    raise
+                failures += 1
+                pause()
+                continue
+            broken: Optional[BaseException] = None
+            try:
+                with resp:
+                    if _on_open is not None:
+                        _on_open(resp)
+                    ev_id = ""
+                    ev_type = "message"
+                    data_lines: List[str] = []
+                    for raw_line in resp:
+                        failures = 0
+                        if stop is not None and stop.is_set():
+                            return
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if not line:
+                            if ev_id and ev_id != "0":
+                                resume = ev_id
+                            if data_lines:
+                                joined = "\n".join(data_lines)
+                                try:
+                                    parsed: Any = json.loads(joined)
+                                except json.JSONDecodeError:
+                                    parsed = joined
+                                yield SSEEvent(id=ev_id, event=ev_type, data=parsed)
+                            ev_id = ""
+                            ev_type = "message"
+                            data_lines = []
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("id:"):
+                            ev_id = line[3:].strip()
+                        elif line.startswith("event:"):
+                            ev_type = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].strip())
+            except (OSError, http.client.HTTPException) as err:
+                broken = err
+            if stop is not None and stop.is_set():
+                return
+            if not reconnect or failures >= max_reconnects:
+                if broken is not None:
+                    raise broken
+                return
+            failures += 1
+            pause()
+
+    def collect_turn(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        on_permission: Optional[Callable[[Dict[str, Any]], str]] = None,
+        on_question: Optional[Callable[[Dict[str, Any]], str]] = None,
+        on_event: Optional[Callable[[SSEEvent], None]] = None,
+        timeout_secs: int = 300,
+    ) -> Dict[str, Any]:
+        """Runs one turn to its end, answering what it asks with the handlers given.
+
+        `on_permission(request)` returns `"once"`, `"always"` or `"deny"`; `on_question(request)`
+        returns the answer. A question there is no handler for comes back as `status:
+        "needs_input"` with the question in `pending`, like `send_and_wait`.
+        """
+        result = self.send_and_wait(session_id, content, timeout_secs)
+        while result.get("status") == "needs_input":
+            pending = result.get("pending") or {}
+            kind = pending.get("kind")
+            if on_event is not None:
+                on_event(SSEEvent(id="", event=str(kind), data=pending))
+            if kind == "permission" and on_permission is not None:
+                self.respond_permission(session_id, int(pending["id"]), on_permission(pending))
+            elif kind == "question" and on_question is not None:
+                self.answer_question(session_id, int(pending["id"]), on_question(pending))
+            else:
+                return result
+            result = self.wait_turn(session_id, timeout_secs)
+        return result
 
     # ---- Schedules ----
 
@@ -563,24 +684,58 @@ class AsyncLSCodeClient:
     async def rpc_batch(self, calls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return await asyncio.to_thread(self._sync.rpc_batch, calls)
 
+    def __getattr__(self, name: str) -> Any:
+        # Every other method of the synchronous client, run off the event loop. Only a handful
+        # were written out here, so `respond_permission`, `cancel_session`, the memory, skill and
+        # plugin calls and the rest did not exist on the asyncio client at all.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        target = getattr(self._sync, name)
+        if not callable(target):
+            return target
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            return await asyncio.to_thread(target, *args, **kwargs)
+
+        call.__name__ = name
+        return call
+
     async def stream_events(
         self,
         session_id: str,
         last_event_id: Optional[Union[str, int]] = None,
+        after: Optional[Union[str, int]] = None,
+        **options: Any,
     ) -> AsyncIterator[SSEEvent]:
+        """The events of a session as an async iterator. Takes the options of `LSCodeClient.stream_events`."""
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[Optional[Union[SSEEvent, BaseException]]] = asyncio.Queue()
+        stop = threading.Event()
+        opened: List[Any] = []
+
+        def put(item: Optional[Union[SSEEvent, BaseException]]) -> None:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:
+                pass  # the loop is closed: nobody is listening any more
 
         def _pump() -> None:
             try:
-                for ev in self._sync.stream_events(session_id, last_event_id=last_event_id):
-                    loop.call_soon_threadsafe(queue.put_nowait, ev)
-            except BaseException as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, exc)
+                for ev in self._sync.stream_events(session_id, last_event_id=last_event_id, after=after, stop=stop, _on_open=opened.append, **options):
+                    if stop.is_set():
+                        break
+                    put(ev)
+            except BaseException as exc:  # noqa: BLE001 - handed to the reader
+                if not stop.is_set():
+                    put(exc)
             finally:
-                loop.call_soon_threadsafe(queue.put_nowait, None)
+                put(None)
 
-        task = asyncio.create_task(asyncio.to_thread(_pump))
+        # A thread of its own, and a daemon. The reader used to run on asyncio's shared threads,
+        # where one that was no longer wanted sat in a read for as long as the session lived: it
+        # held one of those threads, and kept the program from exiting.
+        thread = threading.Thread(target=_pump, name="lscode-sse", daemon=True)
+        thread.start()
         try:
             while True:
                 item = await queue.get()
@@ -590,7 +745,13 @@ class AsyncLSCodeClient:
                     raise item
                 yield item
         finally:
-            task.cancel()
+            stop.set()
+            # Wake the thread out of its read by ending the connection under it.
+            for resp in opened:
+                try:
+                    resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)  # noqa: SLF001
+                except Exception:  # noqa: BLE001 - already closed, or built differently
+                    pass
 
 
 class LSCodeServer:

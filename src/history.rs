@@ -419,9 +419,15 @@ pub fn save_in(d: &Path, s: &Saved) -> Result<(), String> {
                 cache.insert(path.clone(), (stamp, info));
             }
             persist_index(d);
-            // Keep the persistent BM25+/BM25F conversation search index fresh immediately from memory.
-            let arch_stamp = std::fs::metadata(path.with_extension("history.jsonl")).ok().and_then(|m| file_stamp(&m));
-            update_fts_entry_from_saved(d, &path, stamp, arch_stamp, s);
+            // The search index of past conversations is brought up to date here at most once in
+            // two minutes per conversation. It used to be on every save: the whole word-for-word
+            // record of the conversation was read back and counted again, and the index of every
+            // conversation written out again, each time a turn was saved. A search checks each
+            // entry against its file and renews the stale ones itself, so nothing is lost by waiting.
+            if fts_update_is_due(&path) {
+                let arch_stamp = std::fs::metadata(path.with_extension("history.jsonl")).ok().and_then(|m| file_stamp(&m));
+                update_fts_entry_from_saved(d, &path, stamp, arch_stamp, s);
+            }
         }
     }
     maybe_prune_in(d);
@@ -1449,6 +1455,22 @@ fn persist_fts_index(d: &Path) {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+/// Whether the search index entry of this conversation should be renewed on this save.
+fn fts_update_is_due(path: &Path) -> bool {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(120);
+    static LAST: LazyLock<Mutex<HashMap<PathBuf, std::time::Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let Ok(mut last) = LAST.lock() else { return true };
+    let now = std::time::Instant::now();
+    if last.get(path).is_some_and(|at| now.duration_since(*at) < EVERY) {
+        return false;
+    }
+    if last.len() > 512 {
+        last.retain(|_, at| now.duration_since(*at) < EVERY);
+    }
+    last.insert(path.to_path_buf(), now);
+    true
 }
 
 fn update_fts_entry_from_saved(d: &Path, path: &Path, stamp: FileStamp, arch_stamp: Option<FileStamp>, s: &Saved) {

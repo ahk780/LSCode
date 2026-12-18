@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use chrono::{Datelike, FixedOffset, Local, TimeZone, Timelike};
+use chrono::{Datelike, FixedOffset, Local, NaiveDate, TimeZone, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -269,19 +269,115 @@ pub fn parse_cron_expr(raw: &str) -> Result<CronSchedule, String> {
     Ok(sched)
 }
 
+#[derive(Clone, Copy)]
+enum DstRule {
+    None,
+    /// US/Canada (since 2007): 2nd Sunday of March 02:00 std -> 1st Sunday of November 02:00 dst.
+    Us,
+    /// EU/UK: last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC.
+    Eu,
+    /// Australia (NSW/VIC/TAS/ACT/SA): 1st Sunday of Oct 02:00 std -> 1st Sunday of Apr 03:00 dst.
+    Au,
+    /// New Zealand: last Sunday of Sep 02:00 std -> 1st Sunday of Apr 03:00 dst.
+    Nz,
+}
+
+fn nth_weekday_of_month(year: i32, month: u32, wd: Weekday, nth: u32) -> u32 {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or_default().weekday();
+    let offset = (wd.num_days_from_sunday() + 7 - first.num_days_from_sunday()) % 7;
+    1 + offset + (nth - 1) * 7
+}
+
+fn last_weekday_of_month(year: i32, month: u32, wd: Weekday) -> u32 {
+    let next = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .unwrap_or_default();
+    let last = next.pred_opt().unwrap_or(next);
+    let back = (last.weekday().num_days_from_sunday() + 7 - wd.num_days_from_sunday()) % 7;
+    last.day() - back
+}
+
+fn utc_ts(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+    NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or(0)
+}
+
+fn is_dst_at(rule: DstRule, std_secs: i32, epoch_secs: i64) -> bool {
+    if matches!(rule, DstRule::None) {
+        return false;
+    }
+    let Some(utc) = Utc.timestamp_opt(epoch_secs, 0).single() else {
+        return false;
+    };
+    let y = utc.year();
+    match rule {
+        DstRule::None => false,
+        DstRule::Us => {
+            let start = utc_ts(y, 3, nth_weekday_of_month(y, 3, Weekday::Sun, 2), 2) - std_secs as i64;
+            let end = utc_ts(y, 11, nth_weekday_of_month(y, 11, Weekday::Sun, 1), 2) - (std_secs + 3600) as i64;
+            epoch_secs >= start && epoch_secs < end
+        }
+        DstRule::Eu => {
+            let start = utc_ts(y, 3, last_weekday_of_month(y, 3, Weekday::Sun), 1);
+            let end = utc_ts(y, 10, last_weekday_of_month(y, 10, Weekday::Sun), 1);
+            epoch_secs >= start && epoch_secs < end
+        }
+        DstRule::Au => {
+            let end = utc_ts(y, 4, nth_weekday_of_month(y, 4, Weekday::Sun, 1), 3) - (std_secs + 3600) as i64;
+            let start = utc_ts(y, 10, nth_weekday_of_month(y, 10, Weekday::Sun, 1), 2) - std_secs as i64;
+            epoch_secs < end || epoch_secs >= start
+        }
+        DstRule::Nz => {
+            let end = utc_ts(y, 4, nth_weekday_of_month(y, 4, Weekday::Sun, 1), 3) - (std_secs + 3600) as i64;
+            let start = utc_ts(y, 9, last_weekday_of_month(y, 9, Weekday::Sun), 2) - std_secs as i64;
+            epoch_secs < end || epoch_secs >= start
+        }
+    }
+}
+
 /// Resolves an optional timezone name (`UTC`, `Local`, `+05:00`, `-04:00`, `America/New_York`, `Asia/Karachi`, etc.)
-/// into a `FixedOffset` (falling back to the host's local offset when unset or `"local"`).
-pub fn resolve_tz_offset(tz: Option<&str>) -> FixedOffset {
-    let local_off = *Local::now().offset();
+/// into its `FixedOffset` at `epoch_secs`, honoring daylight saving transitions (and falling back to
+/// the host's local offset at `epoch_secs` when unset or `"local"`).
+pub fn resolve_tz_offset_at(tz: Option<&str>, epoch_secs: u64) -> FixedOffset {
+    let ts = epoch_secs as i64;
+    let local_off = Local
+        .timestamp_opt(ts, 0)
+        .earliest()
+        .map(|dt| *dt.offset())
+        .unwrap_or_else(|| *Local::now().offset());
+    named_tz_offset_at(tz, ts, local_off).unwrap_or(local_off)
+}
+
+/// Says no to a time zone name LS Code does not know, when a task is made with it. Such a name
+/// used to be taken without a word and the task then ran by this computer's clock: "09:00
+/// Asia/Manila" ran at 09:00 here.
+pub fn check_timezone(tz: Option<&str>) -> Result<(), String> {
+    let Some(name) = tz.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(()) };
+    let here = *Local::now().offset();
+    match named_tz_offset_at(Some(name), crate::history::now() as i64, here) {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "\"{name}\" is not a time zone LS Code knows. Use an offset such as +08:00 or UTC-5 (always understood), UTC, local, or one of the common names such as America/New_York, Europe/Berlin, Asia/Karachi, Asia/Tokyo, Australia/Sydney."
+        )),
+    }
+}
+
+/// The offset of a named zone at a moment, or `None` for a name that is not known.
+fn named_tz_offset_at(tz: Option<&str>, ts: i64, local_off: FixedOffset) -> Option<FixedOffset> {
     let Some(raw) = tz.map(str::trim).filter(|s| !s.is_empty()) else {
-        return local_off;
+        return Some(local_off);
     };
     let low = raw.to_ascii_lowercase();
     if low == "local" || low == "system" {
-        return local_off;
+        return Some(local_off);
     }
     if low == "utc" || low == "gmt" || low == "z" {
-        return FixedOffset::east_opt(0).unwrap_or(local_off);
+        return Some(FixedOffset::east_opt(0).unwrap_or(local_off));
     }
     // Parse numeric offsets like `+05:00`, `-04:30`, `UTC+5`, `GMT-8`
     let stripped = low.strip_prefix("utc").or_else(|| low.strip_prefix("gmt")).unwrap_or(&low);
@@ -295,38 +391,66 @@ pub fn resolve_tz_offset(tz: Option<&str>) -> FixedOffset {
         if let (Some(hh), Some(mm)) = (h, m) {
             let secs = (hh * 3600 + mm * 60) * if sign == '-' { -1 } else { 1 };
             if let Some(off) = FixedOffset::east_opt(secs) {
-                return off;
+                return Some(off);
             }
         }
     }
-    let hours_x2: Option<i32> = match low.as_str() {
-        "america/los_angeles" | "us/pacific" | "pst" | "pdt" => Some(-16),
-        "america/denver" | "us/mountain" | "mst" | "mdt" => Some(-14),
-        "america/chicago" | "us/central" | "cst" | "cdt" => Some(-12),
-        "america/new_york" | "america/toronto" | "us/eastern" | "est" | "edt" => Some(-10),
-        "america/sao_paulo" => Some(-6),
-        "europe/london" | "uk" => Some(0),
-        "europe/berlin" | "europe/paris" | "europe/amsterdam" | "cet" => Some(2),
-        "europe/istanbul" | "europe/moscow" => Some(6),
-        "asia/dubai" | "gst" => Some(8),
-        "asia/karachi" | "pkt" => Some(10),
-        "asia/kolkata" | "asia/calcutta" | "ist" => Some(11), // +05:30
-        "asia/dhaka" => Some(12),
-        "asia/bangkok" | "asia/jakarta" => Some(14),
-        "asia/singapore" | "asia/shanghai" | "asia/hong_kong" | "asia/taipei" => Some(16),
-        "asia/tokyo" | "asia/seoul" | "jst" | "kst" => Some(18),
-        "australia/sydney" | "aest" => Some(20),
-        "pacific/auckland" => Some(24),
+    // `(standard_offset_minutes, dst_rule)`
+    let spec: Option<(i32, DstRule)> = match low.as_str() {
+        "pacific/honolulu" | "america/honolulu" | "hst" => Some((-600, DstRule::None)),
+        "america/anchorage" | "us/alaska" => Some((-540, DstRule::Us)),
+        "america/los_angeles" | "america/vancouver" | "us/pacific" => Some((-480, DstRule::Us)),
+        "pst" => Some((-480, DstRule::None)),
+        "pdt" | "mst" | "america/phoenix" => Some((-420, DstRule::None)),
+        "america/denver" | "america/edmonton" | "us/mountain" => Some((-420, DstRule::Us)),
+        "mdt" | "cst" | "america/mexico_city" => Some((-360, DstRule::None)),
+        "america/chicago" | "america/winnipeg" | "us/central" => Some((-360, DstRule::Us)),
+        "cdt" | "est" => Some((-300, DstRule::None)),
+        "america/new_york" | "america/toronto" | "america/detroit" | "us/eastern" => Some((-300, DstRule::Us)),
+        "edt" => Some((-240, DstRule::None)),
+        "america/halifax" | "canada/atlantic" => Some((-240, DstRule::Us)),
+        "america/sao_paulo" | "america/argentina/buenos_aires" => Some((-180, DstRule::None)),
+        "europe/london" | "europe/dublin" | "europe/lisbon" | "uk" => Some((0, DstRule::Eu)),
+        "bst" | "cet" => Some((60, DstRule::None)),
+        "europe/berlin" | "europe/paris" | "europe/amsterdam" | "europe/madrid" | "europe/rome"
+        | "europe/zurich" | "europe/brussels" | "europe/vienna" | "europe/warsaw"
+        | "europe/stockholm" | "europe/prague" | "europe/oslo" | "europe/copenhagen" => Some((60, DstRule::Eu)),
+        "cest" | "eet" => Some((120, DstRule::None)),
+        "europe/athens" | "europe/helsinki" | "europe/bucharest" | "europe/sofia"
+        | "europe/kyiv" | "europe/kiev" => Some((120, DstRule::Eu)),
+        "eest" | "europe/istanbul" | "europe/moscow" => Some((180, DstRule::None)),
+        "asia/dubai" | "gst" => Some((240, DstRule::None)),
+        "asia/karachi" | "pkt" => Some((300, DstRule::None)),
+        "asia/kolkata" | "asia/calcutta" | "ist" => Some((330, DstRule::None)),
+        "asia/kathmandu" => Some((345, DstRule::None)),
+        "asia/dhaka" => Some((360, DstRule::None)),
+        "asia/bangkok" | "asia/jakarta" => Some((420, DstRule::None)),
+        "asia/singapore" | "asia/shanghai" | "asia/hong_kong" | "asia/taipei" | "australia/perth" => Some((480, DstRule::None)),
+        "asia/tokyo" | "asia/seoul" | "jst" | "kst" => Some((540, DstRule::None)),
+        "australia/adelaide" => Some((570, DstRule::Au)),
+        "australia/sydney" | "australia/melbourne" | "australia/canberra" | "australia/hobart" => Some((600, DstRule::Au)),
+        "australia/brisbane" | "aest" => Some((600, DstRule::None)),
+        "aedt" => Some((660, DstRule::None)),
+        "pacific/auckland" => Some((720, DstRule::Nz)),
+        "nzst" => Some((720, DstRule::None)),
+        "nzdt" => Some((780, DstRule::None)),
         _ => None,
     };
-    hours_x2
-        .and_then(|hx2| FixedOffset::east_opt(hx2 * 1800))
-        .unwrap_or(local_off)
+    spec.and_then(|(std_mins, rule)| {
+        let std_secs = std_mins * 60;
+        let eff_secs = if is_dst_at(rule, std_secs, ts) { std_secs + 3600 } else { std_secs };
+        FixedOffset::east_opt(eff_secs)
+    })
+}
+
+/// Resolves an optional timezone name into its current `FixedOffset`.
+pub fn resolve_tz_offset(tz: Option<&str>) -> FixedOffset {
+    resolve_tz_offset_at(tz, crate::history::now())
 }
 
 impl CronSchedule {
     pub fn matches_epoch(&self, epoch_secs: u64, tz: Option<&str>) -> bool {
-        let off = resolve_tz_offset(tz);
+        let off = resolve_tz_offset_at(tz, epoch_secs);
         let Some(dt) = off.timestamp_opt(epoch_secs as i64, 0).single() else {
             return false;
         };
@@ -354,18 +478,18 @@ impl CronSchedule {
         }
         let mut cur = (from_epoch / 60 + 1) * 60;
         let max_steps = 366 * 24 * 60; // cap scan at 1 year of minutes
-        let off = resolve_tz_offset(tz);
         let mut scanned = 0usize;
         while out.len() < count && scanned < max_steps {
+            let off = resolve_tz_offset_at(tz, cur);
             let Some(dt) = off.timestamp_opt(cur as i64, 0).single() else { break };
             let mon = dt.month() as usize;
+            let dom = dt.day() as usize;
             if !self.months[mon] {
-                cur += 24 * 3600;
-                cur = (cur / 3600) * 3600;
-                scanned += 24 * 60;
+                let skip_mins = if dom < 27 { 12 * 60 } else { (60 - dt.minute() as usize).max(1) };
+                cur += (skip_mins as u64) * 60;
+                scanned += skip_mins;
                 continue;
             }
-            let dom = dt.day() as usize;
             let dow = dt.weekday().num_days_from_sunday() as usize;
             let day_ok = if !self.dom_any && !self.dow_any {
                 self.dom[dom] || self.dow[dow]
@@ -373,16 +497,16 @@ impl CronSchedule {
                 self.dom[dom] && self.dow[dow]
             };
             if !day_ok {
-                cur += 3600;
-                cur = (cur / 3600) * 3600;
-                scanned += 60;
+                let skip_mins = (60 - dt.minute() as usize).max(1);
+                cur += (skip_mins as u64) * 60;
+                scanned += skip_mins;
                 continue;
             }
             let hr = dt.hour() as usize;
             if !self.hours[hr] {
-                cur += 3600;
-                cur = (cur / 3600) * 3600;
-                scanned += 60;
+                let skip_mins = (60 - dt.minute() as usize).max(1);
+                cur += (skip_mins as u64) * 60;
+                scanned += skip_mins;
                 continue;
             }
             let min = dt.minute() as usize;
@@ -430,7 +554,7 @@ pub fn when_due(when: &When, created: u64, last_run: Option<u64>, tz: Option<&st
     match when {
         When::Every { minutes } => now >= last_run.unwrap_or(created) + *minutes as u64 * 60,
         When::Daily { hour, minute, weekdays_only } => {
-            let off = resolve_tz_offset(tz);
+            let off = resolve_tz_offset_at(tz, now);
             let Some(local) = off.timestamp_opt(now as i64, 0).single() else { return false };
             if *weekdays_only && local.weekday().number_from_monday() > 5 {
                 return false;
@@ -444,8 +568,11 @@ pub fn when_due(when: &When, created: u64, last_run: Option<u64>, tz: Option<&st
             let Ok(sched) = parse_cron_expr(expr) else { return false };
             let eff_tz = cron_tz.as_deref().or(tz);
             let current_min = (now / 60) * 60;
-            // Check the current minute (and up to 2 minutes prior in case the 20s poll slept over the boundary).
-            for back in 0..=2u64 {
+            // The current minute and the hour before it, like "daily" and "once": a computer that
+            // was asleep at 09:00 and woke at 09:10 runs its 09:00 task then. Only two minutes were
+            // looked back before, so the same task written as a cron line was skipped for the day.
+            // One late run at most: a run moves `last_run` past every older moment.
+            for back in 0..=60u64 {
                 let slot = current_min.saturating_sub(back * 60);
                 if slot < created {
                     continue;
@@ -466,7 +593,37 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> Vec<Job> {
-    std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    read_jobs().unwrap_or_default()
+}
+
+/// The saved tasks, for a change that will be saved back.
+///
+/// A list that cannot be read just now (the file is held by another program for a moment) is an
+/// error, not an empty list: `load()` gave an empty list, and adding a task then saved a list of
+/// that one task over all the others. A list with a part that cannot be understood (written by a
+/// newer LS Code, or edited by hand) keeps every task that can be, and the file as it was is kept
+/// beside it.
+fn read_jobs() -> Result<Vec<Job>, String> {
+    let dest = path();
+    let text = match std::fs::read_to_string(&dest) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("The list of scheduled tasks could not be read just now ({e}). Nothing was changed. Try again.")),
+    };
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(jobs) = serde_json::from_str::<Vec<Job>>(&text) {
+        return Ok(jobs);
+    }
+    let entries: Vec<Value> = serde_json::from_str(&text).unwrap_or_default();
+    let jobs: Vec<Job> = entries.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
+    // Named by what is in it, so it is kept once however often the list is read before it is saved again.
+    let aside = dest.with_file_name(format!("schedules.unreadable-{}.json", &crate::update::sha256_hex(text.as_bytes())[..10]));
+    if !aside.exists() {
+        let _ = std::fs::write(&aside, &text);
+    }
+    Ok(jobs)
 }
 
 fn save(jobs: &[Job]) -> Result<(), String> {
@@ -512,7 +669,8 @@ pub fn parse_when_at(words: &[&str], now: u64) -> Result<(When, usize), String> 
         if words.len() < 2 {
             return Err(HELP.to_string());
         }
-        // Support either `cron "0 9 * * 1-5"` (1 quoted arg) or 5 separate fields `cron 0 9 * * 1-5`.
+        // Support `cron "0 9 * * 1-5"` (either as 1 shell-tokenized arg or split across whitespace
+        // tokens like `["cron", "\"0", "9", "*", "*", "1-5\""]`) or 5 unquoted fields `cron 0 9 * * 1-5`.
         let first_val = words[1].trim_matches(|c| c == '"' || c == '\'');
         if first_val.split_whitespace().count() == 5 || first_val.starts_with('@') {
             let expr = expand_cron_macro(first_val).to_string();
@@ -525,8 +683,29 @@ pub fn parse_when_at(words: &[&str], now: u64) -> Result<(When, usize), String> 
             }
             return Ok((When::Cron { expr, tz }, used));
         }
+        if let Some(quote) = words[1].chars().next().filter(|&c| c == '"' || c == '\'') {
+            if let Some(rel_end) = words[1..].iter().enumerate().position(|(k, w)| w.ends_with(quote) && (k > 0 || w.len() > 1)) {
+                let end = 1 + rel_end;
+                let joined = words[1..=end].join(" ");
+                let inner = joined
+                    .strip_prefix(quote)
+                    .and_then(|s| s.strip_suffix(quote))
+                    .unwrap_or(&joined)
+                    .trim();
+                let expr = expand_cron_macro(inner).to_string();
+                parse_cron_expr(&expr)?;
+                let mut used = end + 1;
+                let mut tz = None;
+                if words.get(used).is_some_and(|w| w.eq_ignore_ascii_case("tz")) && words.get(used + 1).is_some() {
+                    tz = Some(words[used + 1].to_string());
+                    used += 2;
+                }
+                return Ok((When::Cron { expr, tz }, used));
+            }
+        }
         if words.len() >= 6 {
-            let expr = words[1..6].join(" ");
+            let joined = words[1..6].join(" ");
+            let expr = expand_cron_macro(joined.trim_matches(|c| c == '"' || c == '\'').trim()).to_string();
             parse_cron_expr(&expr)?;
             let mut used = 6;
             let mut tz = None;
@@ -673,6 +852,8 @@ pub struct JobOptions {
     pub deliver_to: Vec<DeliveryTarget>,
     pub on_success: Option<ChainAction>,
     pub on_failure: Option<ChainAction>,
+    /// Saved switched off: it runs only after it is turned on.
+    pub off: bool,
 }
 
 pub fn add(when: When, folder: &std::path::Path, task: &str, mode: PermissionMode) -> Result<Job, String> {
@@ -687,8 +868,12 @@ pub fn add_with_options(when: When, folder: &std::path::Path, task: &str, mode: 
     if let When::Cron { ref expr, .. } = when {
         parse_cron_expr(expr)?;
     }
+    check_timezone(opts.timezone.as_deref())?;
+    if let When::Cron { tz: Some(ref tz), .. } = when {
+        check_timezone(Some(tz))?;
+    }
     let _g = SCHEDULE_LOCK.lock().unwrap();
-    let mut jobs = load();
+    let mut jobs = read_jobs()?;
     let now = crate::history::now();
     jobs.iter().filter(|j| stale(j, now)).for_each(forget_run);
     jobs.retain(|j| !stale(j, now));
@@ -696,13 +881,13 @@ pub fn add_with_options(when: When, folder: &std::path::Path, task: &str, mode: 
         return Err(format!("There are already {MAX_JOBS} scheduled tasks. Remove one first."));
     }
     let job = Job {
-        id: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+        id: new_job_id(),
         name: opts.name.trim().to_string(),
         when,
         folder: folder.display().to_string(),
         task: task.to_string(),
         mode,
-        enabled: true,
+        enabled: !opts.off,
         timezone: opts.timezone.filter(|s| !s.trim().is_empty()),
         model: opts.model.filter(|s| !s.trim().is_empty()),
         effort: opts.effort.filter(|s| !s.trim().is_empty()),
@@ -722,32 +907,65 @@ pub fn add_with_options(when: When, folder: &std::path::Path, task: &str, mode: 
     Ok(job)
 }
 
+/// Which job `q` names: its id, or else its number in the list (from 1).
+///
+/// The id is looked for first. A number was tried first, and an id can be all digits (one in
+/// forty was): such a task could not be turned off, run or removed by its id, and an id like
+/// "00000003" would have named the third task instead of its own.
+fn place_of(jobs: &[Job], q: &str) -> Option<usize> {
+    let q = q.trim();
+    jobs.iter().position(|j| j.id == q).or_else(|| q.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&i| i < jobs.len()))
+}
+
+/// A new id for a job: eight characters, never all digits, so it is never read as a number.
+fn new_job_id() -> String {
+    loop {
+        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        if id.bytes().any(|b| b.is_ascii_alphabetic()) {
+            return id;
+        }
+    }
+}
+
 pub fn set_enabled(id_or_num: &str, enabled: bool) -> Result<Job, String> {
     let q = id_or_num.trim();
     let _g = SCHEDULE_LOCK.lock().unwrap();
-    let mut jobs = load();
-    let idx = if let Ok(n) = q.parse::<usize>() {
-        n.checked_sub(1).filter(|&i| i < jobs.len())
-    } else {
-        jobs.iter().position(|j| j.id == q)
-    };
-    let Some(i) = idx else {
+    let mut jobs = read_jobs()?;
+    let Some(i) = place_of(&jobs, q) else {
         return Err(format!("No scheduled task matching \"{q}\" was found."));
     };
     jobs[i].enabled = enabled;
+    // A task that was turned off because a run of it was cut short is turned on again by the user
+    // who has looked at what that run did: that run is closed. Its record used to stay "to be
+    // reviewed", and the service turned the task off again at its next look, twenty seconds
+    // later, every time. There was no way to get such a task going again.
+    if enabled {
+        close_reviewed_run(&mut jobs[i]);
+    }
     let out = jobs[i].clone();
     save(&jobs)?;
     Ok(out)
 }
 
+/// Closes a run that was cut short and is waiting to be looked at. It is not run again.
+fn close_reviewed_run(job: &mut Job) {
+    let Some(mut run) = std::fs::read(handoff_path(job)).ok().and_then(|raw| serde_json::from_slice::<Occurrence>(&raw).ok()) else { return };
+    // Only a run the service has set aside for a look. One that is under way right now is not touched.
+    if run.phase != Phase::Review {
+        return;
+    }
+    if run.store(job, Phase::Complete) {
+        job.running = false;
+        job.last_run = Some(job.last_run.unwrap_or(0).max(run.claimed));
+        job.last_result = Some("A run was cut short when LS Code stopped. It was not run again; the task is on and runs at its next time.".to_string());
+    }
+}
+
 pub fn remove_by_id(id_or_num: &str) -> Result<Job, String> {
     let q = id_or_num.trim();
-    if let Ok(n) = q.parse::<usize>() {
-        return remove(n);
-    }
     let _g = SCHEDULE_LOCK.lock().unwrap();
-    let mut jobs = load();
-    let Some(pos) = jobs.iter().position(|j| j.id == q) else {
+    let mut jobs = read_jobs()?;
+    let Some(pos) = place_of(&jobs, q) else {
         return Err(format!("No scheduled task matching \"{q}\" was found."));
     };
     let job = jobs.remove(pos);
@@ -758,11 +976,8 @@ pub fn remove_by_id(id_or_num: &str) -> Result<Job, String> {
 
 pub fn run_now_by_id(id_or_num: &str) -> Result<Job, String> {
     let q = id_or_num.trim();
-    if let Ok(n) = q.parse::<usize>() {
-        return run_now(n);
-    }
     let jobs = load();
-    let job = jobs.into_iter().find(|j| j.id == q).ok_or_else(|| format!("No scheduled task matching \"{q}\" was found."))?;
+    let job = place_of(&jobs, q).map(|i| jobs[i].clone()).ok_or_else(|| format!("No scheduled task matching \"{q}\" was found."))?;
     ask_for_run(&job.id)?;
     Ok(job)
 }
@@ -815,7 +1030,7 @@ pub fn view_json() -> Value {
 /// Removes job number `n` (starting at 1) and returns it.
 pub fn remove(n: usize) -> Result<Job, String> {
     let _g = SCHEDULE_LOCK.lock().unwrap();
-    let mut jobs = load();
+    let mut jobs = read_jobs()?;
     if n == 0 || n > jobs.len() {
         return Err(format!("There is no scheduled task number {n}."));
     }
@@ -862,7 +1077,7 @@ fn ask_for_run(id: &str) -> Result<(), String> {
 
 fn update(id: &str, f: impl FnOnce(&mut Job)) -> bool {
     let _g = SCHEDULE_LOCK.lock().unwrap();
-    let mut jobs = load();
+    let Ok(mut jobs) = read_jobs() else { return false };
     if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
         f(j);
         return save(&jobs).is_ok();
@@ -1011,7 +1226,7 @@ pub async fn run(sessions: Sessions) {
                         if run.phase == Phase::Review && forced.contains(&job.id) {
                             saved = None;
                         } else {
-                            let reason = format!("Occurrence {} interrupted at {:?}. Review effects before requesting a new run.", run.id, run.phase);
+                            let reason = format!("Occurrence {} interrupted at {:?}. Review effects before requesting a new run. To go on, turn the task back on: that run is not repeated, the next one comes at its usual time.", run.id, run.phase);
                             if run.phase != Phase::Review {
                                 run.store(&job, Phase::Review);
                             }
@@ -1087,7 +1302,7 @@ pub async fn run(sessions: Sessions) {
                     }
                     used_attempt = attempt;
                     final_out = run_job_detailed(&sessions, &job).await;
-                    if final_out.ok || attempt >= max_attempts {
+                    if final_out.ok || attempt >= max_attempts || !worth_another_try(&final_out.status) {
                         break;
                     }
                     let wait = job.retry_backoff_secs.max(5).saturating_mul(1u64 << (attempt - 1).min(4)).min(900);
@@ -1103,6 +1318,15 @@ pub async fn run(sessions: Sessions) {
             });
         }
     }
+}
+
+/// Whether a run that ended this way is tried again, where the task allows retries.
+///
+/// Only a run that failed is. One that stopped at its budget was started again to spend more; one
+/// that somebody stopped was started again; one that ran its whole hour without finishing ran
+/// another hour, up to five times; one whose folder is gone could not fare better.
+pub(crate) fn worth_another_try(status: &str) -> bool {
+    status == "failed"
 }
 
 async fn run_job_detailed(sessions: &Sessions, job: &Job) -> HeadlessRunOutcome {
@@ -1489,5 +1713,146 @@ mod tests {
         let mut paused = job(When::Every { minutes: 5 }, 1000, None);
         paused.enabled = false;
         assert!(!due(&paused, 10_000));
+    }
+
+    #[test]
+    fn cron_respects_dst_and_quoted_whitespace_split_expressions() {
+        let sched = parse_cron_expr("0 9 * * *").unwrap();
+        let ts = |y, m, d, h, min| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, min, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp() as u64
+        };
+        // Summer in New York (EDT = UTC-4): 09:00 EDT == 13:00 UTC.
+        assert_eq!(sched.next_fires(ts(2026, 7, 15, 0, 0), Some("America/New_York"), 1)[0], ts(2026, 7, 15, 13, 0));
+        // Winter in New York (EST = UTC-5): 09:00 EST == 14:00 UTC.
+        assert_eq!(sched.next_fires(ts(2026, 1, 15, 0, 0), Some("America/New_York"), 1)[0], ts(2026, 1, 15, 14, 0));
+        // Crossing US spring-forward day (2026-03-08): 09:00 EDT == 13:00 UTC.
+        assert_eq!(sched.next_fires(ts(2026, 3, 8, 0, 0), Some("America/New_York"), 1)[0], ts(2026, 3, 8, 13, 0));
+        // Crossing US fall-back day (2026-11-01): 09:00 EST == 14:00 UTC.
+        assert_eq!(sched.next_fires(ts(2026, 11, 1, 0, 0), Some("America/New_York"), 1)[0], ts(2026, 11, 1, 14, 0));
+        // Fixed abbreviations keep distinct offsets.
+        assert_eq!(resolve_tz_offset_at(Some("EST"), ts(2026, 7, 15, 0, 0)).local_minus_utc(), -5 * 3600);
+        assert_eq!(resolve_tz_offset_at(Some("EDT"), ts(2026, 1, 15, 0, 0)).local_minus_utc(), -4 * 3600);
+        // EU & AU DST + half-hour offset (Asia/Kolkata 09:00 IST == 03:30 UTC).
+        assert_eq!(resolve_tz_offset_at(Some("Europe/London"), ts(2026, 7, 15, 0, 0)).local_minus_utc(), 3600);
+        assert_eq!(resolve_tz_offset_at(Some("Europe/London"), ts(2026, 1, 15, 0, 0)).local_minus_utc(), 0);
+        assert_eq!(resolve_tz_offset_at(Some("Australia/Sydney"), ts(2026, 1, 15, 0, 0)).local_minus_utc(), 11 * 3600);
+        assert_eq!(resolve_tz_offset_at(Some("Australia/Sydney"), ts(2026, 7, 15, 0, 0)).local_minus_utc(), 10 * 3600);
+        assert_eq!(sched.next_fires(ts(2026, 7, 15, 0, 0), Some("Asia/Kolkata"), 1)[0], ts(2026, 7, 15, 3, 30));
+
+        // Exact quoted example from HELP, split on whitespace the way HTTP/CLI callers do.
+        let words: Vec<&str> = "cron \"0 9 * * 1-5\"".split_whitespace().collect();
+        assert_eq!(parse_when(&words).unwrap(), (When::Cron { expr: "0 9 * * 1-5".into(), tz: None }, 6));
+        let words_sq: Vec<&str> = "cron '0 9 * * 1-5' tz America/New_York run".split_whitespace().collect();
+        assert_eq!(
+            parse_when(&words_sq).unwrap(),
+            (When::Cron { expr: "0 9 * * 1-5".into(), tz: Some("America/New_York".into()) }, 8)
+        );
+        let words_spaced: Vec<&str> = "cron \" 0 9 * * 1-5 \"".split_whitespace().collect();
+        assert_eq!(parse_when(&words_spaced).unwrap(), (When::Cron { expr: "0 9 * * 1-5".into(), tz: None }, 8));
+    }
+
+    #[test]
+    fn the_saved_list_survives_a_bad_part_and_a_cut_short_run_can_be_resumed() {
+        let dir = std::env::temp_dir().join(format!("lscode-sched-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.clone()));
+        add(When::Every { minutes: 30 }, &dir, "first", PermissionMode::Ask).unwrap();
+        add(When::Every { minutes: 45 }, &dir, "second", PermissionMode::Ask).unwrap();
+
+        // One entry that this LS Code cannot understand (a newer one wrote it, or a hand did).
+        // The list used to read as empty then, and the next task added was saved over all the others.
+        let mut entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path()).unwrap()).unwrap();
+        entries.push(json!({ "id": 5, "when": "some day" }));
+        std::fs::write(path(), serde_json::to_string(&entries).unwrap()).unwrap();
+        assert_eq!(load().len(), 2, "the tasks that can be read are kept");
+        add(When::Every { minutes: 60 }, &dir, "third", PermissionMode::Ask).unwrap();
+        assert_eq!(load().iter().map(|j| j.task.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+        let aside: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("schedules.unreadable-")).collect();
+        assert_eq!(aside.len(), 1, "the file as it was is kept, once: {aside:?}");
+        assert!(std::fs::read_to_string(dir.join(&aside[0])).unwrap().contains("some day"));
+
+        // A time zone that is not known is refused when the task is made, not run by the local clock.
+        let zone = |name: &str| JobOptions { timezone: Some(name.to_string()), ..Default::default() };
+        let daily = When::Daily { hour: 9, minute: 0, weekdays_only: false };
+        let refused = add_with_options(daily.clone(), &dir, "t", PermissionMode::Ask, zone("Asia/Manila")).unwrap_err();
+        assert!(refused.contains("Asia/Manila") && refused.contains("+08:00"), "{refused}");
+        assert!(add_with_options(When::Cron { expr: "0 9 * * *".into(), tz: Some("Mars/Olympus".into()) }, &dir, "t", PermissionMode::Ask, JobOptions::default()).is_err());
+        for known in ["+08:00", "UTC-5", "utc", "local", "America/New_York", "Asia/Karachi"] {
+            assert!(check_timezone(Some(known)).is_ok(), "{known}");
+        }
+        assert!(add_with_options(daily, &dir, "fourth", PermissionMode::Ask, zone("+08:00")).is_ok());
+        assert_eq!(load().len(), 4);
+
+        // A run that was cut short turned its task off. Turning the task on again closes that run:
+        // the service used to turn it off again at its next look, every time.
+        let job = load()[0].clone();
+        let mut run = Occurrence::prepare(&job, 500);
+        assert!(run.store(&job, Phase::Review));
+        assert!(update(&job.id, |j| j.enabled = false));
+        let on = set_enabled(&job.id, true).unwrap();
+        assert!(on.enabled);
+        assert!(on.last_result.as_deref().unwrap().contains("cut short"));
+        let state: Occurrence = serde_json::from_slice(&std::fs::read(handoff_path(&job)).unwrap()).unwrap();
+        assert_eq!(state.phase, Phase::Complete);
+        assert_eq!(state.recover(&on), Phase::Complete, "nothing is left for the service to turn the task off for");
+        // A run that is under way is not closed by the same switch.
+        let other = load()[1].clone();
+        let mut live = Occurrence::prepare(&other, 600);
+        assert!(live.store(&other, Phase::Running));
+        set_enabled(&other.id, true).unwrap();
+        let state: Occurrence = serde_json::from_slice(&std::fs::read(handoff_path(&other)).unwrap()).unwrap();
+        assert_eq!(state.phase, Phase::Running);
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_task_is_found_by_its_id_before_its_number() {
+        let job = |id: &str| Job { id: id.to_string(), ..serde_json::from_value(json!({ "id": "x", "when": { "kind": "daily", "hour": 9, "minute": 0, "weekdays_only": false }, "folder": ".", "task": "t", "mode": "ask", "enabled": true, "created": 1 })).unwrap() };
+        let jobs = vec![job("ab12cd34"), job("23722035"), job("00000001"), job("ffffffff")];
+        assert_eq!(place_of(&jobs, "23722035"), Some(1), "an id of digits only is still an id");
+        assert_eq!(place_of(&jobs, "00000001"), Some(2), "and is not the first task because it reads as 1");
+        assert_eq!(place_of(&jobs, "1"), Some(0), "a number names a place in the list");
+        assert_eq!(place_of(&jobs, " 4 "), Some(3));
+        assert_eq!(place_of(&jobs, "0"), None);
+        assert_eq!(place_of(&jobs, "5"), None);
+        assert_eq!(place_of(&jobs, "nothing"), None);
+        for _ in 0..500 {
+            let id = new_job_id();
+            assert!(id.len() == 8 && id.parse::<u64>().is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_cron_task_runs_late_within_the_hour_and_only_a_failure_is_tried_again() {
+        let at = |h, min| NaiveDate::from_ymd_opt(2026, 7, 15).unwrap().and_hms_opt(h, min, 0).unwrap().and_utc().timestamp() as u64;
+        let nine = When::Cron { expr: "0 9 * * *".into(), tz: Some("UTC".into()) };
+        let created = at(0, 0);
+        assert!(!when_due(&nine, created, None, None, at(8, 59)));
+        assert!(when_due(&nine, created, None, None, at(9, 0)));
+        // The computer was asleep at 09:00 and woke at 09:10, or 09:59. "daily 09:00" ran then; this did not.
+        assert!(when_due(&nine, created, None, None, at(9, 10)));
+        assert!(when_due(&nine, created, None, None, at(9, 59)));
+        assert!(!when_due(&nine, created, None, None, at(10, 1)), "not more than an hour late");
+        // Once it has run, the same moment is not run again.
+        assert!(!when_due(&nine, created, Some(at(9, 10)), None, at(9, 11)));
+        // Many moments missed are one late run, not many.
+        let often = When::Cron { expr: "*/5 * * * *".into(), tz: Some("UTC".into()) };
+        assert!(when_due(&often, created, Some(at(8, 0)), None, at(8, 47)));
+        assert!(!when_due(&often, created, Some(at(8, 47)), None, at(8, 48)));
+        assert!(when_due(&often, created, Some(at(8, 47)), None, at(8, 50)));
+        // A task made at 09:30 does not run for the 09:00 that was before it.
+        assert!(!when_due(&nine, at(9, 30), None, None, at(9, 31)));
+
+        assert!(worth_another_try("failed"));
+        for ended in ["done", "budget", "cancelled", "timeout", "not_run"] {
+            assert!(!worth_another_try(ended), "{ended}");
+        }
     }
 }

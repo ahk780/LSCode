@@ -22,10 +22,10 @@ function dialog(title, build, actions) {
   close.addEventListener("click", closeDialog);
   acts.appendChild(close);
   m.hidden = false;
-  const first = body.querySelector("input, textarea, select");
+  const first = body.querySelector("input, textarea, select, button.model-field-btn");
   if (first) first.focus();
 }
-function closeDialog() { $("modal").hidden = true; S.dialog = null; }
+function closeDialog() { if (typeof closeFloatingModelPicker === "function") closeFloatingModelPicker(false); $("modal").hidden = true; S.dialog = null; }
 // A background service left running from before an update, which cannot hand over to the new
 // program by itself. It runs the crews and the scheduled tasks, so the user is offered to restart it.
 function serviceOld() {
@@ -34,7 +34,7 @@ function serviceOld() {
     body.appendChild(el("p", "d", "Restarting stops what is running in it right now. A robot in the middle of a turn takes its items up again afterwards. A task running in another conversation stops, and you can tell it to continue."));
   }, [["Restart it now", "primary", () => { closeDialog(); post({ t: "service_restart" }); }]]);
 }
-// fields: [{key, label, type: text|password|textarea|number|select|check, placeholder, value, options, hint}]
+// fields: [{key, label, type: text|password|textarea|number|select|model|check, placeholder, value, options, hint}]
 function form(title, fields, go, onSubmit, hint) {
   const inputs = {};
   const submit = () => {
@@ -46,14 +46,26 @@ function form(title, fields, go, onSubmit, hint) {
     if (hint) body.appendChild(el("p", "d", hint));
     const fm = el("form", "form");
     for (const f of fields) {
-      const wrap = el("label", f.type === "check" ? "field-row check" : "field-row");
+      const isModel = f.type === "model";
+      const wrap = el(isModel ? "div" : "label", f.type === "check" ? "field-row check" : "field-row");
       let input;
       if (f.type === "textarea") { input = el("textarea", "field long tall"); input.rows = f.rows || 4; }
       else if (f.type === "select") { input = el("select", "field long"); for (const [value, label] of f.options) { const o = el("option", "", label); o.value = value; input.appendChild(o); } }
+      else if (isModel) {
+        input = createModelPicker({
+          label: f.label,
+          value: f.value || "",
+          effort: f.effort || "",
+          allowEffort: !!f.allowEffort,
+          allowDefault: !!f.allowDefault,
+          defaultLabel: f.defaultLabel || "Default",
+          defaultDesc: f.defaultDesc || "",
+        });
+      }
       else { input = el("input", f.type === "check" ? "" : "field long"); input.type = f.type === "check" ? "checkbox" : f.type || "text"; }
-      if (f.placeholder) input.placeholder = f.placeholder;
-      if (f.type === "check") input.checked = !!f.value; else if (f.value != null) input.value = f.value;
-      input.autocomplete = "off";
+      if (f.placeholder && !isModel) input.placeholder = f.placeholder;
+      if (f.type === "check") input.checked = !!f.value; else if (f.value != null && !isModel) input.value = f.value;
+      if (!isModel) input.autocomplete = "off";
       inputs[f.key] = input;
       if (f.type === "check") wrap.append(input, el("span", "", f.label)); else wrap.append(el("span", "lab", f.label), input);
       if (f.hint) wrap.appendChild(el("span", "d", f.hint));
@@ -137,11 +149,12 @@ const MORE = [
   }],
   ["Published sites", "List your sites; delete one with /sites delete <name>", () => post({ t: "cmd", cmd: { Sites: "" } })],
   ["Race two models…", "Give one task to two models and keep the better result", () => {
-    const opts = S.models.map((m) => [m.id, m.name || m.id]);
-    if (opts.length < 2) return toast("Racing needs at least two models.");
+    if (S.models.length < 2) return toast("Racing needs at least two models.");
+    const firstId = (S.state && S.models.some((m) => m.id === S.state.model)) ? S.state.model : S.models[0].id;
+    const secondId = (S.models.find((m) => m.id !== firstId) || S.models[1]).id;
     form("Race two models", [
-      { key: "a", label: "First model", type: "select", options: opts, value: S.state ? S.state.model : opts[0][0] },
-      { key: "b", label: "Second model", type: "select", options: opts, value: (opts.find((o) => !S.state || o[0] !== S.state.model) || opts[1])[0] },
+      { key: "a", label: "First model", type: "model", value: firstId },
+      { key: "b", label: "Second model", type: "model", value: secondId },
       { key: "task", label: "The task", type: "textarea", placeholder: "Each model works on a copy of the project; you choose whose changes to keep.", rows: 4 },
     ], "Start the race", (v) => {
       if (v.a === v.b) { toast("Choose two different models."); return false; }
@@ -244,6 +257,7 @@ window.onMoreEvent = function (kind, v) {
     // The Crew page chooses robots' models from the same list.
     if (S.boot) S.boot.models = S.models;
     drawTop();
+    if (typeof syncFloatingModelPickers === "function") syncFloatingModelPickers(false);
     if (window.onCrewModelsRefreshed) window.onCrewModelsRefreshed();
     // The settings page for the user's own providers, when it is open, is brought up to date as well.
     const own = document.querySelector('.part[data-part="providers"]');
@@ -501,15 +515,49 @@ let drawPart = function (key, box) {
   if (key !== "models" && d === undefined) { para(box, "Loading…"); return; }
   if (key === "models") {
     const s = S.settings;
-    const pick = (field, label, about) => {
-      const sel = el("select", "field wide");
-      for (const [v, l] of [["", "Default"], ...S.models.map((m) => [m.id, m.name || m.id])]) { const o = el("option", "", l); o.value = v; sel.appendChild(o); }
-      sel.value = s[field] || "";
-      sel.addEventListener("change", () => setting({ [field]: sel.value || null }));
-      line(box, label, about, sel);
+    para(box, "Choose which models handle goal checks and subagents, and pick their thinking effort inside each selector. Leave either on Default to follow your current setup.");
+    const modelsHead = el("div", "sub models-sub-first", "Models");
+    box.appendChild(modelsHead);
+    const activeModelName = () => {
+      const id = S.state && S.state.model;
+      const m = id ? S.models.find((x) => x.id === id) : null;
+      return m ? (m.name || m.id) : "";
     };
-    pick("model_judge", "Judge model", "Checks a goal's work.");
-    pick("model_subagent", "Subagent model", "Research subagents and coding workers. Default: the fast model for research, your model for workers. While you work on a free model, both stay on it.");
+    const pick = (modelField, effortField, label, about, defaultDesc) => {
+      const control = createModelPicker({
+        label,
+        value: s[modelField] || "",
+        effort: s[effortField] || "",
+        allowEffort: true,
+        allowDefault: true,
+        defaultLabel: "Default",
+        defaultDesc,
+        readExternal: () => ({ value: S.settings[modelField] || "", effort: S.settings[effortField] || "" }),
+        onChange: (modelId, effortId) => setting({ [modelField]: modelId || null, [effortField]: effortId || null }),
+      });
+      const r = line(box, label, about, control);
+      r.classList.add("row-model");
+      const desc = r.querySelector(".d");
+      if (desc && desc.textContent.trim()) {
+        if (!desc.id) desc.id = `set-field-${modelField}-about`;
+        control._button.setAttribute("aria-describedby", desc.id);
+      }
+    };
+    pick(
+      "model_judge",
+      "effort_judge",
+      "Judge model",
+      "Checks a goal's work and decides when it is done.",
+      () => { const n = activeModelName(); return n ? `Follows current model (${n})` : "Follows your current model"; },
+    );
+    pick(
+      "model_subagent",
+      "effort_subagent",
+      "Subagent model",
+      "Research subagents and coding workers. While you work on a free model, both stay on it.",
+      "Fast model for research, current model for workers",
+    );
+    box.appendChild(el("div", "sub", "Limits"));
     const num = (field, label, about, min, max, dflt) => {
       const i = el("input", "field");
       i.type = "number"; i.min = min; i.max = max; i.placeholder = String(dflt); i.value = s[field] ?? "";
@@ -934,25 +982,6 @@ MORE.push(["Keys and tips", "Keyboard shortcuts and slash commands (Ctrl+/)", ()
   menu.appendChild(b);
 })();
 
-// ---------- More in Settings: efforts, what each MCP server is doing, and these settings as the usual ones ----------
-const drawPartBase = drawPart;
-drawPart = function (key, box) {
-  drawPartBase(key, box);
-  if (key === "models") {
-    const levels = [...new Map(S.models.flatMap((m) => m.effort_levels || []).map((l) => [l.id, l.name])).entries()];
-    if (levels.length) {
-      for (const [field, label, about] of [["effort_judge", "Judge effort", "How hard the judge thinks, when its model has that level."], ["effort_subagent", "Subagent effort", "How hard subagents think, when their model has that level."]]) {
-        const sel = el("select", "field wide");
-        for (const [v, l] of [["", "The model's default"], ...levels]) { const o = el("option", "", l); o.value = v; sel.appendChild(o); }
-        sel.value = S.settings[field] || "";
-        sel.addEventListener("change", () => setting({ [field]: sel.value || null }));
-        line(box, label, about, sel);
-      }
-    }
-  }
-  // Live MCP status, tools, sign-in & sign-out are rendered directly inside drawMcpSection.
-};
-
 // ---------- Skills & MCP Flagship UI (Search, Authoring, Tool Inspector, Edit, Test, Import) ----------
 const SK_UI = { query: "", scope: "all", detailName: null, detailPart: "" };
 const MCP_UI = { catQuery: "", catGroup: "All", openTools: new Set(), testing: new Set(), tests: new Map() };
@@ -1163,7 +1192,7 @@ function drawPluginsSection(box, d) {
     const r = el("div", "row sk-row");
     const info = el("div", "ms-info");
     const top = el("div", "ms-title-row");
-    const statusText = p.active ? "active" : !p.trusted ? "untrusted" : "disabled";
+    const statusText = p.active ? "active" : p.changed ? "changed since trusted" : !p.trusted ? "untrusted" : "disabled";
     top.append(
       el("span", "n", `${p.name || p.id} v${p.version || "0.1.0"}`),
       el("code", "sk-slash", p.id),
@@ -1177,7 +1206,7 @@ function drawPluginsSection(box, d) {
 
     const chips = el("div", "chips");
     if (p.origin === "project") {
-      chips.append(button(p.trusted ? "Untrust" : "Trust", () => act("plugin_trust", { id: p.id, trusted: !p.trusted }), p.trusted ? "ghost" : "primary"));
+      chips.append(button(p.trusted ? "Untrust" : p.changed ? "Trust again" : "Trust", () => act("plugin_trust", { id: p.id, trusted: !p.trusted }), p.trusted ? "ghost" : "primary"));
     }
     const sw = toggle(p.enabled, () => act("plugin_toggle", { id: p.id, enabled: !p.enabled }));
     sw.setAttribute("aria-label", `Enable plugin ${p.id}`);

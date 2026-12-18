@@ -2912,6 +2912,12 @@ pub enum Next {
     Wait(&'static str, String),
 }
 
+/// What one turn may spend: what is left of the day's limit (never nothing, so that the turn ends
+/// at its first step and says so). None when the crew has no limit.
+fn turn_allowance(daily_usd: Option<f64>, spent_today: f64) -> Option<f64> {
+    daily_usd.map(|limit| (limit - spent_today).max(0.01))
+}
+
 /// Whether a robot should take a turn now. `working` are the robots (by id) in a turn at this
 /// moment, over all crews; `writers` the folders in which a file-changing robot is working.
 pub fn next(store: &Store, robot: &Robot, at: u64, working: &HashSet<String>, writers: &HashSet<String>) -> Next {
@@ -3160,6 +3166,8 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
     // while the turn runs.
     let mut set_to: Option<String> = robot.model.clone();
     let mut active_robot = robot.clone();
+    // What the crew may still spend today, when it has a limit.
+    let mut left_today: Option<f64> = None;
     let prompt = match change(&crew.id, |s| {
         // The robot as it is now: its job may have been changed since this turn was decided on,
         // or the crew stopped, or the robot paused.
@@ -3184,6 +3192,7 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
         briefed_orders = all_orders(s, &fresh_robot);
         set_to = fresh_robot.model.clone();
         active_robot = fresh_robot.clone();
+        left_today = turn_allowance(s.crew.daily_usd, s.spent_today());
         let st = s.status.entry(fresh_robot.id.clone()).or_default();
         st.state = "working".to_string();
         st.since = began;
@@ -3205,7 +3214,9 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
     // Robots keep their explicitly configured model and are governed by the crew's daily spend cap,
     // not interactive auto-routing or per-message user budgets.
     settings.auto_route = false;
-    settings.task_budget_usd = None;
+    // The cap holds inside a turn as well. It was looked at only before one: a long turn went past
+    // it by any amount, since nothing stopped a turn that had begun under the limit.
+    settings.task_budget_usd = left_today;
     settings.seat = Some(Seat { crew: crew.id.clone(), robot: active_robot.id.clone() });
     if set_to.is_some() {
         settings.model_main = set_to.clone();
@@ -3407,7 +3418,12 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
     };
 
     let ok = matches!(end, Some(TurnEnd::Done) | Some(TurnEnd::BudgetReached));
+    // A turn the day's limit ended says nothing about the work it held: that is not a try at it.
+    let at_limit = matches!(end, Some(TurnEnd::BudgetReached));
     let mut result = clip(answer.trim(), 700);
+    if at_limit {
+        result = format!("Stopped at the crew's spending limit for today; what it held is back on the board.{}{}", if result.is_empty() { "" } else { "\n" }, result);
+    }
     if result.is_empty() {
         result = if ok {
             "Done.".to_string()
@@ -3431,7 +3447,7 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
         let saved = change(&crew.id, |s| {
             let nonstop = s.crew.nonstop;
             still_trying = nonstop;
-            let back = s.let_go(&active_robot.id, at, !stopped && !never_started);
+            let back = s.let_go(&active_robot.id, at, !stopped && !never_started && !at_limit);
             *s.spend.entry(today()).or_insert(0.0) += cost;
             // Only the last two weeks of spending are kept.
             while s.spend.len() > 14 {
@@ -3491,6 +3507,16 @@ async fn run_turn(sessions: &Sessions, crew: &Crew, robot: &Robot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_may_spend_what_is_left_of_the_day_and_no_more() {
+        assert_eq!(turn_allowance(None, 3.0), None, "no limit: nothing holds a turn back");
+        assert_eq!(turn_allowance(Some(20.0), 0.0), Some(20.0));
+        assert_eq!(turn_allowance(Some(20.0), 12.5), Some(7.5));
+        // Another robot spent the rest while this one was getting ready: it stops at its first step.
+        assert_eq!(turn_allowance(Some(20.0), 20.0), Some(0.01));
+        assert_eq!(turn_allowance(Some(20.0), 31.0), Some(0.01));
+    }
 
     fn spec() -> Spec {
         serde_json::from_value(json!({

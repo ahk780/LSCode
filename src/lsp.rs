@@ -8,7 +8,7 @@
 //! - Built-in zero-dependency structural symbol extractor so `symbols` / `@symbol:` ALWAYS work even
 //!   when no language server binary is installed on the machine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -167,6 +167,9 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
         for ext in exts {
             let p = dir.join(format!("{bin}{ext}"));
             if p.is_file() {
+                if !std::fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+                    continue;
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -273,8 +276,39 @@ fn publish(map: &DiagMap, key: String, version: Option<i32>, list: Vec<Diagnosti
     }
     map.insert(key, (Instant::now(), list, version));
 }
-fn identity(d: &Diagnostic) -> (u32, u32, String, String) {
-    (d.line, d.col, d.source.clone(), d.message.clone())
+/// For each problem in `after`: is it one that was not there `before`?
+///
+/// A problem is the same one when it says the same thing, wherever it now stands: adding a line
+/// above an old error moves it down, and it used to be counted as a new error for that alone.
+/// Two problems with the same words are told apart by where they are: one on the same line first,
+/// then the nearest.
+fn fresh(before: &[Diagnostic], after: &[Diagnostic]) -> Vec<bool> {
+    let key = |d: &Diagnostic| (d.severity, d.source.clone(), d.message.clone());
+    let mut left: HashMap<(u32, String, String), Vec<u32>> = HashMap::new();
+    for b in before {
+        left.entry(key(b)).or_default().push(b.line);
+    }
+    let mut new = vec![true; after.len()];
+    for (i, d) in after.iter().enumerate() {
+        if let Some(lines) = left.get_mut(&key(d))
+            && let Some(at) = lines.iter().position(|l| *l == d.line)
+        {
+            lines.swap_remove(at);
+            new[i] = false;
+        }
+    }
+    for (i, d) in after.iter().enumerate() {
+        if !new[i] {
+            continue;
+        }
+        if let Some(lines) = left.get_mut(&key(d))
+            && let Some(at) = (0..lines.len()).min_by_key(|n| lines[*n].abs_diff(d.line))
+        {
+            lines.swap_remove(at);
+            new[i] = false;
+        }
+    }
+    new
 }
 
 struct LspClient {
@@ -289,11 +323,22 @@ struct LspClient {
     /// on unchanged files skip disk reads and redundant `didChange`/`didSave` re-indexing storms.
     versions: Mutex<HashMap<String, (i32, Option<(std::time::SystemTime, u64)>)>>,
     child: Mutex<Option<tokio::process::Child>>,
+    /// Set when nothing more can come from the server: its output ended.
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One read from a language server.
+enum Frame {
+    Message(Value),
+    /// Something that could not be read as a message. The next one may be fine.
+    Unreadable,
+    /// The server's output ended.
+    End,
 }
 
 impl LspClient {
     fn alive(&self) -> bool {
-        !self.out.is_closed()
+        !self.out.is_closed() && !self.gone.load(std::sync::atomic::Ordering::Relaxed)
     }
     async fn start(server_id: &str, program: &Path, args: &[&str], root: &Path) -> Result<Arc<Self>, String> {
         let mut cmd = tokio::process::Command::new(program);
@@ -331,9 +376,19 @@ impl LspClient {
         let diag_r = diagnostics.clone();
         let notify_r = diag_notify.clone();
         let out_reply = out_tx.clone();
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone_r = gone.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
-            while let Some(msg) = read_lsp_frame(&mut reader).await {
+            loop {
+                // One message that cannot be read is passed over. It used to end the reading for
+                // good while the server went on running: every question after it waited out its
+                // full time and failed, for the rest of the session.
+                let msg = match read_lsp_frame(&mut reader).await {
+                    Frame::Message(msg) => msg,
+                    Frame::Unreadable => continue,
+                    Frame::End => break,
+                };
                 // Response to a client request OR server-to-client request (numeric or string JSON-RPC id).
                 if let Some(id_val) = msg.get("id").filter(|v| !v.is_null()) {
                     if msg.get("method").is_none() {
@@ -389,7 +444,8 @@ impl LspClient {
                     }
                 }
             }
-            // EOF: fail any waiting requests immediately
+            // EOF: the server is gone, so the next question starts a new one. Fail any waiting requests immediately.
+            gone_r.store(true, std::sync::atomic::Ordering::Relaxed);
             let mut map = pending_r.lock().unwrap();
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err("Language server closed.".to_string()));
@@ -406,6 +462,7 @@ impl LspClient {
             next_id: std::sync::atomic::AtomicU64::new(1),
             versions: Mutex::new(HashMap::new()),
             child: Mutex::new(Some(child)),
+            gone,
         });
 
         let root_uri = path_to_uri(root);
@@ -415,7 +472,7 @@ impl LspClient {
             "workspaceFolders": [{ "uri": root_uri, "name": root.file_name().and_then(|n| n.to_str()).unwrap_or("workspace") }],
             "capabilities": {
                 "textDocument": {
-                    "publishDiagnostics": { "relatedInformation": false },
+                    "publishDiagnostics": { "relatedInformation": false, "versionSupport": true },
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "definition": { "linkSupport": true },
                     "references": {},
@@ -456,6 +513,12 @@ impl LspClient {
     }
 
     fn sync_file(&self, path: &Path) -> Result<String, String> {
+        self.sync_file_sent(path).map(|(uri, _)| uri)
+    }
+
+    /// Gives the server the file as it is on disk. The answer says whether anything was sent:
+    /// nothing is when the server already has this very content.
+    fn sync_file_sent(&self, path: &Path) -> Result<(String, bool), String> {
         const MAX_LSP_SYNC_BYTES: u64 = 4 * 1024 * 1024;
         let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         if meta.len() > MAX_LSP_SYNC_BYTES {
@@ -467,11 +530,12 @@ impl LspClient {
             let versions = self.versions.lock().unwrap();
             if let Some((_, prev_stamp)) = versions.get(&uri) {
                 if stamp.is_some() && *prev_stamp == stamp {
-                    return Ok(uri);
+                    return Ok((uri, false));
                 }
             }
         }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        // Read the way the file tools read: a file in another encoding is still a file the server can check.
+        let text = std::fs::read(path).ok().and_then(|bytes| crate::textenc::decode(&bytes)).map(|(text, _)| text).ok_or_else(|| format!("Could not read {} as text.", path.display()))?;
         let mut versions = self.versions.lock().unwrap();
         if let Some((ver, prev_stamp)) = versions.get_mut(&uri) {
             *ver += 1;
@@ -501,10 +565,16 @@ impl LspClient {
                 }),
             );
         }
-        Ok(uri)
+        Ok((uri, true))
     }
 
-    async fn wait_diagnostics(&self, uri: &str, _since: Instant, wait: Duration) -> Option<Vec<Diagnostic>> {
+    /// The server's findings for the file as it was last given to it, waiting up to `wait` for them.
+    ///
+    /// `sent` says whether the content was given just now (at `since`). A server that names the
+    /// version of the text its findings are for is taken at its word. One that does not (several
+    /// do not) used to be ignored altogether: its findings count when they came after the content
+    /// was sent, or when nothing had to be sent.
+    async fn wait_diagnostics(&self, uri: &str, since: Instant, sent: bool, wait: Duration) -> Option<Vec<Diagnostic>> {
         let expected = self.versions.lock().unwrap().get(uri).map(|(v, _)| *v)?;
         let key = canonical_uri_key(uri);
         let deadline = Instant::now() + wait;
@@ -515,8 +585,12 @@ impl LspClient {
             notified.as_mut().enable();
             {
                 let map = self.diagnostics.lock().unwrap();
-                if let Some((_, list, version)) = map.get(&key) {
-                    if *version == Some(expected) {
+                if let Some((at, list, version)) = map.get(&key) {
+                    let current = match version {
+                        Some(v) => *v == expected,
+                        None => !sent || *at >= since,
+                    };
+                    if current {
                         return Some(list.clone());
                     }
                 }
@@ -556,18 +630,25 @@ impl Drop for LspClient {
     }
 }
 
-async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Option<Value> {
+async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Frame {
     let mut content_length: Option<usize> = None;
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).await.ok()?;
-        if n == 0 {
-            return None;
+        // Bytes, not text: a header line that is not UTF-8 is noise to pass over, not the end.
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return Frame::End,
+            Ok(_) => {}
         }
-        let trimmed = line.trim();
+        let text = String::from_utf8_lossy(&line);
+        let trimmed = text.trim();
         if trimmed.is_empty() {
-            break;
+            // A blank line ends the headers. With no length given it was not a message at all
+            // (a server that prints a line of its own to its output does this).
+            if content_length.is_some() {
+                break;
+            }
+            continue;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
@@ -575,21 +656,68 @@ async fn read_lsp_frame<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> O
             }
         }
     }
-    let len = content_length?;
-    if len == 0 || len > 16 * 1024 * 1024 {
-        return None;
+    let Some(len) = content_length else { return Frame::Unreadable };
+    // What is too large to be a message cannot be stepped over either: the stream is lost.
+    if len > 64 * 1024 * 1024 {
+        return Frame::End;
     }
     let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await.ok()?;
-    serde_json::from_slice(&body).ok()
+    if reader.read_exact(&mut body).await.is_err() {
+        return Frame::End;
+    }
+    match serde_json::from_slice(&body) {
+        Ok(msg) => Frame::Message(msg),
+        Err(_) => Frame::Unreadable,
+    }
 }
 
 /// Manages lazily-started LSP servers for one workspace session.
+async fn probe_server_binary(bin: &str, program: &Path) -> Result<(), String> {
+    let flag = if bin == "gopls" { "version" } else { "--version" };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg(flag)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .quiet()
+        .kill_on_drop(true);
+    let out = match tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(format!("cannot execute: {e}")),
+        Err(_) => return Err("timed out probing --version".to_string()),
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let low = combined.to_ascii_lowercase();
+    if low.contains("not installed for the toolchain")
+        || low.contains("unknown binary")
+        || low.contains("is not recognized as an internal or external command")
+    {
+        let first = combined.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("binary cannot run");
+        return Err(first.chars().take(120).collect());
+    }
+    if !out.status.success() {
+        let first = combined.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        return Err(if first.is_empty() {
+            format!("exited with {}", out.status)
+        } else {
+            first.chars().take(120).collect()
+        });
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct LspManager {
-    baseline: Mutex<HashMap<String, Vec<Diagnostic>>>,
+    /// What each file had wrong with it before the current task first changed it. `None` is
+    /// "not known": the server had not looked at the file and did not answer in time.
+    baseline: Mutex<HashMap<String, Option<Vec<Diagnostic>>>>,
     clients: tokio::sync::Mutex<HashMap<String, Arc<LspClient>>>,
     unavailable: tokio::sync::Mutex<HashMap<String, String>>,
+    probed_ok: tokio::sync::Mutex<HashSet<PathBuf>>,
     spawn_lock: tokio::sync::Mutex<()>,
 }
 
@@ -627,63 +755,95 @@ impl LspManager {
         if let Some(why) = self.unavailable.lock().await.get(spec.id).cloned() {
             return Err(why);
         }
-        let found = spec.candidates.iter().find_map(|(bin, args)| find_on_path(bin).map(|p| (p, *args)));
-        let Some((program, args)) = found else {
+        let candidates: Vec<(PathBuf, &str, &[&str])> = spec
+            .candidates
+            .iter()
+            .filter_map(|(bin, args)| find_on_path(bin).map(|p| (p, *bin, *args)))
+            .collect();
+        if candidates.is_empty() {
             let names: Vec<&str> = spec.candidates.iter().map(|(b, _)| *b).collect();
             let why = format!("No {} language server found on PATH (tried {}).", spec.id, names.join(", "));
             self.unavailable.lock().await.insert(spec.id.to_string(), why.clone());
             return Err(why);
-        };
-        match LspClient::start(spec.id, &program, args, root).await {
-            Ok(client) => {
-                self.clients.lock().await.insert(spec.id.to_string(), client.clone());
-                Ok(client)
-            }
-            Err(why) => {
-                self.unavailable.lock().await.insert(spec.id.to_string(), why.clone());
-                Err(why)
+        }
+        let mut last_err = String::new();
+        for (program, _bin, args) in candidates {
+            match LspClient::start(spec.id, &program, args, root).await {
+                Ok(client) => {
+                    self.clients.lock().await.insert(spec.id.to_string(), client.clone());
+                    return Ok(client);
+                }
+                Err(why) => {
+                    last_err = why;
+                }
             }
         }
+        self.unavailable.lock().await.insert(spec.id.to_string(), last_err.clone());
+        Err(last_err)
     }
 
     /// Automatic post-edit diagnostics: syncs the edited file to its language server (if installed)
     /// and returns a compact formatted diagnostic block when errors or warnings appear.
-    pub async fn baseline(&self, paths: impl Iterator<Item = PathBuf>) {
-        let clients = self.clients.lock().await;
-        let mut baseline = self.baseline.lock().unwrap();
+    /// Notes what is wrong with each file now, before the task changes it for the first time, so
+    /// that afterwards the task's own mistakes can be told from what was there already.
+    ///
+    /// The file is given to its language server and the answer is waited for (briefly, once per
+    /// file and task). It used to take only what the server happened to have said already, and
+    /// "nothing" where it had never seen the file. Every old error in a file was then shown to the
+    /// model as "new" after its first edit, and failed the check at the end of the task: in a
+    /// project whose imports the server cannot resolve, that was every file, every time.
+    pub async fn baseline(&self, root: &Path, paths: impl Iterator<Item = PathBuf>) {
         for file in paths {
             let key = canonical_uri_key(&path_to_uri(&file));
-            baseline
-                .entry(key.clone())
-                .or_insert_with(|| clients.values().find_map(|c| c.diagnostics.lock().unwrap().get(&key).map(|(_, list, _)| list.clone())).unwrap_or_default());
+            if self.baseline.lock().unwrap().contains_key(&key) {
+                continue;
+            }
+            let before = self.problems_now(root, &file).await;
+            self.baseline.lock().unwrap().entry(key).or_insert(before);
         }
     }
+
+    async fn problems_now(&self, root: &Path, file: &Path) -> Option<Vec<Diagnostic>> {
+        // A file that is about to be created had nothing wrong with it.
+        if !file.exists() {
+            return Some(Vec::new());
+        }
+        let client = self.client_for_path(root, file).await.ok()?;
+        let since = Instant::now();
+        let (uri, sent) = client.sync_file_sent(file).ok()?;
+        client.wait_diagnostics(&uri, since, sent, Duration::from_millis(1500)).await
+    }
+
     pub fn reset_baseline(&self) {
         self.baseline.lock().unwrap().clear();
     }
 
+    /// The errors in `files` that the current task brought in. A file whose earlier state is not
+    /// known is left out: its errors cannot be laid at the task's door.
     pub async fn new_errors(&self, files: &[PathBuf]) -> Vec<String> {
         let clients = self.clients.lock().await;
         let mut errors = Vec::new();
         for p in files {
             let uri = path_to_uri(p);
             let key = canonical_uri_key(&uri);
+            let Some(Some(before)) = self.baseline.lock().unwrap().get(&key).cloned() else {
+                continue;
+            };
             for c in clients.values() {
                 let Some((version, _)) = c.versions.lock().unwrap().get(&uri).copied() else {
                     continue;
                 };
                 let map = c.diagnostics.lock().unwrap();
-                let Some((_, list, Some(v))) = map.get(&key) else {
+                let Some((_, list, found)) = map.get(&key) else {
                     continue;
                 };
-                if *v != version {
+                // Findings for an older text of the file say nothing about the file as it is.
+                if found.is_some_and(|v| v != version) {
                     continue;
                 }
-                let before = self.baseline.lock().unwrap();
-                for d in list.iter().filter(|d| d.severity == 1).take(15) {
-                    if !before.get(&key).is_some_and(|old| old.iter().any(|b| identity(b) == identity(d))) {
-                        errors.push(format!("{}:{} {}", p.display(), d.line, d.message));
-                    }
+                let new = fresh(&before, list);
+                for (d, _) in list.iter().zip(&new).filter(|(d, new)| d.severity == 1 && **new).take(15) {
+                    errors.push(format!("{}:{} {}", p.display(), d.line, d.message));
                 }
             }
         }
@@ -695,21 +855,34 @@ impl LspManager {
             return None;
         };
         let since = Instant::now();
-        let uri = client.sync_file(file).ok()?;
-        let Some(diags) = client.wait_diagnostics(&uri, since, Duration::from_millis(1400)).await else {
+        let (uri, sent) = client.sync_file_sent(file).ok()?;
+        let Some(diags) = client.wait_diagnostics(&uri, since, sent, Duration::from_millis(1400)).await else {
             return Some("\n\n[LSP status unknown. No diagnostics for this edit version. Use package checks.]".into());
         };
-        let serious: Vec<&Diagnostic> = diags.iter().filter(|d| d.severity <= 2).collect();
+        let before = self.baseline.lock().unwrap().get(&canonical_uri_key(&uri)).cloned().flatten();
+        let new = before.as_ref().map(|before| fresh(before, &diags));
+        // The model is shown what it has to deal with: the new problems first, then the old ones.
+        let mut serious: Vec<(&Diagnostic, Option<bool>)> = diags.iter().enumerate().filter(|(_, d)| d.severity <= 2).map(|(i, d)| (d, new.as_ref().map(|n| n[i]))).collect();
         if serious.is_empty() {
             return None;
         }
+        serious.sort_by_key(|(d, new)| (*new == Some(false), d.severity, d.line));
         let rel = crate::tools::display_path(root, file);
-        let mut out = format!("\n\n[LSP diagnostics for {rel} ({} issue{})]\n", serious.len(), if serious.len() == 1 { "" } else { "s" });
-        for d in serious.iter().take(15) {
+        let brought = serious.iter().filter(|(_, new)| *new == Some(true)).count();
+        let count = match new {
+            Some(_) if brought == 0 => format!("{} issue{}, none of them new: all were there before this task's edits", serious.len(), if serious.len() == 1 { "" } else { "s" }),
+            Some(_) => format!("{} issue{}, {brought} new", serious.len(), if serious.len() == 1 { "" } else { "s" }),
+            None => format!("{} issue{}; which of them were there before this task's edits is not known", serious.len(), if serious.len() == 1 { "" } else { "s" }),
+        };
+        let mut out = format!("\n\n[LSP diagnostics for {rel} ({count})]\n");
+        for (d, new) in serious.iter().take(15) {
             let src = if d.source.is_empty() { String::new() } else { format!(" · {}", d.source) };
-            let known = self.baseline.lock().unwrap().get(&canonical_uri_key(&uri)).is_some_and(|old| old.iter().any(|b| identity(b) == identity(d)));
-            let label = if known { "pre-existing" } else { "new" };
-            out.push_str(&format!("- {}:{} [{label} {}{src}] {}\n", d.line, d.col, d.severity_label(), d.message));
+            let label = match new {
+                Some(true) => "new ",
+                Some(false) => "pre-existing ",
+                None => "",
+            };
+            out.push_str(&format!("- {}:{} [{label}{}{src}] {}\n", d.line, d.col, d.severity_label(), d.message));
         }
         if serious.len() > 15 {
             out.push_str(&format!("... (+{} more)\n", serious.len() - 15));
@@ -754,8 +927,8 @@ impl LspManager {
                     match self.client_for_path(root, &file).await {
                         Ok(c) => {
                             let since = Instant::now();
-                            if let Ok(uri) = c.sync_file(&file) {
-                                let Some(diags) = c.wait_diagnostics(&uri, since, Duration::from_secs(2)).await else {
+                            if let Ok((uri, sent)) = c.sync_file_sent(&file) {
+                                let Some(diags) = c.wait_diagnostics(&uri, since, sent, Duration::from_secs(2)).await else {
                                     return (false, "Diagnostics unknown. Server timed out or omitted the current document version.".into());
                                 };
                                 if diags.is_empty() {
@@ -879,15 +1052,31 @@ impl LspManager {
                     Err(e) => return (false, e),
                 };
                 let pos = json!({ "line": line_1 - 1, "character": col_1 - 1 });
+                // A server that is still reading the project, or that times out, answers "nothing".
+                // The built-in search is asked then, as it is when there is no server at all:
+                // "No definition found" used to be the whole answer, for a name that is plainly there.
+                let built_in = |root: &Path, file: &Path, action: &str| {
+                    let (root, file, action) = (root.to_path_buf(), file.to_path_buf(), action.to_string());
+                    async move { tokio::task::spawn_blocking(move || fallback_def_or_refs(&root, &file, line_1, col_1, &action)).await.ok().flatten() }
+                };
                 match action.as_str() {
-                    "definition" => match c.request("textDocument/definition", json!({ "textDocument": { "uri": uri }, "position": pos }), Duration::from_secs(6)).await {
-                        Ok(val) => (true, format_locations(root, &val, "No definition found.")),
-                        Err(e) => (false, e),
-                    },
-                    "references" => match c.request("textDocument/references", json!({ "textDocument": { "uri": uri }, "position": pos, "context": { "includeDeclaration": true } }), Duration::from_secs(8)).await {
-                        Ok(val) => (true, format_locations(root, &val, "No references found.")),
-                        Err(e) => (false, e),
-                    },
+                    "definition" | "references" => {
+                        let (method, params, wait, none) = if action == "definition" {
+                            ("textDocument/definition", json!({ "textDocument": { "uri": uri }, "position": pos }), 6, "No definition found.")
+                        } else {
+                            ("textDocument/references", json!({ "textDocument": { "uri": uri }, "position": pos, "context": { "includeDeclaration": true } }), 8, "No references found.")
+                        };
+                        match c.request(method, params, Duration::from_secs(wait)).await {
+                            Ok(val) if !no_locations(&val) => (true, format_locations(root, &val, none)),
+                            answer => match built_in(root, &file, &action).await {
+                                Some(found) => (true, format!("{found}\n(The {} language server gave no answer for this position; this is from the built-in search, which goes by name.)", c.program_name)),
+                                None => match answer {
+                                    Ok(_) => (true, none.to_string()),
+                                    Err(e) => (false, e),
+                                },
+                            },
+                        }
+                    }
                     "hover" => match c.request("textDocument/hover", json!({ "textDocument": { "uri": uri }, "position": pos }), Duration::from_secs(6)).await {
                         Ok(val) => (true, format_hover(&val)),
                         Err(e) => (false, e),
@@ -917,12 +1106,44 @@ impl LspManager {
     }
 
     /// Structured snapshot combining active & detected servers plus current diagnostics.
+    async fn find_runnable_candidate(&self, spec: &ServerSpec) -> Option<Result<(&'static str, PathBuf), (&'static str, PathBuf, String)>> {
+        let mut last_err = None;
+        for (bin, _) in spec.candidates {
+            let Some(found) = find_on_path(bin) else { continue };
+            if self.probed_ok.lock().await.contains(&found) {
+                return Some(Ok((*bin, found)));
+            }
+            match probe_server_binary(bin, &found).await {
+                Ok(()) => {
+                    self.probed_ok.lock().await.insert(found.clone());
+                    return Some(Ok((*bin, found)));
+                }
+                Err(why) => {
+                    last_err = Some((*bin, found, why));
+                }
+            }
+        }
+        last_err.map(Err)
+    }
+
     #[allow(dead_code)]
     pub async fn snapshot(&self, root: &Path) -> Value {
-        let active = self.clients.lock().await;
         let mut servers = Vec::new();
         for spec in SPECS {
-            if let Some(c) = active.get(spec.id) {
+            let active_client = {
+                let mut active = self.clients.lock().await;
+                if let Some(c) = active.get(spec.id) {
+                    if c.alive() {
+                        Some(c.clone())
+                    } else {
+                        active.remove(spec.id);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(c) = active_client {
                 let diag_count: usize = c.diagnostics.lock().unwrap().values().map(|(_, v, _)| v.len()).sum();
                 servers.push(json!({
                     "id": c.server_id,
@@ -930,17 +1151,45 @@ impl LspManager {
                     "status": "active",
                     "diag_count": diag_count,
                 }));
-            } else if let Some((found, bin)) = spec.candidates.iter().find_map(|(b, _)| find_on_path(b).map(|p| (p, *b))) {
-                servers.push(json!({
-                    "id": spec.id,
-                    "program": bin,
-                    "path": found.display().to_string(),
-                    "status": "ready",
-                    "diag_count": 0,
-                }));
+                continue;
+            }
+            if let Some(why) = self.unavailable.lock().await.get(spec.id).cloned() {
+                if let Some((found, bin)) = spec.candidates.iter().find_map(|(b, _)| find_on_path(b).map(|p| (p, *b))) {
+                    servers.push(json!({
+                        "id": spec.id,
+                        "program": bin,
+                        "path": found.display().to_string(),
+                        "status": "unavailable",
+                        "error": why,
+                        "diag_count": 0,
+                    }));
+                }
+                continue;
+            }
+            match self.find_runnable_candidate(spec).await {
+                Some(Ok((bin, found))) => {
+                    servers.push(json!({
+                        "id": spec.id,
+                        "program": bin,
+                        "path": found.display().to_string(),
+                        "status": "ready",
+                        "diag_count": 0,
+                    }));
+                }
+                Some(Err((bin, found, why))) => {
+                    self.unavailable.lock().await.insert(spec.id.to_string(), why.clone());
+                    servers.push(json!({
+                        "id": spec.id,
+                        "program": bin,
+                        "path": found.display().to_string(),
+                        "status": "unavailable",
+                        "error": why,
+                        "diag_count": 0,
+                    }));
+                }
+                None => {}
             }
         }
-        drop(active);
         let diagnostics = self.all_diagnostics(root).await;
         json!({
             "servers": servers,
@@ -949,15 +1198,42 @@ impl LspManager {
     }
 
     pub async fn status_report(&self) -> String {
-        let active = self.clients.lock().await;
         let mut lines = Vec::new();
         lines.push("Language Servers (LSP):".to_string());
         for spec in SPECS {
-            if let Some(c) = active.get(spec.id) {
+            let active_client = {
+                let mut active = self.clients.lock().await;
+                if let Some(c) = active.get(spec.id) {
+                    if c.alive() {
+                        Some(c.clone())
+                    } else {
+                        active.remove(spec.id);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(c) = active_client {
                 let diag_count: usize = c.diagnostics.lock().unwrap().values().map(|(_, v,_)| v.len()).sum();
                 lines.push(format!("  [ACTIVE]    {:<12} {} ({} cached diagnostic{})", c.server_id, c.program_name, diag_count, if diag_count == 1 { "" } else { "s" }));
-            } else if let Some((found, _)) = spec.candidates.iter().find_map(|(b, _)| find_on_path(b).map(|p| (p, *b))) {
-                lines.push(format!("  [READY]     {:<12} {} (starts automatically on edit/query)", spec.id, found.display()));
+                continue;
+            }
+            if let Some(why) = self.unavailable.lock().await.get(spec.id).cloned() {
+                if let Some((found, _)) = spec.candidates.iter().find_map(|(b, _)| find_on_path(b).map(|p| (p, *b))) {
+                    lines.push(format!("  [UNAVAILABLE] {:<10} {} ({why})", spec.id, found.display()));
+                }
+                continue;
+            }
+            match self.find_runnable_candidate(spec).await {
+                Some(Ok((_, found))) => {
+                    lines.push(format!("  [READY]     {:<12} {} (starts automatically on edit/query)", spec.id, found.display()));
+                }
+                Some(Err((_, found, why))) => {
+                    self.unavailable.lock().await.insert(spec.id.to_string(), why.clone());
+                    lines.push(format!("  [UNAVAILABLE] {:<10} {} ({why})", spec.id, found.display()));
+                }
+                None => {}
             }
         }
         if lines.len() == 1 {
@@ -1055,11 +1331,32 @@ fn format_locations(root: &Path, val: &Value, empty_msg: &str) -> String {
     if locs.is_empty() {
         return empty_msg.to_string();
     }
+    locs.sort();
+    locs.dedup();
     let mut out = format!("Found {} location{}:\n", locs.len(), if locs.len() == 1 { "" } else { "s" });
+    // Each place comes with the line that is there, so the answer can be used without opening
+    // every file it names.
+    let mut texts: HashMap<String, Option<Vec<String>>> = HashMap::new();
     for (p, l, c) in locs.iter().take(40) {
-        out.push_str(&format!("- {p}:{l}:{c}\n"));
+        let lines = texts.entry(p.clone()).or_insert_with(|| {
+            let path = crate::tools::resolve(root, p);
+            let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024);
+            small.then(|| std::fs::read(&path).ok()).flatten().and_then(|bytes| crate::textenc::decode(&bytes)).map(|(text, _)| text.lines().map(str::to_string).collect())
+        });
+        match lines.as_ref().and_then(|lines| lines.get(*l as usize - 1)).map(|line| line.trim()).filter(|line| !line.is_empty()) {
+            Some(line) => out.push_str(&format!("- {p}:{l}:{c}  {}\n", crate::tools::clip(line, 160))),
+            None => out.push_str(&format!("- {p}:{l}:{c}\n")),
+        }
+    }
+    if locs.len() > 40 {
+        out.push_str(&format!("... (+{} more)\n", locs.len() - 40));
     }
     out
+}
+
+/// Whether a language server's answer to "where is it" names no place at all.
+fn no_locations(val: &Value) -> bool {
+    val.is_null() || val.as_array().is_some_and(|a| a.is_empty())
 }
 
 fn format_hover(val: &Value) -> String {
@@ -1085,10 +1382,12 @@ fn format_hover(val: &Value) -> String {
 
 /// Zero-dependency structural symbol extractor for Rust, TS/JS, Python, Go, C/C++/C#, Java, CSS, Markdown.
 /// Guarantees instant code-outline & `@symbol:` support even with zero language servers installed.
+const FALLBACK_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 pub fn extract_structural_symbols(path: &Path) -> Result<Vec<CodeSymbol>, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    if meta.len() > 2 * 1024 * 1024 {
-        return Err(format!("Skipped {} (file exceeds 2 MB outline cap).", path.display()));
+    if meta.len() > FALLBACK_MAX_FILE_BYTES {
+        return Err(format!("Skipped {} (file exceeds 4 MB outline cap).", path.display()));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -1096,14 +1395,23 @@ pub fn extract_structural_symbols(path: &Path) -> Result<Vec<CodeSymbol>, String
 }
 
 pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
+    // A function first, with whatever stands before `fn`: `pub const fn new`, `pub(crate) async
+    // unsafe fn`, `extern "C" fn`. Looked for before the other items, or `const fn new` is taken
+    // for a constant called `fn`.
+    static RUST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:(?:const|async|unsafe)\s+)*(?:extern\s+(?:"[^"]*"\s+)?)?(fn)\s+([A-Za-z_][A-Za-z0-9_]*)"#).unwrap()
+    });
+    // The name ends where the name ends: `const MAX: usize` is `MAX`, not `MAX:`. `static mut X` is `X`.
     static RUST_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|type|const|static|mod)\s+(?:<[^>]*>\s*)?([A-Za-z_][A-Za-z0-9_:]*)").unwrap()
+        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(struct|enum|union|trait|type|const|static|mod)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
-    static RUST_IMPL_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+\s+for\s+)?([A-Za-z_][A-Za-z0-9_:]*)").unwrap()
-    });
+    static RUST_MACRO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap());
     static TS_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
+        Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum|namespace)\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
+    });
+    // `module.exports = function main() {`, `exports.run = async (x) => {`, `const f = function () {`.
+    static JS_ASSIGNED_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\b|^\s*module\.exports\s*=\s*(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)|^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
     });
     static TS_CONST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)(?:\s*:\s*[^=;]+)?|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
@@ -1122,25 +1430,35 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
         Regex::new(r"^\s*(func|type)\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
     static C_JAVA_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:public|private|protected|internal|static|final|abstract|virtual|override|async|sealed|data|open|\s)*(class|struct|interface|enum|record|trait|module|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+        Regex::new(r"^\s*(?:export|public|private|protected|internal|fileprivate|static|final|abstract|virtual|override|async|sealed|data|open|partial|inner|value|\s)*(class|struct|interface|enum|record|trait|module|protocol|object|extension|actor|namespace|union)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
     });
+    // `def self.build` (Ruby) is `build`, `fun <T> List<T>.second()` (Kotlin) is `second`, `local function f` (Lua).
     static OTHER_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:pub\s+|export\s+|public\s+|private\s+|protected\s+|internal\s+|static\s+|async\s+|override\s+|suspend\s+)*(?:def|defp|fun|func|function|fn)\s+([A-Za-z_][A-Za-z0-9_?!]*)").unwrap()
+        Regex::new(r"^\s*(?:pub\s+|export\s+|public\s+|private\s+|protected\s+|internal\s+|fileprivate\s+|static\s+|async\s+|override\s+|suspend\s+|abstract\s+|final\s+|open\s+|inline\s+|local\s+|mutating\s+|class\s+)*(?:def|defp|defmacro|fun|func|function|fn)\s+(?:<[^>]*>\s*)?(?:self\.|[A-Za-z_][A-Za-z0-9_<>?,]*[.:])?([A-Za-z_][A-Za-z0-9_?!]*)").unwrap()
     });
+    // `void Foo::bar(int x) {` is `bar`.
     static C_LIKE_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:(?:public|private|protected|internal|static|inline|virtual|override|extern|constexpr|async|final)\s+)*(?:[A-Za-z_][A-Za-z0-9_:<>?*\[\]\s&]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?(?:throws\s+[^{]+)?\{").unwrap()
+        Regex::new(r"^\s*(?:(?:public|private|protected|internal|static|inline|virtual|override|extern|constexpr|async|final|abstract|synchronized|unsafe)\s+)*(?:[A-Za-z_][A-Za-z0-9_:<>?*\[\]\s&,.]+?)[\s*&]+(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_~][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:throws\s+[^{]+)?\{").unwrap()
     });
     static MD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,4})\s+(.+)$").unwrap());
 
     let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().copied().enumerate() {
         let line_no = (idx + 1) as u32;
         match ext {
             "rs" => {
-                if let Some(c) = RUST_RE.captures(line) {
+                if let Some(c) = RUST_FN_RE.captures(line) {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
-                } else if let Some(c) = RUST_IMPL_RE.captures(line) {
-                    out.push(CodeSymbol { kind: "impl".to_string(), name: c[1].to_string(), line: line_no, detail: String::new() });
+                } else if let Some(c) = RUST_RE.captures(line) {
+                    // `const _: () = ...` names nothing.
+                    if &c[2] != "_" {
+                        out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
+                    }
+                } else if let Some(c) = RUST_MACRO_RE.captures(line) {
+                    out.push(CodeSymbol { kind: "macro".to_string(), name: c[1].to_string(), line: line_no, detail: String::new() });
+                } else if let Some(name) = rust_impl_target(line) {
+                    out.push(CodeSymbol { kind: "impl".to_string(), name, line: line_no, detail: String::new() });
                 }
             }
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
@@ -1148,6 +1466,8 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = TS_CONST_FN_RE.captures(line) {
                     out.push(CodeSymbol { kind: "fn".to_string(), name: c[2].to_string(), line: line_no, detail: c[1].to_string() });
+                } else if let Some(name) = JS_ASSIGNED_FN_RE.captures(line).and_then(|c| c.get(1).or(c.get(2)).or(c.get(3))) {
+                    out.push(CodeSymbol { kind: "fn".to_string(), name: name.as_str().to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = TS_EXPORT_BINDING_RE.captures(line) {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = TS_METHOD_RE.captures(line) {
@@ -1175,13 +1495,26 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                 }
             }
             _ => {
+                // C, C++ and C# put the opening brace on the line after the signature as often as
+                // not. Such a signature is read as if the brace were on its own line.
+                let joined;
+                let trimmed = line.trim_end();
+                let line = if (trimmed.ends_with(')') || trimmed.ends_with(") const") || trimmed.ends_with(") override") || trimmed.ends_with(") noexcept")) && lines.get(idx + 1).is_some_and(|next| next.trim_start().starts_with('{')) {
+                    joined = format!("{trimmed} {{");
+                    joined.as_str()
+                } else {
+                    line
+                };
+                let start = line.trim_start();
                 if let Some(c) = C_JAVA_TYPE_RE.captures(line) {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = OTHER_FN_RE.captures(line) {
                     out.push(CodeSymbol { kind: "fn".to_string(), name: c[1].to_string(), line: line_no, detail: String::new() });
+                } else if ["else", "return", "throw", "new ", "case ", "do ", "}", "using ", "await ", "yield "].iter().any(|kw| start.starts_with(kw)) {
+                    // `else if (x) {` and `return f(x) {` are statements, not functions called `if` and `f`.
                 } else if let Some(c) = C_LIKE_FN_RE.captures(line) {
                     let name = &c[1];
-                    if !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof") {
+                    if !matches!(name, "if" | "for" | "foreach" | "while" | "switch" | "catch" | "return" | "sizeof" | "lock" | "using" | "when" | "synchronized") {
                         out.push(CodeSymbol { kind: "fn".to_string(), name: name.to_string(), line: line_no, detail: String::new() });
                     }
                 }
@@ -1189,6 +1522,48 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
         }
     }
     out
+}
+
+/// The type an `impl` line is for: `Wrapper` in `impl<T: Into<String>> From<T> for Wrapper<T> {`.
+/// Written by hand because the part in `<...>` nests, which a regular expression cannot follow.
+fn rust_impl_target(line: &str) -> Option<String> {
+    let rest = line.trim_start();
+    let rest = rest.strip_prefix("unsafe ").map(str::trim_start).unwrap_or(rest);
+    let rest = rest.strip_prefix("impl")?;
+    if !rest.starts_with([' ', '<', '\t']) {
+        return None;
+    }
+    // Step over the generic parameters right after `impl`, however deep they nest.
+    let rest = rest.trim_start();
+    let rest = if rest.starts_with('<') {
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '<' => depth += 1,
+                // `->` in `Fn(u8) -> u8` closes nothing.
+                '>' if i > 0 && rest.as_bytes()[i - 1] == b'-' => {}
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        &rest[end?..]
+    } else {
+        rest
+    };
+    let head = rest.split('{').next().unwrap_or(rest);
+    let head = head.split(" where ").next().unwrap_or(head);
+    // With a trait, the type is what follows `for`.
+    let target = head.rsplit_once(" for ").map(|(_, t)| t).unwrap_or(head).trim().trim_start_matches(['&', '*']).trim_start_matches("mut ").trim_start_matches("dyn ");
+    let name: String = target.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':').collect();
+    let name = name.trim_end_matches(':');
+    (!name.is_empty() && !name.starts_with(char::is_numeric)).then(|| name.to_string())
 }
 
 fn ident_at(text: &str, line_1: u32, col_1: u32) -> Option<String> {
@@ -1230,10 +1605,8 @@ fn fallback_def_or_refs(root: &Path, file: &Path, line_1: u32, col_1: u32, actio
             }
         }
         if defs.is_empty() {
-            for hit in search_workspace_symbols_fallback(root, &ident, 15) {
-                if hit.ends_with(&format!(" {ident}")) || hit.contains(&format!(" {ident} ")) {
-                    defs.push(hit);
-                }
+            for (rel, s) in scan_workspace_symbols(root, &ident, true, 15) {
+                defs.push(format!("{rel}:{} [{}] {}", s.line, s.kind, s.name));
             }
         }
         if defs.is_empty() {
@@ -1259,7 +1632,7 @@ fn fallback_def_or_refs(root: &Path, file: &Path, line_1: u32, col_1: u32, actio
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        if entry.metadata().map(|m| m.len() > 256 * 1024).unwrap_or(true) {
+        if entry.metadata().map(|m| m.len() > FALLBACK_MAX_FILE_BYTES).unwrap_or(true) {
             continue;
         }
         let Ok(txt) = std::fs::read_to_string(entry.path()) else { continue };
@@ -1280,16 +1653,17 @@ fn fallback_def_or_refs(root: &Path, file: &Path, line_1: u32, col_1: u32, actio
     }
 }
 
-/// Fast `.gitignore`-aware fallback symbol search across workspace files for `workspace_symbols` & `@symbol:`.
-pub fn search_workspace_symbols_fallback(root: &Path, query: &str, limit: usize) -> Vec<String> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut hits = Vec::new();
+fn scan_workspace_symbols(root: &Path, query: &str, exact: bool, limit: usize) -> Vec<(String, CodeSymbol)> {
+    let trimmed = query.trim();
+    let q = trimmed.to_ascii_lowercase();
+    let mut hits: Vec<(u8, String, CodeSymbol)> = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(true)
-        .max_filesize(Some(512 * 1024))
+        .max_filesize(Some(FALLBACK_MAX_FILE_BYTES))
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | "__pycache__" | ".venv")
+        })
         .build();
     let mut scanned = 0usize;
     for entry in walker.flatten() {
@@ -1298,72 +1672,158 @@ pub fn search_workspace_symbols_fallback(root: &Path, query: &str, limit: usize)
         }
         let path = entry.path();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if !matches!(ext.as_str(), "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java" | "cs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh") {
+        if !matches!(
+            ext.as_str(),
+            "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java" | "cs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "kt" | "kts" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart" | "lua" | "scala" | "m" | "mm"
+        ) {
             continue;
         }
         scanned += 1;
-        if scanned > 1500 {
+        if scanned > 5000 || hits.len() >= 4000 || (exact && hits.len() >= limit) {
             break;
         }
         let Ok(syms) = extract_structural_symbols(path) else { continue };
         let rel = crate::tools::display_path(root, path);
         for s in syms {
-            if s.name.to_ascii_lowercase().contains(&q) {
-                hits.push(format!("- {} `{}`  ({}:{})", s.kind, s.name, rel, s.line));
-                if hits.len() >= limit {
-                    return hits;
-                }
-            }
+            // How well the name fits what was asked for: the name itself, the same in another
+            // case, a name that starts with it, a name that has it somewhere.
+            let low = s.name.to_ascii_lowercase();
+            let fit = if s.name == trimmed {
+                0u8
+            } else if exact {
+                continue;
+            } else if low == q {
+                1
+            } else if low.starts_with(&q) {
+                2
+            } else if q.is_empty() || low.contains(&q) {
+                3
+            } else {
+                continue;
+            };
+            // All of them are kept (up to a bound, checked per file) and the best are chosen at the
+            // end. The search used to stop at the first `limit` names that had the text anywhere in
+            // them, in the order the files happened to be read: a search for `parse` gave ten
+            // `parse_x` helpers and not the function called `parse`.
+            hits.push((fit, rel.clone(), s));
         }
     }
-    hits
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| crate::tools::path_priority(&a.1).cmp(&crate::tools::path_priority(&b.1))).then_with(|| a.2.name.len().cmp(&b.2.name.len())).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.line.cmp(&b.2.line)));
+    hits.truncate(limit);
+    hits.into_iter().map(|(_, rel, s)| (rel, s)).collect()
+}
+
+/// Fast `.gitignore`-aware fallback symbol search across workspace files for `workspace_symbols` & `@symbol:`.
+pub fn search_workspace_symbols_fallback(root: &Path, query: &str, limit: usize) -> Vec<String> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    scan_workspace_symbols(root, query, false, limit)
+        .into_iter()
+        .map(|(rel, s)| format!("- {} `{}`  ({}:{})", s.kind, s.name, rel, s.line))
+        .collect()
 }
 
 /// Structured workspace symbol search for Desktop UI Inspector (clickable file + line jump).
 #[allow(dead_code)]
 pub fn search_workspace_symbols_structured(root: &Path, query: &str, limit: usize) -> Vec<Value> {
-    let q = query.trim().to_ascii_lowercase();
-    let mut hits = Vec::new();
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(true)
-        .max_filesize(Some(512 * 1024))
-        .build();
-    let mut scanned = 0usize;
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if !matches!(ext.as_str(), "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java" | "cs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh") {
-            continue;
-        }
-        scanned += 1;
-        if scanned > 1500 {
-            break;
-        }
-        let Ok(syms) = extract_structural_symbols(path) else { continue };
-        let rel = crate::tools::display_path(root, path);
-        for s in syms {
-            if q.is_empty() || s.name.to_ascii_lowercase().contains(&q) {
-                hits.push(json!({
-                    "name": s.name,
-                    "kind": s.kind,
-                    "path": rel,
-                    "line": s.line,
-                }));
-                if hits.len() >= limit {
-                    return hits;
-                }
-            }
-        }
-    }
-    hits
+    scan_workspace_symbols(root, query, false, limit)
+        .into_iter()
+        .map(|(rel, s)| {
+            json!({
+                "name": s.name,
+                "kind": s.kind,
+                "path": rel,
+                "line": s.line,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(ext: &str, source: &str) -> Vec<String> {
+        extract_symbols_from_text(ext, source).into_iter().map(|s| format!("{} {}", s.kind, s.name)).collect()
+    }
+
+    #[test]
+    fn rust_symbols_have_their_real_names() {
+        let source = "const MAX_FACTS: usize = 40;\n\
+                      pub const fn new() -> Self { Self }\n\
+                      static mut COUNTER: u32 = 0;\n\
+                      pub(crate) static NAME: &str = \"x\";\n\
+                      extern \"C\" fn callback(x: i32) {}\n\
+                      pub unsafe extern \"system\" fn raw() {}\n\
+                      pub(crate) async unsafe fn both() {}\n\
+                      macro_rules! check { () => {} }\n\
+                      pub union Bits { a: u8 }\n\
+                      impl<T: Into<String>> From<T> for Wrapper<T> {\n\
+                      impl Plain {\n\
+                      unsafe impl<'a, F: Fn(u8) -> u8> Send for Holder<'a, F> where F: Sync {\n\
+                      impl fmt::Display for crate::model::Item {\n\
+                      const _: () = assert!(true);\n\
+                      pub struct Thing<T>(T);\n\
+                      pub type Result<T> = std::result::Result<T, Error>;\n\
+                      let implicit = 1;\n";
+        assert_eq!(
+            names("rs", source),
+            [
+                "const MAX_FACTS", "fn new", "static COUNTER", "static NAME", "fn callback", "fn raw", "fn both", "macro check", "union Bits", "impl Wrapper", "impl Plain", "impl Holder", "impl crate::model::Item", "struct Thing", "type Result",
+            ]
+        );
+    }
+
+    #[test]
+    fn symbols_are_found_in_the_styles_and_languages_people_write() {
+        // The opening brace on the next line, a method with its class named, and statements that only look like functions.
+        let c = "int main(int argc, char **argv)\n{\n    if (argc > 1) {\n    } else if (argc == 0) {\n    }\n    return run(argc);\n}\n\nvoid Foo::bar(int x) {\n}\nstatic inline size_t count(const char *s)\n{\n}\nint declared(int x);\n";
+        assert_eq!(names("cpp", c), ["fn main", "fn bar", "fn count"]);
+        let cs = "namespace App.Api\n{\n    public sealed class OrdersController\n    {\n        public async Task<IActionResult> Get(int id)\n        {\n            foreach (var x in items) {\n            }\n            return Ok();\n        }\n    }\n}\n";
+        assert_eq!(names("cs", cs), ["namespace App", "class OrdersController", "fn Get"]);
+        let java = "public final class Shop {\n    public static List<Item> load(String path) throws IOException {\n    }\n    private void save() {\n    }\n}\npublic interface Store {\n}\n";
+        assert_eq!(names("java", java), ["class Shop", "fn load", "fn save", "interface Store"]);
+        let rb = "module Billing\n  class Invoice\n    def self.build(attrs)\n    end\n    def total\n    end\n    def paid?\n    end\n  end\nend\n";
+        assert_eq!(names("rb", rb), ["module Billing", "class Invoice", "fn build", "fn total", "fn paid?"]);
+        let kt = "data class User(val id: Int)\nobject Registry {\n    fun <T> List<T>.second(): T = this[1]\n    suspend fun load(id: Int): User {\n    }\n}\n";
+        assert_eq!(names("kt", kt), ["class User", "object Registry", "fn second", "fn load"]);
+        let php = "<?php\nfinal class Cart\n{\n    public static function fromSession(array $s): self\n    {\n    }\n    private function total(): int {\n    }\n}\n";
+        assert_eq!(names("php", php), ["class Cart", "fn fromSession", "fn total"]);
+        let swift = "public struct Point {\n    mutating func move(by d: Int) {\n    }\n}\nextension Point {\n}\nprotocol Shape {\n}\n";
+        assert_eq!(names("swift", swift), ["struct Point", "fn move", "extension Point", "protocol Shape"]);
+        let lua = "local function helper(x)\nend\nfunction M.run(a)\nend\n";
+        assert_eq!(names("lua", lua), ["fn helper", "fn run"]);
+        // JavaScript written before `export`.
+        let js = "module.exports = function main(argv) {\n}\nexports.run = async (x) => {\n}\nexport function* walk(tree) {\n}\nconst handler = function (req, res) {\n}\nmodule.exports.stop = function () {\n}\n";
+        assert_eq!(names("js", js), ["fn main", "fn run", "function walk", "fn handler", "fn stop"]);
+    }
+
+    #[test]
+    fn a_symbol_search_puts_the_name_itself_first() {
+        let root = std::env::temp_dir().join(format!("lscode-symrank-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        // Twelve helpers that have the text in their names come first by file name; the function
+        // that is called exactly that is in the last file.
+        for i in 0..12 {
+            std::fs::write(root.join(format!("src/a{i:02}.rs")), format!("pub fn parse_part_{i}() {{}}\npub fn reparse_{i}() {{}}\n")).unwrap();
+        }
+        std::fs::write(root.join("src/zz_last.rs"), "pub fn parse(input: &str) {}\npub struct Parser;\n").unwrap();
+        std::fs::write(root.join("tests/t.rs"), "fn parse() {}\n").unwrap();
+        std::fs::write(root.join("src/ui.kt"), "fun parseKotlin() {}\n").unwrap();
+        let found = search_workspace_symbols_fallback(&root, "parse", 10);
+        assert_eq!(found.len(), 10);
+        assert!(found[0].contains("`parse`") && found[0].contains("src/zz_last.rs"), "the name itself, in the source, is first: {found:?}");
+        assert!(found[1].contains("`parse`") && found[1].contains("tests/t.rs"), "then the same name in a test: {found:?}");
+        assert!(found[2].contains("`Parser`"), "then the names that start with it, shortest first: {found:?}");
+        assert!(found.iter().all(|f| !f.contains("reparse")), "names that only contain it come after those that start with it: {found:?}");
+        assert!(search_workspace_symbols_fallback(&root, "parseKotlin", 5).iter().any(|f| f.contains("src/ui.kt")), "Kotlin files are searched");
+        // An exact search (go to definition) gives only the name itself.
+        let exact = scan_workspace_symbols(&root, "parse", true, 15);
+        assert_eq!(exact.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn exported_bindings_keep_types_and_arrow_functions_distinct() {
@@ -1456,22 +1916,111 @@ async fn roadmap_diagnostics_timeout_unavailable_and_preexisting_errors() {
     let (out, _reader) = mpsc::unbounded_channel();
     let c = Arc::new(LspClient {
         server_id: id.clone(), program_name: "fixture".into(), out, pending: Default::default(), diagnostics: Default::default(),
-        diag_notify: Default::default(), next_id: Default::default(), versions: Default::default(), child: Mutex::new(None),
+        diag_notify: Default::default(), next_id: Default::default(), versions: Default::default(), child: Mutex::new(None), gone: Default::default(),
     });
     manager.clients.lock().await.insert(id, c.clone());
     let error = |message: &str| Diagnostic { path: file.display().to_string(), line: 1, col: 1, severity: 1, message: message.to_string(), source: "fixture".into() };
     c.versions.lock().unwrap().insert(uri.clone(), (1, None));
     publish(&c.diagnostics, key.clone(), Some(1), vec![error("old")]);
-    manager.baseline(std::iter::once(file.clone())).await;
+    manager.baseline.lock().unwrap().insert(key.clone(), Some(vec![error("old")]));
     c.versions.lock().unwrap().insert(uri.clone(), (2, None));
-    assert!(c.wait_diagnostics(&uri, Instant::now(), Duration::from_millis(20)).await.is_none());
+    assert!(c.wait_diagnostics(&uri, Instant::now(), true, Duration::from_millis(20)).await.is_none());
     publish(&c.diagnostics, key.clone(), Some(2), vec![error("old"), error("introduced")]);
     let errors = manager.new_errors(std::slice::from_ref(&file)).await;
     assert_eq!(errors.len(), 1);
     assert!(errors[0].ends_with("introduced"));
     c.versions.lock().unwrap().insert(uri.clone(), (3, None));
     publish(&c.diagnostics, key.clone(), Some(3), Vec::new());
-    publish(&c.diagnostics, key, Some(2), vec![error("late")]);
-    assert!(c.wait_diagnostics(&uri, Instant::now(), Duration::from_millis(20)).await.unwrap().is_empty());
-    assert!(manager.new_errors(&[file]).await.is_empty());
+    publish(&c.diagnostics, key.clone(), Some(2), vec![error("late")]);
+    assert!(c.wait_diagnostics(&uri, Instant::now(), true, Duration::from_millis(20)).await.unwrap().is_empty());
+    assert!(manager.new_errors(std::slice::from_ref(&file)).await.is_empty());
+
+    // An old error that an edit pushed down the file is still the old error; with it, one new one.
+    let at = |line: u32, message: &str| Diagnostic { line, ..error(message) };
+    manager.baseline.lock().unwrap().insert(key.clone(), Some(vec![at(4, "cannot find name `x`"), at(9, "cannot find name `x`")]));
+    c.versions.lock().unwrap().insert(uri.clone(), (4, None));
+    publish(&c.diagnostics, key.clone(), Some(4), vec![at(7, "cannot find name `x`"), at(12, "cannot find name `x`"), at(2, "cannot find name `x`"), at(3, "mismatched types")]);
+    let errors = manager.new_errors(std::slice::from_ref(&file)).await;
+    assert_eq!(errors.len(), 2, "two of the three were there before, wherever they now stand: {errors:?}");
+    assert!(errors.iter().any(|e| e.contains(":2 cannot find name")) && errors.iter().any(|e| e.ends_with("mismatched types")), "{errors:?}");
+
+    // Where the file's earlier state is not known, its errors are not called the task's.
+    manager.baseline.lock().unwrap().insert(key.clone(), None);
+    assert!(manager.new_errors(std::slice::from_ref(&file)).await.is_empty());
+
+    // A server that does not say which version its findings are for is heard all the same.
+    manager.baseline.lock().unwrap().insert(key.clone(), Some(Vec::new()));
+    c.diagnostics.lock().unwrap().clear();
+    let sent_at = Instant::now();
+    publish(&c.diagnostics, key.clone(), None, vec![error("from a server without versions")]);
+    assert_eq!(c.wait_diagnostics(&uri, sent_at, true, Duration::from_millis(20)).await.map(|l| l.len()), Some(1));
+    assert!(c.wait_diagnostics(&uri, Instant::now() + Duration::from_secs(5), true, Duration::from_millis(20)).await.is_none(), "findings from before the text was sent do not count for it");
+    assert_eq!(c.wait_diagnostics(&uri, Instant::now() + Duration::from_secs(5), false, Duration::from_millis(20)).await.map(|l| l.len()), Some(1), "unless nothing had to be sent");
+    assert_eq!(manager.new_errors(&[file]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_message_that_cannot_be_read_does_not_end_the_reading() {
+    let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    let stream = format!("{}warming up...\n\n{}{}", frame("{not json"), frame(r#"{"id":1,"result":null}"#), frame(r#"{"method":"x"}"#));
+    let mut reader = BufReader::new(stream.as_bytes());
+    assert!(matches!(read_lsp_frame(&mut reader).await, Frame::Unreadable));
+    assert!(matches!(read_lsp_frame(&mut reader).await, Frame::Message(m) if m["id"] == 1), "a line the server printed by itself is passed over");
+    assert!(matches!(read_lsp_frame(&mut reader).await, Frame::Message(m) if m["method"] == "x"));
+    assert!(matches!(read_lsp_frame(&mut reader).await, Frame::End));
+}
+
+#[tokio::test]
+async fn fallback_definition_finds_cross_file_and_large_files_and_broken_server_is_not_ready() {
+    let root = std::env::temp_dir().join(format!("lscode-lsp-fallback-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    // Write a > 600 KB Rust file (larger than the old 512 KB and 256 KB caps).
+    let mut big = "// padding line for large-file indexing test\n".repeat(15_000);
+    big.push_str("pub fn unique_needle_helper_xyz() -> i32 { 42 }\n");
+    assert!(big.len() > 600 * 1024);
+    std::fs::write(root.join("src/big.rs"), &big).unwrap();
+    let caller = root.join("src/caller.rs");
+    std::fs::write(&caller, "fn main() { let _ = unique_needle_helper_xyz(); }\n").unwrap();
+
+    // Also ensure many substring matches (`unique_needle_helper_xyz_0..20`) do not crowd out exact match.
+    let mut decoys = String::new();
+    for i in 0..20 {
+        decoys.push_str(&format!("pub fn unique_needle_helper_xyz_{i}() {{}}\n"));
+    }
+    std::fs::write(root.join("src/a_decoys.rs"), decoys).unwrap();
+
+    let def = fallback_def_or_refs(&root, &caller, 1, 25, "definition").unwrap();
+    assert!(def.contains("src/big.rs") && def.contains("unique_needle_helper_xyz"), "got: {def}");
+
+    let refs = fallback_def_or_refs(&root, &caller, 1, 25, "references").unwrap();
+    assert!(refs.contains("src/big.rs"), "references must scan >512 KB files, got: {refs}");
+
+    let ws = search_workspace_symbols_fallback(&root, "unique_needle_helper_xyz", 30);
+    assert!(ws.iter().any(|h| h.contains("`unique_needle_helper_xyz`")), "got: {ws:?}");
+
+    // A failing executable must be rejected by `probe_server_binary` and never reported as READY.
+    #[cfg(windows)]
+    let bad_bin = {
+        let p = root.join("bad-lsp.cmd");
+        std::fs::write(&p, "@echo error: not installed for the toolchain >&2\r\n@exit /b 1\r\n").unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let bad_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = root.join("bad-lsp");
+        std::fs::write(&p, "#!/bin/sh\necho 'error: not installed for the toolchain' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    assert!(probe_server_binary("rust-analyzer", &bad_bin).await.is_err());
+
+    let mgr = LspManager::new();
+    mgr.unavailable.lock().await.insert("rust".to_string(), "cannot execute".to_string());
+    let report = mgr.status_report().await;
+    assert!(
+        !report.lines().any(|l| l.contains("[READY]") && l.contains("rust")),
+        "unavailable server must never be reported as [READY]: {report}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

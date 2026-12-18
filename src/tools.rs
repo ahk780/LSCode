@@ -29,6 +29,7 @@ const MAX_READ_CHARS: usize = 60_000;
 const MAX_GREP_CHARS: usize = 30_000;
 const MAX_OUTPUT_CHARS: usize = 30_000;
 pub(crate) const SHELL_NO_OUTPUT: &str = "(finished with no output)";
+pub(crate) const SHELL_BACKGROUND_PREFIX: &str = "Started as background job ";
 const MAX_SHELL_STREAM_BYTES: usize = 9 * 1024 * 1024;
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
 const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
@@ -168,13 +169,13 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
         },
         ToolDef {
             name: "apply_patch".into(),
-            description: "Atomically apply a structured multi-file patch supporting file creation, deletion, rename/move, and unified context hunks in one transactional call. Format:\n*** Begin Patch\n*** Add File: path/to/new.rs\n+line 1\n+line 2\n*** Update File: path/to/old.rs\n*** Move to: path/to/renamed.rs\n@@ optional anchor\n context line\n-removed line\n+added line\n*** Delete File: path/to/obsolete.rs\n*** End Patch\nEvery operation is validated in memory before anything touches disk, with full rollback on error.".into(),
+            description: "Atomically apply a structured multi-file patch supporting file creation, deletion, rename/move, and unified context hunks in one transactional call. Format:\n*** Begin Patch\n*** Add File: path/to/new.rs\n+line 1\n+line 2\n*** Update File: path/to/old.rs\n*** Move to: path/to/renamed.rs\n@@ optional anchor\n context line\n-removed line\n+added line\n*** Delete File: path/to/obsolete.rs\n*** End Patch\nA standard unified diff (`--- a/x`, `+++ b/x`, `@@ -1,3 +1,4 @@`) is accepted too. Every operation is validated in memory before anything touches disk, with full rollback on error.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "patch": {
                         "type": "string",
-                        "description": "Structured patch text using *** Begin Patch / *** Add File: / *** Update File: / *** Move to: / *** Delete File: / @@ hunks / *** End Patch."
+                        "description": "The patch text, in the format above or as a unified diff."
                     }
                 },
                 "required": ["patch"]
@@ -246,8 +247,12 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
         },
         ToolDef {
             name: "shell_output".into(),
-            description: "Read what a background job has printed since you last looked, and whether it is still running. Use it to see that a server came up, or to check on a long build. Give it a moment between reads rather than asking again at once.".into(),
-            parameters: json!({ "type": "object", "properties": { "job": { "type": "integer", "description": "The job's number." } }, "required": ["job"] }),
+            description: "Read what a background job has printed since you last looked, and whether it is still running. To wait for something, do not ask again and again: set wait_ms to wait for the job to end, and until to wait for a line of its output (a server's ready line, a test summary).".into(),
+            parameters: json!({ "type": "object", "properties": {
+                "job": { "type": "integer", "description": "The job's number." },
+                "wait_ms": { "type": "integer", "description": "Wait up to this long (at most 600000) for the job to end, or for `until`, before answering." },
+                "until": { "type": "string", "description": "Text or a regular expression to wait for in the new output. Without wait_ms it waits up to 30 seconds." }
+            }, "required": ["job"] }),
         },
         ToolDef {
             name: "shell_stop".into(),
@@ -321,6 +326,165 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
     tools
 }
 
+/// One of LS Code's tools by the name another coding program gives it.
+///
+/// Models are trained on the transcripts of many such programs and reach for those names now and
+/// then: in one benchmark a run asked for `run_shell`, was told there is no such tool, and spent a
+/// request finding the right one. The call is carried out as the tool that was plainly meant.
+pub(crate) fn by_another_name(name: &str) -> Option<&'static str> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "run_shell" | "run_shell_command" | "shell_command" | "bash" | "run_bash" | "execute_bash" | "run_command" | "execute_command" | "exec_command" | "run_terminal_cmd" | "run_terminal_command" | "terminal" | "powershell" | "run_powershell" => "shell",
+        "read" | "view_file" | "open_file" | "cat" | "file_read" | "readfile" | "get_file" | "read_text_file" => "read_file",
+        "write" | "create_file" | "file_write" | "writefile" | "save_file" | "write_to_file" => "write_file",
+        "edit" | "str_replace" | "replace_in_file" | "search_replace" | "file_edit" | "str_replace_in_file" => "edit_file",
+        "ls" | "list_files" | "list_directory" | "listdir" | "list_dir_contents" => "list_dir",
+        "search_files" | "ripgrep" | "rg" | "search_file_content" | "find_in_files" | "grep_search" => "grep",
+        "find_files" | "file_search" | "glob_search" | "find_file" => "glob",
+        "todo_write" | "todowrite" | "update_plan" | "write_todos" => "todo",
+        _ => return None,
+    })
+}
+
+/// A command without the `cd` to the project folder that a model put in front of it.
+///
+/// A command already starts in the project folder, and the tool says so, yet "cd C:\\work\\shop;
+/// pytest" is what a model writes when it was told to run something in that folder. The step
+/// changes nothing when it runs, and it costs the command its name: a user who allowed `pytest`
+/// is asked about, or (with nobody there to ask) refused, a command that is `pytest`. Only a step
+/// to the project folder itself is taken off, written plainly, and only from the front.
+pub(crate) fn without_cd_to_project(cwd: &Path, command: &str) -> Option<String> {
+    let mut rest = command.trim_start();
+    let mut taken = false;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(word) = ["set-location", "chdir", "cd", "sl"].into_iter().find(|w| {
+            lower.strip_prefix(w).is_some_and(|after| after.starts_with([' ', '\t']))
+        }) else {
+            break;
+        };
+        let mut after = rest[word.len()..].trim_start();
+        for switch in ["-literalpath ", "-path ", "/d "] {
+            if after.to_ascii_lowercase().starts_with(switch) {
+                after = after[switch.len()..].trim_start();
+            }
+        }
+        // The folder: in quotes, or up to the first space or separator.
+        let (folder, tail) = match after.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let Some(end) = after[1..].find(q) else { break };
+                (&after[1..1 + end], &after[end + 2..])
+            }
+            Some(_) => {
+                let end = after.find([' ', '\t', ';', '&', '|']).unwrap_or(after.len());
+                (&after[..end], &after[end..])
+            }
+            None => break,
+        };
+        // A folder the shell would work out for itself is not judged here.
+        if folder.is_empty() || folder.contains(['$', '`', '%', '*', '?', '(', ')', '~', '<', '>']) {
+            break;
+        }
+        let tail = tail.trim_start();
+        let Some(next) = tail.strip_prefix("&&").or_else(|| tail.strip_prefix(';')) else { break };
+        if next.trim().is_empty() || !same_folder(&resolve_dir(cwd, folder), &anchor_cwd(cwd)) {
+            break;
+        }
+        rest = next.trim_start();
+        taken = true;
+    }
+    taken.then(|| rest.trim_end().to_string())
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| {
+        let s = clean_lexical(p).to_string_lossy().replace('\\', "/");
+        let s = s.trim_end_matches('/').to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    plain(a) == plain(b)
+}
+
+/// The arguments of a file tool by the names LS Code uses, when the model used the names of
+/// another program (`file_path` for `path`, `old_str` for `old_string`). Only an argument that is
+/// missing is filled in, from one that this tool does not otherwise have.
+pub(crate) fn usual_argument_names(tool: &str, args: &mut Value) {
+    let Some(map) = args.as_object_mut() else { return };
+    let mut take = |want: &str, others: &[&str]| {
+        if map.contains_key(want) {
+            return;
+        }
+        if let Some(found) = others.iter().find(|o| map.contains_key(**o)) {
+            if let Some(v) = map.remove(*found) {
+                map.insert(want.to_string(), v);
+            }
+        }
+    };
+    const PATHS: [&str; 6] = ["file_path", "filepath", "filename", "file", "target_file", "absolute_path"];
+    match tool {
+        "read_file" => take("path", &PATHS),
+        "write_file" => {
+            take("path", &PATHS);
+            take("content", &["contents", "text", "file_text", "data"]);
+        }
+        "edit_file" => {
+            take("path", &PATHS);
+            take("old_string", &["old_str", "old_text", "old", "search"]);
+            take("new_string", &["new_str", "new_text", "new", "replace", "replacement"]);
+        }
+        "list_dir" => take("path", &["dir", "directory", "dir_path", "folder", "target_directory"]),
+        "shell" => take("command", &["cmd", "script", "command_line", "commandline", "bash_command"]),
+        "grep" => {
+            take("pattern", &["query", "regex", "search", "search_term"]);
+            take("path", &["dir", "directory", "dir_path", "folder"]);
+        }
+        "glob" => {
+            take("pattern", &["glob", "glob_pattern", "query", "file_pattern"]);
+            take("path", &["dir", "directory", "dir_path", "folder"]);
+        }
+        "multi_edit" => {
+            take("path", &PATHS);
+            a_list_written_as_text(map, "edits");
+        }
+        "todo" => {
+            take("items", &["todos", "tasks", "steps", "list", "plan"]);
+            a_list_written_as_text(map, "items");
+            if let Some(items) = map.get_mut("items").and_then(Value::as_array_mut) {
+                for item in items.iter_mut() {
+                    // A step given as bare words is a step that is yet to be done.
+                    if let Some(words) = item.as_str() {
+                        *item = serde_json::json!({ "text": words, "status": "pending" });
+                    }
+                    let Some(step) = item.as_object_mut() else { continue };
+                    if !step.contains_key("text") {
+                        if let Some(v) = ["content", "task", "title", "step", "description", "name"].iter().find_map(|k| step.remove(*k)) {
+                            step.insert("text".into(), v);
+                        }
+                    }
+                    let status = step.get("status").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase().replace(['-', ' '], "_"));
+                    let usual = match status.as_deref() {
+                        Some("in_progress" | "inprogress" | "active" | "started" | "running" | "current") => Some("doing"),
+                        Some("completed" | "complete" | "finished" | "closed") => Some("done"),
+                        Some("todo" | "to_do" | "not_started" | "open" | "queued" | "waiting") => Some("pending"),
+                        _ => None,
+                    };
+                    if let Some(usual) = usual {
+                        step.insert("status".into(), Value::String(usual.into()));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A list that a model sent as the text of a list (`"[{...}]"` in quotes) is the list.
+fn a_list_written_as_text(map: &mut serde_json::Map<String, Value>, key: &str) {
+    let Some(text) = map.get(key).and_then(Value::as_str) else { return };
+    if let Ok(list @ Value::Array(_)) = serde_json::from_str::<Value>(text.trim()) {
+        map.insert(key.to_string(), list);
+    }
+}
+
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| format!("Missing argument: {key}"))
 }
@@ -363,7 +527,62 @@ fn anchor_cwd(cwd: &Path) -> PathBuf {
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
     let p = Path::new(path.trim());
     let joined = if p.is_absolute() { p.to_path_buf() } else { anchor_cwd(cwd).join(p) };
-    clean_lexical(&joined)
+    let plain = clean_lexical(&joined);
+    if !p.is_absolute() {
+        if let Some(meant) = past_the_folders_own_name(cwd, p, false) {
+            return meant;
+        }
+    }
+    plain
+}
+
+/// Like [`resolve`], for a place to look in: the project folder's own name alone means the folder.
+pub fn resolve_dir(cwd: &Path, path: &str) -> PathBuf {
+    let p = Path::new(path.trim());
+    if !p.is_absolute() {
+        if let Some(meant) = past_the_folders_own_name(cwd, p, true) {
+            return meant;
+        }
+    }
+    resolve(cwd, path)
+}
+
+/// The file a path means when it starts with the project folder's own name.
+///
+/// A model that is told its project is `C:\work\shop` often asks for `shop/cart.py`, and for
+/// `work/shop/cart.py`: in the runs of one benchmark that was the first step of two runs in three.
+/// It was told the file does not exist, asked again in the same words, and only then left the
+/// name out. Such a path now means what was meant, under three conditions that keep every path
+/// that could be right as it is: the words in front are the last folders of the project's own
+/// path, the project has nothing by the first of those names, and what comes after them exists.
+/// A file that is yet to be made is therefore never moved (`shop/shop/__init__.py` in a project
+/// `shop` stays where it was put).
+fn past_the_folders_own_name(cwd: &Path, path: &Path, folder_itself: bool) -> Option<PathBuf> {
+    use std::path::Component;
+    let base = anchor_cwd(cwd);
+    let parts: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let first = parts.first()?;
+    let own: Vec<&std::ffi::OsStr> = base.components().filter_map(|c| if let Component::Normal(name) = c { Some(name) } else { None }).collect();
+    let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    // The longest run of leading names that ends the project's own path: `shop`, or `work/shop`.
+    let most = parts.len().min(own.len()).min(4);
+    let lead = (1..=most).rev().find(|&k| parts[..k].iter().zip(&own[own.len() - k..]).all(|(a, b)| same(a, b)))?;
+    if base.join(first).exists() {
+        return None;
+    }
+    let rest: PathBuf = parts[lead..].iter().collect();
+    if rest.as_os_str().is_empty() {
+        return folder_itself.then_some(base);
+    }
+    let meant = base.join(rest);
+    meant.exists().then_some(meant)
 }
 
 const MAX_READ_TEXT_BYTES: u64 = 20 * 1024 * 1024;
@@ -466,7 +685,16 @@ pub fn display_path(cwd: &Path, path: &Path) -> String {
     if shown.is_empty() { ".".to_string() } else { shown }
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
+/// A text file as it was read: the text the model works on, how the file stores it, and the bytes
+/// it came from. A change is written back in the same encoding, so the lines that were not touched
+/// keep their bytes (see `textenc`).
+struct TextFile {
+    text: String,
+    enc: crate::textenc::Encoding,
+    bytes: Vec<u8>,
+}
+
+fn read_text_file(path: &Path) -> Result<TextFile, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {}: {}", path.display(), io_reason(&e)))?;
     if meta.len() > MAX_READ_TEXT_BYTES {
         return Err(format!(
@@ -476,10 +704,44 @@ fn read_text(path: &Path) -> Result<String, String> {
         ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {}", path.display(), io_reason(&e)))?;
-    if bytes.iter().take(8000).any(|b| *b == 0) {
+    let Some((text, enc)) = crate::textenc::decode(&bytes) else {
         return Err(format!("{} is a binary file and cannot be read as text.", path.display()));
+    };
+    Ok(TextFile { text, enc, bytes })
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    read_text_file(path).map(|f| f.text)
+}
+
+/// What write_file leaves on disk for `content`, and the text of it. A file that is already there
+/// keeps its line endings and its encoding: the model writes `\n` and UTF-8, and rewriting a Windows
+/// file that way would change every line of it. Text the old encoding cannot hold is written as UTF-8.
+fn rewrite_image(existing: Option<&[u8]>, content: &str) -> (Vec<u8>, Option<String>) {
+    let Some((old, enc)) = existing.and_then(crate::textenc::decode) else {
+        return (content.as_bytes().to_vec(), None);
+    };
+    let text = crate::textenc::keep_line_endings(&old, content);
+    let kept_endings = matches!(text, Cow::Owned(_));
+    let (bytes, kept_enc) = match crate::textenc::encode(&text, enc) {
+        Ok(bytes) => (bytes, !matches!(enc, crate::textenc::Encoding::Utf8)),
+        Err(_) => (text.as_bytes().to_vec(), false),
+    };
+    let note = match (kept_endings, kept_enc) {
+        (true, true) => Some(format!("kept its Windows line endings and its encoding, {}", enc.name())),
+        (true, false) => Some("kept its Windows line endings".to_string()),
+        (false, true) => Some(format!("kept its encoding, {}", enc.name())),
+        (false, false) => None,
+    };
+    (bytes, note)
+}
+
+/// The bytes of a file write_file is about to replace. None when there is no ordinary file of a size worth reading.
+fn existing_bytes(path: &Path) -> Option<Vec<u8>> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_READ_TEXT_BYTES => std::fs::read(path).ok(),
+        _ => None,
     }
-    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn io_reason(e: &std::io::Error) -> String {
@@ -491,7 +753,10 @@ fn io_reason(e: &std::io::Error) -> String {
 }
 
 pub(crate) fn diff_text(old: &str, new: &str, name: &str) -> String {
-    let diff = TextDiff::from_lines(old, new);
+    // This diff is what the user is shown of a change, never what is written, so it gets a time
+    // limit: past it a rougher comparison, still correct, is shown. Measured, two files of 120,000
+    // lines take about a second, so this is a guard for the unusual case and not a cure for one.
+    let diff = TextDiff::configure().timeout(std::time::Duration::from_millis(1500)).diff_lines(old, new);
     let mut udiff = diff.unified_diff();
     udiff.context_radius(3).header(name, name);
     let text = udiff.to_string();
@@ -518,9 +783,9 @@ pub(crate) fn diff_text(old: &str, new: &str, name: &str) -> String {
 
 /// Finds a unique line-trimmed match when an exact substring missed only due to trailing spaces
 /// or indentation drift. Handles an optional trailing `\n` on `old` cleanly without requiring a
-/// blank line in `text`, and returns `(byte_start, byte_end, matched_first_line_indent)` ONLY when
-/// strictly one non-empty-trimmed match exists.
-fn unique_trimmed_line_span(text: &str, old: &str) -> Option<(usize, usize, String)> {
+/// blank line in `text`, and returns `(byte_start, byte_end)` ONLY when strictly one
+/// non-empty-trimmed match exists.
+fn unique_trimmed_line_span(text: &str, old: &str) -> Option<(usize, usize)> {
     let (old_body, old_has_trailing_nl) = match old.strip_suffix('\n') {
         Some(b) => (b, true),
         None => (old, false),
@@ -542,7 +807,7 @@ fn unique_trimmed_line_span(text: &str, old: &str) -> Option<(usize, usize, Stri
     if spans.len() < old_trimmed.len() {
         return None;
     }
-    let mut hit: Option<(usize, usize, String)> = None;
+    let mut hit: Option<(usize, usize)> = None;
     for i in 0..=(spans.len() - old_trimmed.len()) {
         let matched = old_trimmed.iter().enumerate().all(|(j, want)| text[spans[i + j].0..spans[i + j].1].trim() == *want);
         if matched {
@@ -554,13 +819,7 @@ fn unique_trimmed_line_span(text: &str, old: &str) -> Option<(usize, usize, Stri
             if old_has_trailing_nl && text.as_bytes().get(end) == Some(&b'\n') {
                 end += 1;
             }
-            let file_indent = (0..old_trimmed.len())
-                .map(|j| &text[spans[i + j].0..spans[i + j].1])
-                .find(|l| !l.trim().is_empty())
-                .map(leading_ws)
-                .unwrap_or("")
-                .to_string();
-            hit = Some((start, end, file_indent));
+            hit = Some((start, end));
         }
     }
     hit
@@ -571,37 +830,142 @@ fn leading_ws(line: &str) -> &str {
     &line[..n]
 }
 
-/// Preserves the target file's base indentation when `unique_trimmed_line_span` matched an
-/// indentation-shifted `old_string`. Skips shifting when `new_n` already carries the file's
-/// exact base indentation (so callers that re-indented `new_string` themselves aren't double-indented).
-fn reindent_replacement(old_n: &str, new_n: &str, file_indent: &str) -> String {
-    let old_indent = old_n.lines().find(|l| !l.trim().is_empty()).map(leading_ws).unwrap_or("");
+/// How one indentation is written: only spaces, only tabs, or a mix (which is left alone).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndentKind {
+    Spaces,
+    Tabs,
+    Mixed,
+}
+
+fn indent_kind(ws: &str) -> IndentKind {
+    if ws.bytes().all(|b| b == b' ') {
+        IndentKind::Spaces
+    } else if ws.bytes().all(|b| b == b'\t') {
+        IndentKind::Tabs
+    } else {
+        IndentKind::Mixed
+    }
+}
+
+/// The new text with the indentation the file uses, for a match that was found only after ignoring
+/// indentation. `matched` is the text of the file the old text stood for, line for line.
+///
+/// Two things can differ between what the model wrote and what the file has. The whole block can sit
+/// deeper or shallower (the model left out the outer indentation): then every line moves by the same
+/// amount. And the file can use tabs where the model wrote spaces, or the other way round: then each
+/// level is converted, so a nested line gets two tabs and not a tab followed by four spaces, which
+/// Python and Makefiles refuse.
+fn reindent_replacement(old_n: &str, new_n: &str, matched: &str) -> String {
+    let pairs: Vec<(&str, &str)> = old_n
+        .split('\n')
+        .zip(matched.split('\n'))
+        .filter(|(o, f)| !o.trim().is_empty() && !f.trim().is_empty())
+        .map(|(o, f)| (leading_ws(o), leading_ws(f.trim_end_matches('\r'))))
+        .collect();
+    let Some(&(old_indent, file_indent)) = pairs.first() else {
+        return new_n.to_string();
+    };
     let new_indent = new_n.lines().find(|l| !l.trim().is_empty()).map(leading_ws).unwrap_or("");
-    if file_indent == old_indent || new_indent == file_indent {
+    if pairs.iter().all(|(o, f)| o == f) {
         return new_n.to_string();
     }
-    let has_trailing_nl = new_n.ends_with('\n');
-    let body = new_n.strip_suffix('\n').unwrap_or(new_n);
-    let mut out = String::with_capacity(new_n.len() + 32);
-    for (idx, line) in body.split('\n').enumerate() {
+    // The kind each side really uses: an empty indentation says nothing, so look at every line.
+    let side_kind = |it: &mut dyn Iterator<Item = &str>| -> Option<IndentKind> {
+        let mut kind = None;
+        for ws in it.filter(|ws| !ws.is_empty()) {
+            let k = indent_kind(ws);
+            match kind {
+                None => kind = Some(k),
+                Some(prev) if prev != k => return Some(IndentKind::Mixed),
+                _ => {}
+            }
+        }
+        kind
+    };
+    let model_kind = side_kind(&mut pairs.iter().map(|(o, _)| *o).chain(new_n.split('\n').filter(|l| !l.trim().is_empty()).map(leading_ws)));
+    let disk_kind = side_kind(&mut pairs.iter().map(|(_, f)| *f));
+    let convert = matches!((model_kind, disk_kind), (Some(IndentKind::Spaces), Some(IndentKind::Tabs)) | (Some(IndentKind::Tabs), Some(IndentKind::Spaces)));
+    if !convert {
+        // The same kind of indentation on both sides: the block is only moved in or out.
+        if file_indent == old_indent || new_indent == file_indent {
+            return new_n.to_string();
+        }
+        return map_lines(new_n, |line| {
+            if let Some(extra) = file_indent.strip_prefix(old_indent) {
+                format!("{extra}{line}")
+            } else if let Some(drop_prefix) = old_indent.strip_prefix(file_indent) {
+                line.strip_prefix(drop_prefix).unwrap_or(line).to_string()
+            } else {
+                format!("{file_indent}{}", line.strip_prefix(old_indent).unwrap_or(line))
+            }
+        });
+    }
+    // How many spaces stand for one tab. First from two matched lines of different depth, then from
+    // the steps the model's own text takes, then the usual four.
+    let (spaces_of, tabs_of): (fn(&(&str, &str)) -> usize, fn(&(&str, &str)) -> usize) = if model_kind == Some(IndentKind::Spaces) {
+        (|p| p.0.len(), |p| p.1.len())
+    } else {
+        (|p| p.1.len(), |p| p.0.len())
+    };
+    let mut unit = 0usize;
+    'found: for a in &pairs {
+        for b in &pairs {
+            let (sa, sb, ta, tb) = (spaces_of(a), spaces_of(b), tabs_of(a), tabs_of(b));
+            if tb > ta && sb > sa && (sb - sa) % (tb - ta) == 0 {
+                unit = (sb - sa) / (tb - ta);
+                break 'found;
+            }
+        }
+    }
+    if unit == 0 && model_kind == Some(IndentKind::Spaces) {
+        let mut widths: Vec<usize> = old_n.split('\n').chain(new_n.split('\n')).filter(|l| !l.trim().is_empty()).map(|l| leading_ws(l).len()).collect();
+        widths.sort_unstable();
+        widths.dedup();
+        unit = widths.windows(2).map(|w| w[1] - w[0]).min().unwrap_or(0);
+    }
+    if unit == 0 {
+        let (s0, t0) = (spaces_of(&pairs[0]), tabs_of(&pairs[0]));
+        unit = if t0 > 0 && s0 % t0 == 0 && matches!(s0 / t0, 2 | 3 | 4 | 8) { s0 / t0 } else { 4 };
+    }
+    if model_kind == Some(IndentKind::Spaces) {
+        // Spaces in the model's text, tabs in the file.
+        let base_spaces = old_indent.len() as isize;
+        let base_tabs = file_indent.len() as isize;
+        map_lines(new_n, |line| {
+            let ws = leading_ws(line);
+            let delta = ws.len() as isize - base_spaces;
+            // A step that is not a whole level (a continuation line aligned with spaces) keeps its rest as spaces.
+            let levels = delta.div_euclid(unit as isize);
+            let rest = delta.rem_euclid(unit as isize) as usize;
+            let tabs = (base_tabs + levels).max(0) as usize;
+            format!("{}{}{}", "\t".repeat(tabs), " ".repeat(if base_tabs + levels < 0 { 0 } else { rest }), &line[ws.len()..])
+        })
+    } else {
+        // Tabs in the model's text, spaces in the file.
+        let base_tabs = old_indent.len() as isize;
+        let base_spaces = file_indent.len() as isize;
+        map_lines(new_n, |line| {
+            let ws = leading_ws(line);
+            let tabs = ws.bytes().take_while(|b| *b == b'\t').count();
+            let spaces = (base_spaces + (tabs as isize - base_tabs) * unit as isize).max(0) as usize;
+            format!("{}{}{}", " ".repeat(spaces), &ws[tabs..], &line[ws.len()..])
+        })
+    }
+}
+
+/// `text` with every line that is not blank passed through `f`. Line breaks and a final one are kept.
+fn map_lines(text: &str, f: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    for (idx, line) in text.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         if line.trim().is_empty() {
             out.push_str(line);
-        } else if let Some(extra) = file_indent.strip_prefix(old_indent) {
-            out.push_str(extra);
-            out.push_str(line);
-        } else if let Some(drop_prefix) = old_indent.strip_prefix(file_indent) {
-            out.push_str(line.strip_prefix(drop_prefix).unwrap_or(line));
         } else {
-            let stripped = line.strip_prefix(old_indent).unwrap_or(line);
-            out.push_str(file_indent);
-            out.push_str(stripped);
+            out.push_str(&f(line));
         }
-    }
-    if has_trailing_nl {
-        out.push('\n');
     }
     out
 }
@@ -686,7 +1050,89 @@ fn closest_match_hint(text: &str, old_n: &str) -> Option<String> {
     Some(snippet.trim_end().to_string())
 }
 
-/// The text an edit would produce. Files with Windows line endings keep them.
+/// The line number read_file puts before a line (`12 | `), when `line` starts with one.
+fn numbered_line(line: &str) -> Option<(u64, &str)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let rest = line[digits..].strip_prefix(" |")?;
+    let rest = match rest.strip_prefix(' ') {
+        Some(r) => r,
+        None if rest.is_empty() => rest,
+        None => return None,
+    };
+    Some((line[..digits].parse().ok()?, rest))
+}
+
+/// Text copied out of a read_file result with its line numbers still on it, without them. None when
+/// the lines are not numbered one after the other, which is what tells a copied listing from text
+/// that only happens to look like one.
+fn strip_line_numbers(text: &str) -> Option<String> {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let mut out = String::with_capacity(text.len());
+    let mut prev: Option<u64> = None;
+    for (idx, line) in body.split('\n').enumerate() {
+        let (no, rest) = numbered_line(line)?;
+        if prev.is_some_and(|p| no != p + 1) {
+            return None;
+        }
+        prev = Some(no);
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(rest);
+    }
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Where an edit applies in `text` (line breaks already `\n`), and the text that goes there.
+fn locate_edit(text: &str, old_n: &str, new_n: &str, replace_all: bool) -> Result<(Vec<(usize, usize)>, String), String> {
+    if let Some(first) = text.find(old_n) {
+        if replace_all {
+            return Ok((text.match_indices(old_n).map(|(at, m)| (at, at + m.len())).collect(), new_n.to_string()));
+        }
+        if text[first + old_n.len()..].contains(old_n) {
+            let mut match_lines: Vec<usize> = Vec::new();
+            let mut offset = 0usize;
+            while let Some(pos) = text[offset..].find(old_n) {
+                let abs = offset + pos;
+                let line_no = text[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                match_lines.push(line_no);
+                offset = abs + old_n.len().max(1);
+            }
+            let shown: String = match_lines.iter().take(8).map(|l| l.to_string()).collect::<Vec<_>>().join(", ");
+            let suffix = if match_lines.len() > 8 { ", ..." } else { "" };
+            return Err(format!(
+                "old_string appears {} times in the file (lines {shown}{suffix}). Add more surrounding lines to make it unique, or set replace_all to true.",
+                match_lines.len()
+            ));
+        }
+        return Ok((vec![(first, first + old_n.len())], new_n.to_string()));
+    }
+    if !replace_all {
+        if let Some((start, end)) = unique_trimmed_line_span(text, old_n) {
+            return Ok((vec![(start, end)], reindent_replacement(old_n, new_n, &text[start..end])));
+        }
+    }
+    // The text was copied from a read_file result with the line numbers still on it.
+    if let Some(old_plain) = strip_line_numbers(old_n) {
+        if !old_plain.is_empty() && old_plain != old_n {
+            let new_plain = strip_line_numbers(new_n).unwrap_or_else(|| new_n.to_string());
+            if let Ok(found) = locate_edit(text, &old_plain, &new_plain, replace_all) {
+                return Ok(found);
+            }
+        }
+    }
+    let hint = closest_match_hint(text, old_n).unwrap_or_default();
+    Err(format!("old_string was not found in the file. It must match exactly, including spaces and indentation.{hint}"))
+}
+
+/// The text an edit would produce. Every line the edit does not touch keeps its own line ending:
+/// a file with Windows line endings keeps them, and so does a file that mixes both kinds.
 fn apply_edit(original: &str, old: &str, new: &str, replace_all: bool) -> Result<String, String> {
     if old.is_empty() {
         return Err("old_string is empty. To create a file use write_file.".to_string());
@@ -698,59 +1144,38 @@ fn apply_edit(original: &str, old: &str, new: &str, replace_all: bool) -> Result
     let text: Cow<'_, str> = if crlf { Cow::Owned(original.replace("\r\n", "\n")) } else { Cow::Borrowed(original) };
     let old_n: Cow<'_, str> = if old.contains("\r\n") { Cow::Owned(old.replace("\r\n", "\n")) } else { Cow::Borrowed(old) };
     let new_n: Cow<'_, str> = if new.contains("\r\n") { Cow::Owned(new.replace("\r\n", "\n")) } else { Cow::Borrowed(new) };
-    let result = if let Some(first) = text.find(old_n.as_ref()) {
-        if replace_all {
-            text.replace(old_n.as_ref(), new_n.as_ref())
-        } else {
-            let rest = &text[first + old_n.len()..];
-            if rest.contains(old_n.as_ref()) {
-                let mut match_lines: Vec<usize> = Vec::new();
-                let mut offset = 0usize;
-                while let Some(pos) = text[offset..].find(old_n.as_ref()) {
-                    let abs = offset + pos;
-                    let line_no = text[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-                    match_lines.push(line_no);
-                    offset = abs + old_n.len().max(1);
-                }
-                let shown: String = match_lines
-                    .iter()
-                    .take(8)
-                    .map(|l| l.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let suffix = if match_lines.len() > 8 { ", ..." } else { "" };
-                return Err(format!(
-                    "old_string appears {} times in the file (lines {shown}{suffix}). Add more surrounding lines to make it unique, or set replace_all to true.",
-                    match_lines.len()
-                ));
-            }
-            let mut out = String::with_capacity(text.len() - old_n.len() + new_n.len());
-            out.push_str(&text[..first]);
-            out.push_str(&new_n);
-            out.push_str(rest);
-            out
+    let (spans, replacement) = locate_edit(&text, &old_n, &new_n, replace_all)?;
+    if !crlf {
+        return Ok(splice_spans(&text, &spans, &replacement));
+    }
+    // The places were found in the text with `\n` only. They are put back into the file as it is,
+    // so that the lines around them keep the line endings they have.
+    let mut breaks: Vec<usize> = Vec::new();
+    let raw = original.as_bytes();
+    for i in 0..raw.len().saturating_sub(1) {
+        if raw[i] == b'\r' && raw[i + 1] == b'\n' {
+            breaks.push(i - breaks.len());
         }
-    } else if !replace_all {
-        if let Some((start, end, file_indent)) = unique_trimmed_line_span(&text, &old_n) {
-            let adjusted = reindent_replacement(&old_n, &new_n, &file_indent);
-            let mut out = String::with_capacity(text.len() - (end - start) + adjusted.len());
-            out.push_str(&text[..start]);
-            out.push_str(&adjusted);
-            out.push_str(&text[end..]);
-            out
-        } else {
-            let hint = closest_match_hint(&text, &old_n).unwrap_or_default();
-            return Err(format!(
-                "old_string was not found in the file. It must match exactly, including spaces and indentation.{hint}"
-            ));
-        }
-    } else {
-        let hint = closest_match_hint(&text, &old_n).unwrap_or_default();
-        return Err(format!(
-            "old_string was not found in the file. It must match exactly, including spaces and indentation.{hint}"
-        ));
-    };
-    Ok(if crlf { result.replace('\n', "\r\n") } else { result })
+    }
+    let all_breaks = text.bytes().filter(|b| *b == b'\n').count();
+    // New lines get the line ending most of the file has.
+    let replacement = if breaks.len() * 2 >= all_breaks { replacement.replace('\n', "\r\n") } else { replacement };
+    let at = |n: usize| n + breaks.partition_point(|b| *b < n);
+    let spans: Vec<(usize, usize)> = spans.into_iter().map(|(a, b)| (at(a), at(b))).collect();
+    Ok(splice_spans(original, &spans, &replacement))
+}
+
+/// `text` with each of the given places, in order and not overlapping, replaced by `with`.
+fn splice_spans(text: &str, spans: &[(usize, usize)], with: &str) -> String {
+    let mut out = String::with_capacity(text.len() + spans.len() * with.len());
+    let mut from = 0usize;
+    for &(start, end) in spans {
+        out.push_str(&text[from..start]);
+        out.push_str(with);
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
 /// A change to one file, whole: for a screen that shows changes itself (an editor) instead of
@@ -780,7 +1205,13 @@ pub fn file_edit(name: &str, args: &Value, cwd: &Path) -> Option<FileEdit> {
                 Ok(_) => Some(read_text(&path).ok()?),
                 Err(_) => None,
             };
-            (old, arg_str(args, "content").ok()?.to_string())
+            let content = arg_str(args, "content").ok()?;
+            // The same text write_file will leave in the file: its line endings are kept.
+            let new = match &old {
+                Some(o) => crate::textenc::keep_line_endings(o, content).into_owned(),
+                None => content.to_string(),
+            };
+            (old, new)
         }
         "edit_file" => {
             let original = read_text(&path).ok()?;
@@ -839,11 +1270,11 @@ pub fn prepare(name: &str, args: &Value, ctx: &ToolContext) -> Result<Prepared, 
             Ok(Prepared { summary: format!("Read {}", display_path(cwd, &p)), detail: None, access: Access::Read })
         }
         "list_dir" => {
-            let p = resolve(cwd, arg_opt_str(args, "path").unwrap_or("."));
+            let p = resolve_dir(cwd, arg_opt_str(args, "path").unwrap_or("."));
             Ok(Prepared { summary: format!("List {}", display_path(cwd, &p)), detail: None, access: Access::Read })
         }
         "repo_map" => {
-            let p = resolve(cwd, arg_opt_str(args, "path").unwrap_or("."));
+            let p = resolve_dir(cwd, arg_opt_str(args, "path").unwrap_or("."));
             Ok(Prepared { summary: format!("Map repository {}", display_path(cwd, &p)), detail: None, access: Access::Read })
         }
         "glob" => Ok(Prepared { summary: format!("Find files {}", arg_str(args, "pattern")?), detail: None, access: Access::Read }),
@@ -857,7 +1288,10 @@ pub fn prepare(name: &str, args: &Value, ctx: &ToolContext) -> Result<Prepared, 
                 Ok(_) => ("Rewrite", read_text(&p).unwrap_or_default()),
                 Err(_) => ("Create", String::new()),
             };
-            Ok(Prepared { summary: format!("{verb} {shown}"), detail: Some(diff_text(&old, content, &shown)), access: Access::Write { inside_project: inside(cwd, &p) } })
+            // Shown as it will be written: a Windows file keeps its line endings, so the lines that
+            // did not change are not listed as changed.
+            let content = crate::textenc::keep_line_endings(&old, content);
+            Ok(Prepared { summary: format!("{verb} {shown}"), detail: Some(diff_text(&old, &content, &shown)), access: Access::Write { inside_project: inside(cwd, &p) } })
         }
         "edit_file" => {
             let p = resolve(cwd, arg_str(args, "path")?);
@@ -869,14 +1303,14 @@ pub fn prepare(name: &str, args: &Value, ctx: &ToolContext) -> Result<Prepared, 
         }
         "multi_edit" => {
             let staged = stage_multi_edit(args, cwd)?;
-            let all_inside = staged.iter().all(|(p, _, _)| inside(cwd, p));
+            let all_inside = staged.iter().all(|e| inside(cwd, &e.path));
             let mut diffs = Vec::new();
-            for (p, orig, next) in &staged {
-                let shown = display_path(cwd, p);
-                diffs.push(diff_text(orig, next, &shown));
+            for e in &staged {
+                let shown = display_path(cwd, &e.path);
+                diffs.push(diff_text(&e.old, &e.new, &shown));
             }
             let summary = if staged.len() == 1 {
-                format!("Edit {} ({} hunks)", display_path(cwd, &staged[0].0), args.get("edits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(1))
+                format!("Edit {} ({} hunks)", display_path(cwd, &staged[0].path), args.get("edits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(1))
             } else {
                 format!("Edit {} files atomically", staged.len())
             };
@@ -1108,7 +1542,13 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutput 
             tokio::task::spawn_blocking(move || grep(&args, &ctx)).await.unwrap_or_else(|e| Err(format!("The search stopped unexpectedly: {e}")))
         }
         "shell" => shell(args, ctx).await,
-        "shell_output" => ctx.jobs.read(arg_u64(args, "job").unwrap_or(0) as u32),
+        "shell_output" => {
+            let job = arg_u64(args, "job").unwrap_or(0) as u32;
+            let wait = arg_u64(args, "wait_ms").map(Duration::from_millis);
+            // Text that is not a regular expression is waited for as it is.
+            let until = arg_opt_str(args, "until").filter(|u| !u.is_empty()).map(|u| regex::Regex::new(u).unwrap_or_else(|_| regex::Regex::new(&regex::escape(u)).expect("escaped text is a valid pattern")));
+            ctx.jobs.read_when(job, wait, until.as_ref(), &ctx.cancel).await
+        }
         "shell_stop" => ctx.jobs.stop(arg_u64(args, "job").unwrap_or(0) as u32).await,
         "web_search" => web_search(args, ctx).await,
         "web_fetch" => web_fetch(args, ctx).await,
@@ -1138,7 +1578,21 @@ fn read_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         msg
     })?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    render_file_slice(args, &p, file_len, BufReader::with_capacity(16 * 1024, file))
+    if file_len > MAX_READ_TEXT_BYTES {
+        return render_file_slice(args, &p, file_len, BufReader::with_capacity(16 * 1024, file));
+    }
+    // A file edit_file can load is read whole, so the model is shown the very text an edit will
+    // match against: UTF-16 and Windows-1252 files as their characters, and no byte-order mark on line 1.
+    let mut file = file;
+    let mut bytes = Vec::with_capacity(file_len as usize + 1);
+    file.read_to_end(&mut bytes).map_err(|e| format!("Could not read {}: {}", p.display(), io_reason(&e)))?;
+    let marked = bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+    if marked || std::str::from_utf8(&bytes).is_err() {
+        if let Some((text, _)) = crate::textenc::decode(&bytes) {
+            return render_file_slice(args, &p, text.len() as u64, text.as_bytes());
+        }
+    }
+    render_file_slice(args, &p, file_len, bytes.as_slice())
 }
 
 fn render_file_slice(args: &Value, p: &Path, file_len: u64, mut reader: impl BufRead) -> Result<String, String> {
@@ -1426,7 +1880,7 @@ fn conflict_and_second_write_failure_preserve_edits() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create the folder {}: {}", parent.display(), io_reason(&e)))?;
     }
@@ -1457,16 +1911,19 @@ fn write_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let p = resolve(&ctx.cwd, arg_str(args, "path")?);
     let content = arg_str(args, "content")?;
     let existed = p.exists();
-    write_atomic(&p, content)?;
-    Ok(format!("{} {} ({} lines).", if existed { "Rewrote" } else { "Created" }, display_path(&ctx.cwd, &p), content.lines().count()))
+    let existing = existing_bytes(&p);
+    let (bytes, note) = rewrite_image(existing.as_deref(), content);
+    write_atomic(&p, &bytes)?;
+    let note = note.map(|n| format!(", {n}")).unwrap_or_default();
+    Ok(format!("{} {} ({} lines{note}).", if existed { "Rewrote" } else { "Created" }, display_path(&ctx.cwd, &p), content.lines().count()))
 }
 
 fn edit_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let p = resolve(&ctx.cwd, arg_str(args, "path")?);
-    let original = read_text(&p)?;
+    let file = read_text_file(&p)?;
     let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
-    let updated = apply_edit(&original, arg_str(args, "old_string")?, arg_str(args, "new_string")?, replace_all)?;
-    write_atomic(&p, &updated)?;
+    let updated = apply_edit(&file.text, arg_str(args, "old_string")?, arg_str(args, "new_string")?, replace_all)?;
+    write_atomic(&p, &crate::textenc::encode(&updated, file.enc)?)?;
     Ok(format!("Edited {}.", display_path(&ctx.cwd, &p)))
 }
 
@@ -1484,7 +1941,16 @@ fn path_dedup_key(p: &Path) -> String {
     }
 }
 
-fn stage_multi_edit(args: &Value, cwd: &Path) -> Result<Vec<(PathBuf, String, String)>, String> {
+/// One file of a `multi_edit` call: its text before and after, and the bytes and encoding it was read with.
+struct StagedEdit {
+    path: PathBuf,
+    old: String,
+    new: String,
+    enc: crate::textenc::Encoding,
+    bytes: Vec<u8>,
+}
+
+fn stage_multi_edit(args: &Value, cwd: &Path) -> Result<Vec<StagedEdit>, String> {
     let arr = args
         .get("edits")
         .and_then(Value::as_array)
@@ -1496,7 +1962,7 @@ fn stage_multi_edit(args: &Value, cwd: &Path) -> Result<Vec<(PathBuf, String, St
         return Err("Too many edits in one call (maximum 40). Split into smaller batches.".to_string());
     }
     let mut order: Vec<String> = Vec::new();
-    let mut state: std::collections::HashMap<String, (PathBuf, String, String)> = std::collections::HashMap::new();
+    let mut state: std::collections::HashMap<String, StagedEdit> = std::collections::HashMap::new();
     for (idx, item) in arr.iter().enumerate() {
         let p = resolve(cwd, arg_str(item, "path").map_err(|e| format!("Edit #{}: {e}", idx + 1))?);
         let old = arg_str(item, "old_string").map_err(|e| format!("Edit #{}: {e}", idx + 1))?;
@@ -1511,11 +1977,11 @@ fn stage_multi_edit(args: &Value, cwd: &Path) -> Result<Vec<(PathBuf, String, St
         let replace_all = item.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
         let key = path_dedup_key(&p);
         if !state.contains_key(&key) {
-            let orig = read_text(&p).map_err(|e| format!("Edit #{} ({}): {e}", idx + 1, display_path(cwd, &p)))?;
+            let file = read_text_file(&p).map_err(|e| format!("Edit #{} ({}): {e}", idx + 1, display_path(cwd, &p)))?;
             order.push(key.clone());
-            state.insert(key.clone(), (p.clone(), orig.clone(), orig));
+            state.insert(key.clone(), StagedEdit { path: p.clone(), old: file.text.clone(), new: file.text, enc: file.enc, bytes: file.bytes });
         }
-        let (_, _, cur) = state.get_mut(&key).unwrap();
+        let cur = &mut state.get_mut(&key).unwrap().new;
         let next = apply_edit(cur, old, new, replace_all)
             .map_err(|e| format!("Edit #{} ({}): {e}", idx + 1, display_path(cwd, &p)))?;
         *cur = next;
@@ -1543,9 +2009,15 @@ pub fn multi_edit_paths(args: &Value, cwd: &Path) -> Vec<PathBuf> {
 
 fn multi_edit(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let staged = stage_multi_edit(args, &ctx.cwd)?;
-    let names = staged.iter().map(|(p, _, _)| display_path(&ctx.cwd, p)).collect::<Vec<_>>();
-    let before = staged.iter().map(|(p, old, _)| (p.clone(), Some(old.as_bytes().to_vec()))).collect();
-    let next = staged.iter().map(|(p, _, new)| (p.clone(), Some(new.as_bytes().to_vec()))).collect();
+    let names = staged.iter().map(|e| display_path(&ctx.cwd, &e.path)).collect::<Vec<_>>();
+    // Compared and written as bytes, in each file's own encoding: the check for a change made by
+    // someone else meanwhile looks at the file exactly as it was read.
+    let before = staged.iter().map(|e| (e.path.clone(), Some(e.bytes.clone()))).collect();
+    let mut next = Snapshot::new();
+    for e in &staged {
+        let bytes = crate::textenc::encode(&e.new, e.enc).map_err(|why| format!("{}: {why}", display_path(&ctx.cwd, &e.path)))?;
+        next.insert(e.path.clone(), Some(bytes));
+    }
     commit(&before, &next)?;
     let hunk_count = args.get("edits").and_then(Value::as_array).map(|a| a.len()).unwrap_or(staged.len());
     Ok(format!("Applied {hunk_count} edit{} across {} file{}: {}.", if hunk_count == 1 { "" } else { "s" }, names.len(), if names.len() == 1 { "" } else { "s" }, names.join(", ")))
@@ -1563,6 +2035,202 @@ struct PatchHunk {
     anchor: String,
     lines: Vec<PatchLine>,
     eof: bool,
+    /// The line of the old file a standard `@@ -12,3 +12,4 @@` header names, counted from 1. It
+    /// picks between several places the same lines match, and says where lines with no context go.
+    line: Option<usize>,
+}
+
+/// The old-file line of a `@@ -12,3 +12,4 @@` header: what stands between the two `@@`.
+fn hunk_header_line(range: &str) -> Option<usize> {
+    let old = range.split_whitespace().find_map(|part| part.strip_prefix('-'))?;
+    let mut it = old.split(',');
+    let start: usize = it.next()?.parse().ok()?;
+    // `-5,0` adds after line 5: the lines go in before line 6.
+    let count: Option<usize> = it.next().and_then(|c| c.parse().ok());
+    Some(if count == Some(0) { start + 1 } else { start.max(1) })
+}
+
+/// Whether a patch is in the standard format `git diff` and `diff -u` write, not in LS Code's own.
+fn is_unified_diff(lines: &[&str]) -> bool {
+    let mut it = lines.iter().map(|l| l.trim_end()).filter(|l| !l.is_empty());
+    let Some(first) = it.next() else { return false };
+    if first.starts_with("diff --git ") || first.starts_with("Index: ") {
+        return true;
+    }
+    first.starts_with("--- ") && lines.iter().any(|l| l.starts_with("+++ "))
+}
+
+/// A file name from a `---` or `+++` line: without a date after a tab, and without quotes.
+fn diff_path(raw: &str) -> String {
+    let name = raw.split('\t').next().unwrap_or(raw).trim();
+    name.trim_matches('"').to_string()
+}
+
+/// A patch in the standard format, as the same operations LS Code's own format gives.
+fn parse_unified_diff(lines: &[&str]) -> Result<Vec<PatchOp>, String> {
+    #[derive(Default)]
+    struct Section {
+        old: Option<String>,
+        new: Option<String>,
+        rename: (Option<String>, Option<String>),
+        hunks: Vec<PatchHunk>,
+        /// The two names of a `diff --git a/x b/y` line, for a file the patch gives no `---` line
+        /// (an empty new file, a file that is only renamed).
+        git: Option<(String, String)>,
+        /// Opened by a `diff --git` line whose `---` line has not come yet.
+        awaits_names: bool,
+        created: bool,
+        deleted: bool,
+    }
+    fn finish(sec: Section, ops: &mut Vec<PatchOp>) -> Result<(), String> {
+        let (mut old, mut new) = (sec.old, sec.new);
+        if old.is_none() && new.is_none() {
+            if let Some((a, b)) = sec.git {
+                (old, new) = (Some(a), Some(b));
+            }
+        }
+        if sec.created {
+            old = Some("/dev/null".to_string());
+        }
+        if sec.deleted {
+            new = Some("/dev/null".to_string());
+        }
+        let null = |p: &Option<String>| p.as_deref() == Some("/dev/null");
+        // `a/` and `b/` are what git puts before the two names. They go only when both are there
+        // (or the other side is no file at all), so a real folder called `a` is not cut off.
+        let git_style = (null(&old) || old.as_deref().is_some_and(|p| p.starts_with("a/"))) && (null(&new) || new.as_deref().is_some_and(|p| p.starts_with("b/")));
+        let clean = |p: Option<String>, prefix: &str| -> Option<String> {
+            let p = p.filter(|p| p != "/dev/null")?;
+            Some(if git_style { p.strip_prefix(prefix).unwrap_or(&p).to_string() } else { p })
+        };
+        let (was_null, now_null) = (null(&old), null(&new));
+        let old_path = sec.rename.0.or_else(|| clean(old, "a/"));
+        let new_path = sec.rename.1.or_else(|| clean(new, "b/"));
+        if was_null {
+            let path = new_path.ok_or("A new file in the patch has no name after `+++`.")?;
+            let mut body: Vec<String> = Vec::new();
+            for h in &sec.hunks {
+                for l in &h.lines {
+                    match l {
+                        PatchLine::Add(s) => body.push(s.clone()),
+                        _ => return Err(format!("The patch creates {path}, so every line of it must start with `+`.")),
+                    }
+                }
+            }
+            let mut content = body.join("\n");
+            if !body.is_empty() {
+                content.push('\n');
+            }
+            ops.push(PatchOp::Add { path, content });
+        } else if now_null {
+            ops.push(PatchOp::Delete { path: old_path.ok_or("A deleted file in the patch has no name after `---`.")? });
+        } else {
+            let path = old_path.or_else(|| new_path.clone()).ok_or("A file in the patch has no name.")?;
+            let move_to = new_path.filter(|n| *n != path);
+            if sec.hunks.is_empty() && move_to.is_none() {
+                return Err(format!("The patch names {path} but has no `@@` section for it."));
+            }
+            ops.push(PatchOp::Update { path, move_to, hunks: sec.hunks });
+        }
+        Ok(())
+    }
+    let mut ops: Vec<PatchOp> = Vec::new();
+    let mut sec: Option<Section> = None;
+    let mut cur: Option<PatchHunk> = None;
+    let mut idx = 0usize;
+    macro_rules! close_hunk {
+        () => {
+            if let (Some(h), Some(s)) = (cur.take(), sec.as_mut()) {
+                if !h.lines.is_empty() {
+                    s.hunks.push(h);
+                }
+            }
+        };
+    }
+    while idx < lines.len() {
+        let l = lines[idx];
+        let next_is_plus = lines.get(idx + 1).is_some_and(|n| n.starts_with("+++ "));
+        if l.starts_with("diff --git ") || l.starts_with("Index: ") || (l.starts_with("--- ") && next_is_plus) {
+            // A new file starts. `diff --git` is followed by its own `---` line, which belongs to the same file.
+            let continues = l.starts_with("--- ") && cur.is_none() && sec.as_ref().is_some_and(|s| s.awaits_names);
+            if !continues {
+                close_hunk!();
+                if let Some(done) = sec.take() {
+                    finish(done, &mut ops)?;
+                }
+                sec = Some(Section::default());
+            }
+            let s = sec.as_mut().unwrap();
+            if let Some(rest) = l.strip_prefix("--- ") {
+                s.old = Some(diff_path(rest));
+                s.new = Some(diff_path(&lines[idx + 1][4..]));
+                s.awaits_names = false;
+                idx += 2;
+                continue;
+            }
+            s.awaits_names = true;
+            if let Some((a, b)) = l.strip_prefix("diff --git ").and_then(|names| names.split_once(" b/")) {
+                s.git = Some((diff_path(a), format!("b/{}", diff_path(b))));
+            }
+            idx += 1;
+            continue;
+        }
+        let Some(s) = sec.as_mut() else {
+            if l.trim().is_empty() {
+                idx += 1;
+                continue;
+            }
+            return Err(format!("Unexpected line before the first file of the patch: \"{}\".", clip(l, 80)));
+        };
+        if cur.is_none() {
+            // Between a file's header and its first section: the lines git adds about the file.
+            if let Some(p) = l.strip_prefix("rename from ") {
+                s.rename.0 = Some(diff_path(p));
+            } else if let Some(p) = l.strip_prefix("rename to ") {
+                s.rename.1 = Some(diff_path(p));
+            } else if l.starts_with("new file mode") {
+                s.created = true;
+            } else if l.starts_with("deleted file mode") {
+                s.deleted = true;
+            } else if l.starts_with("Binary files ") || l.starts_with("GIT binary patch") {
+                return Err("The patch changes a binary file, which apply_patch cannot do.".to_string());
+            }
+        }
+        if let Some(after_at) = l.strip_prefix("@@") {
+            close_hunk!();
+            let (range, _) = after_at.split_once("@@").unwrap_or((after_at, ""));
+            cur = Some(PatchHunk { anchor: String::new(), lines: Vec::new(), eof: false, line: hunk_header_line(range) });
+            idx += 1;
+            continue;
+        }
+        if let Some(h) = cur.as_mut() {
+            if l.starts_with("\\ ") {
+                // "\ No newline at end of file": the file's own last line break is kept as it is.
+            } else if let Some(t) = l.strip_prefix(' ') {
+                h.lines.push(PatchLine::Context(t.to_string()));
+            } else if let Some(t) = l.strip_prefix('-') {
+                h.lines.push(PatchLine::Remove(t.to_string()));
+            } else if let Some(t) = l.strip_prefix('+') {
+                h.lines.push(PatchLine::Add(t.to_string()));
+            } else if l.is_empty() {
+                h.lines.push(PatchLine::Context(String::new()));
+            } else {
+                return Err(format!("In the patch, lines of a section must start with ` `, `-` or `+` (got: \"{}\").", clip(l, 80)));
+            }
+        }
+        idx += 1;
+    }
+    close_hunk!();
+    if let Some(done) = sec.take() {
+        finish(done, &mut ops)?;
+    }
+    if ops.is_empty() {
+        return Err("The patch contains no file operations.".to_string());
+    }
+    if ops.len() > 60 {
+        return Err("Too many file operations in one patch (maximum 60). Split into smaller patches.".to_string());
+    }
+    Ok(ops)
 }
 
 #[derive(Debug, Clone)]
@@ -1585,6 +2253,10 @@ fn parse_structured_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     if lines.first().is_some_and(|l| l.trim_start().starts_with("```")) && lines.last().is_some_and(|l| l.trim() == "```") && lines.len() >= 2 {
         lines.remove(0);
         lines.pop();
+    }
+    // What `git diff` writes is taken as well: models trained on it produce it without being asked.
+    if is_unified_diff(&lines) {
+        return parse_unified_diff(&lines);
     }
     let mut idx = 0usize;
     let mut saw_begin = false;
@@ -1687,12 +2359,12 @@ fn parse_structured_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                         }
                     }
                     // Strip classic unified `@@ -1,3 +1,4 @@ optional anchor` range prefixes if present.
-                    let anchor = if let Some(pos) = after_at.find("@@") {
-                        after_at[pos + 2..].trim().to_string()
+                    let (anchor, line) = if let Some(pos) = after_at.find("@@") {
+                        (after_at[pos + 2..].trim().to_string(), hunk_header_line(&after_at[..pos]))
                     } else {
-                        after_at.trim().to_string()
+                        (after_at.trim().to_string(), None)
                     };
-                    cur = Some(PatchHunk { anchor, lines: Vec::new(), eof: false });
+                    cur = Some(PatchHunk { anchor, lines: Vec::new(), eof: false, line });
                     idx += 1;
                     continue;
                 }
@@ -1711,7 +2383,7 @@ fn parse_structured_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                     ));
                 };
                 if cur.is_none() {
-                    cur = Some(PatchHunk { anchor: String::new(), lines: Vec::new(), eof: false });
+                    cur = Some(PatchHunk { anchor: String::new(), lines: Vec::new(), eof: false, line: None });
                 }
                 cur.as_mut().unwrap().lines.push(pline);
                 idx += 1;
@@ -1742,7 +2414,18 @@ fn parse_structured_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     Ok(ops)
 }
 
-fn find_hunk_position<F>(file_lines: &[String], needle: &[String], start_from: usize, eof: bool, eq: F) -> Result<Option<usize>, String>
+/// Which place to take when the lines of a hunk match the file more than once.
+#[derive(Clone, Copy)]
+enum Pick {
+    /// None: the patch has to say more.
+    Unique,
+    /// The first one at or after the hunk's `@@ anchor`.
+    First,
+    /// The one closest to the line a standard `@@ -12,3 +12,4 @@` header names (counted from 0 here).
+    Near(usize),
+}
+
+fn find_hunk_position<F>(file_lines: &[String], needle: &[String], start_from: usize, eof: bool, pick: Pick, eq: F) -> Result<Option<usize>, String>
 where
     F: Fn(&str, &str) -> bool,
 {
@@ -1754,36 +2437,24 @@ where
     if eof && (0..needle.len()).all(|j| eq(&file_lines[last_valid + j], &needle[j])) {
         return Ok(Some(last_valid));
     }
+    let choose = |hits: Vec<usize>| -> Result<Option<usize>, String> {
+        match (hits.len(), pick) {
+            (0, _) => Ok(None),
+            (1, _) | (_, Pick::First) => Ok(Some(hits[0])),
+            (_, Pick::Near(line)) => Ok(hits.iter().copied().min_by_key(|h| h.abs_diff(line))),
+            (n, Pick::Unique) => Err(format!("hunk context matches {n} places in the file — include more surrounding context lines.")),
+        }
+    };
+    let scan = |from: usize| -> Vec<usize> { (from..=last_valid).filter(|&i| (0..needle.len()).all(|j| eq(&file_lines[i + j], &needle[j]))).collect() };
     // Search forward from cursor/anchor first.
     if start_from <= last_valid {
-        let mut hits: Vec<usize> = Vec::new();
-        for i in start_from..=last_valid {
-            if (0..needle.len()).all(|j| eq(&file_lines[i + j], &needle[j])) {
-                hits.push(i);
-            }
-        }
-        if hits.len() == 1 {
-            return Ok(Some(hits[0]));
-        }
-        if hits.len() > 1 {
-            // If cursor search found multiple hits and caller gave a strict forward cursor > 0, take first only if unambiguous globally? No — flag ambiguity!
-            return Err(format!("hunk context matches {} places in the file — include more surrounding context lines.", hits.len()));
+        if let Some(pos) = choose(scan(start_from))? {
+            return Ok(Some(pos));
         }
     }
     // Fallback to searching from start of file if hunks were listed out of top-to-bottom order.
     if start_from > 0 {
-        let mut hits: Vec<usize> = Vec::new();
-        for i in 0..=last_valid {
-            if (0..needle.len()).all(|j| eq(&file_lines[i + j], &needle[j])) {
-                hits.push(i);
-            }
-        }
-        if hits.len() == 1 {
-            return Ok(Some(hits[0]));
-        }
-        if hits.len() > 1 {
-            return Err(format!("hunk context matches {} places in the file — include more surrounding context lines.", hits.len()));
-        }
+        return choose(scan(0));
     }
     Ok(None)
 }
@@ -1792,15 +2463,24 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
     if hunks.is_empty() {
         return Ok(original.to_string());
     }
-    let crlf = original.contains("\r\n");
-    let text_n: Cow<'_, str> = if crlf { Cow::Owned(original.replace("\r\n", "\n")) } else { Cow::Borrowed(original) };
-    let had_trailing_nl = text_n.ends_with('\n');
-    let body = text_n.strip_suffix('\n').unwrap_or(&text_n);
-    let mut file_lines: Vec<String> = if body.is_empty() && !had_trailing_nl {
-        Vec::new()
-    } else {
-        body.split('\n').map(str::to_string).collect()
-    };
+    // The file as lines, each with the line ending it has. Lines a hunk does not touch are written
+    // back with their own ending, and the file ends with a line break only if it did before.
+    let mut file_lines: Vec<String> = Vec::new();
+    let mut file_eols: Vec<&'static str> = Vec::new();
+    for piece in original.split_inclusive('\n') {
+        let (line, eol) = if let Some(l) = piece.strip_suffix("\r\n") {
+            (l, "\r\n")
+        } else if let Some(l) = piece.strip_suffix('\n') {
+            (l, "\n")
+        } else {
+            (piece, "")
+        };
+        file_lines.push(line.to_string());
+        file_eols.push(eol);
+    }
+    let had_trailing_nl = original.is_empty() || original.ends_with('\n');
+    let crlf_lines = file_eols.iter().filter(|e| **e == "\r\n").count();
+    let usual_eol: &'static str = if crlf_lines > 0 && crlf_lines * 2 >= file_eols.iter().filter(|e| !e.is_empty()).count() { "\r\n" } else { "\n" };
     let mut cursor = 0usize;
     for (h_idx, hunk) in hunks.iter().enumerate() {
         let mut old_lines: Vec<String> = Vec::new();
@@ -1866,6 +2546,9 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
                 pos + 1
             } else if file_lines.is_empty() {
                 0
+            } else if let Some(line) = hunk.line {
+                // A standard header with no context lines names the line itself.
+                (line - 1).min(file_lines.len())
             } else {
                 return Err(format!(
                     "{shown_path} (hunk #{}): pure insertion into a non-empty file requires surrounding context lines, a matching `@@ <anchor>`, or `*** End of File`.",
@@ -1873,34 +2556,29 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
                 ));
             };
             let added_len = new_lines.len();
+            let eol = insert_at.checked_sub(1).map(|i| file_eols[i]).filter(|e| !e.is_empty()).unwrap_or(usual_eol);
             file_lines.splice(insert_at..insert_at, new_lines);
+            file_eols.splice(insert_at..insert_at, std::iter::repeat_n(eol, added_len));
             cursor = insert_at + added_len;
             continue;
         }
-        // Pass 1: exact line match
-        let matched = match find_hunk_position(&file_lines, &old_lines, search_from, hunk.eof, |a, b| a == b) {
-            Ok(Some(pos)) => Some((pos, false)),
-            Ok(None) => {
-                // Pass 2: trailing whitespace tolerant
-                match find_hunk_position(&file_lines, &old_lines, search_from, hunk.eof, |a, b| a.trim_end() == b.trim_end()) {
-                    Ok(Some(pos)) => Some((pos, false)),
-                    Ok(None) => {
-                        // Pass 3: full whitespace trimmed (only when at least one non-empty line exists)
-                        if old_lines.iter().any(|l| !l.trim().is_empty()) {
-                            match find_hunk_position(&file_lines, &old_lines, search_from, hunk.eof, |a, b| a.trim() == b.trim()) {
-                                Ok(Some(pos)) => Some((pos, true)),
-                                Ok(None) => None,
-                                Err(e) => return Err(format!("{shown_path} (hunk #{}): {e}", h_idx + 1)),
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => return Err(format!("{shown_path} (hunk #{}): {e}", h_idx + 1)),
-                }
-            }
-            Err(e) => return Err(format!("{shown_path} (hunk #{}): {e}", h_idx + 1)),
+        // An anchor says which of several equal places is meant: the first one after it. So does the
+        // line of a standard header: the nearest one. Without either the patch has to say more.
+        let pick = match (anchor_pos, hunk.line) {
+            (Some(_), _) => Pick::First,
+            (None, Some(line)) => Pick::Near(line - 1),
+            (None, None) => Pick::Unique,
         };
+        let fail = |e: String| format!("{shown_path} (hunk #{}): {e}", h_idx + 1);
+        // Pass 1: exact line match. Pass 2: trailing whitespace tolerant. Pass 3: indentation
+        // tolerant too (only when at least one line has text).
+        let mut matched = find_hunk_position(&file_lines, &old_lines, search_from, hunk.eof, pick, |a, b| a == b).map_err(fail)?.map(|pos| (pos, false));
+        if matched.is_none() {
+            matched = find_hunk_position(&file_lines, &old_lines, search_from, hunk.eof, pick, |a, b| a.trim_end() == b.trim_end()).map_err(fail)?.map(|pos| (pos, false));
+        }
+        if matched.is_none() && old_lines.iter().any(|l| !l.trim().is_empty()) {
+            matched = find_hunk_position(&file_lines, &old_lines, search_from, hunk.eof, pick, |a, b| a.trim() == b.trim()).map_err(fail)?.map(|pos| (pos, true));
+        }
         let Some((pos, fuzzy_indent)) = matched else {
             let current_text = file_lines.join("\n");
             let needle_text = old_lines.join("\n");
@@ -1911,14 +2589,10 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
             ));
         };
         let replacement = if fuzzy_indent {
-            let file_indent = file_lines[pos..pos + old_lines.len()]
-                .iter()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| leading_ws(l).to_string())
-                .unwrap_or_default();
+            let matched = file_lines[pos..pos + old_lines.len()].join("\n");
             let old_s = old_lines.join("\n");
             let new_s = new_lines.join("\n");
-            let adjusted = reindent_replacement(&old_s, &new_s, &file_indent);
+            let adjusted = reindent_replacement(&old_s, &new_s, &matched);
             if new_lines.is_empty() {
                 Vec::new()
             } else {
@@ -1928,18 +2602,45 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
             new_lines
         };
         let new_len = replacement.len();
+        // A line that stays keeps its line ending. A new line takes the one of the line it follows
+        // in the hunk, or of the line it comes before.
+        let mut new_eols: Vec<&'static str> = Vec::with_capacity(new_len);
+        let mut at = pos;
+        let mut seen: Option<&'static str> = None;
+        for pl in &hunk.lines {
+            match pl {
+                PatchLine::Context(_) => {
+                    new_eols.push(file_eols[at]);
+                    seen = Some(file_eols[at]).filter(|e| !e.is_empty()).or(seen);
+                    at += 1;
+                }
+                PatchLine::Remove(_) => {
+                    seen = Some(file_eols[at]).filter(|e| !e.is_empty()).or(seen);
+                    at += 1;
+                }
+                PatchLine::Add(_) => new_eols.push(seen.or(file_eols.get(at).copied().filter(|e| !e.is_empty())).unwrap_or(usual_eol)),
+            }
+        }
         file_lines.splice(pos..pos + old_lines.len(), replacement);
+        file_eols.splice(pos..pos + old_lines.len(), new_eols);
         cursor = pos + new_len;
     }
-    let mut out = file_lines.join("\n");
-    if (had_trailing_nl || (!original.is_empty() && !out.is_empty())) && !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    // A line that had no line break was the last one. Where it is no longer the last, it gets one;
+    // and the file ends with a line break only if it did before.
+    let mut out = String::with_capacity(original.len() + 256);
+    let last = file_lines.len().saturating_sub(1);
+    for (i, (line, eol)) in file_lines.iter().zip(&file_eols).enumerate() {
+        out.push_str(line);
+        if i < last || had_trailing_nl {
+            out.push_str(if eol.is_empty() { usual_eol } else { eol });
+        }
     }
-    Ok(if crlf { out.replace('\n', "\r\n") } else { out })
+    Ok(out)
 }
 
 struct StagedPatch {
-    writes: Vec<(PathBuf, String)>,
+    /// Each file to write, with the encoding its text came in (a moved file keeps its own).
+    writes: Vec<(PathBuf, String, crate::textenc::Encoding)>,
     deletes: Vec<PathBuf>,
     all_paths: Vec<PathBuf>,
     summary: String,
@@ -1951,6 +2652,8 @@ fn stage_apply_patch(args: &Value, cwd: &Path) -> Result<StagedPatch, String> {
     let raw = arg_str(args, "patch")?;
     let ops = parse_structured_patch(raw)?;
     let mut vfs: std::collections::HashMap<String, (PathBuf, Option<String>, Option<String>)> = std::collections::HashMap::new();
+    // How each file's text is stored, so that what is written back is in the same encoding.
+    let encs: std::cell::RefCell<std::collections::HashMap<String, crate::textenc::Encoding>> = Default::default();
     let mut order: Vec<String> = Vec::new();
     let mut preview_parts: Vec<String> = Vec::new();
     let mut report_items: Vec<String> = Vec::new();
@@ -1963,7 +2666,11 @@ fn stage_apply_patch(args: &Value, cwd: &Path) -> Result<StagedPatch, String> {
         if !vfs.contains_key(&key) {
             let initial = match std::fs::metadata(p) {
                 Ok(m) if m.is_dir() => return Err(format!("{} is a folder.", display_path(cwd, p))),
-                Ok(_) => Some(read_text(p)?),
+                Ok(_) => {
+                    let file = read_text_file(p)?;
+                    encs.borrow_mut().insert(key.clone(), file.enc);
+                    Some(file.text)
+                }
                 Err(_) => None,
             };
             order.push(key.clone());
@@ -2033,6 +2740,10 @@ fn stage_apply_patch(args: &Value, cwd: &Path) -> Result<StagedPatch, String> {
                             return Err(format!("Cannot move {shown_src} to {shown_dst}: destination already exists."));
                         }
                         vfs.get_mut(&src_key).unwrap().2 = None;
+                        let src_enc = encs.borrow().get(&src_key).copied();
+                        if let Some(enc) = src_enc {
+                            encs.borrow_mut().insert(dst_key.clone(), enc);
+                        }
                     }
                     vfs.get_mut(&dst_key).unwrap().2 = Some(updated.clone());
                     let header = format!("{shown_src} -> {shown_dst}");
@@ -2060,7 +2771,7 @@ fn stage_apply_patch(args: &Value, cwd: &Path) -> Result<StagedPatch, String> {
         let Some((p, initial, final_val)) = vfs.remove(&k) else { continue };
         all_paths.push(p.clone());
         match (initial, final_val) {
-            (_, Some(content)) => writes.push((p, content)),
+            (_, Some(content)) => writes.push((p, content, encs.borrow().get(&k).copied().unwrap_or(crate::textenc::Encoding::Utf8))),
             (Some(_), None) => deletes.push(p),
             (None, None) => {}
         }
@@ -2161,10 +2872,15 @@ pub fn apply_patch_raw_paths(args: &Value) -> Vec<(String, bool)> {
 fn apply_patch(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let before = snapshot(apply_patch_paths(args, &ctx.cwd).0)?;
     let staged = stage_apply_patch(args, &ctx.cwd)?;
-    let mut next=before.clone();
-    for (p,content) in &staged.writes {next.insert(p.clone(),Some(content.as_bytes().to_vec()));}
-    for p in &staged.deletes {next.insert(p.clone(),None);}
-    commit(&before,&next)?;
+    let mut next = before.clone();
+    for (p, content, enc) in &staged.writes {
+        let bytes = crate::textenc::encode(content, *enc).map_err(|why| format!("{}: {why}", display_path(&ctx.cwd, p)))?;
+        next.insert(p.clone(), Some(bytes));
+    }
+    for p in &staged.deletes {
+        next.insert(p.clone(), None);
+    }
+    commit(&before, &next)?;
     Ok(format!("Applied patch ({} operation{}): {}.", staged.report_items.len(), if staged.report_items.len() == 1 { "" } else { "s" }, staged.report_items.join(", ")))
 }
 
@@ -2175,7 +2891,7 @@ type ReadFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 pub(crate) async fn filtered_read(name: &str, args: &Value, ctx: &ToolContext, allowed: ReadFilter) -> ToolOutput {
     let (name, args, ctx) = (name.to_owned(), args.clone(), ctx.clone());
     let result = tokio::task::spawn_blocking(move || {
-        let root = resolve(&ctx.cwd, arg_opt_str(&args, "path").unwrap_or("."));
+        let root = resolve_dir(&ctx.cwd, arg_opt_str(&args, "path").unwrap_or("."));
         if !allowed(&root) {
             return Err("This path is unavailable to this participant.".to_string());
         }
@@ -2187,12 +2903,13 @@ pub(crate) async fn filtered_read(name: &str, args: &Value, ctx: &ToolContext, a
                     return Err("Choose an ordinary project text file.".into());
                 }
                 const LIMIT: u64 = 5_000_000;
-                let mut text = String::new();
-                std::fs::File::open(&root).and_then(|f| f.take(LIMIT + 1).read_to_string(&mut text))
+                let mut raw = Vec::new();
+                std::fs::File::open(&root).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut raw))
                     .map_err(|_| "Could not read this file as text.")?;
-                if text.len() as u64 > LIMIT || text.contains('\0') {
-                    return Err("This file is too large or contains binary data.".into());
-                }
+                let text = match crate::textenc::decode(&raw) {
+                    Some((text, _)) if raw.len() as u64 <= LIMIT && !text.contains('\0') => text,
+                    _ => return Err("This file is too large or contains binary data.".into()),
+                };
                 let redacted = crate::secrets::guard(text, false);
                 render_file_slice(&args, &root, redacted.len() as u64, redacted.as_bytes())
             }
@@ -2215,7 +2932,7 @@ fn list_dir(args: &Value, ctx: &ToolContext) -> Result<String, String> {
 }
 
 fn list_dir_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -> Result<String, String> {
-    let p = resolve(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
+    let p = resolve_dir(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     if let Some(accept) = allowed {
@@ -2313,7 +3030,7 @@ fn glob(args: &Value, ctx: &ToolContext) -> Result<String, String> {
 
 fn glob_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -> Result<String, String> {
     let pattern = arg_str(args, "pattern")?;
-    let root = resolve(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
+    let root = resolve_dir(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
     if !root.exists() {
         return Err(format!("Could not search {}: it does not exist.", display_path(&ctx.cwd, &root)));
     }
@@ -2409,19 +3126,30 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
     let literal = args.get("literal").and_then(Value::as_bool).unwrap_or(false);
     let files_only = args.get("files_only").and_then(Value::as_bool).unwrap_or(false);
     let context_lines = (arg_u64(args, "context_lines").unwrap_or(0) as usize).min(10);
-    let pattern_owned = if literal { regex::escape(raw_pattern) } else { raw_pattern.to_string() };
-    let pattern = pattern_owned.as_str();
-    let root = resolve(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
+    let mut pattern_owned = if literal { regex::escape(raw_pattern) } else { raw_pattern.to_string() };
+    let root = resolve_dir(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
     if !root.exists() {
         return Err(format!("Could not search {}: it does not exist.", display_path(&ctx.cwd, &root)));
     }
     let ci = args.get("case_insensitive").and_then(Value::as_bool).unwrap_or(false);
-    let re = Arc::new(
-        regex::RegexBuilder::new(pattern)
-            .case_insensitive(ci)
-            .build()
-            .map_err(|e| format!("That regular expression is not valid: {e}"))?,
-    );
+    // A pattern that is not a regular expression is nearly always a piece of code looked for as it
+    // is (`foo(`, `a[0]`, `x++`). It is searched for as plain text, and the answer says so, instead
+    // of costing a round trip to learn about escaping.
+    let mut note = String::new();
+    let re = match regex::RegexBuilder::new(&pattern_owned).case_insensitive(ci).build() {
+        Ok(re) => re,
+        Err(e) => {
+            if literal {
+                return Err(format!("That regular expression is not valid: {e}"));
+            }
+            pattern_owned = regex::escape(raw_pattern);
+            note = "(The pattern is not a valid regular expression, so it was searched for as plain text.)\n".to_string();
+            regex::RegexBuilder::new(&pattern_owned).case_insensitive(ci).build().map_err(|e| format!("That regular expression is not valid: {e}"))?
+        }
+    };
+    let re = Arc::new(re);
+    let pattern = pattern_owned.as_str();
+    let pattern_ascii = pattern.is_ascii();
     // Whole-file bytes regex uses SIMD literal prefiltering so non-matching files short-circuit in microseconds.
     // Enable multi_line + crlf so line anchors (`^` / `$`) match every line on both Unix and Windows files!
     let bytes_re = Arc::new(regex::bytes::RegexBuilder::new(pattern).case_insensitive(ci).multi_line(true).crlf(true).build().ok());
@@ -2447,22 +3175,17 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
                 return Ok("No matches.".to_string());
             }
         }
-        if std::fs::metadata(&root).map(|m| m.len() > 5_000_000).unwrap_or(false) {
-            return Ok("No matches.".to_string());
+        // A file named outright is searched whatever its size: a large one line by line.
+        if std::fs::metadata(&root).map(|m| m.len() > MAX_GREP_WHOLE_FILE).unwrap_or(false) {
+            return grep_large_file(&root, &shown, &re, max, files_only, scoped, &ctx.cancel).map(|out| format!("{note}{out}"));
         }
         let Ok(bytes) = std::fs::read(&root) else { return Ok("No matches.".to_string()) };
-        if bytes.iter().take(8000).any(|b| *b == 0) {
+        let Some(text) = search_text(&bytes, bytes_re.as_ref().as_ref(), pattern_ascii) else {
             return Ok("No matches.".to_string());
-        }
-        if let Some(bre) = bytes_re.as_ref() {
-            if !bre.is_match(&bytes) {
-                return Ok("No matches.".to_string());
-            }
-        }
-        let text = String::from_utf8_lossy(&bytes);
+        };
         let text = if scoped { std::borrow::Cow::Owned(crate::secrets::redact(&text).0) } else { text };
         if files_only {
-            return Ok(if re.is_match(&text) { shown } else { "No matches.".to_string() });
+            return Ok(if text.lines().any(|line| re.is_match(line)) { format!("{note}{shown}") } else { "No matches.".to_string() });
         }
         let all_lines: Vec<&str> = text.lines().collect();
         let mut matched_idx = Vec::new();
@@ -2515,10 +3238,11 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
         if truncated {
             text_out.push_str(&format!("\n... (showing first {} matches; narrow the pattern or path)", matched_idx.len()));
         }
-        return Ok(text_out);
+        return Ok(format!("{note}{text_out}"));
     }
-    // (output lines, total chars, actual match count, truncated)
-    let state = Arc::new(Mutex::new((Vec::<String>::new(), 0usize, 0usize, false)));
+    // (each file's output lines, total chars, actual match count, truncated)
+    let state = Arc::new(Mutex::new((Vec::<(String, Vec<String>)>::new(), 0usize, 0usize, false)));
+    let skipped_large = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let cwd = ctx.cwd.clone();
@@ -2533,6 +3257,7 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
         let root = root.clone();
         let cwd = cwd.clone();
         let cancel = cancel.clone();
+        let skipped_large = skipped_large.clone();
         Box::new(move |res| {
             if cancel.is_cancelled() {
                 cancelled.store(true, Ordering::Relaxed);
@@ -2556,19 +3281,14 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
                     return WalkState::Continue;
                 }
             }
-            if entry.metadata().map(|m| m.len() > 5_000_000).unwrap_or(false) {
+            if entry.metadata().map(|m| m.len() > MAX_GREP_WALK_FILE).unwrap_or(false) {
+                skipped_large.fetch_add(1, Ordering::Relaxed);
                 return WalkState::Continue;
             }
             let Ok(bytes) = std::fs::read(path) else { return WalkState::Continue };
-            if bytes.iter().take(8000).any(|b| *b == 0) {
+            let Some(text) = search_text(&bytes, bytes_re.as_ref().as_ref(), pattern_ascii) else {
                 return WalkState::Continue;
-            }
-            if let Some(bre) = bytes_re.as_ref() {
-                if !bre.is_match(&bytes) {
-                    return WalkState::Continue;
-                }
-            }
-            let text = String::from_utf8_lossy(&bytes);
+            };
             let text = if scoped { std::borrow::Cow::Owned(crate::secrets::redact(&text).0) } else { text };
             let mut shown: Option<String> = None;
             let mut file_hits: Vec<(String, bool)> = Vec::new();
@@ -2629,22 +3349,28 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
                     stop.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
                 }
+                // One file's lines stay together, so the files can be put in order at the end.
+                let key = display_path(&cwd, path);
+                let mut kept: Vec<String> = Vec::with_capacity(file_hits.len());
+                let mut full = false;
                 for (hit, is_match) in file_hits {
-                    if is_match && guard.2 >= max {
-                        guard.3 = true;
-                        stop.store(true, Ordering::Relaxed);
-                        return WalkState::Quit;
-                    }
-                    if !guard.0.is_empty() && guard.1 + hit.len() > MAX_GREP_CHARS {
-                        guard.3 = true;
-                        stop.store(true, Ordering::Relaxed);
-                        return WalkState::Quit;
+                    if (is_match && guard.2 >= max) || (guard.1 > 0 && guard.1 + hit.len() > MAX_GREP_CHARS) {
+                        full = true;
+                        break;
                     }
                     guard.1 += hit.len() + 1;
                     if is_match {
                         guard.2 += 1;
                     }
-                    guard.0.push(hit);
+                    kept.push(hit);
+                }
+                if !kept.is_empty() {
+                    guard.0.push((key, kept));
+                }
+                if full {
+                    guard.3 = true;
+                    stop.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
                 }
             }
             WalkState::Continue
@@ -2653,15 +3379,101 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
     if cancelled.load(Ordering::Relaxed) || ctx.cancel.is_cancelled() {
         return Err("Stopped.".to_string());
     }
-    let (out, _, match_count, more) = Arc::try_unwrap(state).unwrap_or_else(|a| Mutex::new(a.lock().unwrap().clone())).into_inner().unwrap();
-    if out.is_empty() {
-        return Ok("No matches.".to_string());
+    let (mut groups, _, match_count, more) = Arc::try_unwrap(state).unwrap_or_else(|a| Mutex::new(a.lock().unwrap().clone())).into_inner().unwrap();
+    let skipped = skipped_large.load(Ordering::Relaxed);
+    if groups.is_empty() {
+        // Said only here, where a file left out could be the one that was looked for.
+        let skipped_note = match skipped {
+            0 => String::new(),
+            1 => "\n(1 file over 5 MB was not searched. Name it in `path` to search it.)".to_string(),
+            n => format!("\n({n} files over 5 MB were not searched. Name one in `path` to search it.)"),
+        };
+        return Ok(format!("{note}No matches.{skipped_note}"));
     }
-    let mut s = out.join("\n");
+    // The files are walked by several threads at once, in no fixed order. Sorted, the same search
+    // gives the same answer every time, with source files before tests and generated files.
+    groups.sort_by(|a, b| path_priority(&a.0).cmp(&path_priority(&b.0)).then_with(|| a.0.cmp(&b.0)));
+    let mut s = groups.into_iter().flat_map(|(_, lines)| lines).collect::<Vec<_>>().join("\n");
     if more {
         s.push_str(&format!("\n... stopped at {match_count} matches. Narrow the search or pass a path/glob."));
     }
-    Ok(s)
+    Ok(format!("{note}{s}"))
+}
+
+/// The largest file a search of a folder looks into: larger ones are data or bundles, and are searched when named.
+const MAX_GREP_WALK_FILE: u64 = 5_000_000;
+/// The largest file a search reads whole when it is named. A larger one is searched line by line.
+const MAX_GREP_WHOLE_FILE: u64 = 20 * 1024 * 1024;
+
+/// A file's bytes as the text a search runs over. None for a binary file, and for a file the quick
+/// check on its bytes already shows has no match. UTF-16 and Windows-1252 files are searched as
+/// their characters, and a byte-order mark is not part of line 1.
+fn search_text<'a>(bytes: &'a [u8], bytes_re: Option<&regex::bytes::Regex>, pattern_ascii: bool) -> Option<Cow<'a, str>> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return crate::textenc::decode(bytes).map(|(text, _)| Cow::Owned(text));
+    }
+    if crate::textenc::is_binary(bytes) {
+        return None;
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let miss = bytes_re.is_some_and(|bre| !bre.is_match(body));
+    // A pattern of plain ASCII matches the same bytes whatever the file's encoding.
+    if miss && pattern_ascii {
+        return None;
+    }
+    match std::str::from_utf8(body) {
+        Ok(_) if miss => None,
+        Ok(text) => Some(Cow::Borrowed(text)),
+        Err(_) => crate::textenc::decode(body).map(|(text, _)| Cow::Owned(text)),
+    }
+}
+
+/// Searches one large file line by line, without loading it.
+fn grep_large_file(path: &Path, shown: &str, re: &regex::Regex, max: usize, files_only: bool, scoped: bool, cancel: &CancellationToken) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not read {}: {}", path.display(), io_reason(&e)))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut out: Vec<String> = Vec::new();
+    let (mut line_no, mut chars, mut more) = (0usize, 0usize, false);
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("Could not read {}: {}", path.display(), io_reason(&e)))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no == 1 && crate::textenc::is_binary(&buf) {
+            return Ok("No matches.".to_string());
+        }
+        if line_no % 4096 == 0 && cancel.is_cancelled() {
+            return Err("Stopped.".to_string());
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\n', '\r']);
+        if !re.is_match(line) {
+            continue;
+        }
+        if files_only {
+            return Ok(shown.to_string());
+        }
+        let line = if scoped { Cow::Owned(crate::secrets::redact(line).0) } else { Cow::Borrowed(line) };
+        let row = format!("{shown}:{line_no}: {}", clip(line.trim_end(), 300));
+        if out.len() >= max || (!out.is_empty() && chars + row.len() > MAX_GREP_CHARS) {
+            more = true;
+            break;
+        }
+        chars += row.len() + 1;
+        out.push(row);
+    }
+    if out.is_empty() {
+        return Ok("No matches.".to_string());
+    }
+    let shown_count = out.len();
+    let mut text = out.join("\n");
+    if more {
+        text.push_str(&format!("\n... (showing first {shown_count} matches; narrow the pattern)"));
+    }
+    Ok(text)
 }
 
 async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -2698,12 +3510,16 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
             Some(p) => crate::settings::proxy_secrets(p).iter().fold(early, |t, secret| t.replace(secret.as_str(), "[proxy]")),
             None => early,
         };
-        return Ok(format!("Started as background job {id}. Read more of its output with shell_output, and stop it with shell_stop when the task no longer needs it.\n{early}"));
+        return Ok(format!("{SHELL_BACKGROUND_PREFIX}{id}. Read more of its output with shell_output, and stop it with shell_stop when the task no longer needs it.\n{early}"));
     }
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("Could not start {}: {e}", shell_name()))?;
     let pid = child.id().unwrap_or(0);
+    // On Windows the command and everything it starts are held together, so that a time limit or
+    // a stop ends all of it, and so does LS Code itself being ended in the middle of the command.
+    #[cfg(windows)]
+    let tree = crate::proc::Tree::of(&child);
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
@@ -2789,7 +3605,13 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         _ = tokio::time::sleep(timeout) => End::TimedOut,
         _ = ctx.cancel.cancelled() => End::Cancelled,
     };
-    if !matches!(end, End::Done(_)) {
+    if matches!(end, End::Done(_)) {
+        // It finished by itself: what it left running on purpose (a build daemon, a window) stays.
+        #[cfg(windows)]
+        tree.release();
+    } else {
+        #[cfg(windows)]
+        tree.end();
         crate::background::kill_tree(pid);
         let _ = child.kill().await;
     }
@@ -2839,6 +3661,13 @@ fn strip_ansi_and_cr(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        // An escape sequence is skipped byte by byte, and what follows the escape character can be
+        // the first byte of a longer character (binary output, a picture printed to the terminal).
+        // The rest of that character is skipped too: cutting the text in the middle of it stops the program.
+        if !raw.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         if bytes[i] == 0x1b {
             i += 1;
             if i >= bytes.len() {
@@ -3107,7 +3936,7 @@ pub fn clip_tail_heavy(s: &str, max: usize) -> String {
     format!("{}\n... ({} characters left out) ...\n{}", &s[..head_end], n - max, &s[tail_start..])
 }
 
-fn path_priority(rel: &str) -> u8 {
+pub(crate) fn path_priority(rel: &str) -> u8 {
     let low = rel.replace('\\', "/").to_ascii_lowercase();
     if low.starts_with("src/") || low.starts_with("lib/") || low.starts_with("app/") || low.starts_with("pkg/") || low.starts_with("cmd/") || low.starts_with("internal/") {
         0
@@ -3224,7 +4053,7 @@ fn outline(path: &Path) -> Arc<Outline> {
 }
 
 fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Option<ReadFilter>) -> Result<String, String> {
-    let root = resolve(cwd, arg_opt_str(args, "path").unwrap_or("."));
+    let root = resolve_dir(cwd, arg_opt_str(args, "path").unwrap_or("."));
     if !root.is_dir() {
         return Err(format!("{} is not a folder.", display_path(cwd, &root)));
     }
@@ -3846,4 +4675,455 @@ fn map_pages_are_disjoint_and_ranked() {
     }
     assert!(repo_map_standalone(&root, &json!({})).content.contains("Partial scan"));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn apply_patch_preserves_trailing_blank_lines() {
+    let hunk_ax = vec![PatchHunk {
+        anchor: String::new(),
+        eof: false,
+        line: None,
+        lines: vec![
+            PatchLine::Remove("a".into()),
+            PatchLine::Add("x".into()),
+            PatchLine::Context("b".into()),
+        ],
+    }];
+    assert_eq!(apply_patch_hunks("a\nb\n\n", &hunk_ax, "f.txt").unwrap(), "x\nb\n\n");
+    assert_eq!(apply_patch_hunks("a\nb\n\n\n", &hunk_ax, "f.txt").unwrap(), "x\nb\n\n\n");
+    assert_eq!(apply_patch_hunks("a\r\nb\r\n\r\n", &hunk_ax, "f.txt").unwrap(), "x\r\nb\r\n\r\n");
+
+    let add_blank = vec![PatchHunk {
+        anchor: String::new(),
+        eof: true,
+        line: None,
+        lines: vec![PatchLine::Context("a".into()), PatchLine::Add(String::new())],
+    }];
+    assert_eq!(apply_patch_hunks("a\n", &add_blank, "f.txt").unwrap(), "a\n\n");
+
+    let remove_all = vec![PatchHunk {
+        anchor: String::new(),
+        eof: false,
+        line: None,
+        lines: vec![PatchLine::Remove("a".into())],
+    }];
+    assert_eq!(apply_patch_hunks("a\n", &remove_all, "f.txt").unwrap(), "");
+}
+
+#[cfg(test)]
+mod file_fidelity_tests {
+    #[test]
+    fn a_step_to_the_project_folder_in_front_of_a_command_is_taken_off() {
+        let top = std::env::temp_dir().join(format!("lscode-cd-{}", uuid::Uuid::new_v4().simple()));
+        let root = top.join("work").join("shop");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let here = root.to_string_lossy().to_string();
+        let plain = |c: &str| super::without_cd_to_project(&root, c);
+        assert_eq!(plain(&format!("cd {here}; python -B -m unittest -q")).as_deref(), Some("python -B -m unittest -q"));
+        assert_eq!(plain(&format!("cd \"{here}\" && pytest")).as_deref(), Some("pytest"));
+        assert_eq!(plain(&format!("Set-Location -Path '{here}'; npm test")).as_deref(), Some("npm test"));
+        assert_eq!(plain("cd .; cargo test").as_deref(), Some("cargo test"));
+        // The folder by the end of its own path, which is no folder inside it.
+        assert_eq!(plain("cd shop; pytest").as_deref(), Some("pytest"));
+        assert_eq!(plain("cd work/shop; pytest").as_deref(), Some("pytest"));
+        // Any other folder, a folder the shell works out, and a command that is only the step, stay.
+        for kept in ["cd src; pytest", "cd ..; pytest", "cd $HOME; pytest", &format!("cd {here}"), &format!("cd {here};"), "pytest", "cdk deploy; pytest", &format!("cd {here} | pytest"), &format!("echo hi; cd {here}; pytest")] {
+            assert_eq!(plain(kept), None, "{kept}");
+        }
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn a_tool_asked_for_by_another_programs_name_and_arguments_is_understood() {
+        use serde_json::json;
+        assert_eq!(super::by_another_name("run_shell"), Some("shell"));
+        assert_eq!(super::by_another_name("Bash"), Some("shell"));
+        assert_eq!(super::by_another_name("str_replace"), Some("edit_file"));
+        assert_eq!(super::by_another_name("Read"), Some("read_file"));
+        // A name of our own, and a name that could mean more than one thing (a search of the web
+        // or of the files?), are left alone.
+        for own in ["shell", "read_file", "edit_file", "grep", "glob", "task", "browser", "lsp", "remember", "delete_everything", "mcp__x__search", "search", "replace", "exec", "fetch"] {
+            assert_eq!(super::by_another_name(own), None, "{own}");
+        }
+        let mut a = json!({ "file_path": "a.py", "old_str": "x", "new_str": "y" });
+        super::usual_argument_names("edit_file", &mut a);
+        assert_eq!(a, json!({ "path": "a.py", "old_string": "x", "new_string": "y" }));
+        let mut a = json!({ "cmd": "ls" });
+        super::usual_argument_names("shell", &mut a);
+        assert_eq!(a, json!({ "command": "ls" }));
+        // What is already there is never written over, and other tools are not touched.
+        let mut a = json!({ "path": "a.py", "file_path": "b.py" });
+        super::usual_argument_names("read_file", &mut a);
+        assert_eq!(a, json!({ "path": "a.py", "file_path": "b.py" }));
+        let mut a = json!({ "query": "x" });
+        super::usual_argument_names("session_search", &mut a);
+        assert_eq!(a, json!({ "query": "x" }));
+        // A task list the way other programs write it, and a list sent as text.
+        let mut a = json!({ "todos": [{ "content": "Read the code", "status": "completed" }, { "content": "Fix it", "status": "in_progress" }, "Run the tests"] });
+        super::usual_argument_names("todo", &mut a);
+        assert_eq!(a, json!({ "items": [{ "text": "Read the code", "status": "done" }, { "text": "Fix it", "status": "doing" }, { "text": "Run the tests", "status": "pending" }] }));
+        let mut a = json!({ "items": "[{\"text\": \"One\", \"status\": \"doing\"}]" });
+        super::usual_argument_names("todo", &mut a);
+        assert_eq!(a, json!({ "items": [{ "text": "One", "status": "doing" }] }));
+        let mut a = json!({ "file_path": "a.py", "edits": "[{\"old_string\": \"x\", \"new_string\": \"y\"}]" });
+        super::usual_argument_names("multi_edit", &mut a);
+        assert_eq!(a, json!({ "path": "a.py", "edits": [{ "old_string": "x", "new_string": "y" }] }));
+    }
+    #[test]
+    fn a_path_that_starts_with_the_projects_own_name_means_the_file_inside_it() {
+        let top = std::env::temp_dir().join(format!("lscode-own-name-{}", uuid::Uuid::new_v4().simple()));
+        let cwd = top.join("work").join("shop");
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("cart.py"), "x = 1\n").unwrap();
+        std::fs::write(cwd.join("src").join("pay.py"), "y = 2\n").unwrap();
+        let at = |p: &str| super::resolve(&cwd, p);
+        // The folder's own name in front, alone or with its parent's.
+        assert_eq!(at("shop/cart.py"), cwd.join("cart.py"));
+        assert_eq!(at("shop/src/pay.py"), cwd.join("src").join("pay.py"));
+        assert_eq!(at("work/shop/cart.py"), cwd.join("cart.py"));
+        assert_eq!(at("./shop/cart.py"), cwd.join("cart.py"));
+        assert_eq!(at("shop/src"), cwd.join("src"), "a folder too");
+        // The folder's name alone is the folder, for the tools that look into one.
+        assert_eq!(super::resolve_dir(&cwd, "shop"), cwd);
+        assert_eq!(super::resolve_dir(&cwd, "work/shop"), cwd);
+        assert_eq!(super::resolve_dir(&cwd, "src"), cwd.join("src"));
+        assert_eq!(at("shop"), cwd.join("shop"), "but not for a file that may be made by that name");
+        // Everything that could be right stays as it is.
+        assert_eq!(at("cart.py"), cwd.join("cart.py"));
+        assert_eq!(at("shop/new.py"), cwd.join("shop").join("new.py"), "a file yet to be made is not moved");
+        assert_eq!(at("shop/missing/cart.py"), cwd.join("shop").join("missing").join("cart.py"));
+        assert_eq!(at("other/cart.py"), cwd.join("other").join("cart.py"));
+        assert_eq!(at("work/cart.py"), cwd.join("work").join("cart.py"), "the parent's name alone is not the project's");
+        // A real folder of that name inside the project wins, whatever is in it.
+        std::fs::create_dir_all(cwd.join("shop")).unwrap();
+        assert_eq!(at("shop/cart.py"), cwd.join("shop").join("cart.py"));
+        assert_eq!(super::resolve_dir(&cwd, "shop"), cwd.join("shop"));
+        let _ = std::fs::remove_dir_all(&top);
+    }
+    #[test]
+    fn showing_a_change_to_a_large_file_does_not_hold_the_edit_up() {
+        // Two files of 150,000 lines with nearly nothing in common: a generated file written anew.
+        // The time allowed is generous: this guards against a comparison that never ends, not a slow one.
+        let old: String = (0..150_000).map(|i| format!("row {i} alpha {}\n", i * 7)).collect();
+        let new: String = (0..150_000).map(|i| format!("line {} beta {i}\n", i * 13)).collect();
+        let started = std::time::Instant::now();
+        let shown = super::diff_text(&old, &new, "data.txt");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+        assert!(shown.contains("-row 0 alpha 0") && shown.contains("more lines)"), "{}", &shown[..shown.len().min(300)]);
+        // A small change is still shown exactly.
+        let small = super::diff_text("a\nb\nc\n", "a\nB\nc\n", "f.txt");
+        assert!(small.contains("-b\n+B\n"), "{small}");
+    }
+
+    use super::*;
+
+    fn ctx_in(dir: &Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_path_buf(),
+            api: Api::new_with_base("http://127.0.0.1:1".into(), None),
+            cancel: CancellationToken::new(),
+            jobs: crate::background::Jobs::default(),
+            proxy: crate::settings::ProxyMode::Off,
+            progress: None,
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lscode-{name}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn output_with_an_escape_before_a_long_character_does_not_stop_the_program() {
+        // Each of these stopped the whole session before: the text was cut inside a character.
+        assert_eq!(strip_ansi_and_cr("a\u{1b}\u{e9}b"), "ab");
+        assert_eq!(strip_ansi_and_cr("a\u{1b}(\u{e9}b"), "ab");
+        assert_eq!(strip_ansi_and_cr("a\u{1b})\u{1F600}b"), "ab");
+        assert_eq!(strip_ansi_and_cr("\u{1b}"), "");
+        assert_eq!(strip_ansi_and_cr("x\u{1b}[31m\u{e9}t\u{e9}\u{1b}[0m \u{2713}"), "x\u{e9}t\u{e9} \u{2713}");
+        assert_eq!(strip_ansi_and_cr("\u{1b}]0;title \u{2713}\u{7}after"), "after");
+        // Every pair of an escape with any character, and any three bytes of noise, comes through.
+        for c in ['\u{e9}', '\u{20AC}', '\u{1F600}', 'a', '[', ']', '('] {
+            for d in ['\u{e9}', '\u{1F600}', 'z', '\u{1b}'] {
+                let _ = strip_ansi_and_cr(&format!("\u{1b}{c}{d}\u{1b}{d}{c}"));
+                let _ = clean_shell_output(&format!("\u{1b}{c}{d}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_fuzzy_match_writes_the_indentation_the_file_uses() {
+        // Tabs in the file, four spaces from the model, two levels deep: the nested line gets two
+        // tabs. Before, it got a tab followed by four spaces, which Python refuses to run.
+        let py = "class A:\n\tdef f(self):\n\t\tif self.ok:\n\t\t\treturn 1\n\t\treturn 2\n";
+        let out = apply_edit(py, "    def f(self):\n        if self.ok:\n            return 1\n        return 2", "    def f(self):\n        if self.ok:\n            return 10\n        else:\n            return 11\n        return 2", false).unwrap();
+        assert_eq!(out, "class A:\n\tdef f(self):\n\t\tif self.ok:\n\t\t\treturn 10\n\t\telse:\n\t\t\treturn 11\n\t\treturn 2\n");
+        assert!(!out.contains("\t ") && !out.contains(" \t"), "no line mixes tabs and spaces: {out:?}");
+
+        // The model left the outer indentation out altogether, and adds a deeper line.
+        let go = "func f() {\n\t\tx := 1\n\t\treturn x\n}\n";
+        let out = apply_edit(go, "x := 1  \nreturn x", "x := 1\nif x > 0 {\n    x++\n}\nreturn x", false).unwrap();
+        assert_eq!(out, "func f() {\n\t\tx := 1\n\t\tif x > 0 {\n\t\t\tx++\n\t\t}\n\t\treturn x\n}\n");
+
+        // Two-space steps from the model against tabs: one step is one tab.
+        let mk = "a:\n\tif x; then \\\n\t\techo y; \\\n\tfi\n";
+        let out = apply_edit(mk, "  if x; then \\\n    echo y; \\\n  fi", "  if x; then \\\n    echo z; \\\n    echo w; \\\n  fi", false).unwrap();
+        assert_eq!(out, "a:\n\tif x; then \\\n\t\techo z; \\\n\t\techo w; \\\n\tfi\n");
+
+        // The other way round: tabs from the model, four spaces in the file.
+        let js = "function f() {\n    if (a) {\n        return 1;\n    }\n}\n";
+        let out = apply_edit(js, "\tif (a) {\n\t\treturn 1;\n\t}", "\tif (a) {\n\t\tlog();\n\t\treturn 2;\n\t}", false).unwrap();
+        assert_eq!(out, "function f() {\n    if (a) {\n        log();\n        return 2;\n    }\n}\n");
+
+        // A line aligned with spaces past a whole level keeps the rest as spaces.
+        let c = "\tx = f(a,\n\t\tb)\n";
+        let out = apply_edit(c, "    x = f(a,\n        b)", "    x = f(a,\n          c)", false).unwrap();
+        assert_eq!(out, "\tx = f(a,\n\t\t  c)\n");
+        // A file that itself aligns with spaces after a tab is only moved, as before.
+        let c = "\tfoo(a,\n\t    b);\n";
+        let out = apply_edit(c, "    foo(a,\n        b);", "    foo(a,\n         c);", false).unwrap();
+        assert_eq!(out, "\tfoo(a,\n\t     c);\n");
+
+        // The same through apply_patch.
+        let patched = apply_patch_hunks(py, &parse_structured_patch("*** Begin Patch\n*** Update File: a.py\n@@\n     def f(self):\n         if self.ok:\n-            return 1\n+            return 5\n+        elif self.maybe:\n+            return 6\n*** End Patch").map(|ops| match ops.into_iter().next().unwrap() {
+            PatchOp::Update { hunks, .. } => hunks,
+            _ => unreachable!(),
+        }).unwrap(), "a.py").unwrap();
+        assert_eq!(patched, "class A:\n\tdef f(self):\n\t\tif self.ok:\n\t\t\treturn 5\n\t\telif self.maybe:\n\t\t\treturn 6\n\t\treturn 2\n");
+    }
+
+    #[test]
+    fn an_edit_leaves_the_line_endings_of_other_lines_alone() {
+        // A file with both kinds: one Windows line among Unix lines. Before, one edit turned every
+        // line of the file into a Windows line.
+        let mixed = "one\ntwo\r\nthree\nfour\n";
+        assert_eq!(apply_edit(mixed, "three", "THREE", false).unwrap(), "one\ntwo\r\nTHREE\nfour\n");
+        assert_eq!(apply_edit(mixed, "two\nthree", "2\n3", false).unwrap(), "one\n2\n3\nfour\n");
+        // A Windows file: new lines are Windows lines, and the old ones are byte for byte the same.
+        let win = "a\r\nb\r\nc\r\n";
+        assert_eq!(apply_edit(win, "b", "b1\nb2", false).unwrap(), "a\r\nb1\r\nb2\r\nc\r\n");
+        assert_eq!(apply_edit(win, "a\nb\n", "", false).unwrap(), "c\r\n");
+        assert_eq!(apply_edit(win, "b\r\n", "x\r\n", false).unwrap(), "a\r\nx\r\nc\r\n");
+        // Every place, with replace_all.
+        assert_eq!(apply_edit("x\r\ny\nx\r\n", "x", "z\nw", true).unwrap(), "z\r\nw\r\ny\nz\r\nw\r\n");
+        // A lone carriage return in the text is not a line break and stays where it is.
+        assert_eq!(apply_edit("a\rb\nc\n", "c", "d", false).unwrap(), "a\rb\nd\n");
+    }
+
+    #[test]
+    fn text_copied_with_its_line_numbers_still_matches() {
+        let src = "fn a() {\n    let x = 1;\n    x + 1\n}\n";
+        // As read_file shows it.
+        let out = apply_edit(src, "2 |     let x = 1;\n3 |     x + 1", "2 |     let x = 2;\n3 |     x + 2", false).unwrap();
+        assert_eq!(out, "fn a() {\n    let x = 2;\n    x + 2\n}\n");
+        // Only the old text carries the numbers.
+        let out = apply_edit(src, "2 |     let x = 1;", "    let x = 7;", false).unwrap();
+        assert_eq!(out, "fn a() {\n    let x = 7;\n    x + 1\n}\n");
+        // Numbers that do not follow one another are not a listing: the edit misses as before.
+        assert!(apply_edit(src, "2 |     let x = 1;\n9 |     x + 1", "y", false).is_err());
+        // Text that really looks like this in the file is matched as it is, first.
+        let table = "1 | one\n2 | two\n";
+        assert_eq!(apply_edit(table, "2 | two", "2 | zwei", false).unwrap(), "1 | one\n2 | zwei\n");
+        assert_eq!(strip_line_numbers("12 | a\n13 |\n14 | b\n").as_deref(), Some("a\n\nb\n"));
+        assert_eq!(strip_line_numbers("plain"), None);
+    }
+
+    #[tokio::test]
+    async fn files_that_are_not_utf8_are_edited_without_touching_their_other_bytes() {
+        let dir = scratch("enc");
+        let ctx = ctx_in(&dir);
+        // Windows-1252: before, every accented letter of the file became three bytes of U+FFFD.
+        std::fs::write(dir.join("latin.txt"), b"nom = caf\xE9\r\nville = Gen\xE8ve\r\nprix = 5\x80\r\n").unwrap();
+        let r = execute("read_file", &json!({ "path": "latin.txt" }), &ctx).await;
+        assert!(r.ok && r.content.contains("caf\u{e9}") && r.content.contains("Gen\u{e8}ve") && r.content.contains("5\u{20AC}"), "{}", r.content);
+        let r = execute("edit_file", &json!({ "path": "latin.txt", "old_string": "ville = Gen\u{e8}ve", "new_string": "ville = Z\u{fc}rich" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("latin.txt")).unwrap(), b"nom = caf\xE9\r\nville = Z\xFCrich\r\nprix = 5\x80\r\n");
+        // A character the file's encoding does not have is refused, and the file stays as it was.
+        let r = execute("edit_file", &json!({ "path": "latin.txt", "old_string": "prix = 5", "new_string": "prix \u{2713} 5" }), &ctx).await;
+        assert!(!r.ok && r.content.contains("Windows-1252"), "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("latin.txt")).unwrap(), b"nom = caf\xE9\r\nville = Z\xFCrich\r\nprix = 5\x80\r\n");
+
+        // UTF-16, as Windows PowerShell's `>` writes it: it was "a binary file" before.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "Name=Old\r\nPath=C:\\Temp\r\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(dir.join("wide.ini"), &utf16).unwrap();
+        let r = execute("read_file", &json!({ "path": "wide.ini" }), &ctx).await;
+        assert!(r.ok && r.content.starts_with("1 | Name=Old\n2 | Path=C:\\Temp"), "{}", r.content);
+        let r = execute("edit_file", &json!({ "path": "wide.ini", "old_string": "Name=Old", "new_string": "Name=New \u{1F600}" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        let mut want = vec![0xFF, 0xFE];
+        for unit in "Name=New \u{1F600}\r\nPath=C:\\Temp\r\n".encode_utf16() {
+            want.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(std::fs::read(dir.join("wide.ini")).unwrap(), want);
+        let g = execute("grep", &json!({ "pattern": "Path=" }), &ctx).await;
+        assert!(g.ok && g.content.contains("wide.ini:2: Path=C:\\Temp"), "a UTF-16 file is searched: {}", g.content);
+
+        // A byte-order mark is not shown on line 1, is kept on disk, and line 1 can be patched.
+        std::fs::write(dir.join("bom.cs"), b"\xEF\xBB\xBFusing System;\r\nclass A {}\r\n").unwrap();
+        let r = execute("read_file", &json!({ "path": "bom.cs" }), &ctx).await;
+        assert!(r.ok && r.content.starts_with("1 | using System;\n"), "{:?}", r.content);
+        let r = execute("apply_patch", &json!({ "patch": "*** Begin Patch\n*** Update File: bom.cs\n@@\n-using System;\n+using System.IO;\n class A {}\n*** End Patch" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("bom.cs")).unwrap(), b"\xEF\xBB\xBFusing System.IO;\r\nclass A {}\r\n");
+        let g = execute("grep", &json!({ "pattern": "^using" }), &ctx).await;
+        assert!(g.ok && g.content.contains("bom.cs:1: using System.IO;"), "{}", g.content);
+
+        // multi_edit on such files: before, a false "Conflict" because the bytes were compared with the lossy text.
+        let r = execute("multi_edit", &json!({ "edits": [
+            { "path": "latin.txt", "old_string": "caf\u{e9}", "new_string": "th\u{e9}" },
+            { "path": "wide.ini", "old_string": "C:\\Temp", "new_string": "D:\\Tmp" },
+        ] }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("latin.txt")).unwrap(), b"nom = th\xE9\r\nville = Z\xFCrich\r\nprix = 5\x80\r\n");
+        assert!(execute("read_file", &json!({ "path": "wide.ini" }), &ctx).await.content.contains("Path=D:\\Tmp"));
+
+        // A stray byte in a UTF-8 file survives an edit elsewhere in the file.
+        std::fs::write(dir.join("mixed.txt"), b"ok \xE2\x9C\x93\nbad \xE9\nlast\n").unwrap();
+        let r = execute("edit_file", &json!({ "path": "mixed.txt", "old_string": "last", "new_string": "end \u{2713}" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("mixed.txt")).unwrap(), b"ok \xE2\x9C\x93\nbad \xE9\nend \xE2\x9C\x93\n");
+
+        // Binary files are still refused.
+        std::fs::write(dir.join("blob.bin2"), b"\x00\x01\x02text").unwrap();
+        assert!(!execute("read_file", &json!({ "path": "blob.bin2" }), &ctx).await.ok);
+        assert!(!execute("edit_file", &json!({ "path": "blob.bin2", "old_string": "text", "new_string": "x" }), &ctx).await.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_file_keeps_the_line_endings_and_encoding_of_the_file_it_replaces() {
+        let dir = scratch("rewrite");
+        let ctx = ctx_in(&dir);
+        std::fs::write(dir.join("win.txt"), "a\r\nb\r\n").unwrap();
+        let args = json!({ "path": "win.txt", "content": "a\nb\nc\n" });
+        // The question shown before the write lists one new line, not three changed ones.
+        let prepared = prepare("write_file", &args, &ctx).unwrap();
+        let detail = prepared.detail.unwrap();
+        assert!(detail.contains("+c") && !detail.contains("-a") && !detail.contains("-b"), "{detail}");
+        assert_eq!(file_edit("write_file", &args, &dir).unwrap().new, "a\r\nb\r\nc\r\n");
+        let r = execute("write_file", &args, &ctx).await;
+        assert!(r.ok && r.content.contains("kept its Windows line endings"), "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("win.txt")).unwrap(), b"a\r\nb\r\nc\r\n");
+        // A Unix file, a new file, and content that brings its own line endings are written as given.
+        std::fs::write(dir.join("unix.txt"), "a\nb\n").unwrap();
+        let r = execute("write_file", &json!({ "path": "unix.txt", "content": "x\ny\n" }), &ctx).await;
+        assert!(r.ok && !r.content.contains("kept"), "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("unix.txt")).unwrap(), b"x\ny\n");
+        execute("write_file", &json!({ "path": "new.txt", "content": "x\ny\n" }), &ctx).await;
+        assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"x\ny\n");
+        execute("write_file", &json!({ "path": "win.txt", "content": "p\r\nq\n" }), &ctx).await;
+        assert_eq!(std::fs::read(dir.join("win.txt")).unwrap(), b"p\r\nq\n");
+        // The byte-order mark and UTF-16 survive a rewrite; text the old encoding cannot hold is written as UTF-8.
+        std::fs::write(dir.join("bom.txt"), b"\xEF\xBB\xBFold\n").unwrap();
+        execute("write_file", &json!({ "path": "bom.txt", "content": "new\n" }), &ctx).await;
+        assert_eq!(std::fs::read(dir.join("bom.txt")).unwrap(), b"\xEF\xBB\xBFnew\n");
+        std::fs::write(dir.join("latin.txt"), b"caf\xE9\n").unwrap();
+        execute("write_file", &json!({ "path": "latin.txt", "content": "th\u{e9}\n" }), &ctx).await;
+        assert_eq!(std::fs::read(dir.join("latin.txt")).unwrap(), b"th\xE9\n");
+        execute("write_file", &json!({ "path": "latin.txt", "content": "th\u{e9} \u{2713}\n" }), &ctx).await;
+        assert_eq!(std::fs::read(dir.join("latin.txt")).unwrap(), "th\u{e9} \u{2713}\n".as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_takes_a_standard_diff_and_keeps_line_endings() {
+        let dir = scratch("udiff");
+        let ctx = ctx_in(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    1\n}\n").unwrap();
+        std::fs::write(dir.join("src/gone.rs"), "// old\n").unwrap();
+        std::fs::write(dir.join("src/moved.rs"), "pub const A: u8 = 1;\n").unwrap();
+        // What `git diff` writes: changed, created, deleted and renamed files in one patch. The
+        // second hunk's lines match two places; the header's line number says which.
+        let diff = "diff --git a/src/a.rs b/src/a.rs\nindex 111..222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -5,3 +5,3 @@ fn one() -> i32 {\n fn two() -> i32 {\n-    1\n+    2\n }\ndiff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,2 @@\n+pub fn fresh() {}\n+// done\ndiff --git a/src/gone.rs b/src/gone.rs\ndeleted file mode 100644\n--- a/src/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-// old\ndiff --git a/src/moved.rs b/src/here.rs\nsimilarity index 80%\nrename from src/moved.rs\nrename to src/here.rs\n--- a/src/moved.rs\n+++ b/src/here.rs\n@@ -1 +1 @@\n-pub const A: u8 = 1;\n+pub const A: u8 = 2;\n\\ No newline at end of file\n";
+        let r = execute("apply_patch", &json!({ "patch": diff }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read_to_string(dir.join("src/a.rs")).unwrap(), "fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    2\n}\n");
+        assert_eq!(std::fs::read_to_string(dir.join("src/new.rs")).unwrap(), "pub fn fresh() {}\n// done\n");
+        assert!(!dir.join("src/gone.rs").exists() && !dir.join("src/moved.rs").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("src/here.rs")).unwrap(), "pub const A: u8 = 2;\n");
+        assert_eq!(apply_patch_paths(&json!({ "patch": diff }), &dir).0.len(), 5, "the files a standard diff touches are known before it runs");
+
+        // A file that is only renamed, and an empty new file: git gives no `---` line for either.
+        let r = execute("apply_patch", &json!({ "patch": "diff --git a/src/here.rs b/src/there.rs\nsimilarity index 100%\nrename from src/here.rs\nrename to src/there.rs\ndiff --git a/src/empty.rs b/src/empty.rs\nnew file mode 100644\nindex 0000000..e69de29\n" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert!(!dir.join("src/here.rs").exists() && dir.join("src/empty.rs").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("src/there.rs")).unwrap(), "pub const A: u8 = 2;\n");
+        // The short form without `diff --git`, with wrong counts in the header as models write them.
+        let r = execute("apply_patch", &json!({ "patch": "--- src/a.rs\n+++ src/a.rs\n@@ -1,9 +1,9 @@\n fn one() -> i32 {\n-    1\n+    11\n }\n" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert!(std::fs::read_to_string(dir.join("src/a.rs")).unwrap().starts_with("fn one() -> i32 {\n    11\n}\n"));
+        // Lines with no context go where the header says.
+        let r = execute("apply_patch", &json!({ "patch": "--- a/src/new.rs\n+++ b/src/new.rs\n@@ -1,0 +2,1 @@\n+// between\n" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read_to_string(dir.join("src/new.rs")).unwrap(), "pub fn fresh() {}\n// between\n// done\n");
+
+        // An anchor picks the first place after it, where the same lines stand in three functions.
+        std::fs::write(dir.join("same.rs"), "fn a() {\n    return 1;\n}\nfn b() {\n    return 1;\n}\nfn c() {\n    return 1;\n}\n").unwrap();
+        let r = execute("apply_patch", &json!({ "patch": "*** Begin Patch\n*** Update File: same.rs\n@@ fn b() {\n-    return 1;\n+    return 2;\n*** End Patch" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read_to_string(dir.join("same.rs")).unwrap(), "fn a() {\n    return 1;\n}\nfn b() {\n    return 2;\n}\nfn c() {\n    return 1;\n}\n");
+        // Without an anchor the same lines in two places are still refused, and nothing is written.
+        let r = execute("apply_patch", &json!({ "patch": "*** Begin Patch\n*** Update File: same.rs\n@@\n-    return 1;\n+    return 3;\n*** End Patch" }), &ctx).await;
+        assert!(!r.ok && r.content.contains("matches 2 places"), "{}", r.content);
+
+        // Line endings: a file with both kinds keeps each, and a file without a final line break gets none.
+        std::fs::write(dir.join("mixed.txt"), "one\ntwo\r\nthree\nfour").unwrap();
+        let r = execute("apply_patch", &json!({ "patch": "*** Begin Patch\n*** Update File: mixed.txt\n@@\n two\n-three\n+THREE\n+3b\n four\n*** End Patch" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("mixed.txt")).unwrap(), b"one\ntwo\r\nTHREE\n3b\nfour");
+        std::fs::write(dir.join("win.txt"), "a\r\nb\r\n").unwrap();
+        let r = execute("apply_patch", &json!({ "patch": "*** Begin Patch\n*** Update File: win.txt\n@@\n a\n-b\n+B\n+c\n*** End Patch" }), &ctx).await;
+        assert!(r.ok, "{}", r.content);
+        assert_eq!(std::fs::read(dir.join("win.txt")).unwrap(), b"a\r\nB\r\nc\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_is_ordered_falls_back_to_plain_text_and_searches_a_large_named_file() {
+        let dir = scratch("grep2");
+        let ctx = ctx_in(&dir);
+        for d in ["src", "tests", "docs"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("src/m{i:02}.rs")), format!("fn item_{i}() {{ find_user(id); }}\n")).unwrap();
+        }
+        std::fs::write(dir.join("tests/t.rs"), "find_user(1);\n").unwrap();
+        std::fs::write(dir.join("docs/z.md"), "find_user(2)\n").unwrap();
+        // The same search gives the same lines in the same order: source first, then the rest, by name.
+        let first = execute("grep", &json!({ "pattern": "find_user" }), &ctx).await;
+        assert!(first.ok, "{}", first.content);
+        let lines: Vec<&str> = first.content.lines().collect();
+        assert_eq!(lines.len(), 42);
+        assert!(lines[0].starts_with("src/m00.rs:1:") && lines[39].starts_with("src/m39.rs:1:"), "{}", first.content);
+        assert!(lines[40].starts_with("tests/t.rs") && lines[41].starts_with("docs/z.md"), "{}", first.content);
+        for _ in 0..5 {
+            assert_eq!(execute("grep", &json!({ "pattern": "find_user" }), &ctx).await.content, first.content);
+        }
+        // A piece of code that is not a regular expression is looked for as it is.
+        let r = execute("grep", &json!({ "pattern": "find_user(id", "path": "src/m07.rs" }), &ctx).await;
+        assert!(r.ok && r.content.contains("searched for as plain text") && r.content.contains("src/m07.rs:1:"), "{}", r.content);
+        let r = execute("grep", &json!({ "pattern": "find_user(", "files_only": true }), &ctx).await;
+        assert!(r.ok && r.content.contains("searched for as plain text") && r.content.lines().count() == 43, "{}", r.content);
+        // A file over the limit is said to be left out when nothing else matches, and is searched when named.
+        let mut big = "filler line of text\n".repeat(300_000);
+        big.push_str("the needle_in_big is here\n");
+        std::fs::write(dir.join("big.log"), &big).unwrap();
+        let r = execute("grep", &json!({ "pattern": "needle_in_big" }), &ctx).await;
+        assert!(r.ok && r.content.starts_with("No matches.") && r.content.contains("1 file over 5 MB was not searched"), "{}", r.content);
+        let r = execute("grep", &json!({ "pattern": "needle_in_big", "path": "big.log" }), &ctx).await;
+        assert!(r.ok && r.content.contains("big.log:300001: the needle_in_big is here"), "{}", r.content);
+        let mut huge = "filler line of text\n".repeat(1_100_000);
+        huge.push_str("the needle_in_huge is here\n");
+        std::fs::write(dir.join("huge.log"), &huge).unwrap();
+        let r = execute("grep", &json!({ "pattern": "needle_in_huge is here$", "path": "huge.log" }), &ctx).await;
+        assert!(r.ok && r.content == "huge.log:1100001: the needle_in_huge is here", "{}", clip(&r.content, 300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

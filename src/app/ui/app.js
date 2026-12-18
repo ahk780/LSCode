@@ -916,6 +916,7 @@ function onEvent(ev) {
       if (v.cwd) S.cwd = v.cwd;
       window.collaboration?.sessionChanged();
       drawTop();
+      if (typeof syncFloatingModelPickers === "function") syncFloatingModelPickers(!!v.settings);
       if (!$("settings").hidden) drawSettingsIfChanged();
       if (window.drawActivity) window.drawActivity();
       if (window.drawRepeatBar) window.drawRepeatBar();
@@ -1041,7 +1042,7 @@ function answer(text) {
 // so the Esc that closed it goes no further. With restoreFocus (Esc), focus that was inside the menu goes back to the
 // button that opened it (WAI-ARIA APG Menu Button); a click outside or on an item leaves focus where the click put it.
 function closeMenus(restoreFocus = false) {
-  let closed = false, opener = null;
+  let closed = typeof closeFloatingModelPicker === "function" ? closeFloatingModelPicker(restoreFocus) : false, opener = null;
   document.querySelectorAll(".menu").forEach((m) => {
     if (m.hidden) return;
     if (m.getClientRects().length) closed = true;
@@ -1090,12 +1091,13 @@ function loadPinnedModels() {
     return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
   } catch (_) { return new Set(); }
 }
-function savePinnedModels(set) {
+function savePinnedModels(set, skipMenu = null) {
   try { localStorage.setItem("lscode:pinned_models", JSON.stringify([...set])); } catch (_) {}
-  // A pin can change in the collaborator or crew picker while the chat menu is closed.
+  // A pin can change in the collaborator, settings, or crew picker while the chat menu is closed.
   const menu = $("model-select").querySelector(".menu");
   delete menu.dataset.sig;
   menu.dataset.dirty = "1";
+  if (typeof syncFloatingModelPickers === "function") syncFloatingModelPickers(false, skipMenu);
 }
 const EFFORT_HINTS = {
   default: "Balanced speed & depth",
@@ -1133,20 +1135,16 @@ function drawModelButtonEffort(model, st) {
   pill.classList.toggle("custom", !!active);
   pill.hidden = false;
 }
-function drawModelEffortStrip(menu, model, st) {
-  if (!menu) return;
-  const host = menu.querySelector(".menu-effort");
+function renderEffortStrip(host, { levels = [], current = null, modelLabel = "", hintOverride = "", showDone = false, onPick, onDone }) {
   if (!host) return;
-  const levels = (model && model.effort_levels) || [];
   host.hidden = levels.length === 0;
   if (!levels.length) {
     host.dataset.sig = "";
     host.textContent = "";
     return;
   }
-  const curEffort = (st && st.effort) || null;
-  const modelLabel = (model && (model.name || model.id)) || "";
-  const effortSig = JSON.stringify([modelLabel, curEffort, levels.map((l) => [l.id, l.name])]);
+  const curEffort = current || null;
+  const effortSig = JSON.stringify([modelLabel, curEffort, hintOverride, !!showDone, levels.map((l) => [l.id, l.name])]);
   if (host.dataset.sig === effortSig) return;
   host.dataset.sig = effortSig;
   host.textContent = "";
@@ -1154,8 +1152,17 @@ function drawModelEffortStrip(menu, model, st) {
   const left = el("span", "menu-effort-label");
   left.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.2 3.6 3.6 1.2-3.6 1.2L8 11.8 6.8 8.2 3.2 7l3.6-1.2z"/></svg><span>Thinking effort</span>';
   const hintKey = (curEffort || "default").toLowerCase();
-  const hint = el("span", "menu-effort-for", EFFORT_HINTS[hintKey] || modelLabel);
-  head.append(left, hint);
+  const hint = el("span", "menu-effort-for", hintOverride || EFFORT_HINTS[hintKey] || modelLabel);
+  if (showDone) {
+    const right = el("span", "menu-effort-right");
+    const done = el("button", "menu-effort-done", "Done");
+    done.type = "button";
+    done.addEventListener("click", (e) => { e.stopPropagation(); if (onDone) onDone(); });
+    right.append(hint, done);
+    head.append(left, right);
+  } else {
+    head.append(left, hint);
+  }
   const seg = el("div", "menu-effort-seg");
   seg.setAttribute("role", "radiogroup");
   seg.setAttribute("aria-label", "Thinking effort");
@@ -1168,14 +1175,27 @@ function drawModelEffortStrip(menu, model, st) {
     b.title = EFFORT_HINTS[(l.id || "default").toLowerCase()] || l.name;
     b.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (S.state) S.state.effort = l.id;
-      drawModelButtonEffort(model, S.state || st);
-      drawModelEffortStrip(menu, model, S.state || st);
-      post({ t: "effort", id: l.id });
+      if (onPick) onPick(l.id);
     });
     seg.appendChild(b);
   }
   host.append(head, seg);
+}
+function drawModelEffortStrip(menu, model, st) {
+  if (!menu) return;
+  const host = menu.querySelector(".menu-effort");
+  const levels = (model && model.effort_levels) || [];
+  renderEffortStrip(host, {
+    levels,
+    current: (st && st.effort) || null,
+    modelLabel: (model && (model.name || model.id)) || "",
+    onPick: (id) => {
+      if (S.state) S.state.effort = id;
+      drawModelButtonEffort(model, S.state || st);
+      drawModelEffortStrip(menu, model, S.state || st);
+      post({ t: "effort", id });
+    },
+  });
 }
 function drawTop() {
   const st = S.state;
@@ -1255,12 +1275,13 @@ function drawModelMenu(menu, st) {
 }
 // Shared model browser. The caller owns the selection, so adding a collaborator
 // cannot change the chat model, effort, or connection settings.
-function buildModelPicker(menu, { current = null, chat = false, onPick, decorate, initial = {} }) {
+function buildModelPicker(menu, { current = null, chat = false, onPick, decorate, initial = {}, defaultOption = null, emptyText = "" }) {
   const all = S.models;
   const pinned = loadPinnedModels();
   menu.replaceChildren();
   const counts = { cloud: 0, sub: 0, local: 0, team: 0, byok: 0 };
   for (const m of all) counts[modelSource(m)]++;
+  let selected = current;
   let activeTab = initial.tab || "all";
   let typedQuery = initial.query || "";
 
@@ -1300,7 +1321,7 @@ function buildModelPicker(menu, { current = null, chat = false, onPick, decorate
   const CHECK_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.1 6.5-6.8"/></svg>';
 
   const renderRow = (m) => {
-    const isCurrent = m.id === current;
+    const isCurrent = m.id === selected;
     const isPinned = pinned.has(m.id);
     const brand = modelBrand(m);
     const row = el("div", "m-row" + (isCurrent ? " on" : "") + (isPinned ? " pinned" : ""));
@@ -1359,7 +1380,7 @@ function buildModelPicker(menu, { current = null, chat = false, onPick, decorate
       e.stopPropagation();
       if (pinned.has(m.id)) pinned.delete(m.id);
       else pinned.add(m.id);
-      savePinnedModels(pinned);
+      savePinnedModels(pinned, menu);
       renderTabs();
       fill();
       if (e.detail === 0) {
@@ -1424,6 +1445,39 @@ function buildModelPicker(menu, { current = null, chat = false, onPick, decorate
     countBadge.textContent = matched.length ? `${matched.length}` : "0";
     const grouped = Object.values(counts).filter((n) => n > 0).length > 1 || counts.sub > 0 || counts.local > 0 || counts.byok > 0 || counts.team > 0;
 
+    let hasDefaultShown = false;
+    if (defaultOption && activeTab === "all") {
+      const dLabel = defaultOption.label || "Default";
+      const dDesc = typeof defaultOption.description === "function" ? defaultOption.description() : (defaultOption.description || "");
+      if (!want || `${dLabel} default auto usual ${dDesc}`.toLowerCase().includes(want)) {
+        hasDefaultShown = true;
+        const isCurrent = selected == null || selected === "";
+        const row = el("div", "m-row m-default-row" + (isCurrent ? " on" : ""));
+        row.dataset.model = "";
+        const pick = el("button", "m-pick");
+        pick.type = "button";
+        if (isCurrent) pick.setAttribute("aria-current", "true");
+        const badge = el("span", "m-brand b-auto");
+        badge.setAttribute("aria-hidden", "true");
+        badge.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.2 3.6 3.6 1.2-3.6 1.2L8 11.8 6.8 8.2 3.2 7l3.6-1.2z"/></svg>';
+        const main = el("span", "m-main");
+        const top = el("span", "m-top");
+        top.appendChild(el("span", "n", dLabel));
+        main.appendChild(top);
+        if (dDesc) main.appendChild(el("span", "d", dDesc));
+        const ck = el("span", "m-check" + (isCurrent ? " on" : ""));
+        ck.setAttribute("aria-hidden", "true");
+        if (isCurrent) ck.innerHTML = CHECK_SVG;
+        pick.append(badge, main, ck);
+        pick.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (defaultOption.onPick) defaultOption.onPick();
+        });
+        row.appendChild(pick);
+        list.appendChild(row);
+      }
+    }
+
     // Show pinned favorites right at the top when viewing "All" without an active search query.
     const showPinnedTop = activeTab === "all" && !want;
     const pinnedList = showPinnedTop ? matched.filter((m) => pinned.has(m.id)) : [];
@@ -1474,8 +1528,8 @@ function buildModelPicker(menu, { current = null, chat = false, onPick, decorate
       }
       for (const item of bucket.items) list.appendChild(renderRow(item));
     }
-    if (!list.childNodes.length) {
-      list.appendChild(el("div", "menu-none", all.length ? "No models match your filter." : chat ? "No models connected yet — connect a source below." : "Connect a model in Settings to add a helper."));
+    if (!list.childNodes.length || (!matched.length && !hasDefaultShown)) {
+      list.appendChild(el("div", "menu-none", all.length ? "No models match your filter." : (emptyText || (chat ? "No models connected yet — connect a source below." : "Connect a model in Settings to add a helper."))));
     }
   };
 
@@ -1499,7 +1553,361 @@ function buildModelPicker(menu, { current = null, chat = false, onPick, decorate
   renderTabs();
   fill();
 
-  return { counts, find, activeTab: () => activeTab };
+  const setCurrent = (nextId, preserveScroll = true) => {
+    selected = nextId || null;
+    const top = list.scrollTop;
+    fill();
+    if (preserveScroll) list.scrollTop = top;
+  };
+  return { counts, find, activeTab: () => activeTab, setCurrent, query: () => typedQuery };
+}
+
+// ---------- Reusable floating Model (+ Effort) selector for Settings and modals ----------
+const _floatingModelPickers = new Set();
+let _openFloatingPicker = null;
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+function allModelEffortLevels() {
+  const map = new Map();
+  for (const m of S.models) {
+    for (const l of m.effort_levels || []) {
+      if (l && l.id && !map.has(l.id)) map.set(l.id, l);
+    }
+  }
+  return [...map.values()].sort((a, b) => {
+    const ai = EFFORT_ORDER.indexOf(String(a.id).toLowerCase());
+    const bi = EFFORT_ORDER.indexOf(String(b.id).toLowerCase());
+    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+  });
+}
+function hasOpenModelPicker() { return !!_openFloatingPicker; }
+function closeFloatingModelPicker(restoreFocus = false) {
+  const cur = _openFloatingPicker;
+  if (!cur) return false;
+  _openFloatingPicker = null;
+  cur.cleanup();
+  cur.menu.remove();
+  cur.btn.classList.remove("open");
+  cur.btn.setAttribute("aria-expanded", "false");
+  if (restoreFocus && cur.btn.isConnected && cur.btn.offsetParent !== null) {
+    cur.btn.focus({ preventScroll: true });
+  }
+  return true;
+}
+function syncFloatingModelPickers(pullExternal = false, skipMenu = null) {
+  for (const w of [..._floatingModelPickers]) {
+    if (!w.isConnected) { _floatingModelPickers.delete(w); continue; }
+    w._sync(pullExternal);
+  }
+  if (_openFloatingPicker) {
+    if (_openFloatingPicker.menu === skipMenu) {
+      if (_openFloatingPicker.markSynced) _openFloatingPicker.markSynced();
+    } else if (_openFloatingPicker.refresh) {
+      _openFloatingPicker.refresh();
+    }
+  }
+}
+window.hasOpenModelPicker = hasOpenModelPicker;
+window.closeFloatingModelPicker = closeFloatingModelPicker;
+window.syncSettingsModelPickers = syncFloatingModelPickers;
+
+function createModelPicker({
+  label = "Model",
+  value = "",
+  effort = "",
+  allowEffort = false,
+  allowDefault = true,
+  defaultLabel = "Default",
+  defaultDesc = "",
+  readExternal = null,
+  onChange = null,
+} = {}) {
+  let curValue = value || "";
+  let curEffort = effort || "";
+  const wrap = el("div", "model-field-wrap");
+  const btn = el("button", "model-field-btn");
+  btn.type = "button";
+  btn.setAttribute("aria-haspopup", "dialog");
+  btn.setAttribute("aria-expanded", "false");
+  wrap.appendChild(btn);
+
+  const AUTO_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.2 3.6 3.6 1.2-3.6 1.2L8 11.8 6.8 8.2 3.2 7l3.6-1.2z"/></svg>';
+  const STAR_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4-3.6-1.9-3.6 1.9.7-4-2.9-2.8 4-.6z"/></svg>';
+  const CHEV_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.2 6.2L8 10l3.8-3.8"/></svg>';
+
+  const findModel = (id) => (id ? S.models.find((m) => m.id === id) || null : null);
+  const descText = () => (typeof defaultDesc === "function" ? defaultDesc() : (defaultDesc || ""));
+  const levelsFor = (id) => {
+    if (!allowEffort) return [];
+    if (!id) return allModelEffortLevels();
+    const m = findModel(id);
+    return (m && Array.isArray(m.effort_levels)) ? m.effort_levels : [];
+  };
+
+  const renderTrigger = () => {
+    const m = findModel(curValue);
+    const isDefault = !curValue;
+    const isMissing = !isDefault && !m;
+    const pinned = loadPinnedModels();
+    const isPinned = !!m && pinned.has(m.id);
+    const levels = levelsFor(curValue);
+    const activeEffort = levels.find((l) => l.id === curEffort) || null;
+    const displayName = isDefault ? defaultLabel : (m ? (m.name || m.id) : curValue);
+
+    btn.textContent = "";
+    if (isDefault) {
+      const ico = el("span", "mf-auto-ico");
+      ico.setAttribute("aria-hidden", "true");
+      ico.innerHTML = AUTO_SVG;
+      btn.appendChild(ico);
+    } else {
+      const b = modelBrand(m || { id: curValue });
+      const dot = el("span", `model-brand-dot ${isMissing ? "b-missing" : b.cls}`);
+      dot.setAttribute("aria-hidden", "true");
+      btn.appendChild(dot);
+    }
+
+    const nameEl = el("span", "mf-name" + (isDefault ? " is-default" : ""), displayName);
+    btn.appendChild(nameEl);
+
+    const right = el("span", "mf-right");
+    if (isPinned) {
+      const st = el("span", "mf-star");
+      st.setAttribute("aria-hidden", "true");
+      st.title = "Pinned model";
+      st.innerHTML = STAR_SVG;
+      right.appendChild(st);
+    }
+    if (isMissing) {
+      right.appendChild(el("span", "tag mf-missing", "unavailable"));
+    } else if (m) {
+      if (m.free) right.appendChild(el("span", "tag free", "free"));
+      else if (m.team_provider) right.appendChild(el("span", "tag team", "team key"));
+      else if (m.team_name) right.appendChild(el("span", "tag team", "team"));
+      else if (m.subscription) right.appendChild(el("span", "tag sub", "sub"));
+      else if (m.local) right.appendChild(el("span", "tag local", m.local_runtime || "local"));
+    }
+    if (allowEffort && (levels.length > 0 || (isMissing && curEffort))) {
+      if (activeEffort) {
+        right.appendChild(el("span", "model-effort-pill custom", activeEffort.name));
+      } else if (isMissing && curEffort) {
+        right.appendChild(el("span", "model-effort-pill custom", curEffort));
+      } else if (!isDefault) {
+        right.appendChild(el("span", "model-effort-pill", "Default"));
+      }
+    }
+    const chev = el("span", "mf-chev");
+    chev.setAttribute("aria-hidden", "true");
+    chev.innerHTML = CHEV_SVG;
+    right.appendChild(chev);
+    btn.appendChild(right);
+
+    const dText = isDefault ? descText() : "";
+    const parts = [`${label}: ${displayName}`];
+    if (dText) parts.push(`(${dText})`);
+    if (isMissing) parts.push("unavailable");
+    if (allowEffort && activeEffort) parts.push(`${activeEffort.name} thinking effort`);
+    btn.setAttribute("aria-label", parts.join(" "));
+    btn.title = isDefault
+      ? (dText ? `${defaultLabel} — ${dText}` : defaultLabel)
+      : (isMissing ? `${curValue} is not currently available — choose another model or ${defaultLabel}` : `${displayName}${activeEffort ? ` · ${activeEffort.name} effort` : ""}`);
+  };
+
+  const open = () => {
+    if (_openFloatingPicker && _openFloatingPicker.btn === btn) {
+      closeFloatingModelPicker(false);
+      return;
+    }
+    closeFloatingModelPicker(false);
+    const host = btn.closest("#modal, #settings") || document.body;
+    const menu = el("div", "menu model-effort-menu floating-model-menu");
+    menu.setAttribute("role", "dialog");
+    menu.setAttribute("aria-label", `Choose ${label.toLowerCase()}`);
+    menu.addEventListener("click", (e) => e.stopPropagation());
+    host.appendChild(menu);
+    btn.classList.add("open");
+    btn.setAttribute("aria-expanded", "true");
+
+    let pickerApi = null;
+    const effortHost = allowEffort ? el("div", "menu-effort") : null;
+    if (effortHost) {
+      effortHost.hidden = true;
+      effortHost.addEventListener("click", (e) => e.stopPropagation());
+    }
+
+    const position = () => {
+      if (!btn.isConnected || btn.offsetParent === null) { closeFloatingModelPicker(false); return; }
+      const r = btn.getBoundingClientRect();
+      const vw = window.innerWidth, vh = window.innerHeight, pad = 12;
+      const width = Math.min(Math.max(r.width, 432), vw - pad * 2);
+      menu.style.minWidth = "0";
+      menu.style.maxWidth = `${vw - pad * 2}px`;
+      menu.style.width = `${width}px`;
+      let left = r.width >= width ? r.left : r.right - width;
+      left = Math.max(pad, Math.min(left, vw - width - pad));
+      menu.style.left = `${left}px`;
+      const spaceBelow = vh - r.bottom - pad - 6;
+      const spaceAbove = r.top - pad - 6;
+      const openAbove = spaceBelow < 320 && spaceAbove > spaceBelow;
+      const maxH = Math.max(200, Math.min(540, openAbove ? spaceAbove : spaceBelow));
+      menu.style.maxHeight = `${maxH}px`;
+      if (openAbove) {
+        menu.style.top = "auto";
+        menu.style.bottom = `${Math.max(pad, vh - r.top + 6)}px`;
+      } else {
+        menu.style.bottom = "auto";
+        menu.style.top = `${Math.max(pad, r.bottom + 6)}px`;
+      }
+    };
+
+    const emitChange = () => {
+      if (onChange) onChange(curValue || null, allowEffort ? (curEffort || null) : null);
+    };
+
+    const updateEffort = () => {
+      if (!effortHost) return;
+      const isDefault = !curValue;
+      const m = findModel(curValue);
+      const levels = levelsFor(curValue);
+      const hintKey = (curEffort || "default").toLowerCase();
+      const baseHint = EFFORT_HINTS[hintKey] || (m ? (m.name || m.id) : "");
+      const hintOverride = isDefault
+        ? (curEffort ? `${baseHint} · when supported` : "Applies when the model supports it")
+        : baseHint;
+      renderEffortStrip(effortHost, {
+        levels,
+        current: curEffort || null,
+        modelLabel: m ? (m.name || m.id) : "",
+        hintOverride,
+        showDone: true,
+        onPick: (id) => {
+          curEffort = id || "";
+          renderTrigger();
+          updateEffort();
+          emitChange();
+        },
+        onDone: () => closeFloatingModelPicker(true),
+      });
+    };
+
+    const handlePickModel = (nextId) => {
+      const normalized = nextId || "";
+      const same = normalized === curValue;
+      const levels = levelsFor(normalized);
+      if (same) {
+        closeFloatingModelPicker(true);
+        return;
+      }
+      const hadFocusInList = !!(document.activeElement && menu.querySelector(".menu-list")?.contains(document.activeElement));
+      curValue = normalized;
+      if (allowEffort && curEffort && !levels.some((l) => l.id === curEffort)) {
+        curEffort = "";
+      }
+      lastModelsSig = modelsSig();
+      renderTrigger();
+      if (pickerApi) pickerApi.setCurrent(curValue || null, true);
+      updateEffort();
+      emitChange();
+      if (!allowEffort || levels.length === 0) {
+        closeFloatingModelPicker(true);
+      } else {
+        position();
+        if (hadFocusInList) {
+          const pickedBtn = menu.querySelector(`.m-row[data-model="${CSS.escape(curValue)}"] button.m-pick`);
+          if (pickedBtn) pickedBtn.focus({ preventScroll: true });
+        }
+      }
+    };
+
+    let lastModelsSig = "";
+    const modelsSig = () => JSON.stringify([curValue, [...loadPinnedModels()].sort(), S.models.map((m) => [m.id, m.name, m.subscription, m.provider, m.local, m.team_name, (m.effort_levels || []).map((l) => l.id)])]);
+
+    const mountPicker = (initial = {}) => {
+      lastModelsSig = modelsSig();
+      pickerApi = buildModelPicker(menu, {
+        current: curValue || null,
+        chat: false,
+        initial,
+        emptyText: allowDefault ? "No models connected yet — using Default." : "No models connected yet.",
+        defaultOption: allowDefault ? {
+          label: defaultLabel,
+          description: descText,
+          onPick: () => handlePickModel(""),
+        } : null,
+        onPick: (m) => handlePickModel(m.id),
+      });
+      if (effortHost) {
+        effortHost.dataset.sig = "";
+        menu.appendChild(effortHost);
+        updateEffort();
+      }
+      position();
+    };
+
+    mountPicker();
+
+    const onDocDown = (e) => {
+      if (menu.contains(e.target) || btn.contains(e.target)) return;
+      const isBackdrop = e.target === $("settings") || e.target === $("modal");
+      closeFloatingModelPicker(false);
+      if (isBackdrop) e.stopPropagation();
+    };
+    const onResize = () => position();
+    const onScroll = (e) => {
+      // Only close on scrolls outside the picker popover (e.g. scrolling the Settings drawer).
+      if (e.target && (menu.contains(e.target) || e.target === menu)) return;
+      closeFloatingModelPicker(false);
+    };
+    document.addEventListener("mousedown", onDocDown, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+
+    _openFloatingPicker = {
+      btn,
+      menu,
+      cleanup: () => {
+        document.removeEventListener("mousedown", onDocDown, true);
+        window.removeEventListener("resize", onResize);
+        window.removeEventListener("scroll", onScroll, true);
+      },
+      markSynced: () => { lastModelsSig = modelsSig(); },
+      refresh: () => {
+        const sig = modelsSig();
+        if (sig === lastModelsSig) { updateEffort(); return; }
+        if (menu.contains(document.activeElement) && document.activeElement.classList.contains("menu-search-input")) return;
+        mountPicker({ tab: pickerApi ? pickerApi.activeTab() : "all", query: pickerApi ? pickerApi.query() : "" });
+      },
+    };
+    if (pickerApi && pickerApi.find) pickerApi.find.focus({ preventScroll: true });
+  };
+
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    open();
+  });
+
+  Object.defineProperty(wrap, "value", {
+    get: () => curValue,
+    set: (v) => { curValue = v || ""; renderTrigger(); },
+  });
+  Object.defineProperty(wrap, "effort", {
+    get: () => curEffort,
+    set: (v) => { curEffort = v || ""; renderTrigger(); },
+  });
+  wrap._sync = (pullExternal = false) => {
+    const isOpen = _openFloatingPicker && _openFloatingPicker.btn === btn;
+    if (pullExternal && !isOpen && typeof readExternal === "function") {
+      const ext = readExternal();
+      if (ext) {
+        curValue = ext.value || "";
+        curEffort = ext.effort || "";
+      }
+    }
+    renderTrigger();
+  };
+  wrap._button = btn;
+  _floatingModelPickers.add(wrap);
+  renderTrigger();
+  return wrap;
 }
 
 function drawUsage() {
@@ -1584,6 +1992,7 @@ function settingsSig() {
 function drawSettingsIfChanged() {
   const modal = $("settings");
   if (modal.hidden) return;
+  if (hasOpenModelPicker()) return;
   const active = document.activeElement;
   // Never wipe Settings DOM while the user is typing inside an input/textarea in Settings.
   if (active && modal.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return;
@@ -2109,6 +2518,13 @@ window.addEventListener("keydown", (e) => {
 // the file viewer (later scripts, on the window too), a dialog, the command list, the drawer or a popup can take it: a
 // press one of them took in between leaves nothing armed. The sign-in card, above, clears it itself.
 window.addEventListener("keydown", (e) => { if (e.key === "Escape") { S.escArmed = S.lastEsc; S.lastEsc = 0; } }, true);
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !e.isComposing && _openFloatingPicker && !document.querySelector(".palette:not([hidden])")) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeFloatingModelPicker(true);
+  }
+}, true);
 $("send").addEventListener("click", () => (stopsNow() ? stop() : submit()));
 $("input").addEventListener("input", () => { grow(); clearTimeout(Kept.timer); Kept.timer = setTimeout(() => Kept.set("draft", $("input").value), 300); });
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } });
@@ -2131,7 +2547,7 @@ $("new-session").addEventListener("click", () => {
 });
 $("folder").addEventListener("click", () => { if (S.busy) return toast("Stop the running task before changing the folder."); post({ t: "folder" }); });
 $("open-settings").addEventListener("click", () => { $("settings").hidden = false; drawSettings(); });
-$("close-settings").addEventListener("click", () => ($("settings").hidden = true));
+$("close-settings").addEventListener("click", () => { closeFloatingModelPicker(false); $("settings").hidden = true; });
 $("attention-close").addEventListener("click", () => ($("attention").hidden = true));
 $("to-bottom").addEventListener("click", () => { resumeFollowing(); follow(); });
 let scrollRaf = 0;

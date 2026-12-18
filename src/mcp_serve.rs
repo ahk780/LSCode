@@ -106,9 +106,18 @@ fn handle_request_inner(req: &Value, cwd: &Path, live_bridge: bool) -> Option<Va
         "ping" => Some(ok_reply(id, json!({}))),
         "tools/list" => {
             if live_bridge {
-                match crate::sub_bridge::client_list_tools() {
-                    Ok(tools) => return Some(ok_reply(id, json!({ "tools": tools }))),
-                    Err(_) => {}
+                for attempt in 0..2 {
+                    match crate::sub_bridge::client_list_tools() {
+                        Ok(tools) => return Some(ok_reply(id, json!({ "tools": tools }))),
+                        Err(e) if attempt == 1 => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": format!("LS Code live bridge tools/list failed: {e}") }
+                            }));
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(150)),
+                    }
                 }
             }
             Some(ok_reply(id, json!({ "tools": tool_definitions() })))
@@ -116,19 +125,28 @@ fn handle_request_inner(req: &Value, cwd: &Path, live_bridge: bool) -> Option<Va
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (ok, text) = if live_bridge {
-                match crate::sub_bridge::client_call_tool(name, &args) {
-                    Ok(pair) => pair,
-                    Err(e) => (false, e),
+            let reply = if live_bridge {
+                match crate::sub_bridge::client_call_tool_rich(name, &args) {
+                    Ok(r) => r,
+                    Err(e) => crate::sub_bridge::BridgeReply::text(false, e),
                 }
             } else {
-                call_tool(name, &args, cwd)
+                let (ok, text) = call_tool(name, &args, cwd);
+                crate::sub_bridge::BridgeReply::text(ok, text)
             };
+            let mut content = vec![json!({ "type": "text", "text": reply.content })];
+            for img in reply.images {
+                content.push(json!({
+                    "type": "image",
+                    "data": img.data,
+                    "mimeType": img.mime_type
+                }));
+            }
             Some(ok_reply(
                 id,
                 json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": !ok
+                    "content": content,
+                    "isError": !reply.ok
                 }),
             ))
         }
@@ -673,9 +691,15 @@ mod tests {
                 if call.name == "server_exec" {
                     let s = call.arguments.get("server").and_then(Value::as_str).unwrap_or("");
                     let c = call.arguments.get("command").and_then(Value::as_str).unwrap_or("");
-                    let _ = call.reply.send((true, format!("SSH[{s}] OK: {c}")));
+                    let _ = call.reply.send(crate::sub_bridge::BridgeReply::text(true, format!("SSH[{s}] OK: {c}")));
+                } else if call.name == "db_query" {
+                    let _ = call.reply.send(crate::sub_bridge::BridgeReply {
+                        ok: true,
+                        content: "chart".into(),
+                        images: vec![crate::sub_bridge::BridgeImage { mime_type: "image/png".into(), data: "AAAA".into() }],
+                    });
                 } else {
-                    let _ = call.reply.send((false, format!("unexpected tool {}", call.name)));
+                    let _ = call.reply.send(crate::sub_bridge::BridgeReply::text(false, format!("unexpected tool {}", call.name)));
                 }
             }
         });
@@ -700,23 +724,35 @@ mod tests {
                     true,
                 )
                 .unwrap();
+                let img_call = handle_request_inner(
+                    &json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": { "name": "db_query", "arguments": {} }
+                    }),
+                    &proj,
+                    true,
+                )
+                .unwrap();
                 unsafe {
                     std::env::remove_var(crate::sub_bridge::ENV_BRIDGE_URL);
                     std::env::remove_var(crate::sub_bridge::ENV_BRIDGE_TOKEN);
                 }
-                (list, call)
+                (list, call, img_call)
             }
         })
         .await
         .unwrap();
 
-        let (list, call) = list_res;
+        let (list, call, img_call) = list_res;
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 2, "{list}");
         assert!(tools.iter().any(|t| t["name"] == "server_exec"));
         assert!(tools.iter().any(|t| t["name"] == "db_query"));
         assert_eq!(call["result"]["isError"], false, "{call}");
         assert_eq!(call["result"]["content"][0]["text"], "SSH[prod] OK: df -h");
+        assert_eq!(img_call["result"]["content"][1]["type"], "image", "{img_call}");
+        assert_eq!(img_call["result"]["content"][1]["mimeType"], "image/png");
+        assert_eq!(img_call["result"]["content"][1]["data"], "AAAA");
 
         cancel.cancel();
         let _ = responder.await;

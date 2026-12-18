@@ -57,6 +57,7 @@ mod skills;
 mod sound;
 mod sub_bridge;
 mod subscriptions;
+mod textenc;
 mod tools;
 mod tui;
 mod update;
@@ -1068,7 +1069,18 @@ pub async fn connect_fast() -> Result<Startup> {
 /// Connects to LessStrict when signed in, or boots directly into local-first guest mode when not
 /// signed in (or offline) so connected subscriptions, local models, and BYOK API keys always work.
 pub async fn connect() -> Result<Startup> {
-    warm_subscriptions_in_background();
+    connect_with_options(true).await
+}
+
+/// Like `connect`, but allows skipping the background subscription CLI probe (`claude`, `codex`,
+/// `gemini`, `kimi`, `copilot`) — used by headless `-p` runs so running a local/BYOK/cloud model
+/// never spawns unrelated external subscription CLIs.
+pub async fn connect_with_options(warm_subscriptions: bool) -> Result<Startup> {
+    if warm_subscriptions {
+        warm_subscriptions_in_background();
+    } else {
+        let _ = subscriptions::load_cached_from_disk();
+    }
     let Some(token) = auth::load_token() else {
         let api = Api::new(None)?;
         let remote = RemoteConfig::guest();
@@ -1534,6 +1546,8 @@ fn run_plugins(action: Option<PluginsAction>) -> BoxFut {
                 for p in all {
                     let status = if p.active {
                         "active"
+                    } else if p.changed {
+                        "changed since you trusted it (look at it, then run `lscode plugins trust <id>`)"
                     } else if !p.trusted {
                         "untrusted (run `lscode plugins trust <id>`)"
                     } else {
@@ -3066,7 +3080,10 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                 if let Some((schema,_))=&contract{
                     task.push_str(&format!("\nReturn only JSON matching this schema, without Markdown:\n{schema}"));
                 }
-                let mut s = connect().await?;
+                // Never launch unrelated subscription CLIs (e.g. kimi/claude/codex/gemini) in the
+                // background during a headless `-p` run; disk cache is loaded, and `detect_all`
+                // runs below only if the requested model itself is an uncached `sub:*` model.
+                let mut s = connect_with_options(false).await?;
                 // When `-p` explicitly targets a `sub:*` model (or default model is `sub:*`) and
                 // subscription detection hasn't populated the disk cache yet, detect synchronously
                 // before rejecting the model.

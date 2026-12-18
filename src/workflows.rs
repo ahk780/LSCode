@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use ring::hmac;
@@ -151,6 +151,61 @@ fn default_true() -> bool {
 
 static WORKFLOW_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static SEEN_DELIVERIES: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+/// How many runs of one workflow may be under way or waiting their turn. More are turned away.
+const MAX_OPEN_RUNS: usize = 20;
+/// One at a time per workflow: the runs of a workflow share its folder and its saved conversation.
+static RUN_GATES: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+static OPEN_RUNS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+/// When each workflow last took a delivery, for the pause between runs.
+static LAST_TAKEN: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+
+/// A run that has been taken on and is not over. Counted from the moment it is taken.
+struct OpenRun(String);
+
+impl OpenRun {
+    fn begin(id: &str) -> Self {
+        *OPEN_RUNS.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+        Self(id.to_string())
+    }
+}
+
+impl Drop for OpenRun {
+    fn drop(&mut self) {
+        let mut open = OPEN_RUNS.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                open.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn open_runs(id: &str) -> usize {
+    OPEN_RUNS.lock().unwrap().get(id).copied().unwrap_or(0)
+}
+
+fn run_gate(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    RUN_GATES.lock().unwrap().entry(id.to_string()).or_default().clone()
+}
+
+/// What marks a signed request as the same request sent again.
+///
+/// The delivery id cannot: it is a header, not part of what is signed, and whoever sends a
+/// captured request a second time can give it a new one. The signature can: it is made from the
+/// body, which must be the same for the signature to hold. A sender that signs with a time (Stripe,
+/// or `X-LSCode-Timestamp`) is covered too. A sender that signs only the body and may rightly send
+/// the same body twice (a custom one without a time) is left alone.
+fn replay_mark(source: WebhookSource, headers: &HashMap<String, String>) -> Option<String> {
+    let signature = match source {
+        WebhookSource::Github => headers.get("x-hub-signature-256"),
+        WebhookSource::Sentry => headers.get("sentry-hook-signature"),
+        WebhookSource::Stripe => headers.get("stripe-signature"),
+        WebhookSource::Custom => headers.get("x-lscode-timestamp").and_then(|_| headers.get("x-lscode-signature-256").or_else(|| headers.get("x-hub-signature-256"))),
+    }?;
+    Some(format!("sig:{}", &crate::update::sha256_hex(signature.trim().as_bytes())[..24]))
+}
 
 fn path() -> PathBuf {
     home_dir().join("workflows.json")
@@ -551,6 +606,25 @@ pub fn verify_signature(source: WebhookSource, secret: &str, headers: &HashMap<S
         WebhookSource::Custom => {
             if let Some(sig) = headers.get("x-lscode-signature-256").or_else(|| headers.get("x-hub-signature-256")) {
                 let hex = sig.strip_prefix("sha256=").unwrap_or(sig);
+                // A sender that gives the time it signed at (X-LSCode-Timestamp, seconds since
+                // 1970) signs "<time>.<body>". The request is then good for five minutes and for
+                // one use, so one that was overheard cannot be sent again later.
+                if let Some(at) = headers.get("x-lscode-timestamp").map(|t| t.trim()) {
+                    let Ok(when) = at.parse::<u64>() else {
+                        return Err("X-LSCode-Timestamp must be the time in seconds since 1970.".to_string());
+                    };
+                    if crate::history::now().abs_diff(when) > 300 {
+                        return Err("X-LSCode-Timestamp is more than five minutes from now.".to_string());
+                    }
+                    let mut signed = Vec::with_capacity(at.len() + 1 + body.len());
+                    signed.extend_from_slice(at.as_bytes());
+                    signed.push(b'.');
+                    signed.extend_from_slice(body);
+                    if verify_hmac_hex(secret, &signed, hex) {
+                        return Ok(());
+                    }
+                    return Err("Invalid X-LSCode-Signature-256 signature. With X-LSCode-Timestamp, sign \"<timestamp>.<body>\".".to_string());
+                }
                 if verify_hmac_hex(secret, body, hex) {
                     return Ok(());
                 }
@@ -855,9 +929,26 @@ pub fn handle_webhook_delivery(
             prompt_preview: String::new(),
         };
     }
+    if !dry_run
+        && let Some(mark) = replay_mark(wf.source, headers)
+        && !check_and_record_delivery(&wf.slug, &mark)
+    {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 202,
+            message: format!("Delivery \"{delivery_id}\" ignored: the same signed request was received before."),
+            event,
+            delivery_id,
+            prompt_preview: String::new(),
+        };
+    }
     let now = crate::history::now();
+    // The pause counts from when a delivery was last taken, not from when a run last ended:
+    // `last_run` is written at the end of a run, so ten deliveries in one second all found no
+    // run yet and all started.
+    let taken = LAST_TAKEN.lock().unwrap().get(&wf.id).copied();
     if !dry_run && wf.cooldown_secs > 0 {
-        if let Some(last) = wf.last_run {
+        if let Some(last) = wf.last_run.max(taken) {
             if now.saturating_sub(last) < wf.cooldown_secs {
                 let left = wf.cooldown_secs - now.saturating_sub(last);
                 return DispatchOutcome {
@@ -872,9 +963,20 @@ pub fn handle_webhook_delivery(
         }
     }
 
+    if !dry_run && sessions.is_some() && open_runs(&wf.id) >= MAX_OPEN_RUNS {
+        return DispatchOutcome {
+            accepted: false,
+            status_code: 429,
+            message: format!("Workflow \"{}\" is busy: {MAX_OPEN_RUNS} runs of it are under way or waiting. Send this again later.", wf.name),
+            event,
+            delivery_id,
+            prompt_preview: String::new(),
+        };
+    }
     let prompt = render_template(&wf.prompt_template, &wf.name, wf.source, &event, &delivery_id, &payload);
     let preview = crate::tools::clip(&prompt, 300);
     if !dry_run {
+        LAST_TAKEN.lock().unwrap().insert(wf.id.clone(), now);
         spawn_workflow_execution(wf.clone(), event.clone(), delivery_id.clone(), prompt, sessions, 0);
     }
     DispatchOutcome {
@@ -909,7 +1011,14 @@ fn spawn_workflow_execution(
         );
         return;
     };
+    let open = OpenRun::begin(&wf.id);
     tokio::spawn(async move {
+        // One run of a workflow at a time, in the order they came. Two deliveries a moment apart
+        // used to start two runs at once in the same folder, both writing the same saved
+        // conversation and each other's files.
+        let _open = open;
+        let gate = run_gate(&wf.id);
+        let _turn = gate.lock().await;
         let folder = PathBuf::from(&wf.folder);
         let slot = format!("wf_{}", wf.id);
         let max_attempts = wf.max_retries.min(5) + 1;
@@ -931,7 +1040,7 @@ fn spawn_workflow_execution(
                 &prompt,
             )
             .await;
-            if final_out.ok || attempt >= max_attempts {
+            if final_out.ok || attempt >= max_attempts || !crate::schedule::worth_another_try(&final_out.status) {
                 break;
             }
             let wait = wf.retry_backoff_secs.max(5).saturating_mul(1u64 << (attempt - 1).min(4)).min(900);
@@ -1179,6 +1288,67 @@ mod tests {
         fn drop(&mut self) {
             crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn a_signed_request_sent_again_is_ignored_and_a_busy_workflow_turns_more_away() {
+        let root = std::env::temp_dir().join(format!("lscode-wf-replay-{}", uuid::Uuid::new_v4().simple()));
+        let (home, proj) = (root.join("home"), root.join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home));
+        let _guard = HomeGuard;
+        let make = |slug: &str, source| add(NewWorkflow { slug: slug.into(), name: slug.into(), source, folder: proj.clone(), prompt_template: "Do {{event}}".into(), mode: PermissionMode::Plan, ..Default::default() }).unwrap();
+
+        // GitHub signs the body, not the delivery id. A captured request sent again under a new id
+        // used to run the workflow again.
+        let (_, secret) = make("gh", WebhookSource::Github);
+        let body = br#"{"action":"opened","number":7}"#;
+        let headers = |delivery: &str, body: &[u8]| HashMap::from([("x-hub-signature-256".to_string(), format!("sha256={}", sign_hmac_sha256_hex(&secret, body))), ("x-github-event".to_string(), "pull_request".to_string()), ("x-github-delivery".to_string(), delivery.to_string())]);
+        assert!(handle_webhook_delivery("gh", &headers("d-1", body), body, None, false).accepted);
+        let again = handle_webhook_delivery("gh", &headers("d-2-made-up", body), body, None, false);
+        assert!(!again.accepted && again.message.contains("same signed request"), "{again:?}");
+        // Another event is another body and goes through.
+        let other = br#"{"action":"opened","number":8}"#;
+        assert!(handle_webhook_delivery("gh", &headers("d-3", other), other, None, false).accepted);
+
+        // A custom sender may give the time it signed at. The request is then good once, for five minutes.
+        let (_, secret) = make("mine", WebhookSource::Custom);
+        let body = br#"{"event":"deploy"}"#;
+        let now = crate::history::now();
+        let timed = |at: u64, signed: &str| HashMap::from([("x-lscode-timestamp".to_string(), at.to_string()), ("x-lscode-signature-256".to_string(), sign_hmac_sha256_hex(&secret, signed.as_bytes()))]);
+        let text = std::str::from_utf8(body).unwrap();
+        let good = timed(now, &format!("{now}.{text}"));
+        assert!(handle_webhook_delivery("mine", &good, body, None, false).accepted);
+        let again = handle_webhook_delivery("mine", &good, body, None, false);
+        assert!(!again.accepted && again.message.contains("same signed request"), "{again:?}");
+        let old = now - 3600;
+        assert_eq!(handle_webhook_delivery("mine", &timed(old, &format!("{old}.{text}")), body, None, false).status_code, 401, "an old request is refused");
+        assert_eq!(handle_webhook_delivery("mine", &timed(now, text), body, None, false).status_code, 401, "the time must be part of what is signed");
+        // Without a time it is as it was: the same body may come as often as its sender sends it.
+        let plain = HashMap::from([("x-lscode-signature-256".to_string(), sign_hmac_sha256_hex(&secret, body))]);
+        assert!(handle_webhook_delivery("mine", &plain, body, None, false).accepted);
+        assert!(handle_webhook_delivery("mine", &plain, body, None, false).accepted);
+
+        // Runs of one workflow are counted from the moment they are taken, and past the limit a
+        // delivery is turned away with "busy" instead of piling up.
+        let (wf, secret) = make("busy", WebhookSource::Custom);
+        let held: Vec<OpenRun> = (0..MAX_OPEN_RUNS).map(|_| OpenRun::begin(&wf.id)).collect();
+        assert_eq!(open_runs(&wf.id), MAX_OPEN_RUNS);
+        let signed = HashMap::from([("x-lscode-signature-256".to_string(), sign_hmac_sha256_hex(&secret, body))]);
+        let full = handle_webhook_delivery("busy", &signed, body, Some(Default::default()), false);
+        assert_eq!(full.status_code, 429, "{full:?}");
+        drop(held);
+        assert_eq!(open_runs(&wf.id), 0);
+        // The gate of a workflow is one gate: a second run waits for the first.
+        let gate = run_gate(&wf.id);
+        let first = gate.try_lock().unwrap();
+        assert!(run_gate(&wf.id).try_lock().is_err());
+        drop(first);
+        assert!(run_gate(&wf.id).try_lock().is_ok());
+        assert!(run_gate("another").try_lock().is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

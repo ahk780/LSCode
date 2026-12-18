@@ -292,6 +292,10 @@ pub struct Shared {
     pub title: String,
     pub last_active: Instant,
     pub ended: bool,
+    /// For each piece of streamed text: how long the text it was joined onto in `log` was after it.
+    /// A reader that comes back in the middle of an answer is sent the rest of it, not the answer
+    /// from its start. See [`unseen`].
+    pub cuts: std::collections::BTreeMap<u64, u32>,
     /// The newest of each thing a screen needs to draw the session as it is now: its state (model,
     /// mode, settings), usage, servers, skills and rewind points. The history is cut when it grows
     /// long, so these are kept apart and sent to every screen that attaches.
@@ -506,6 +510,51 @@ fn record(log: &mut Vec<(u64, Arc<Event>)>, seq: u64, ev: &Arc<Event>) {
     }
 }
 
+/// `record`, and a note of where this piece of text ends in the entry it was joined onto.
+pub fn record_cut(log: &mut Vec<(u64, Arc<Event>)>, cuts: &mut std::collections::BTreeMap<u64, u32>, seq: u64, ev: &Arc<Event>) {
+    let len = log.len();
+    // The number of the last entry the cut below will drop, if it cuts.
+    let dropped = (len >= MAX_LOG + 512).then(|| log[len - MAX_LOG].0);
+    record(log, seq, ev);
+    if matches!(ev.as_ref(), Event::Text(_))
+        && let Some((last, entry)) = log.last()
+        && *last == seq
+        && let Event::Text(all) = entry.as_ref()
+    {
+        cuts.insert(seq, all.len() as u32);
+    }
+    if log.len() < len
+        && let Some(dropped) = dropped
+    {
+        *cuts = cuts.split_off(&(dropped + 1));
+    }
+}
+
+/// What a reader who has seen everything up to event `after` has still to be sent.
+///
+/// Pieces of text are joined into one entry that carries the number of its last piece. A reader
+/// that had the first pieces and came back used to be sent the whole entry: the start of the
+/// answer a second time. It is sent the rest of it.
+pub fn unseen(log: &[(u64, Arc<Event>)], cuts: &std::collections::BTreeMap<u64, u32>, after: u64) -> Vec<(u64, Arc<Event>)> {
+    let mut out = Vec::new();
+    let mut prev = 0u64;
+    for (seq, ev) in log {
+        if *seq > after {
+            let had = if prev < after { cuts.range(prev + 1..=after).next_back().map(|(_, len)| *len as usize) } else { None };
+            match (ev.as_ref(), had) {
+                (Event::Text(all), Some(had)) if had <= all.len() && all.is_char_boundary(had) => {
+                    if had < all.len() {
+                        out.push((*seq, Arc::new(Event::Text(all[had..].to_string()))));
+                    }
+                }
+                _ => out.push((*seq, Arc::clone(ev))),
+            }
+        }
+        prev = *seq;
+    }
+    out
+}
+
 // A multi-day turn may outlive the bounded replay log. The Window uses
 // TurnStarted to enable Stop and to avoid closing a busy service on detach.
 fn replay_history(log: &[(u64, Arc<Event>)], busy: bool) -> Vec<(u64, Arc<Event>)> {
@@ -545,7 +594,7 @@ fn register_session(
     startup_meta: Arc<Mutex<AttachedStartup>>,
 ) -> Arc<Session> {
     let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
-    let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, current: Current::default() }));
+    let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, cuts: Default::default(), current: Current::default() }));
     let session = Arc::new(Session { id: id.clone(), robot, cwd, handle, shared: shared.clone(), startup: startup_meta.clone() });
     sessions.lock().unwrap().insert(id, session.clone());
     tokio::spawn(async move {
@@ -571,6 +620,7 @@ fn register_session(
                 // part of it, and neither is its name.
                 Event::Cleared => {
                     sh.log.clear();
+                    sh.cuts.clear();
                     sh.title.clear();
                 }
                 _ => {}
@@ -580,7 +630,8 @@ fn register_session(
             let ev_arc = Arc::new(ev);
             sh.seq += 1;
             let seq = sh.seq;
-            record(&mut sh.log, seq, &ev_arc);
+            let sh = &mut *sh;
+            record_cut(&mut sh.log, &mut sh.cuts, seq, &ev_arc);
             sh.subs.retain(|tx| tx.send((seq, Arc::clone(&ev_arc))).is_ok());
         }
         shared.lock().unwrap().ended = true;
@@ -1420,6 +1471,39 @@ mod tests {
     use crate::agent::Totals;
 
     #[test]
+    fn a_reader_that_comes_back_in_the_middle_of_an_answer_gets_only_the_rest() {
+        let mut log = Vec::new();
+        let mut cuts = std::collections::BTreeMap::new();
+        let mut put = |seq: u64, ev: Event| record_cut(&mut log, &mut cuts, seq, &Arc::new(ev));
+        put(1, Event::Notice("start".into()));
+        put(2, Event::Text("Hel".into()));
+        put(3, Event::Text("lo, ".into()));
+        put(4, Event::Reasoning("thinking".into())); // numbered, not kept
+        put(5, Event::Text("wörld".into()));
+        put(6, Event::Notice("end".into()));
+        put(7, Event::Text("Next.".into()));
+        let texts = |after: u64| -> Vec<(u64, String)> {
+            unseen(&log, &cuts, after)
+                .into_iter()
+                .map(|(seq, ev)| match ev.as_ref() {
+                    Event::Text(t) => (seq, t.clone()),
+                    Event::Notice(t) => (seq, format!("[{t}]")),
+                    _ => (seq, "?".to_string()),
+                })
+                .collect()
+        };
+        let all = |rest: &str| vec![(5, rest.to_string()), (6, "[end]".to_string()), (7, "Next.".to_string())];
+        assert_eq!(texts(1), all("Hello, wörld"), "nothing of the answer was seen");
+        assert_eq!(texts(2), all("lo, wörld"), "the first piece is not sent again");
+        assert_eq!(texts(3), all("wörld"));
+        assert_eq!(texts(4), all("wörld"), "a number that belongs to nothing kept changes nothing");
+        assert_eq!(texts(5), vec![(6, "[end]".to_string()), (7, "Next.".to_string())]);
+        assert_eq!(texts(6), vec![(7, "Next.".to_string())], "the next answer is whole");
+        assert!(texts(7).is_empty());
+        assert_eq!(texts(0).len(), 4, "from the start: everything");
+    }
+
+    #[test]
     fn an_older_service_is_only_kept_while_it_is_in_the_middle_of_something() {
         let s = |busy, waiting, attached| SessionInfo { id: "s".into(), cwd: ".".into(), title: String::new(), busy, waiting, attached, idle_secs: 60, robot: false, saved: String::new(), repeating: false };
         assert!(!in_use(&[]), "nothing in it");
@@ -1610,7 +1694,7 @@ mod tests {
     fn parked(id: &str, robot: bool, idle_secs: u64) -> Arc<Session> {
         let (handle, _commands) = EngineHandle::detached();
         let last_active = Instant::now().checked_sub(Duration::from_secs(idle_secs)).expect("the clock reaches back this far");
-        let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active, ended: false, current: Current::default() }));
+        let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active, ended: false, cuts: Default::default(), current: Current::default() }));
         let startup = Arc::new(Mutex::new(AttachedStartup { signed_in: false, remote: Default::default(), models: Vec::new(), offline_note: None }));
         Arc::new(Session { id: id.into(), robot, cwd: PathBuf::from("."), handle, shared, startup })
     }

@@ -922,7 +922,10 @@ pub fn prompt_section_for(cwd: &Path, allow_remember: bool) -> String {
     } else {
         String::from("\n# Memory\nFacts remembered from earlier sessions:\n")
     };
+    // Ordinary facts share a small room. Pinned ones (importance 5) are always in, within a larger
+    // room of their own: "pinned" means the user asked for it to be there every time.
     let mut used = 0usize;
+    let mut used_pinned = 0usize;
     for (title, list) in [
         ("About this project", &project),
         ("User profile", &profile),
@@ -941,10 +944,17 @@ pub fn prompt_section_for(cwd: &Path, allow_remember: bool) -> String {
             if list[idx].importance < 5 && (status_topic(f).is_some() || list.len() > 8 && list[idx].importance < 4 && selected.len() >= 3) {
                 continue;
             }
-            if used + f.len() > MAX_PROMPT_CHARS.min(2200) {
-                continue;
+            if list[idx].importance >= 5 {
+                if used_pinned + f.len() > MAX_PROMPT_CHARS {
+                    continue;
+                }
+                used_pinned += f.len();
+            } else {
+                if used + f.len() > MAX_PROMPT_CHARS.min(2200) {
+                    continue;
+                }
+                used += f.len();
             }
-            used += f.len();
             selected.push(idx);
         }
         selected.sort_unstable();
@@ -1076,19 +1086,85 @@ fn status_topic(text: &str) -> Option<String> {
     }
     Some("crew".into())
 }
-pub fn recall_for_task(root:&Path,query:&str)->String{
-    if query.trim().is_empty(){return String::new();}
-    let low=query.to_ascii_lowercase();
-    let mut hits=search_ranked(root,crate::tools::clip(query,1200).as_str(),None,None,60);
-    hits.sort_by_key(|h|std::cmp::Reverse((h.updated_at,h.number)));
-    let mut jobs=std::collections::HashSet::new();
-    hits.retain(|h|{
-        if h.importance==5{return false;}
-        if let Some(topic)=status_topic(&h.text){
-            return (low.contains(&topic) || (low.contains("status") && topic.split_whitespace().any(|w|w.len()>3 && low.contains(w))) || low=="job status") && jobs.insert(topic);
+/// Words that say nothing about what a task is about: two texts sharing one of them have nothing in common.
+fn is_filler(w: &str) -> bool {
+    matches!(
+        w,
+        "the" | "and" | "for" | "with" | "that" | "this" | "from" | "are" | "was" | "were" | "have" | "has" | "had" | "not" | "but" | "you" | "your" | "our" | "into" | "onto" | "about" | "just" | "very" | "also" | "can" | "will" | "would"
+            | "could" | "should" | "been" | "being" | "what" | "when" | "where" | "which" | "there" | "their" | "then" | "than" | "them" | "they" | "some" | "more" | "only" | "each" | "does" | "did" | "how" | "why" | "who" | "all"
+            | "any" | "its" | "it's" | "use" | "uses" | "used" | "using" | "always" | "never" | "before" | "after" | "here" | "now" | "new" | "old" | "one" | "two" | "out" | "off" | "get" | "got" | "let" | "make" | "made" | "need"
+            | "needs" | "want" | "wants" | "please" | "like" | "must" | "may" | "might" | "these" | "those" | "over" | "under" | "again" | "still" | "every" | "other" | "such" | "same" | "while" | "because" | "between" | "most"
+            | "much" | "many" | "way" | "thing" | "things" | "work" | "works" | "working" | "fix" | "add" | "change" | "update" | "check" | "look" | "see" | "show" | "tell" | "ask" | "help" | "try" | "put" | "set" | "run" | "file" | "files"
+            | "code" | "project" | "user"
+    )
+}
+
+/// The words of a text that can tie it to a task: no filler, and three letters or more.
+fn telling_words(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
+        let low = word.to_ascii_lowercase();
+        // A filler word is left out whole, with the shorter form the index would make of it
+        // ("always" becomes "alway" there, which is in no list of filler words).
+        for part in std::iter::once(low.as_str()).chain(low.split(['-', '_'])) {
+            if part.len() < 3 || is_filler(part) {
+                continue;
+            }
+            if let Some(stem) = light_stem(part).filter(|s| s.len() >= 3 && !is_filler(s)) {
+                out.insert(stem);
+            }
+            out.insert(part.to_string());
         }
-        let words=tokenize(&h.text);
-        tokenize(&low).iter().any(|w|w.len()>4 && words.contains(w))
+    }
+    out
+}
+
+/// The saved facts that bear on the task just given and are not in the prompt already (`shown`
+/// is the memory section the session started with).
+///
+/// A fact counts when it shares two telling words with the task, or one that few facts have. The
+/// rule used to be "one shared word of five letters or more", so `test`, `lint`, `auth`, `api`,
+/// `css` and `git` could never bring a fact back, while `always` or `before` brought back any fact
+/// that had them. And pinned facts were left out on the belief that the prompt always has them,
+/// which is not so for one pinned during the session or cut for space: such a fact was in neither.
+pub fn recall_for_task(root: &Path, query: &str, shown: &str) -> String {
+    if query.trim().is_empty() {
+        return String::new();
+    }
+    let low = query.to_ascii_lowercase();
+    let wanted = telling_words(&low);
+    let mut hits = search_ranked(root, crate::tools::clip(query, 1200).as_str(), None, None, 60);
+    hits.sort_by_key(|h| std::cmp::Reverse((h.updated_at, h.number)));
+    // In how many of the found facts each word of the task appears: a word that is everywhere ties nothing.
+    let words: Vec<HashSet<String>> = hits.iter().map(|h| telling_words(&h.text)).collect();
+    let mut spread: HashMap<&String, usize> = HashMap::new();
+    for w in words.iter().flat_map(|set| set.iter()).filter(|w| wanted.contains(*w)) {
+        *spread.entry(w).or_insert(0) += 1;
+    }
+    let keep: Vec<bool> = hits
+        .iter()
+        .zip(&words)
+        .map(|(h, set)| {
+            if shown.contains(h.text.trim()) {
+                return false;
+            }
+            let shared: Vec<&String> = set.iter().filter(|w| wanted.contains(*w)).collect();
+            // A word and its own stem are one word, not two.
+            let distinct = shared.iter().filter(|w| !shared.iter().any(|o| o.len() < w.len() && w.starts_with(o.as_str()))).count();
+            distinct >= 2 || shared.iter().any(|w| spread.get(*w).copied().unwrap_or(0) <= 3)
+        })
+        .collect();
+    let mut jobs = std::collections::HashSet::new();
+    let mut kept = keep.into_iter();
+    hits.retain(|h| {
+        let tied = kept.next().unwrap_or(false);
+        if let Some(topic) = status_topic(&h.text) {
+            if shown.contains(h.text.trim()) {
+                return false;
+            }
+            return (low.contains(&topic) || (low.contains("status") && topic.split_whitespace().any(|w| w.len() > 3 && low.contains(w))) || low == "job status") && jobs.insert(topic);
+        }
+        tied
     });
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut out = String::new();
@@ -1103,6 +1179,65 @@ pub fn recall_for_task(root:&Path,query:&str)->String{
 }
 
 #[test]
+fn recall_finds_short_technical_words_ignores_filler_and_never_loses_a_pinned_fact() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+    add(Scope::Project, &root, "Tests run with cargo nextest, never plain cargo test").unwrap();
+    add(Scope::Project, &root, "Always ask before deleting branches").unwrap();
+    add(Scope::Project, &root, "Auth uses JWT in httpOnly cookies").unwrap();
+    add(Scope::Project, &root, "The API lives under /v2 and is versioned by header").unwrap();
+    add(Scope::Project, &root, "CSS goes through Tailwind; no hand-written stylesheets").unwrap();
+    for i in 0..9 {
+        add(Scope::Project, &root, &format!("Padding fact number {i} about deployment region eu-west-{i}")).unwrap();
+    }
+    // Short words that name the subject bring their fact back: they could not before.
+    let shown = prompt_section(&root);
+    let recalled = |task: &str| recall_for_task(&root, task, &shown);
+    for (task, fact) in [("how do I run a test here?", "cargo nextest"), ("fix the auth bug on login", "JWT"), ("add an api endpoint for invoices", "/v2"), ("the css of the header is off", "Tailwind")] {
+        let text = if shown.contains(fact) { fact.to_string() } else { recalled(task) };
+        assert!(text.contains(fact), "{task:?} should bring back the fact about {fact:?}: {text:?}");
+    }
+    // Filler shared with a fact brings nothing: this task has nothing to do with branches.
+    let text = recalled("why is the navbar always visible before login?");
+    assert!(!text.contains("deleting branches"), "{text}");
+    assert!(recalled("thanks, that works now").is_empty());
+
+    // A fact pinned after the session's prompt was made is not in that prompt. It is recalled.
+    let pinned = "Database migrations are written by hand in sql/ and never generated";
+    add_with_meta(Scope::Project, &root, pinned, &[], Some(5)).unwrap();
+    assert!(!shown.contains(pinned));
+    assert!(recalled("write the migrations for the new invoices table in the database").contains("written by hand"), "a pinned fact the prompt lacks is recalled");
+    // Once it is in the prompt it is not repeated.
+    let fresh = prompt_section(&root);
+    assert!(fresh.contains(pinned), "a pinned fact is always in a new session's prompt");
+    assert!(!recall_for_task(&root, "write the migrations for the database", &fresh).contains("written by hand"));
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pinned_facts_are_always_in_the_prompt_whatever_else_is_there() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+    // Nine long pinned facts: more than the room ordinary facts share. Before, the later ones were
+    // dropped from the prompt, and recall refused them for being pinned.
+    for i in 0..9 {
+        let fact = format!("Pinned rule {i}: {}", "the deploy must go through the staging gate ".repeat(6));
+        add_with_meta(Scope::Project, &root, fact.trim(), &[], Some(5)).unwrap();
+    }
+    add(Scope::Personal, &root, "Prefers short answers").unwrap();
+    let text = prompt_section(&root);
+    for i in 0..9 {
+        assert!(text.contains(&format!("Pinned rule {i}:")), "pinned rule {i} is in the prompt");
+    }
+    assert!(text.contains("Prefers short answers"), "pinned project facts do not crowd out the other kinds");
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn status_is_task_scoped_and_latest() {
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
@@ -1111,8 +1246,8 @@ fn status_is_task_scoped_and_latest() {
         add(Scope::Project, &root, &format!("Crew check Outreach Pipeline stopped at {i}")).unwrap();
     }
     assert!(!prompt_section(&root).contains("Crew check"));
-    assert!(!recall_for_task(&root, "research coding assistants").contains("Crew check"));
-    let text = recall_for_task(&root, "Outreach Pipeline status");
+    assert!(!recall_for_task(&root, "research coding assistants", "").contains("Crew check"));
+    let text = recall_for_task(&root, "Outreach Pipeline status", "");
     assert_eq!(text.matches("Crew check").count(), 1);
     assert!(text.contains("stopped at 12"));
     crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);

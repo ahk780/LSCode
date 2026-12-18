@@ -4,6 +4,7 @@
 //! option. It gets a number; its output is collected and read on request; it is stopped on request,
 //! and in any case when the session ends, together with everything it started.
 
+#[cfg(any(not(windows), test))]
 use crate::proc::Quiet;
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -39,6 +40,11 @@ struct Job {
     told: bool,
     stop: CancellationToken,
     exited: Arc<tokio::sync::Notify>,
+    /// On Windows the job and everything it starts, held together. It ends them when the job is
+    /// stopped and when the session lets go of it, also when LS Code itself is ended without a
+    /// chance to tidy up: a dev server no longer stays behind holding its port.
+    #[cfg(windows)]
+    _tree: Option<Arc<crate::proc::Tree>>,
 }
 
 #[derive(Default)]
@@ -74,10 +80,7 @@ pub(crate) fn kill_tree(pid: u32) {
         return;
     }
     #[cfg(windows)]
-    {
-        // Spawn without waiting so killing a hung process tree never stalls a Tokio worker thread.
-        let _ = std::process::Command::new("taskkill").quiet().args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    }
+    crate::proc::end_tree(pid);
     #[cfg(not(windows))]
     {
         // The job leads its own process group, so the whole group can be signalled.
@@ -87,6 +90,22 @@ pub(crate) fn kill_tree(pid: u32) {
             std::thread::sleep(Duration::from_secs(2));
             let _ = std::process::Command::new("kill").quiet().args(["-KILL", "--", &group]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         });
+    }
+}
+
+/// How many of these bytes can be turned into text now: all of them, unless they end in the middle
+/// of a character. A read from a pipe ends wherever the pipe's buffer does, and a character cut in
+/// two used to come out as two "unknown character" marks.
+fn whole_chars(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        // `error_len` is None exactly when the bytes end inside a character that may still be completed.
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => {
+            // Bytes that are wrong somewhere: only an unfinished character at the very end is held back.
+            let tail = bytes.len().saturating_sub(3);
+            (tail..bytes.len()).find(|&i| matches!(std::str::from_utf8(&bytes[i..]), Err(e) if e.valid_up_to() == 0 && e.error_len().is_none())).unwrap_or(bytes.len())
+        }
     }
 }
 
@@ -130,6 +149,8 @@ impl Jobs {
         cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| format!("Could not start the command: {e}"))?;
         let pid = child.id().unwrap_or(0);
+        #[cfg(windows)]
+        let tree = Arc::new(crate::proc::Tree::of(&child));
         let output = Arc::new(Mutex::new(OutputBuf::default()));
         let ended = Arc::new(Mutex::new(None));
         let stop = CancellationToken::new();
@@ -140,23 +161,32 @@ impl Jobs {
                 // Chunked lossy UTF-8 reader: survives Windows CP1252 / arbitrary binary bytes and
                 // flushes `\r`-only progress spinners immediately without waiting for `\n`.
                 let mut buf = [0u8; 8192];
+                // The first bytes of a character whose rest comes with the next read.
+                let mut held: Vec<u8> = Vec::new();
                 loop {
                     match pipe.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let s = String::from_utf8_lossy(&buf[..n]);
-                            append_chunk(&output, &s);
+                            held.extend_from_slice(&buf[..n]);
+                            let whole = whole_chars(&held);
+                            append_chunk(&output, &String::from_utf8_lossy(&held[..whole]));
+                            held.drain(..whole);
                         }
                     }
                 }
+                append_chunk(&output, &String::from_utf8_lossy(&held));
             });
         }
         {
             let (ended, stop, exited) = (ended.clone(), stop.clone(), exited.clone());
+            #[cfg(windows)]
+            let tree = tree.clone();
             tokio::spawn(async move {
                 let code = tokio::select! {
                     s = child.wait() => s.ok().and_then(|s| s.code()),
                     _ = stop.cancelled() => {
+                        #[cfg(windows)]
+                        tree.end();
                         kill_tree(pid);
                         let _ = child.kill().await;
                         None
@@ -170,7 +200,19 @@ impl Jobs {
             let mut inner = self.0.lock().unwrap();
             inner.next += 1;
             let id = inner.next;
-            inner.jobs.insert(id, Job { command: command.to_string(), pid, started: Instant::now(), output, read_to: 0, ended, told: false, stop, exited: exited.clone() });
+            inner.jobs.insert(id, Job {
+                command: command.to_string(),
+                pid,
+                started: Instant::now(),
+                output,
+                read_to: 0,
+                ended,
+                told: false,
+                stop,
+                exited: exited.clone(),
+                #[cfg(windows)]
+                _tree: Some(tree),
+            });
             id
         };
         // Wait briefly for initial output, waking right away if the command finishes early.
@@ -225,6 +267,61 @@ impl Jobs {
             clipped
         };
         Ok(if body.is_empty() { format!("No new output.\n{state}") } else { format!("{body}\n{state}") })
+    }
+
+    /// The same as `read`, after waiting for something worth reading: the job ending, or `until`
+    /// (a regular expression) turning up in what it has printed since the last read, for at most
+    /// `wait`. With no wait asked for it still waits a moment when there is nothing new, so a model
+    /// that asks again at once does not pay a whole round trip to be told "no new output".
+    ///
+    /// Before this the only way to wait for a server's ready line or the end of a build was to ask
+    /// again and again, each time a full request to the model, and after a few identical calls the
+    /// loop guard ended the task.
+    pub async fn read_when(&self, id: u32, wait: Option<Duration>, until: Option<&regex::Regex>, cancel: &CancellationToken) -> Result<String, String> {
+        // What there is to see now: whether the job has ended, and whether the awaited text is in the unread output.
+        let look = |me: &Self| -> Option<(bool, bool, bool)> {
+            let inner = me.0.lock().unwrap();
+            let job = inner.jobs.get(&id)?;
+            let out = job.output.lock().unwrap();
+            let mut rel = job.read_to.saturating_sub(out.dropped).min(out.text.len());
+            while rel < out.text.len() && !out.text.is_char_boundary(rel) {
+                rel += 1;
+            }
+            let unread = &out.text[rel..];
+            // Only the end of a long output is searched: the line waited for is a recent one.
+            let mut from = unread.len().saturating_sub(256 * 1024);
+            while from < unread.len() && !unread.is_char_boundary(from) {
+                from += 1;
+            }
+            let hit = until.is_some_and(|re| re.is_match(&crate::tools::clean_shell_output(&unread[from..])));
+            Some((job.ended.lock().unwrap().is_some(), hit, !unread.trim().is_empty()))
+        };
+        let asked = wait.is_some() || until.is_some();
+        let limit = wait.unwrap_or(Duration::from_secs(if until.is_some() { 30 } else { 2 })).min(Duration::from_secs(600));
+        let started = Instant::now();
+        let mut timed_out = false;
+        loop {
+            let Some((ended, hit, fresh)) = look(self) else { break };
+            // Not asked to wait: anything new is an answer. Asked: only the end, or the awaited text.
+            if ended || hit || (!asked && fresh) {
+                break;
+            }
+            if started.elapsed() >= limit {
+                timed_out = asked;
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                _ = cancel.cancelled() => return Err("Stopped.".to_string()),
+            }
+        }
+        let text = self.read(id)?;
+        Ok(if timed_out {
+            let what = if until.is_some() { "the awaited text did not appear" } else { "the job did not end" };
+            format!("{text}\n(waited {}s: {what})", started.elapsed().as_secs())
+        } else {
+            text
+        })
     }
 
     /// Stops a job and returns its last output.
@@ -328,6 +425,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_character_cut_in_two_by_a_read_is_held_back_until_its_rest_comes() {
+        let text = "caf\u{e9} \u{2713} \u{1F600}";
+        let bytes = text.as_bytes();
+        // Cut at every place: what is given out now and what is held always make up the text again.
+        for cut in 0..=bytes.len() {
+            let whole = whole_chars(&bytes[..cut]);
+            assert!(std::str::from_utf8(&bytes[..whole]).is_ok(), "cut at {cut}");
+            assert!(cut - whole < 4, "at most one unfinished character is held (cut at {cut})");
+            let mut held = bytes[whole..cut].to_vec();
+            held.extend_from_slice(&bytes[cut..]);
+            assert_eq!(whole_chars(&held), held.len(), "the rest completes it (cut at {cut})");
+        }
+        // Bytes that are not text at all are passed on, not held for ever.
+        assert_eq!(whole_chars(&[0xFF, 0xFE, 0x41]), 3);
+        assert_eq!(whole_chars(&[0xFF, 0x41, 0xE2, 0x9C]), 2, "a broken start, then an unfinished character at the end");
+        assert_eq!(whole_chars(b""), 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_job_returns_when_its_line_comes_or_it_ends() {
+        let jobs = Jobs::default();
+        let cancel = CancellationToken::new();
+        let line = if cfg!(windows) { "echo starting; Start-Sleep -Seconds 3; echo 'ready on port 4000'; Start-Sleep -Seconds 60" } else { "echo starting; sleep 3; echo 'ready on port 4000'; sleep 60" };
+        let (id, _) = jobs.start(shell(line), line).await.unwrap();
+        // One call waits for the line a server prints when it is up: no asking again and again.
+        let at = Instant::now();
+        let re = regex::Regex::new(r"ready on port \d+").unwrap();
+        let got = jobs.read_when(id, Some(Duration::from_secs(40)), Some(&re), &cancel).await.unwrap();
+        assert!(got.contains("ready on port 4000") && got.contains("still running"), "{got}");
+        assert!(at.elapsed() < Duration::from_secs(30), "it came back when the line appeared, not at the limit");
+        // A line that never comes: the wait ends at its limit and says so.
+        let never = regex::Regex::new("never printed").unwrap();
+        let got = jobs.read_when(id, Some(Duration::from_millis(700)), Some(&never), &cancel).await.unwrap();
+        assert!(got.contains("the awaited text did not appear") && got.contains("still running"), "{got}");
+        // A read with nothing new and no wait asked for still takes a moment instead of answering at once.
+        let at = Instant::now();
+        let got = jobs.read_when(id, None, None, &cancel).await.unwrap();
+        assert!(got.starts_with("No new output.") && at.elapsed() >= Duration::from_millis(1500), "{got} after {:?}", at.elapsed());
+        jobs.stop(id).await.unwrap();
+
+        // Waiting with no text given waits for the job to end.
+        let line = if cfg!(windows) { "Start-Sleep -Seconds 2; echo built" } else { "sleep 2; echo built" };
+        let (id, early) = jobs.start(shell(line), line).await.unwrap();
+        let rest = if early.contains("has finished") { early } else { jobs.read_when(id, Some(Duration::from_secs(40)), None, &cancel).await.unwrap() };
+        assert!(rest.contains("built") && rest.contains("has finished"), "{rest}");
+        // A stop asked for by the user ends the wait at once.
+        let line = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
+        let (id, _) = jobs.start(shell(line), line).await.unwrap();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stopper.cancel();
+        });
+        assert_eq!(jobs.read_when(id, Some(Duration::from_secs(40)), None, &cancel).await.unwrap_err(), "Stopped.");
+        jobs.stop(id).await.unwrap();
+        assert!(jobs.read_when(99, None, None, &CancellationToken::new()).await.unwrap_err().contains("no background job 99"));
+    }
+
     #[tokio::test]
     async fn a_job_runs_on_is_read_in_pieces_and_can_be_stopped() {
         let jobs = Jobs::default();
@@ -401,6 +557,8 @@ mod tests {
                     told: false,
                     stop: CancellationToken::new(),
                     exited: Arc::new(tokio::sync::Notify::new()),
+                    #[cfg(windows)]
+                    _tree: None,
                 },
             );
         }

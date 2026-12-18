@@ -60,11 +60,47 @@ pub struct BridgeToolDef {
     pub destructive: bool,
 }
 
+/// Base64 image attachment returned from a bridged tool call (e.g. `view_image`, `browser` screenshot)
+/// so MCP clients like Claude Code receive actual pixels as MCP `image` content blocks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeImage {
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    pub data: String,
+}
+
+impl BridgeImage {
+    /// Parses a `data:<mime>;base64,<payload>` URL produced by `crate::images::load`.
+    pub fn from_data_url(url: &str) -> Option<Self> {
+        let rest = url.strip_prefix("data:")?;
+        let (mime, data) = rest.split_once(";base64,")?;
+        if mime.is_empty() || data.is_empty() {
+            return None;
+        }
+        Some(Self { mime_type: mime.to_string(), data: data.to_string() })
+    }
+}
+
+/// Reply returned by the parent `Engine` for one bridged tool call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeReply {
+    pub ok: bool,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<BridgeImage>,
+}
+
+impl BridgeReply {
+    pub fn text(ok: bool, content: String) -> Self {
+        Self { ok, content, images: Vec::new() }
+    }
+}
+
 /// Incoming tool execution request forwarded from the bridge HTTP server to the parent `Engine`.
 pub struct BridgeCall {
     pub name: String,
     pub arguments: Value,
-    pub reply: oneshot::Sender<(bool, String)>,
+    pub reply: oneshot::Sender<BridgeReply>,
 }
 
 /// Connection details handed into `subscriptions::run_turn` for one subscription turn.
@@ -378,11 +414,11 @@ async fn handle_conn(
                 write_http(&mut stream, "503 Service Unavailable", br#"{"ok":false,"content":"LS Code turn ended."}"#).await;
                 return Ok(());
             }
-            let (ok, content) = tokio::select! {
-                _ = stop.cancelled() => (false, "Cancelled: the user stopped the task.".to_string()),
-                r = reply_rx => r.unwrap_or_else(|_| (false, "LS Code bridge closed before replying.".to_string())),
+            let reply = tokio::select! {
+                _ = stop.cancelled() => BridgeReply::text(false, "Cancelled: the user stopped the task.".to_string()),
+                r = reply_rx => r.unwrap_or_else(|_| BridgeReply::text(false, "LS Code bridge closed before replying.".to_string())),
             };
-            let out = serde_json::to_vec(&json!({ "ok": ok, "content": content })).unwrap_or_default();
+            let out = serde_json::to_vec(&reply).unwrap_or_default();
             write_http(&mut stream, "200 OK", &out).await;
         }
         _ => {
@@ -457,7 +493,7 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
 
     if inp.full_harness {
         out.push_str("\n## Tool Execution (Full LS Code Harness)\n");
-        out.push_str("All built-in CLI tools are disabled on purpose: use the `lscode` MCP server tools (`mcp__lscode__*`) for ALL file, patch, shell, search, server, database, browser, channel, memory, skill, LSP, MCP, and plugin operations. LS Code enforces permissions (including live Ask prompts), checkpoints, diffs, and hooks automatically.\n");
+        out.push_str("All built-in CLI tools are disabled on purpose: use the `lscode` MCP server tools (`mcp__lscode__*`) for ALL operations — files (`read_file`, `write_file`, `edit_file`, `multi_edit`, `apply_patch`), shell & background jobs (`shell`, `shell_output`, `shell_stop`), search & navigation (`grep`, `glob`, `list_dir`, `repo_map`, `lsp`, `session_search`, `read_evidence`), subagents & parallel workers (`task`, `delegate`), timers & schedules (`timer`, `schedule`), images (`view_image`), saved servers & databases (`server_exec`, `db_query`), browser, channels, memory, skills, MCP servers, and plugins. LS Code enforces permissions (Plan, Ask with live approval prompts, Auto-edit, Full access), checkpoints, diffs, and hooks automatically.\n");
     } else if inp.native_mcp {
         out.push_str("\n## LS Code Live Tools (MCP Server `lscode`)\n");
         out.push_str("The `lscode` MCP server is connected live to this LS Code session. Call its MCP tools directly for ANY LS Code feature (saved servers, saved databases, LS Code browser, messaging channels, 3-tier memory, past session search, skills, repo_map, LSP, schedules, workflows, crews, LS Code MCP servers, and runtime plugins).\n");
@@ -641,20 +677,31 @@ pub fn client_list_tools() -> Result<Vec<Value>, String> {
     Ok(body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default())
 }
 
-/// Executes one tool call against the parent LS Code session bridge (blocking, 10-minute timeout to
-/// accommodate SSH commands, DB queries, browser runs, and interactive Ask-mode approvals).
-pub fn client_call_tool(name: &str, arguments: &Value) -> Result<(bool, String), String> {
+/// Executes one tool call against the parent LS Code session bridge, returning text and any
+/// attached images (e.g. `view_image`, browser screenshots). Uses a 10-minute timeout to
+/// accommodate SSH commands, DB queries, browser runs, subagents, and interactive Ask approvals.
+pub fn client_call_tool_rich(name: &str, arguments: &Value) -> Result<BridgeReply, String> {
     let payload = serde_json::to_vec(&json!({ "name": name, "arguments": arguments }))
         .map_err(|e| format!("Could not encode tool call JSON: {e}"))?;
     let (status, bytes) = bridge_http_request("POST", "/call", Some(&payload), Duration::from_secs(600))?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid bridge response JSON: {e}"))?;
     if !(200..300).contains(&status) {
         let err = body.get("content").or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("Bridge call failed");
-        return Ok((false, err.to_string()));
+        return Ok(BridgeReply::text(false, err.to_string()));
     }
     let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let content = body.get("content").and_then(Value::as_str).unwrap_or("").to_string();
-    Ok((ok, content))
+    let images: Vec<BridgeImage> = body
+        .get("images")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    Ok(BridgeReply { ok, content, images })
+}
+
+/// Executes one tool call against the parent LS Code session bridge (text-only convenience wrapper).
+pub fn client_call_tool(name: &str, arguments: &Value) -> Result<(bool, String), String> {
+    let r = client_call_tool_rich(name, arguments)?;
+    Ok((r.ok, r.content))
 }
 
 fn parse_kv_value(raw: &str) -> Value {
@@ -835,11 +882,17 @@ mod tests {
             if let Some(call) = handle.calls_rx.recv().await {
                 let srv = call.arguments.get("server").and_then(Value::as_str).unwrap_or("");
                 let cmd = call.arguments.get("command").and_then(Value::as_str).unwrap_or("");
-                let _ = call.reply.send((true, format!("[{srv}] ran `{cmd}` -> up 42 days")));
+                let _ = call.reply.send(BridgeReply::text(true, format!("[{srv}] ran `{cmd}` -> up 42 days")));
             }
             handle
         });
 
+        let img = BridgeImage::from_data_url("data:image/png;base64,iVBORw0KGgo=").expect("valid data url");
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.data, "iVBORw0KGgo=");
+        assert!(BridgeImage::from_data_url("https://example.com/a.png").is_none());
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         // 1. Missing/wrong token is strictly 401.
         let unauth = client.get(format!("{url}/tools")).send().await.unwrap();
