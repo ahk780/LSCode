@@ -4009,30 +4009,59 @@ fn repo_map(args: &Value, ctx: &ToolContext) -> Result<String, String> {
 #[derive(Clone, Default)]
 struct Outline {
     symbols: Vec<crate::lsp::CodeSymbol>,
+    names_lower: Vec<String>,
     imports: String,
-    error: Option<&'static str>
+    error: Option<&'static str>,
 }
 
-// Cache syntax only, keyed by extension and bytes. Never reuse a previous path's access.
+// Cache syntax only, keyed by extension and bytes, with a fast-path stat table
+// `(path, len, mtime)` pointing to the content digest so warm calls avoid re-reading
+// and re-hashing unchanged files. Callers must enforce path access filters BEFORE calling.
+#[allow(dead_code)]
 fn outline(path: &Path) -> Arc<Outline> {
+    let stamp = path.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    outline_with_stamp(path, stamp)
+}
+
+fn outline_with_stamp(path: &Path, stamp: Option<(u64, std::time::SystemTime)>) -> Arc<Outline> {
     use sha2::{Digest, Sha256};
     type Cache = std::collections::HashMap<[u8; 32], Arc<Outline>>;
+    type StatCache = std::collections::HashMap<PathBuf, (u64, std::time::SystemTime, [u8; 32])>;
     static INDEX: OnceLock<Mutex<Cache>> = OnceLock::new();
+    static STATS: OnceLock<Mutex<StatCache>> = OnceLock::new();
     let missing = |why| Arc::new(Outline { error: Some(why), ..Default::default() });
-    if path.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+    if stamp.is_some_and(|(len, _)| len > 2 * 1024 * 1024) {
         return missing("over 2 MiB outline limit");
+    }
+    let cache = INDEX.get_or_init(Default::default);
+    let stats = STATS.get_or_init(Default::default);
+    if let Some((len, mtime)) = stamp {
+        if let Some(hit_key) = stats.lock().unwrap().get(path).and_then(|(l, m, k)| (*l == len && *m == mtime).then_some(*k)) {
+            if let Some(v) = cache.lock().unwrap().get(&hit_key) {
+                return v.clone();
+            }
+        }
     }
     let Ok(text) = std::fs::read_to_string(path) else {
         return missing("unreadable text");
     };
     let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
     let key: [u8; 32] = Sha256::new().chain_update(&ext).chain_update([0]).chain_update(&text).finalize().into();
-    let cache = INDEX.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
+    if let Some(v) = cache.lock().unwrap().get(&key).cloned() {
+        if let Some((len, mtime)) = stamp {
+            let mut st = stats.lock().unwrap();
+            if st.len() >= 2048 {
+                st.clear();
+            }
+            st.insert(path.to_path_buf(), (len, mtime, key));
+        }
+        return v;
     }
+    let symbols = crate::lsp::extract_symbols_from_text(&ext, &text);
+    let names_lower = symbols.iter().map(|s| s.name.to_ascii_lowercase()).collect();
     let result = Arc::new(Outline {
-        symbols: crate::lsp::extract_symbols_from_text(&ext, &text),
+        symbols,
+        names_lower,
         imports: text
             .lines()
             .map(str::trim)
@@ -4044,11 +4073,20 @@ fn outline(path: &Path) -> Arc<Outline> {
             .to_ascii_lowercase(),
         error: None,
     });
-    let mut cache = cache.lock().unwrap();
-    if cache.len() >= 512 {
-        cache.clear();
+    {
+        let mut cache = cache.lock().unwrap();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
     }
-    cache.insert(key, result.clone());
+    if let Some((len, mtime)) = stamp {
+        let mut st = stats.lock().unwrap();
+        if st.len() >= 2048 {
+            st.clear();
+        }
+        st.insert(path.to_path_buf(), (len, mtime, key));
+    }
     result
 }
 
@@ -4076,7 +4114,7 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
         .build();
 
     let mut manifests: Vec<String> = Vec::new();
-    let mut all_files: Vec<(u8, String, PathBuf)> = Vec::new();
+    let mut all_files: Vec<(u8, String, PathBuf, Option<(u64, std::time::SystemTime)>)> = Vec::new();
     let mut dirs_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut total_files = 0usize;
 
@@ -4122,37 +4160,40 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
             "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart"
         );
         if is_src {
-            if entry.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+            let meta = entry.metadata().ok();
+            let stamp = meta.and_then(|m| Some((m.len(), m.modified().ok()?)));
+            if stamp.is_some_and(|(len, _)| len > 2 * 1024 * 1024) {
                 size_skips += 1;
             }
-            all_files.push((path_priority(&rel), rel, entry.path().to_path_buf()));
+            all_files.push((path_priority(&rel), rel, entry.path().to_path_buf(), stamp));
         }
     }
 
     manifests.sort();
     let query = arg_opt_str(args, "query").unwrap_or("").trim().to_ascii_lowercase();
     let edited = args["edited"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    let edited_stems: Vec<String> = edited.iter().filter_map(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).map(str::to_ascii_lowercase)).collect();
     if !query.is_empty() || !edited.is_empty() {
         let mut remaining = 64 * 1024 * 1024u64;
-        for (rank, rel, path) in &mut all_files {
+        for (rank, rel, path, stamp) in &mut all_files {
             if cancel.is_cancelled() {
                 return Err("Stopped.".into());
             }
-            let size = path.metadata().map(|m| m.len()).unwrap_or_default();
+            let size = stamp.map(|(l, _)| l).unwrap_or_default();
             let idx = if size <= remaining && size <= 2 * 1024 * 1024 {
                 remaining -= size;
-                outline(path)
+                outline_with_stamp(path, *stamp)
             } else {
                 Arc::default()
             };
-            let weight = if !query.is_empty() && idx.symbols.iter().any(|s| s.name.eq_ignore_ascii_case(&query)) {
+            let weight = if !query.is_empty() && idx.names_lower.iter().any(|s| s == &query) {
                 0
             } else if edited.contains(&rel.as_str()) {
                 1
             } else if !query.is_empty() && rel.to_ascii_lowercase().contains(&query) {
                 2
             } else if (!query.is_empty() && idx.imports.contains(&query))
-                || edited.iter().any(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).is_some_and(|s| idx.imports.contains(&s.to_ascii_lowercase())))
+                || edited_stems.iter().any(|s| idx.imports.contains(s.as_str()))
             {
                 3
             } else {
@@ -4179,7 +4220,10 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
     out.push_str("\nSource files & key symbols:\n");
     use std::hash::{Hash,Hasher};
     let mut hash=std::collections::hash_map::DefaultHasher::new();
-    (&root,&query,&edited,&all_files).hash(&mut hash);
+    (&root, &query, &edited).hash(&mut hash);
+    for (rank, rel, path, _) in &all_files {
+        (rank, rel, path).hash(&mut hash);
+    }
     let snapshot=format!("{:016x}",hash.finish());
     let start=match arg_opt_str(args,"cursor") {
         Some(token)=>token.split_once(':').filter(|(id,_)|*id==snapshot).and_then(|(_,n)|n.parse::<usize>().ok())
@@ -4192,8 +4236,8 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
     }
     let mut emitted = 0;
     let mut reason = "row limit";
-    for (_, rel, path) in all_files.iter().skip(start).take(max_files) {
-        let idx = outline(path);
+    for (_, rel, path, stamp) in all_files.iter().skip(start).take(max_files) {
+        let idx = outline_with_stamp(path, *stamp);
         let mut syms: Vec<_> = idx.symbols.iter().collect();
         if !query.is_empty() {
             syms.sort_by_key(|s| !s.name.eq_ignore_ascii_case(&query));

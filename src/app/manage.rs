@@ -102,11 +102,11 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
         "schedules" => {
             let now = crate::history::now();
             json!(crate::schedule::load().iter().enumerate().map(|(i, j)| {
-                let off = crate::schedule::resolve_tz_offset(j.timezone.as_deref());
                 let next_runs: Vec<String> = crate::schedule::next_fire_times(&j.when, now, j.timezone.as_deref(), 3)
                     .into_iter()
                     .filter_map(|ts| {
                         use chrono::TimeZone;
+                        let off = crate::schedule::resolve_tz_offset_at(j.timezone.as_deref(), ts);
                         off.timestamp_opt(ts as i64, 0).single().map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
                     })
                     .collect();
@@ -117,6 +117,10 @@ pub fn data(what: &str, cwd: &Path, settings: &Settings, remote_available: bool,
                     "when": crate::schedule::describe_when(&j.when),
                     "folder": j.folder,
                     "task": j.task,
+                    "script": j.script,
+                    "max_runs": j.max_runs,
+                    "run_count": j.run_count,
+                    "paused_all": crate::schedule::is_all_paused(),
                     "mode": j.mode.label(),
                     "enabled": j.enabled,
                     "timezone": j.timezone,
@@ -610,8 +614,9 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
         "schedule_add" => {
             let when = text(msg, "when");
             let task = text(msg, "task");
-            if task.is_empty() {
-                return Err("Say what the task is.".to_string());
+            let script = msg.get("script").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if task.is_empty() && script.is_none() {
+                return Err("Say what the task is (or give a script command).".to_string());
             }
             let tz = msg.get("timezone").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let timing = if let Some(cron_expr) = msg.get("cron").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -634,10 +639,51 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
                 deliver_to: msg.get("deliver_to").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
                 on_success: msg.get("on_success").and_then(|v| serde_json::from_value(v.clone()).ok()),
                 on_failure: msg.get("on_failure").and_then(|v| serde_json::from_value(v.clone()).ok()),
+                script,
+                max_runs: msg.get("max_runs").and_then(Value::as_u64).filter(|&n| n > 0).map(|n| n as u32),
                 ..Default::default()
             };
             let job = crate::schedule::add_with_options(timing, cwd, task, mode, opts)?;
             Ok(format!("Scheduled {}: it runs in {} with the {} mode. {}", crate::schedule::describe_when(&job.when), cwd.display(), mode.label(), crate::schedule::caution(mode)))
+        }
+        "schedule_edit" => {
+            let target = msg.get("id").and_then(Value::as_str).map(str::to_string)
+                .unwrap_or_else(|| msg["n"].as_u64().unwrap_or(0).to_string());
+            let tz = msg.get("timezone").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let when = if let Some(cron_expr) = msg.get("cron").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let exp = crate::schedule::expand_cron_macro(cron_expr).to_string();
+                crate::schedule::parse_cron_expr(&exp)?;
+                Some(crate::schedule::When::Cron { expr: exp, tz: tz.clone() })
+            } else {
+                let w = text(msg, "when");
+                if w.is_empty() {
+                    None
+                } else {
+                    let words: Vec<&str> = w.split_whitespace().collect();
+                    let (t, used) = crate::schedule::parse_when(&words)?;
+                    if used != words.len() {
+                        return Err("Give the time as: every 2h, daily 09:00, weekdays 9:30, once 18:30, in 30m, @daily, or cron \"0 9 * * 1-5\".".to_string());
+                    }
+                    Some(t)
+                }
+            };
+            let patch = crate::schedule::JobPatch {
+                name: msg.get("name").and_then(Value::as_str).map(str::to_string),
+                when,
+                task: msg.get("task").and_then(Value::as_str).map(str::to_string),
+                script: msg.get("script").map(|v| v.as_str().map(str::to_string)),
+                timezone: msg.get("timezone").map(|v| v.as_str().map(str::to_string)),
+                max_retries: msg.get("max_retries").and_then(Value::as_u64).map(|n| n as u32),
+                max_runs: msg.get("max_runs").map(|v| v.as_u64().filter(|&n| n > 0).map(|n| n as u32)),
+                ..Default::default()
+            };
+            let job = crate::schedule::update_by_id(&target, patch)?;
+            Ok(format!("Updated scheduled task {} in place.", job.id))
+        }
+        "schedule_pause_all" => {
+            let paused = msg["paused"].as_bool().unwrap_or(!crate::schedule::is_all_paused());
+            crate::schedule::set_all_paused(paused)?;
+            Ok(if paused { "Paused all scheduled tasks.".to_string() } else { "Resumed scheduled tasks.".to_string() })
         }
         "schedule_toggle" => {
             let target = msg.get("id").and_then(Value::as_str).map(str::to_string)
@@ -667,6 +713,17 @@ fn act_sync(msg: &Value, cwd: &Path, mode: PermissionMode, models: &[crate::api:
                 true => Ok("Remembered. New conversations start knowing it.".to_string()),
                 false => Ok("That was already remembered.".to_string()),
             }
+        }
+        "memory_edit" => {
+            let scope = crate::memory::Scope::from_str(text(msg, "scope"));
+            let number = msg["number"].as_u64().unwrap_or(0) as usize;
+            crate::memory::update_by_number(scope, cwd, number, text(msg, "fact"))
+        }
+        "memory_curate" => {
+            let dry_run = msg.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let stale_days = msg.get("stale_days").and_then(Value::as_u64);
+            let r = crate::memory::curate_all(cwd, &crate::memory::CurateOptions { dry_run, stale_days, ..Default::default() })?;
+            Ok(format!("Curated memory: {} → {} facts ({} merged, {} pruned).", r.before, r.after, r.merged, r.pruned))
         }
         "memory_forget" => {
             let scope = crate::memory::Scope::from_str(text(msg, "scope"));

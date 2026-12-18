@@ -60,7 +60,7 @@
 }
 #side-hubs > button.btn.wide[aria-pressed="true"] svg { color: var(--accent); }
 #side-hubs > button.btn.wide .hub-lbl {
-  font-size: 10.6px;
+  font-size: 11px;
   line-height: 1.1;
   letter-spacing: -0.01em;
   white-space: nowrap;
@@ -89,7 +89,7 @@
   border-radius: 999px;
   background: var(--accent);
   color: var(--accent-ink);
-  font-size: 9.8px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
   display: grid;
@@ -115,7 +115,7 @@
   background: var(--bg-2);
   border: 1px solid var(--line);
   color: var(--ink-2);
-  font-size: 9.8px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
 }
@@ -198,7 +198,7 @@
   gap: 3px;
 }
 .mkt-rail-sec {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -492,7 +492,7 @@
   gap: 4px;
   padding: 2px 7px;
   border-radius: 6px;
-  font-size: 10.8px;
+  font-size: 11px;
   font-weight: 650;
   border: 1px solid var(--line);
   background: var(--bg-1);

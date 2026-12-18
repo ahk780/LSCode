@@ -138,6 +138,15 @@ pub struct Job {
     pub last_result: Option<String>,
     #[serde(default)]
     pub recent_runs: Vec<ScheduleRunRecord>,
+    /// Optional zero-token shell command run directly without invoking an LLM (script watchdog).
+    #[serde(default)]
+    pub script: Option<String>,
+    /// Optional maximum number of executions; when `run_count >= max_runs` the job disables itself.
+    #[serde(default)]
+    pub max_runs: Option<u32>,
+    /// Number of completed executions recorded for this job.
+    #[serde(default)]
+    pub run_count: u32,
     /// A run is under way right now.
     #[serde(default)]
     pub running: bool,
@@ -852,6 +861,10 @@ pub struct JobOptions {
     pub deliver_to: Vec<DeliveryTarget>,
     pub on_success: Option<ChainAction>,
     pub on_failure: Option<ChainAction>,
+    /// Optional zero-token shell command run instead of an LLM turn.
+    pub script: Option<String>,
+    /// Optional maximum execution count before auto-disabling.
+    pub max_runs: Option<u32>,
     /// Saved switched off: it runs only after it is turned on.
     pub off: bool,
 }
@@ -862,8 +875,9 @@ pub fn add(when: When, folder: &std::path::Path, task: &str, mode: PermissionMod
 
 pub fn add_with_options(when: When, folder: &std::path::Path, task: &str, mode: PermissionMode, opts: JobOptions) -> Result<Job, String> {
     let task = task.trim();
-    if task.is_empty() {
-        return Err("Say what to do after the time, for example: /schedule add daily 09:00 Check for outdated dependencies and list them".to_string());
+    let script = opts.script.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if task.is_empty() && script.is_none() {
+        return Err("Say what to do after the time (or supply a script command), for example: /schedule add daily 09:00 Check for outdated dependencies and list them".to_string());
     }
     if let When::Cron { ref expr, .. } = when {
         parse_cron_expr(expr)?;
@@ -900,6 +914,9 @@ pub fn add_with_options(when: When, folder: &std::path::Path, task: &str, mode: 
         last_run: None,
         last_result: None,
         recent_runs: Vec::new(),
+        script,
+        max_runs: opts.max_runs.filter(|&n| n > 0),
+        run_count: 0,
         running: false,
     };
     jobs.push(job.clone());
@@ -961,6 +978,80 @@ fn close_reviewed_run(job: &mut Job) {
     }
 }
 
+/// Fields updated in place on an existing scheduled job without losing its ID or run history.
+#[derive(Debug, Clone, Default)]
+pub struct JobPatch {
+    pub name: Option<String>,
+    pub when: Option<When>,
+    pub task: Option<String>,
+    pub script: Option<Option<String>>,
+    pub mode: Option<PermissionMode>,
+    pub timezone: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<String>>,
+    pub max_retries: Option<u32>,
+    pub max_runs: Option<Option<u32>>,
+    pub enabled: Option<bool>,
+}
+
+/// Edits a scheduled job in place while keeping its ID, `created`, `run_count`, and `recent_runs`.
+pub fn update_by_id(id_or_num: &str, patch: JobPatch) -> Result<Job, String> {
+    if let Some(When::Cron { ref expr, ref tz }) = patch.when {
+        parse_cron_expr(expr)?;
+        if let Some(tz) = tz {
+            check_timezone(Some(tz))?;
+        }
+    }
+    if let Some(Some(ref tz)) = patch.timezone {
+        check_timezone(Some(tz))?;
+    }
+    let q = id_or_num.trim();
+    let _g = SCHEDULE_LOCK.lock().unwrap();
+    let mut jobs = read_jobs()?;
+    let Some(pos) = place_of(&jobs, q) else {
+        return Err(format!("No scheduled task matching \"{q}\" was found."));
+    };
+    let j = &mut jobs[pos];
+    if let Some(name) = patch.name { j.name = name.trim().to_string(); }
+    if let Some(when) = patch.when { j.when = when; }
+    if let Some(task) = patch.task { j.task = task.trim().to_string(); }
+    if let Some(script) = patch.script { j.script = script.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
+    if j.task.is_empty() && j.script.is_none() {
+        return Err("A scheduled task must have either a task prompt or a script command.".to_string());
+    }
+    if let Some(mode) = patch.mode { j.mode = mode; }
+    if let Some(tz) = patch.timezone { j.timezone = tz.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
+    if let Some(model) = patch.model { j.model = model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
+    if let Some(effort) = patch.effort { j.effort = effort.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
+    if let Some(r) = patch.max_retries { j.max_retries = r.min(5); }
+    if let Some(mr) = patch.max_runs { j.max_runs = mr.filter(|&n| n > 0); }
+    if let Some(en) = patch.enabled { j.enabled = en; }
+    let updated = j.clone();
+    save(&jobs)?;
+    Ok(updated)
+}
+
+fn pause_marker_path() -> PathBuf {
+    home_dir().join("schedules.paused")
+}
+
+/// Emergency stop flag: when true, no new scheduled tasks are dispatched until resumed.
+pub fn is_all_paused() -> bool {
+    pause_marker_path().is_file()
+}
+
+/// Sets or clears the global emergency pause flag for all scheduled tasks.
+pub fn set_all_paused(paused: bool) -> Result<bool, String> {
+    let p = pause_marker_path();
+    if paused {
+        crate::settings::ensure_home().map_err(|e| e.to_string())?;
+        crate::mcp_auth::write_private(&p, &crate::history::now().to_string()).map_err(|e| e.to_string())?;
+    } else if p.exists() {
+        std::fs::remove_file(&p).map_err(|e| e.to_string())?;
+    }
+    Ok(paused)
+}
+
 pub fn remove_by_id(id_or_num: &str) -> Result<Job, String> {
     let q = id_or_num.trim();
     let _g = SCHEDULE_LOCK.lock().unwrap();
@@ -992,7 +1083,7 @@ pub fn view_json() -> Value {
             let next: Vec<String> = next_fire_times(&j.when, now, j.timezone.as_deref(), 3)
                 .into_iter()
                 .filter_map(|ts| {
-                    let off = resolve_tz_offset(j.timezone.as_deref());
+                    let off = resolve_tz_offset_at(j.timezone.as_deref(), ts);
                     off.timestamp_opt(ts as i64, 0).single().map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
                 })
                 .collect();
@@ -1018,13 +1109,16 @@ pub fn view_json() -> Value {
                 "last_run": j.last_run,
                 "last_result": j.last_result,
                 "recent_runs": j.recent_runs,
+                "script": j.script,
+                "max_runs": j.max_runs,
+                "run_count": j.run_count,
                 "running": j.running,
                 "saved_run": saved_run(j),
                 "next_runs": next,
             })
         })
         .collect();
-    json!({ "schedules": items })
+    json!({ "schedules": items, "paused_all": is_all_paused() })
 }
 
 /// Removes job number `n` (starting at 1) and returns it.
@@ -1155,6 +1249,7 @@ async fn handoff(job: &Job, run: &mut Occurrence, sessions: Sessions) {
             j.running = false;
             if !j.recent_runs.iter().any(|old| old.at == rec.at) {
                 j.recent_runs.insert(0, rec);
+                j.run_count = j.run_count.saturating_add(1);
             }
             j.recent_runs.truncate(MAX_RUN_HISTORY);
         }) || !enabled(job)
@@ -1178,6 +1273,11 @@ async fn handoff(job: &Job, run: &mut Occurrence, sessions: Sessions) {
         }
         run.outcome = None;
         run.store(job, Phase::Complete);
+        update(&job.id, |j| {
+            if j.max_runs.is_some_and(|cap| j.run_count >= cap) {
+                j.enabled = false;
+            }
+        });
     }
 }
 
@@ -1203,6 +1303,9 @@ pub async fn run(sessions: Sessions) {
             let _ = save(&kept);
         }
         for job in all.into_iter().filter(|j| !stale(j, now)) {
+            if is_all_paused() && !forced.contains(&job.id) {
+                continue;
+            }
             if !job.enabled || running.lock().unwrap().contains(&job.id) {
                 continue;
             }
@@ -1331,6 +1434,9 @@ pub(crate) fn worth_another_try(status: &str) -> bool {
 
 async fn run_job_detailed(sessions: &Sessions, job: &Job) -> HeadlessRunOutcome {
     let folder = PathBuf::from(&job.folder);
+    if let Some(script) = job.script.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return run_script_detailed(&folder, script).await;
+    }
     run_headless_task_detailed(
         sessions,
         &folder,
@@ -1341,6 +1447,59 @@ async fn run_job_detailed(sessions: &Sessions, job: &Job) -> HeadlessRunOutcome 
         &job.task,
     )
     .await
+}
+
+/// Runs a zero-token shell watchdog script directly without invoking an LLM.
+pub async fn run_script_detailed(folder: &std::path::Path, script: &str) -> HeadlessRunOutcome {
+    use crate::proc::Quiet;
+    let began = std::time::Instant::now();
+    if !folder.is_dir() {
+        let msg = format!("Not run: the folder {} is not there any more.", folder.display());
+        return HeadlessRunOutcome { ok: false, status: "not_run".into(), answer: msg.clone(), errors: vec![msg], duration_ms: 0 };
+    }
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-Command", script]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", script]);
+        c
+    };
+    cmd.quiet().current_dir(folder).stdin(std::process::Stdio::null());
+    match tokio::time::timeout(Duration::from_secs(300), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let answer = crate::tools::clip(combined.trim(), 4000);
+            let ok = out.status.success();
+            let code = out.status.code().unwrap_or(-1);
+            HeadlessRunOutcome {
+                ok,
+                status: if ok { "done".into() } else { "failed".into() },
+                answer: if answer.is_empty() { format!("(script exited with code {code})") } else { answer },
+                errors: if ok { Vec::new() } else { vec![format!("exit code {code}")] },
+                duration_ms: began.elapsed().as_millis() as u64,
+            }
+        }
+        Ok(Err(e)) => HeadlessRunOutcome {
+            ok: false,
+            status: "failed".into(),
+            answer: format!("Script could not start: {e}"),
+            errors: vec![e.to_string()],
+            duration_ms: began.elapsed().as_millis() as u64,
+        },
+        Err(_) => HeadlessRunOutcome {
+            ok: false,
+            status: "timeout".into(),
+            answer: "Script timed out after 300 seconds.".into(),
+            errors: vec!["timeout".into()],
+            duration_ms: began.elapsed().as_millis() as u64,
+        },
+    }
 }
 
 /// Runs one headless autonomous LS Code turn and returns a structured outcome (reused by both
@@ -1534,6 +1693,9 @@ mod tests {
             last_run,
             last_result: None,
             recent_runs: Vec::new(),
+            script: None,
+            max_runs: None,
+            run_count: 0,
             running: false,
         }
     }
@@ -1854,5 +2016,37 @@ mod tests {
         for ended in ["done", "budget", "cancelled", "timeout", "not_run"] {
             assert!(!worth_another_try(ended), "{ended}");
         }
+    }
+
+    #[tokio::test]
+    async fn update_in_place_script_watchdog_max_runs_and_global_pause() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+        assert!(!is_all_paused());
+        set_all_paused(true).unwrap();
+        assert!(is_all_paused());
+        set_all_paused(false).unwrap();
+        assert!(!is_all_paused());
+
+        let j = add_with_options(
+            When::Every { minutes: 30 },
+            &root,
+            "Initial",
+            PermissionMode::AutoEdit,
+            JobOptions { name: "Watch".into(), script: Some("echo hi-watchdog".into()), max_runs: Some(2), ..Default::default() },
+        ).unwrap();
+        let edited = update_by_id(&j.id, JobPatch { name: Some("Watch2".into()), max_runs: Some(Some(3)), ..Default::default() }).unwrap();
+        assert_eq!(edited.id, j.id);
+        assert_eq!(edited.created, j.created);
+        assert_eq!(edited.name, "Watch2");
+        assert_eq!(edited.max_runs, Some(3));
+        assert_eq!(edited.script.as_deref(), Some("echo hi-watchdog"));
+
+        let res = run_script_detailed(&root, "echo hi-watchdog").await;
+        assert!(res.ok && res.answer.contains("hi-watchdog"), "{res:?}");
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

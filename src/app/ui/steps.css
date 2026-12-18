@@ -57,11 +57,11 @@
 .plan-now { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13.5px; font-weight: 550; }
 .plan-count { flex: none; font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .plan-bar { height: 3px; background: var(--bg-3); }
-.plan-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--ok), color-mix(in srgb, var(--ok) 72%, var(--teal, var(--ok)))); border-radius: 0 3px 3px 0; transition: width 0.5s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.plan-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--ok), color-mix(in srgb, var(--ok) 72%, var(--teal, var(--ok)))); border-radius: 0 3px 3px 0; transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1); }
 .plan.tick .plan-count { animation: pop 0.4s cubic-bezier(0.2, 1.4, 0.4, 1); color: var(--ok); }
 .plan-list { display: grid; gap: 5px; padding: 9px 12px 10px; max-height: 34vh; overflow-y: auto; }
 .plan-list > div { display: flex; gap: 9px; align-items: flex-start; font-size: 13.5px; color: var(--ink-2); }
-.plan-list .tick { width: 16px; height: 16px; margin-top: 2px; border-radius: 50%; border: 1.5px solid var(--line-strong); flex: none; display: grid; place-items: center; font-size: 10px; font-weight: 700; }
+.plan-list .tick { width: 16px; height: 16px; margin-top: 2px; border-radius: 50%; border: 1.5px solid var(--line-strong); flex: none; display: grid; place-items: center; font-size: 11px; font-weight: 700; }
 .plan-list .done { color: var(--ink-3); }
 .plan-list .done .tick::after { content: ""; width: 7px; height: 4px; border-left: 1.6px solid var(--ok); border-bottom: 1.6px solid var(--ok); transform: translateY(-1px) rotate(-45deg); }
 .plan-list .done .tick { background: var(--ok-soft); border-color: transparent; color: var(--ok); }

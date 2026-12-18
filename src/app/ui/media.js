@@ -820,7 +820,7 @@
     };
 
     // 1. Explicit local file links parsed by inline() in app.js ([name](file:///...), ![alt](...), bare file:///)
-    msgEl.querySelectorAll("a.file-link[data-file-path]").forEach((a) => {
+    msgEl.querySelectorAll(".file-link[data-file-path]").forEach((a) => {
       addCand(a.dataset.filePath, true);
     });
 
@@ -939,7 +939,7 @@
     else msgEl.appendChild(tray);
 
     // Upgrade matching inline .file-link pills with verified full path & size tooltip.
-    msgEl.querySelectorAll("a.file-link[data-file-path]").forEach((a) => {
+    msgEl.querySelectorAll(".file-link[data-file-path]").forEach((a) => {
       const k = normalizeDedupKey(a.dataset.filePath);
       const match = valid.find((it) => normalizeDedupKey(it.raw) === k || normalizeDedupKey(it.path) === k);
       if (!match) return;

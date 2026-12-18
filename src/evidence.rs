@@ -25,6 +25,13 @@ impl Store {
             self.bytes -= self.items.pop_front().unwrap().text.len();
         }
     }
+    pub fn has_any(&self) -> bool {
+        self.items.iter().any(|x| x.saved.elapsed() < TTL)
+    }
+    pub fn is_empty(&mut self) -> bool {
+        self.prune(0);
+        self.items.is_empty()
+    }
     pub fn save(&mut self, text: &str) -> Option<String> {
         if text.len() > CAP || std::env::var_os("LSCODE_NO_EVIDENCE").is_some() {
             return None;

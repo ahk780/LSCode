@@ -49,6 +49,12 @@ pub struct Hooks {
     /// Commands run asynchronously after conversation compaction (`LSCODE_SUMMARY`, `LSCODE_CWD`).
     #[serde(default)]
     pub on_compact: Vec<String>,
+    /// Commands run asynchronously when a session starts (`LSCODE_CWD`, `LSCODE_SESSION`).
+    #[serde(default)]
+    pub on_start: Vec<String>,
+    /// Commands run asynchronously when a subagent starts (`LSCODE_CWD`, `LSCODE_SUBAGENT`).
+    #[serde(default)]
+    pub on_subagent_start: Vec<String>,
     /// Commands run asynchronously when a task finishes (`LSCODE_STATUS`, `LSCODE_SUMMARY`, `LSCODE_CWD`).
     #[serde(default)]
     pub on_finish: Vec<String>,
@@ -97,6 +103,8 @@ impl Hooks {
             && self.before_edit.is_empty()
             && self.after_edit.is_empty()
             && self.on_compact.is_empty()
+            && self.on_start.is_empty()
+            && self.on_subagent_start.is_empty()
             && self.on_finish.is_empty()
     }
 }
@@ -202,9 +210,19 @@ async fn run_hook_cmd(
 
 /// Runs `before_shell` hooks before a shell call. Exit code `2` deterministically blocks execution.
 pub async fn before_shell(hooks: &Hooks, cwd: &Path, shell_cmd: &str, cancel: &CancellationToken) -> Result<(), String> {
+    let safe_cmd = if cfg!(windows) {
+        shell_cmd.replace('"', "")
+    } else {
+        shell_cmd.replace('\'', "'\\''")
+    };
+    let quoted_cmd = if cfg!(windows) { format!("\"{safe_cmd}\"") } else { format!("'{safe_cmd}'") };
     for template in &hooks.before_shell {
+        let command = template
+            .replace("\"{command}\"", &format!("\"{safe_cmd}\""))
+            .replace("'{command}'", &format!("'{safe_cmd}'"))
+            .replace("{command}", &quoted_cmd);
         let envs = [("LSCODE_COMMAND", shell_cmd.chars().take(4000).collect::<String>())];
-        match run_hook_cmd(template, cwd, &envs, cancel).await {
+        match run_hook_cmd(&command, cwd, &envs, cancel).await {
             Ok((Some(2), out)) => {
                 let detail = if out.is_empty() { String::new() } else { format!(":\n{out}") };
                 return Err(format!("Blocked by `before_shell` hook `{template}`{detail}"));
@@ -253,6 +271,40 @@ pub async fn after_edit(hooks: &Hooks, cwd: &Path, file: &Path, cancel: &Cancell
         }
     }
     (!problems.is_empty()).then(|| problems.join("\n\n"))
+}
+
+fn spawn_async_hooks(commands: &[String], cwd: &Path, envs: &[(&str, String)]) {
+    for command in commands {
+        let mut cmd = shell(command);
+        cmd.current_dir(cwd)
+            .env("LSCODE_CWD", cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            tokio::spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(60), child.wait()).await.is_err() {
+                    if let Some(pid) = child.id() {
+                        crate::background::kill_tree(pid);
+                    }
+                    let _ = child.kill().await;
+                }
+            });
+        }
+    }
+}
+
+/// Starts `on_start` hooks asynchronously when a session begins.
+pub fn on_start(hooks: &Hooks, cwd: &Path, session: &str) {
+    spawn_async_hooks(&hooks.on_start, cwd, &[("LSCODE_SESSION", session.to_string())]);
+}
+
+/// Starts `on_subagent_start` hooks asynchronously when a subagent is launched.
+pub fn on_subagent_start(hooks: &Hooks, cwd: &Path, description: &str) {
+    spawn_async_hooks(&hooks.on_subagent_start, cwd, &[("LSCODE_SUBAGENT", description.chars().take(300).collect())]);
 }
 
 /// Starts `on_compact` hooks asynchronously after conversation compaction.
@@ -327,6 +379,11 @@ mod tests {
         let blocker = Hooks { before_shell: vec!["echo policy-blocked && exit 2".into()], ..Hooks::default() };
         let err = before_shell(&blocker, &cwd, "rm -rf /", &cancel).await.unwrap_err();
         assert!(err.contains("policy-blocked") && err.contains("before_shell"), "{err}");
+
+        // `before_shell` substitutes `{command}` without double-quoting and blocks on exit code 2.
+        let echo_cmd = Hooks { before_shell: vec!["echo saw:{command} && exit 2".into()], ..Hooks::default() };
+        let saw = before_shell(&echo_cmd, &cwd, "cargo test", &cancel).await.unwrap_err();
+        assert!(saw.contains("cargo test"), "{saw}");
 
         // Double-quoting `{path}` never produces `""path""`.
         assert!(!substitute_path("fmt \"{path}\"", &file).contains("\"\""));

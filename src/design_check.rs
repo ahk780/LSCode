@@ -234,7 +234,7 @@ fn oklch_to_rgb(l: f64, c: f64, h: f64) -> u32 {
 /// A solid colour written in CSS, as 0xRRGGBB. None for anything see-through or not understood.
 pub fn parse_color(raw: &str) -> Option<u32> {
     let s = raw.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
-    if s.contains("gradient(") {
+    if s.contains("gradient(") || s.contains("color-mix(") {
         return None;
     }
     let token = match COLOR_TOKEN.find(&s) {
@@ -440,7 +440,37 @@ fn decl<'a>(body: &'a str, prop: &str) -> Option<&'a str> {
     body.split(';').filter_map(|d| d.split_once(':')).filter(|(p, _)| p.trim().eq_ignore_ascii_case(prop)).map(|(_, v)| v.trim()).last()
 }
 
-fn block_rules(file: &File, from: usize, to: usize, vars: &HashMap<String, String>, out: &mut Out) {
+fn has_delegated_focus_ring(css: &str, selector: &str) -> bool {
+    let low = css.to_ascii_lowercase();
+    for part in selector.split(',') {
+        let trimmed = part.trim();
+        let Some(tail) = trimmed.rsplit(|c: char| c.is_whitespace() || c == '>').find(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !tail.contains(":focus") {
+            continue;
+        }
+        // e.g. `.robot > .name:focus-visible` paired with `.robot:has(> .name:focus-visible) { outline: 2px solid ... }`
+        let needle = format!(":has(> {tail})");
+        let needle_space = format!(":has({tail})");
+        for b in blocks(&low, 0, low.len()) {
+            let bs = b.selector.trim();
+            if bs.contains(&needle) || bs.contains(&needle_space) {
+                let has_visible_outline = decl(b.body, "outline").is_some_and(|v| {
+                    let v = v.trim_end_matches("!important").trim();
+                    !v.is_empty() && v != "none" && v != "0" && v != "0px"
+                });
+                let has_ring = ["box-shadow", "border"].iter().any(|p| decl(b.body, p).is_some());
+                if has_visible_outline || has_ring {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn block_rules(file: &File, from: usize, to: usize, vars: &HashMap<String, String>, light_vars: &HashMap<String, String>, out: &mut Out) {
     let has_focus_visible = file.text.contains(":focus-visible");
     for b in blocks(&file.text, from, to) {
         let sel = b.selector.to_ascii_lowercase();
@@ -450,15 +480,17 @@ fn block_rules(file: &File, from: usize, to: usize, vars: &HashMap<String, Strin
             v == "none" || v == "0" || v == "0px"
         });
         if outline_off && !sel.contains(":not(:focus-visible)") {
-            let replaced = ["box-shadow", "border", "background", "text-decoration"].iter().any(|p| b.body.to_ascii_lowercase().contains(p));
+            let replaced = ["box-shadow", "border", "background", "text-decoration"].iter().any(|p| b.body.to_ascii_lowercase().contains(p))
+                || has_delegated_focus_ring(&file.text[from..to], &sel);
             if !replaced && (sel.contains(":focus") || !has_focus_visible) {
                 out.add("focus-removed", file, b.start, format!("{} removes the focus outline and puts nothing in its place", short(b.selector, 60)));
             }
         }
-        // Text against its own background.
+        // Text against its own background. Use light-theme variables for explicit light-theme selectors.
         let exempt = sel.contains("disabled") || sel.contains("placeholder");
-        let text_colour = decl(b.body, "color").and_then(|v| parse_color(&resolve(v, vars)));
-        let background = decl(b.body, "background-color").or_else(|| decl(b.body, "background")).and_then(|v| parse_color(&resolve(v, vars)));
+        let active_vars = if sel.contains("data-theme=\"light\"") || sel.contains("data-theme='light'") { light_vars } else { vars };
+        let text_colour = decl(b.body, "color").and_then(|v| parse_color(&resolve(v, active_vars)));
+        let background = decl(b.body, "background-color").or_else(|| decl(b.body, "background")).and_then(|v| parse_color(&resolve(v, active_vars)));
         if let (false, Some(fg), Some(bg)) = (exempt, text_colour, background) {
             let ratio = contrast(fg, bg);
             if ratio < 4.5 {
@@ -923,23 +955,36 @@ pub fn check_text(given: &[(&str, &str)]) -> Report {
 
 fn check_files(files: &[File]) -> Report {
     let mut vars: HashMap<String, String> = HashMap::new();
+    let mut light_overrides: HashMap<String, String> = HashMap::new();
     for f in files {
         for c in VAR_DEF.captures_iter(&f.text) {
             vars.entry(c[1].to_string()).or_insert_with(|| c[2].trim().to_string());
         }
+        if f.kind == Kind::Style {
+            for b in blocks(&f.text, 0, f.text.len()) {
+                let s = b.selector.to_ascii_lowercase();
+                if s.contains("data-theme=\"light\"") || s.contains("data-theme='light'") {
+                    for c in VAR_DEF.captures_iter(b.body) {
+                        light_overrides.insert(c[1].to_string(), c[2].trim().to_string());
+                    }
+                }
+            }
+        }
     }
+    let mut light_vars = vars.clone();
+    light_vars.extend(light_overrides);
     let mut out = Out { findings: Vec::new() };
     let mut stats = Stats::default();
     for f in files {
         let len = f.text.len();
         line_rules(f, 0, len, &mut out, &mut stats);
         if f.kind == Kind::Style {
-            block_rules(f, 0, len, &vars, &mut out);
+            block_rules(f, 0, len, &vars, &light_vars, &mut out);
             collect(f, 0, len, &mut stats);
         } else {
             for c in STYLE_BLOCK.captures_iter(&f.text) {
                 let m = c.get(1).unwrap();
-                block_rules(f, m.start(), m.end(), &vars, &mut out);
+                block_rules(f, m.start(), m.end(), &vars, &light_vars, &mut out);
                 collect(f, m.start(), m.end(), &mut stats);
             }
             markup_rules(f, &mut out);
@@ -1009,6 +1054,11 @@ const PER_RULE: usize = 5;
 
 /// The report as the model (or a person at the command line) reads it.
 pub fn render(r: &Report) -> String {
+    render_with_limit(r, false)
+}
+
+/// Same as [`render`], optionally listing every finding per rule without truncating to `PER_RULE`.
+pub fn render_with_limit(r: &Report, all: bool) -> String {
     let native = if r.native { "\nNative app code was found (Flutter, SwiftUI, Compose or XAML). These rules read web markup and styles only, so check native screens by hand against the native-mobile or desktop part of the frontend-design skill." } else { "" };
     if r.files == 0 {
         return format!("Design check: no web styles or markup found here (looked for HTML, CSS, JSX, TSX, Vue, Svelte, Astro and templates).{native}");
@@ -1029,21 +1079,56 @@ pub fn render(r: &Report) -> String {
             let name = of_level[i].rule;
             let same: Vec<&&Finding> = of_level[i..].iter().take_while(|f| f.rule == name).collect();
             s.push_str(&format!("[{name}] {}\n", rule(name).1));
-            for f in same.iter().take(PER_RULE) {
+            let limit = if all { same.len() } else { PER_RULE };
+            for f in same.iter().take(limit) {
                 if f.path.is_empty() {
                     s.push_str(&format!("  whole project: {}\n", f.what));
                 } else {
                     s.push_str(&format!("  {}:{}  {}\n", f.path, f.line, f.what));
                 }
             }
-            if same.len() > PER_RULE {
-                s.push_str(&format!("  ... and {} more like this\n", same.len() - PER_RULE));
+            if same.len() > limit {
+                s.push_str(&format!("  ... and {} more like this\n", same.len() - limit));
             }
             i += same.len();
         }
     }
     s.push_str(&format!("\nFix every MUST FIX and SHOULD FIX, then run the check again. CONSIDER items are judgement calls: fix them unless the design needs them.\n{tail}{native}"));
     s
+}
+
+/// Machine-readable JSON summary of a design-check report.
+pub fn render_json(r: &Report) -> serde_json::Value {
+    let mut must = 0usize;
+    let mut should = 0usize;
+    let mut consider = 0usize;
+    let items: Vec<serde_json::Value> = r
+        .findings
+        .iter()
+        .map(|f| {
+            let (lvl, advice) = rule(f.rule);
+            let label = match lvl {
+                Level::Must => { must += 1; "must" }
+                Level::Should => { should += 1; "should" }
+                Level::Consider => { consider += 1; "consider" }
+            };
+            serde_json::json!({
+                "level": label,
+                "rule": f.rule,
+                "path": f.path,
+                "line": f.line,
+                "what": f.what,
+                "advice": advice,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "files": r.files,
+        "native": r.native,
+        "counts": { "must": must, "should": should, "consider": consider, "total": r.findings.len() },
+        "ok": must == 0,
+        "findings": items,
+    })
 }
 
 /// Whether anything was found that must be fixed (the command line exits with an error then).
@@ -1208,6 +1293,24 @@ body { color: var(--ink); background: var(--paper); font-family: "Source Sans 3"
         let many: String = (0..9).map(|i| format!("<img src=\"{i}.png\">\n")).collect();
         let text = render(&check_text(&[("many.html", &many)]));
         assert!(text.contains("... and 4 more like this"), "{text}");
+    }
+
+    #[test]
+    fn color_mix_and_delegated_focus_ring_are_not_false_positives() {
+        assert_eq!(parse_color("color-mix(in srgb, #62d49e 12%, transparent)"), None);
+        let css = r#"
+            :root { --ok: #62d49e; --accent: #f09632; }
+            .diff-add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+            .card > .name:focus-visible { outline: none; }
+            .card:has(> .name:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+            .bad-focus:focus { outline: none; }
+        "#;
+        let r = check_text(&[("mix.css", css)]);
+        assert!(!r.findings.iter().any(|f| f.rule == "contrast-fail"), "{:?}", r.findings);
+        assert_eq!(r.findings.iter().filter(|f| f.rule == "focus-removed").count(), 1, "{:?}", r.findings);
+        assert!(r.findings.iter().any(|f| f.rule == "focus-removed" && f.what.contains(".bad-focus")));
+        let j = render_json(&r);
+        assert_eq!(j["counts"]["must"].as_u64(), Some(1));
     }
 
     #[test]

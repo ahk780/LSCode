@@ -33,7 +33,7 @@
 #sessions .session.row .when { flex: none; }
 #sessions .session.row .proj { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 64%; }
 #sessions .session.row .pname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#sessions .session.row .pbadge { width: 14px; height: 14px; border-radius: 4.5px; font-size: 8.5px; }
+#sessions .session.row .pbadge { width: 14px; height: 14px; border-radius: 4.5px; font-size: 11px; }
 
 /* The mark of the open row is there on every row, folded away: it grows where the click lands. */
 #sessions .session.row::before {

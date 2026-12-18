@@ -134,6 +134,12 @@ impl Jobs {
     pub fn clear_evidence(&self) {
         self.0.lock().unwrap().evidence = Default::default();
     }
+    pub fn has_evidence(&self) -> bool {
+        !self.0.lock().unwrap().evidence.is_empty()
+    }
+    pub fn has_any(&self) -> bool {
+        !self.0.lock().unwrap().jobs.is_empty()
+    }
     pub fn evidence(&self, args: &serde_json::Value) -> Result<String, String> {
         self.0.lock().unwrap().evidence.read(args)
     }
@@ -469,8 +475,9 @@ mod tests {
         // Waiting with no text given waits for the job to end.
         let line = if cfg!(windows) { "Start-Sleep -Seconds 2; echo built" } else { "sleep 2; echo built" };
         let (id, early) = jobs.start(shell(line), line).await.unwrap();
-        let rest = if early.contains("has finished") { early } else { jobs.read_when(id, Some(Duration::from_secs(40)), None, &cancel).await.unwrap() };
-        assert!(rest.contains("built") && rest.contains("has finished"), "{rest}");
+        let rest = if early.contains("has finished") { String::new() } else { jobs.read_when(id, Some(Duration::from_secs(40)), None, &cancel).await.unwrap() };
+        let combined = format!("{early}\n{rest}");
+        assert!(combined.contains("built") && combined.contains("has finished"), "{combined}");
         // A stop asked for by the user ends the wait at once.
         let line = if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" };
         let (id, _) = jobs.start(shell(line), line).await.unwrap();

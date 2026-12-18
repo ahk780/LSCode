@@ -150,6 +150,66 @@ struct Cli {
     /// With --continue: branch off into a fresh forked session instead of modifying the original.
     #[arg(long, requires = "carry_on")]
     fork: bool,
+
+    /// Comma-separated fallback models tried in order when the primary model is unavailable or rate-limited.
+    #[arg(long = "fallback-model", value_name = "MODELS")]
+    fallback_model: Option<String>,
+
+    /// Minimal mode: skip LessStrict cloud/keychain reads, hooks, plugins, MCP, rules, memory, and skills.
+    #[arg(long)]
+    bare: bool,
+
+    /// Safe troubleshooting mode: disable hooks, plugins, MCP, rules, memory, and skills while keeping configured auth/model.
+    #[arg(long = "safe-mode")]
+    safe_mode: bool,
+
+    /// Run inside a disposable isolated git worktree snapshot (with -p).
+    #[arg(short = 'w', long, requires = "print")]
+    worktree: bool,
+
+    /// Attach an extra read-only directory to this session (repeatable).
+    #[arg(long = "add-dir", value_name = "DIR")]
+    add_dir: Vec<std::path::PathBuf>,
+
+    /// Restrict tools to a comma-separated list of names ("" for none, "default" for standard).
+    #[arg(long, value_name = "TOOLS")]
+    tools: Option<String>,
+
+    /// Auto-approve matching tools for this session (e.g. "shell(git *),edit_file").
+    #[arg(long = "allowed-tools", value_name = "TOOLS")]
+    allowed_tools: Vec<String>,
+
+    /// Exclude matching tools from this session (e.g. "browser,web_search").
+    #[arg(long = "disallowed-tools", value_name = "TOOLS")]
+    disallowed_tools: Vec<String>,
+
+    /// Defer secondary built-in tools behind `tool_search` to shrink prompt schemas.
+    #[arg(long = "compact-tools")]
+    compact_tools: bool,
+
+    /// Replace the default system prompt for this session.
+    #[arg(long = "system-prompt", value_name = "TEXT")]
+    system_prompt: Option<String>,
+
+    /// Append extra instructions to the end of the system prompt for this session.
+    #[arg(long = "append-system-prompt", value_name = "TEXT")]
+    append_system_prompt: Option<String>,
+
+    /// Do not save the session transcript to disk (with -p).
+    #[arg(long = "no-session-persistence", requires = "print")]
+    no_session_persistence: bool,
+
+    /// Write a JSON usage report (cost, tokens, requests, status) to PATH even when the run fails (with -p).
+    #[arg(long = "usage-file", value_name = "PATH", requires = "print")]
+    usage_file: Option<std::path::PathBuf>,
+
+    /// Auto-compaction window: "auto" or an explicit token threshold (e.g. 200000).
+    #[arg(long, value_name = "AUTO|TOKENS")]
+    autocompact: Option<String>,
+
+    /// Maximum nesting depth for read-only research subagents (1-4, default 2).
+    #[arg(long = "subagent-depth", value_name = "N")]
+    subagent_depth: Option<u8>,
 }
 
 #[derive(Subcommand)]
@@ -185,6 +245,12 @@ enum Sub {
         /// Also open this address (or HTML file) in a real browser at phone and desktop width.
         #[arg(long, value_name = "ADDRESS")]
         url: Option<String>,
+        /// Output machine-readable JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// List every finding per rule without truncating to 5.
+        #[arg(long)]
+        all: bool,
     },
     /// Open a background session again. Without an id: the one used most recently.
     Attach { id: Option<String> },
@@ -351,6 +417,88 @@ enum Sub {
         /// Repeatable `key=value` tool arguments (no JSON quoting needed on Windows PowerShell).
         #[arg(short = 'a', long = "arg", value_name = "KEY=VALUE")]
         args: Vec<String>,
+    },
+    /// Check the health of your LS Code installation, configs, LSPs, tools, and runtimes.
+    Doctor {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a byte and token breakdown of the system prompt, instructions, memory, and tool schemas.
+    #[command(name = "prompt-size")]
+    PromptSize {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Include cloud feature tools when signed in (default inspects local core schema).
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Manage 3-tier BM25+ persistent memory (`list`, `add`, `edit`, `forget`, `search`, `curate`, `stats`, `reindex`).
+    Memory {
+        /// Action: list (default), add, edit, forget, search, curate, stats, reindex.
+        action: Option<String>,
+        /// Additional arguments (fact text, index, or query).
+        args: Vec<String>,
+        /// Tier: project (default for add/edit/forget), personal, or user.
+        #[arg(long)]
+        scope: Option<String>,
+        /// For curate: preview changes without writing to disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// For curate: prune unaccessed low-importance facts older than N days.
+        #[arg(long = "stale-days")]
+        stale_days: Option<u64>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage scheduled tasks (`list`, `add`, `edit`, `enable`, `disable`, `remove`, `run`, `runs`, `pause-all`, `resume-all`).
+    Schedule {
+        /// Action: list (default), add, edit, enable, disable, remove, run, runs, pause-all, resume-all.
+        action: Option<String>,
+        /// Job ID/number or positional arguments.
+        args: Vec<String>,
+        /// Schedule timing (e.g. "daily 09:00", "every 30m", or 5-field cron).
+        #[arg(long)]
+        when: Option<String>,
+        /// Task prompt for an LLM-driven scheduled run.
+        #[arg(long)]
+        task: Option<String>,
+        /// Zero-token shell command run directly without invoking an LLM.
+        #[arg(long)]
+        script: Option<String>,
+        /// Optional label.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional IANA timezone (e.g. America/New_York, Asia/Karachi).
+        #[arg(long)]
+        tz: Option<String>,
+        /// Optional permission mode (ask, auto-edit, full, plan).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Optional maximum executions before auto-disabling.
+        #[arg(long = "max-runs")]
+        max_runs: Option<u32>,
+        /// Save switched off (for add).
+        #[arg(long)]
+        off: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and validate user lifecycle hooks (`list`, `path`, `validate`).
+    Hooks {
+        /// Action: list (default), path, validate.
+        action: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a shell completion script (`bash`, `zsh`, `fish`, or `powershell`).
+    Completions {
+        /// Target shell: bash, zsh, fish, powershell (or pwsh).
+        shell: String,
     },
     /// Internal board bridge invoked by CLI subscription crew robots in full-access mode.
     #[command(name = "_crew-board", hide = true)]
@@ -1072,6 +1220,22 @@ pub async fn connect() -> Result<Startup> {
     connect_with_options(true).await
 }
 
+/// Builds an offline/local-first startup without reading the OS keychain or contacting LessStrict cloud.
+fn connect_offline(load_sub_cache: bool) -> Result<Startup> {
+    if load_sub_cache {
+        let _ = subscriptions::load_cached_from_disk();
+    }
+    let api = Api::new(None)?;
+    let remote = RemoteConfig::guest();
+    let mut models = Vec::new();
+    providers::extend(&mut models, true);
+    local::extend(&mut models, true);
+    if load_sub_cache {
+        subscriptions::extend(&mut models);
+    }
+    Ok(Startup { api, remote, models, signed_in: false, offline_note: None })
+}
+
 /// Like `connect`, but allows skipping the background subscription CLI probe (`claude`, `codex`,
 /// `gemini`, `kimi`, `copilot`) — used by headless `-p` runs so running a local/BYOK/cloud model
 /// never spawns unrelated external subscription CLIs.
@@ -1214,7 +1378,13 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Some(Sub::Sessions) => run_sessions().await,
-        Some(Sub::DesignCheck { path, url }) => run_design_check(path, url).await,
+        Some(Sub::DesignCheck { path, url, json, all }) => run_design_check(path, url, json, all).await,
+        Some(Sub::Doctor { json }) => run_doctor(json).await,
+        Some(Sub::PromptSize { json, compact }) => run_prompt_size(json, compact),
+        Some(Sub::Memory { action, args, scope, dry_run, stale_days, json }) => run_memory_cli(action.as_deref(), &args, scope.as_deref(), dry_run, stale_days, json),
+        Some(Sub::Schedule { action, args, when, task, script, name, tz, mode, max_runs, off, json }) => run_schedule_cli(action.as_deref(), &args, when.as_deref(), task.as_deref(), script.as_deref(), name.as_deref(), tz.as_deref(), mode.as_deref(), max_runs, off, json),
+        Some(Sub::Hooks { action, json }) => run_hooks_cli(action.as_deref(), json),
+        Some(Sub::Completions { shell }) => run_completions(&shell),
         Some(Sub::Attach { id }) => Box::pin(tui::run(Settings::for_new_session(), std::env::current_dir()?, Some(id), tui::Open::Fresh, None)).await,
         Some(Sub::Update) => run_update().await,
         Some(Sub::Acp { action }) => run_acp(action).await,
@@ -2862,7 +3032,7 @@ fn run_sessions() -> BoxFut {
 }
 
 #[inline(never)]
-fn run_design_check(path: Option<String>, url: Option<String>) -> BoxFut {
+fn run_design_check(path: Option<String>, url: Option<String>, as_json: bool, all: bool) -> BoxFut {
     Box::pin(async move {
             let cwd = std::env::current_dir()?;
             let mut failed = false;
@@ -2872,7 +3042,11 @@ fn run_design_check(path: Option<String>, url: Option<String>) -> BoxFut {
                     anyhow::bail!("There is nothing at {}.", root.display());
                 }
                 let report = design_check::check(&root, &cwd);
-                println!("{}", design_check::render(&report));
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&design_check::render_json(&report))?);
+                } else {
+                    println!("{}", design_check::render_with_limit(&report, all));
+                }
                 failed |= design_check::has_must(&report);
             }
             if let Some(url) = url {
@@ -2886,6 +3060,366 @@ fn run_design_check(path: Option<String>, url: Option<String>) -> BoxFut {
             }
             Ok(())
     })
+}
+
+fn find_on_path(bin: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into()).split(';').map(str::to_string).collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let base = dir.join(bin);
+        if base.is_file() {
+            return Some(base.display().to_string());
+        }
+        for ext in &exts {
+            if !ext.is_empty() {
+                let cand = dir.join(format!("{bin}{ext}"));
+                if cand.is_file() {
+                    return Some(cand.display().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_doctor(as_json: bool) -> BoxFut {
+    Box::pin(async move {
+        let cwd = std::env::current_dir()?;
+        let home = settings::home_dir();
+        let home_ok = home.is_dir();
+        let hooks_res = hooks::Hooks::load();
+        let hooks_count = hooks_res.as_ref().map(|h| h.before_shell.len() + h.before_edit.len() + h.after_edit.len() + h.on_start.len() + h.on_subagent_start.len() + h.on_compact.len() + h.on_finish.len()).unwrap_or(0);
+        let mem_stats = memory::stats(&cwd);
+        let schedules = schedule::load();
+        let mcp_path = home.join("mcp.json");
+        let mcp_valid = !mcp_path.is_file() || std::fs::read_to_string(&mcp_path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).is_some();
+        let settings_path = home.join("settings.json");
+        let settings_valid = !settings_path.is_file() || std::fs::read_to_string(&settings_path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).is_some();
+        let local_models = std::fs::read_to_string(home.join("local_models.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("catalog").and_then(|c| c.as_array()).map(Vec::len))
+            .unwrap_or(0);
+        let tools_found = serde_json::json!({
+            "git": find_on_path("git"),
+            "node": find_on_path("node"),
+            "python": find_on_path("python").or_else(|| find_on_path("python3")),
+            "cargo": find_on_path("cargo"),
+            "ollama": find_on_path("ollama"),
+        });
+        let report = serde_json::json!({
+            "version": api::VERSION,
+            "cwd": cwd.display().to_string(),
+            "home": home.display().to_string(),
+            "home_exists": home_ok,
+            "executable": std::env::current_exe().ok().map(|p| p.display().to_string()),
+            "checks": {
+                "settings_json_valid": settings_valid,
+                "mcp_json_valid": mcp_valid,
+                "hooks_valid": hooks_res.is_ok(),
+                "hooks_count": hooks_count,
+                "hooks_error": hooks_res.as_ref().err(),
+                "memory_facts": mem_stats.total_facts,
+                "schedules_count": schedules.len(),
+                "schedules_paused_all": schedule::is_all_paused(),
+                "local_models_configured": local_models,
+            },
+            "runtime": tools_found,
+            "ok": settings_valid && mcp_valid && hooks_res.is_ok(),
+        });
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("LS Code Doctor — v{}", api::VERSION);
+            println!("  Home:       {} ({})", home.display(), if home_ok { "ok" } else { "not yet created" });
+            println!("  Workspace:  {}", cwd.display());
+            println!("  Settings:   {}", if settings_valid { "ok" } else { "INVALID JSON" });
+            println!("  MCP config: {}", if mcp_valid { "ok" } else { "INVALID JSON" });
+            match &hooks_res {
+                Ok(_) => println!("  Hooks:      ok ({hooks_count} configured)"),
+                Err(e) => println!("  Hooks:      ERROR — {e}"),
+            }
+            println!("  Memory:     {} facts ({} project, {} personal, {} user)", mem_stats.total_facts, mem_stats.project_count, mem_stats.personal_count, mem_stats.user_count);
+            println!("  Schedules:  {} tasks{}", schedules.len(), if schedule::is_all_paused() { " (ALL PAUSED)" } else { "" });
+            println!("  Local LLMs: {local_models} catalog entries");
+            for (k, v) in tools_found.as_object().unwrap() {
+                println!("  {:<10}  {}", k, v.as_str().unwrap_or("missing"));
+            }
+        }
+        if !report["ok"].as_bool().unwrap_or(false) {
+            std::process::exit(1);
+        }
+        Ok(())
+    })
+}
+
+fn run_prompt_size(as_json: bool, compact: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let settings = Settings::for_new_session();
+    let today = chrono::Local::now().format("%A, %B %-d, %Y").to_string();
+    let in_git = prompt::is_git_repo(&cwd);
+    let instr = prompt::discover_instructions(&cwd);
+    let base_sys = prompt::system_prompt_with(&cwd, settings.permission_mode, &today, in_git, None);
+    let instr_bytes: usize = instr.sources.iter().map(|s| s.chars).sum();
+    let mem = memory::prompt_section_for(&cwd, true);
+    let skills_list = skills::discover(&cwd, &settings);
+    let skills_text = skills::prompt_section(&skills_list);
+    let mut defs = tools::definitions(&api::Features::default(), settings.proxy_mode);
+    if compact {
+        catalog::defer_with_options(&mut defs, &std::collections::HashSet::new(), true);
+    }
+    let mut tool_rows: Vec<(String, usize)> = defs
+        .iter()
+        .map(|d| (d.name.clone(), serde_json::to_vec(d).map(|v| v.len()).unwrap_or(0)))
+        .collect();
+    tool_rows.sort_by(|a, b| b.1.cmp(&a.1));
+    let tool_bytes: usize = tool_rows.iter().map(|(_, b)| *b).sum();
+    let total_bytes = base_sys.len() + instr_bytes + mem.len() + skills_text.len() + tool_bytes;
+    let out = serde_json::json!({
+        "compact": compact,
+        "system_bytes": base_sys.len(),
+        "instructions_bytes": instr_bytes,
+        "memory_bytes": mem.len(),
+        "skills_bytes": skills_text.len(),
+        "tool_count": tool_rows.len(),
+        "tool_bytes": tool_bytes,
+        "total_bytes": total_bytes,
+        "est_tokens": total_bytes / 4,
+        "tools": tool_rows.iter().map(|(n, b)| serde_json::json!({"name": n, "bytes": b, "est_tokens": b / 4})).collect::<Vec<_>>(),
+    });
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Prompt size breakdown{}:", if compact { " (compact)" } else { "" });
+        println!("  System prompt: {:>7} bytes (~{} tok)", base_sys.len(), base_sys.len() / 4);
+        println!("  Instructions:  {:>7} bytes (~{} tok)", instr_bytes, instr_bytes / 4);
+        println!("  Memory:        {:>7} bytes (~{} tok)", mem.len(), mem.len() / 4);
+        println!("  Skills index:  {:>7} bytes (~{} tok)", skills_text.len(), skills_text.len() / 4);
+        println!("  Tools ({:>2}):    {:>7} bytes (~{} tok)", tool_rows.len(), tool_bytes, tool_bytes / 4);
+        println!("  Total:         {:>7} bytes (~{} tok)", total_bytes, total_bytes / 4);
+        println!("\nLargest tool schemas:");
+        for (n, b) in tool_rows.iter().take(12) {
+            println!("  {:<18} {:>6} bytes (~{} tok)", n, b, b / 4);
+        }
+    }
+    Ok(())
+}
+
+fn run_memory_cli(action: Option<&str>, args: &[String], scope_raw: Option<&str>, dry_run: bool, stale_days: Option<u64>, as_json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let scope = memory::Scope::from_str(scope_raw.unwrap_or("project"));
+    let explicit = scope_raw.and_then(memory::Scope::parse_opt);
+    match action.unwrap_or("list").to_ascii_lowercase().as_str() {
+        "list" | "ls" => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "project": memory::facts(memory::Scope::Project, &cwd),
+                    "personal": memory::facts(memory::Scope::Personal, &cwd),
+                    "user": memory::facts(memory::Scope::UserProfile, &cwd),
+                    "stats": memory::stats(&cwd),
+                }))?);
+            } else {
+                println!("{}", memory::format_all(&cwd));
+            }
+        }
+        "add" => {
+            let fact = args.join(" ");
+            let added = memory::add(scope, &cwd, &fact).map_err(anyhow::Error::msg)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "added": added, "scope": scope.label()}))?);
+            } else {
+                println!("{}", if added { format!("Saved to {} memory.", scope.label()) } else { "Already saved.".into() });
+            }
+        }
+        "edit" | "update" => {
+            let n: usize = args.first().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("Usage: lscode memory edit <number> <new fact>"))?;
+            let fact = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
+            let msg = memory::update_by_number(scope, &cwd, n, &fact).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "message": msg}))?); } else { println!("{msg}"); }
+        }
+        "forget" | "rm" | "remove" => {
+            let needle = args.join(" ");
+            let gone = if let Ok(n) = needle.trim().parse::<usize>() {
+                memory::forget(scope, &cwd, n).map_err(anyhow::Error::msg)?
+            } else {
+                memory::forget_matching(scope, &cwd, &needle).map_err(anyhow::Error::msg)?
+            };
+            if as_json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "removed": gone}))?); } else { println!("Forgot: {gone}"); }
+        }
+        "search" => {
+            let q = args.join(" ");
+            let hits = memory::search_ranked(&cwd, &q, explicit, None, 15);
+            if as_json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"hits": hits}))?); }
+            else if hits.is_empty() { println!("No saved memories matched \"{q}\"."); }
+            else { println!("{}", memory::format_hits(&hits)); }
+        }
+        "curate" => {
+            let opts = memory::CurateOptions { dry_run, stale_days, ..Default::default() };
+            let r = match explicit {
+                Some(sc) => memory::curate(sc, &cwd, &opts),
+                None => memory::curate_all(&cwd, &opts),
+            }.map_err(anyhow::Error::msg)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("Memory curation{}: {} → {} facts ({} merged, {} pruned).", if r.dry_run { " (dry run)" } else { "" }, r.before, r.after, r.merged, r.pruned);
+                for a in &r.actions { println!("  - {a}"); }
+            }
+        }
+        "stats" | "reindex" => {
+            let st = if action == Some("reindex") { memory::reindex_all(&cwd).map_err(anyhow::Error::msg)? } else { memory::stats(&cwd) };
+            if as_json { println!("{}", serde_json::to_string_pretty(&st)?); }
+            else { println!("{} total ({} project, {} personal, {} user) · {} terms · {} tagged", st.total_facts, st.project_count, st.personal_count, st.user_count, st.indexed_terms, st.tagged_facts); }
+        }
+        other => bail!("Unknown memory action \"{other}\". Use: list, add, edit, forget, search, curate, stats, reindex."),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_schedule_cli(action: Option<&str>, args: &[String], when_arg: Option<&str>, task_arg: Option<&str>, script_arg: Option<&str>, name: Option<&str>, tz: Option<&str>, mode_arg: Option<&str>, max_runs: Option<u32>, off: bool, as_json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let parse_timing = |raw: &str| -> Result<schedule::When> {
+        let t = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() == 5 && !matches!(parts[0].to_ascii_lowercase().as_str(), "every" | "daily" | "weekdays" | "once" | "in" | "at" | "cron") {
+            let exp = schedule::expand_cron_macro(t).to_string();
+            schedule::parse_cron_expr(&exp).map_err(anyhow::Error::msg)?;
+            return Ok(schedule::When::Cron { expr: exp, tz: tz.map(str::to_string) });
+        }
+        schedule::parse_when(&parts).map(|(w, _)| w).map_err(anyhow::Error::msg)
+    };
+    match action.unwrap_or("list").to_ascii_lowercase().as_str() {
+        "list" | "ls" => {
+            if as_json { println!("{}", serde_json::to_string_pretty(&schedule::view_json())?); }
+            else {
+                if schedule::is_all_paused() { println!("WARNING: All scheduled tasks are globally paused (run `lscode schedule resume-all`).\n"); }
+                println!("{}", schedule::describe());
+            }
+        }
+        "add" => {
+            let when_s = when_arg.ok_or_else(|| anyhow!("Pass --when (e.g. \"daily 09:00\", \"every 30m\", or \"0 9 * * 1-5\")."))?;
+            let timing = parse_timing(when_s)?;
+            let mode = match mode_arg { Some(m) => parse_mode(m)?, None => PermissionMode::Ask };
+            let task = task_arg.unwrap_or("");
+            let opts = schedule::JobOptions {
+                name: name.unwrap_or("").to_string(),
+                timezone: tz.map(str::to_string),
+                script: script_arg.map(str::to_string),
+                max_runs,
+                off,
+                ..Default::default()
+            };
+            let job = schedule::add_with_options(timing, &cwd, task, mode, opts).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&job)?); }
+            else { println!("Scheduled {} ({}): {}", job.id, schedule::describe_when(&job.when), if job.script.is_some() { "script watchdog" } else { "LLM task" }); }
+        }
+        "edit" | "update" => {
+            let id = args.first().ok_or_else(|| anyhow!("Usage: lscode schedule edit <id|number> [--name ...] [--when ...] [--task ...] [--script ...] [--max-runs N]"))?;
+            let timing = match when_arg { Some(w) => Some(parse_timing(w)?), None => None };
+            let mode = match mode_arg { Some(m) => Some(parse_mode(m)?), None => None };
+            let patch = schedule::JobPatch {
+                name: name.map(str::to_string),
+                when: timing,
+                task: task_arg.map(str::to_string),
+                script: script_arg.map(|s| if s.is_empty() { None } else { Some(s.to_string()) }),
+                timezone: tz.map(|s| if s.is_empty() { None } else { Some(s.to_string()) }),
+                mode,
+                max_runs: max_runs.map(Some),
+                ..Default::default()
+            };
+            let job = schedule::update_by_id(id, patch).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&job)?); } else { println!("Updated {} in place.", job.id); }
+        }
+        "enable" | "resume" => {
+            let id = args.first().ok_or_else(|| anyhow!("Specify a schedule ID or number."))?;
+            let job = schedule::set_enabled(id, true).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&job)?); } else { println!("Enabled {}.", job.id); }
+        }
+        "disable" | "pause" => {
+            let id = args.first().ok_or_else(|| anyhow!("Specify a schedule ID or number."))?;
+            let job = schedule::set_enabled(id, false).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&job)?); } else { println!("Paused {}.", job.id); }
+        }
+        "remove" | "rm" | "delete" => {
+            let id = args.first().ok_or_else(|| anyhow!("Specify a schedule ID or number."))?;
+            let job = schedule::remove_by_id(id).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "removed": job.id}))?); } else { println!("Removed {}.", job.id); }
+        }
+        "run" => {
+            let id = args.first().ok_or_else(|| anyhow!("Specify a schedule ID or number."))?;
+            let job = schedule::run_now_by_id(id).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "queued": job.id}))?); } else { println!("Queued {} to run now.", job.id); }
+        }
+        "runs" => {
+            let id = args.first().ok_or_else(|| anyhow!("Specify a schedule ID or number."))?;
+            let jobs = schedule::load();
+            let job = jobs.iter().find(|j| j.id == id.trim()).or_else(|| id.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| jobs.get(i))).ok_or_else(|| anyhow!("No schedule matching \"{id}\"."))?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&job.recent_runs)?); }
+            else if job.recent_runs.is_empty() { println!("No runs recorded yet for {}.", job.id); }
+            else { for r in &job.recent_runs { println!("  at={} status={} attempt={} duration={}ms — {}", r.at, r.status, r.attempt, r.duration_ms, r.summary); } }
+        }
+        "pause-all" => {
+            schedule::set_all_paused(true).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "paused_all": true}))?); } else { println!("Paused all scheduled tasks."); }
+        }
+        "resume-all" => {
+            schedule::set_all_paused(false).map_err(anyhow::Error::msg)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "paused_all": false}))?); } else { println!("Resumed scheduled tasks."); }
+        }
+        other => bail!("Unknown schedule action \"{other}\". Use: list, add, edit, enable, disable, remove, run, runs, pause-all, resume-all."),
+    }
+    Ok(())
+}
+
+fn run_hooks_cli(action: Option<&str>, as_json: bool) -> Result<()> {
+    let path = hooks::Hooks::path();
+    match action.unwrap_or("list").to_ascii_lowercase().as_str() {
+        "path" => { println!("{}", path.display()); Ok(()) }
+        "validate" | "list" | "ls" => match hooks::Hooks::load() {
+            Ok(h) => {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true, "path": path.display().to_string(),
+                        "before_shell": h.before_shell, "before_edit": h.before_edit, "after_edit": h.after_edit,
+                        "on_start": h.on_start, "on_subagent_start": h.on_subagent_start,
+                        "on_compact": h.on_compact, "on_finish": h.on_finish,
+                    }))?);
+                } else {
+                    println!("Hooks file: {}", path.display());
+                    for (k, v) in [("before_shell", &h.before_shell), ("before_edit", &h.before_edit), ("after_edit", &h.after_edit), ("on_start", &h.on_start), ("on_subagent_start", &h.on_subagent_start), ("on_compact", &h.on_compact), ("on_finish", &h.on_finish)] {
+                        println!("  {k} ({}): {}", v.len(), if v.is_empty() { "none".into() } else { v.join(" | ") });
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => bail!("{e}"),
+        },
+        other => bail!("Unknown hooks action \"{other}\". Use: list, path, validate."),
+    }
+}
+
+fn run_completions(shell: &str) -> Result<()> {
+    let cmds = "app acp attach channels completions crew design-check doctor help hooks instructions isolate local login logout lsp marketplace mcp mcp-serve memory plugins prompt-size providers reference rules schedule search serve sessions skills sound stats subscriptions team tool update whoami workflows";
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "bash" => println!("_lscode_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _lscode_completions lscode"),
+        "zsh" => println!("#compdef lscode\n_lscode() {{\n  local -a cmds\n  cmds=({cmds})\n  _describe 'command' cmds\n}}\ncompdef _lscode lscode"),
+        "fish" => {
+            for c in cmds.split_whitespace() {
+                println!("complete -c lscode -n '__fish_use_subcommand' -a '{c}'");
+            }
+        }
+        "powershell" | "pwsh" => {
+            let quoted: Vec<String> = cmds.split_whitespace().map(|c| format!("'{c}'")).collect();
+            println!("Register-ArgumentCompleter -Native -CommandName lscode -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  @({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}", quoted.join(", "));
+        }
+        other => bail!("Unsupported shell \"{other}\". Choose: bash, zsh, fish, powershell."),
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -3027,11 +3561,34 @@ fn run_session_entry(cli: Cli) -> BoxFut {
     Box::pin(async move {
     // A model named on the command line is the user's word for this run, also over what a resumed session had.
     let asked_model = cli.model.clone();
+    let is_bare = cli.bare;
+    let is_safe = cli.safe_mode || cli.bare;
+    let use_worktree = cli.worktree;
+    let add_dirs = cli.add_dir;
+    let usage_file = cli.usage_file;
+    let fallback_models: Vec<String> = cli
+        .fallback_model
+        .map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    let tools_only: Option<Vec<String>> = cli.tools.and_then(|s| {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("default") { None }
+        else if t.is_empty() { Some(Vec::new()) }
+        else { Some(t.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()) }
+    });
+    let tools_auto_allow: Vec<String> = cli.allowed_tools.into_iter().flat_map(|s| s.split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>()).filter(|x| !x.is_empty()).collect();
+    let tools_deny: Vec<String> = cli.disallowed_tools.into_iter().flat_map(|s| s.split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>()).filter(|x| !x.is_empty()).collect();
+    let compact_tools = cli.compact_tools || cli.bare;
+    let no_persist = cli.no_session_persistence;
+    let sys_override = cli.system_prompt;
+    let sys_append = cli.append_system_prompt;
+    let autocompact_raw = cli.autocompact;
+    let subagent_depth = cli.subagent_depth;
     let (mode, model, effort, short, budget, no_guard) = (cli.mode, cli.model, cli.effort, cli.short, cli.budget, cli.no_guard);
     // Worked out inside each branch, so that with -p a wrong --mode is reported the way the
     // script asked for (as a result object), not only as a line on standard error.
     let session_settings = move || -> Result<(Settings, std::path::PathBuf)> {
-        let mut settings = Settings::for_new_session();
+        let mut settings = if is_safe { Settings::default() } else { Settings::for_new_session() };
         if let Some(m) = &mode {
             settings.permission_mode = parse_mode(m)?;
         }
@@ -3051,6 +3608,24 @@ fn run_session_entry(cli: Cli) -> BoxFut {
         if no_guard {
             settings.guard_off = true;
         }
+        settings.fallback_models = fallback_models;
+        settings.safe_mode = is_safe;
+        settings.no_persist = no_persist;
+        settings.compact_tools = compact_tools;
+        settings.tools_only = tools_only;
+        settings.tools_deny = tools_deny;
+        settings.tools_auto_allow = tools_auto_allow;
+        settings.system_prompt_override = sys_override;
+        settings.system_prompt_append = sys_append;
+        settings.subagent_max_depth = subagent_depth;
+        if let Some(ac) = autocompact_raw {
+            let t = ac.trim().to_ascii_lowercase();
+            if !t.is_empty() && t != "auto" {
+                let parsed: u64 = t.parse().map_err(|_| anyhow!("--autocompact expects \"auto\" or a token integer (got \"{ac}\")."))?;
+                if parsed == 0 { bail!("--autocompact token threshold must be positive."); }
+                settings.compact_at_tokens = Some(parsed);
+            }
+        }
         Ok((settings, std::env::current_dir()?))
     };
 
@@ -3059,8 +3634,28 @@ fn run_session_entry(cli: Cli) -> BoxFut {
             let format = Output::parse(cli.output.as_deref())?;
             let began = std::time::Instant::now();
             let goal = cli.goal;
+            let usage_file_ref = usage_file.clone();
             let outcome = async {
-                let (settings, cwd) = session_settings()?;
+                let (mut settings, mut cwd) = session_settings()?;
+                let mut temp_tree: Option<worktree::Tree> = None;
+                if use_worktree {
+                    let snap = worktree::Base::prepare(&cwd).await.map_err(anyhow::Error::msg)?;
+                    let t = worktree::Tree::create_from(&snap).await.map_err(anyhow::Error::msg)?;
+                    cwd = t.cwd.clone();
+                    temp_tree = Some(t);
+                }
+                for (i, dir) in add_dirs.iter().enumerate() {
+                    if !dir.is_dir() {
+                        bail!("--add-dir path is not a folder: {}", dir.display());
+                    }
+                    let alias = format!("add-dir-{i}");
+                    let _ = pilots::reference(&cwd, Some(alias.clone()), Some(dir.clone()), false);
+                    let note = format!("Additional read-only directory attached as reference `{alias}`: {}", dir.display());
+                    settings.system_prompt_append = Some(match settings.system_prompt_append.take() {
+                        Some(prev) => format!("{prev}\n{note}"),
+                        None => note,
+                    });
+                }
                 // A task piped in: lscode -p - < task.txt
                 let task = if task.trim() == "-" { read_task()? } else { task };
                 if task.trim().is_empty() {
@@ -3081,13 +3676,18 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                     task.push_str(&format!("\nReturn only JSON matching this schema, without Markdown:\n{schema}"));
                 }
                 // Never launch unrelated subscription CLIs (e.g. kimi/claude/codex/gemini) in the
-                // background during a headless `-p` run; disk cache is loaded, and `detect_all`
-                // runs below only if the requested model itself is an uncached `sub:*` model.
-                let mut s = connect_with_options(false).await?;
-                // When `-p` explicitly targets a `sub:*` model (or default model is `sub:*`) and
-                // subscription detection hasn't populated the disk cache yet, detect synchronously
-                // before rejecting the model.
+                // background during a headless `-p` run; also skip LessStrict cloud HTTP/keychain
+                // lookups when `--bare`, `LSCODE_OFFLINE=1`, or `--model local:*` is requested so
+                // local-only runs stay fast and never inject cloud-only tool schemas.
                 let want_model = asked_model.as_deref().or(settings.model_main.as_deref());
+                let skip_cloud = is_bare
+                    || std::env::var_os("LSCODE_OFFLINE").is_some()
+                    || want_model.is_some_and(local::is_local_id);
+                let mut s = if skip_cloud {
+                    connect_offline(!is_bare)?
+                } else {
+                    connect_with_options(false).await?
+                };
                 if want_model.is_some_and(subscriptions::is_subscription_id)
                     && !want_model.is_some_and(|m| s.models.iter().any(|x| x.id == m))
                 {
@@ -3108,7 +3708,11 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                     }
                     bail!("{}", providers::gone(m));
                 }
-                headless(s, settings, cwd, task, goal, format, contract.map(|(_,v)|v),cli.repair_output,cli.metrics.as_deref()).await
+                let res = headless(s, settings, cwd, task, goal, format, contract.map(|(_,v)|v), cli.repair_output, cli.metrics.as_deref(), usage_file_ref.as_deref()).await;
+                if let Some(t) = temp_tree {
+                    t.remove().await;
+                }
+                res
             }
             .await;
             let status = match outcome {
@@ -3129,6 +3733,13 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                     if format != Output::Text {
                         let got = Gathered { errors: vec![e.to_string()], ..Default::default() };
                         put(&format!("{}\n", got.result(status, "", began.elapsed().as_secs_f64())));
+                    }
+                    if let Some(ref up) = usage_file {
+                        let _ = std::fs::write(up, serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": false, "status": status, "error": e.to_string(),
+                            "seconds": (began.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                            "cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "requests": 0,
+                        })).unwrap_or_default());
                     }
                     status
                 }
@@ -3328,7 +3939,8 @@ impl Gathered {
 /// `lscode -p "task"`: no screen to ask on, so anything that would need a yes is refused unless the
 /// mode already allows it. Returns the word for how it ended (see `exit_code`); by then the result
 /// has been printed.
-async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, task: String, goal: bool, format: Output, validator: Option<jsonschema::Validator>, repair:bool, metrics:Option<&std::path::Path>) -> Result<&'static str> {
+#[allow(clippy::too_many_arguments)]
+async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, task: String, goal: bool, format: Output, validator: Option<jsonschema::Validator>, repair:bool, metrics:Option<&std::path::Path>, usage_file:Option<&std::path::Path>) -> Result<&'static str> {
     let text = format == Output::Text;
     // With json the steps still go to standard error, where a script's output is not; a stream has them as lines.
     let quiet = format == Output::StreamJson;
@@ -3398,6 +4010,23 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
                     Ok(v)=>{if text {out!(&format!("{v}\n"));}got.structured=Some(v);}
                     Err(e)=>{say!("{e}");got.errors.push(e);status="invalid_output";}
                 }
+            }
+            if let Some(up) = usage_file {
+                let u = got.usage.as_ref().cloned().unwrap_or_default().measured();
+                let mut report = serde_json::json!({
+                    "ok": status == "done",
+                    "status": status,
+                    "model": model,
+                    "seconds": (began.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                    "steps": got.steps.len(),
+                    "errors": got.errors,
+                    "verified": agent::Proof::verified(status, &got.checks),
+                });
+                report.as_object_mut().unwrap().extend(u.as_object().unwrap().clone());
+                if let Some(parent) = up.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(up, serde_json::to_string_pretty(&report)?)?;
             }
             if let Some(path)=metrics{
                 use std::io::Write;

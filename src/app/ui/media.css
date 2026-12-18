@@ -1,7 +1,7 @@
 /* Rich inline local file links, embedded PDF/Video/Audio/Image viewer cards, and fullscreen lightbox. */
 
 /* ---------- Inline file link pill inside markdown prose ---------- */
-.msg-ai a.file-link {
+.msg-ai :is(a, button).file-link {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -12,32 +12,34 @@
   border: 1px solid var(--line);
   color: var(--ink);
   text-decoration: none;
+  font-family: inherit;
   font-weight: 550;
   font-size: 0.92em;
   line-height: 1.45;
   vertical-align: baseline;
+  cursor: pointer;
   transition: border-color 0.14s var(--ease), background 0.14s var(--ease), transform 0.1s var(--ease);
 }
-.msg-ai a.file-link:hover {
+.msg-ai :is(a, button).file-link:hover {
   background: var(--bg-4);
   border-color: var(--line-strong);
   text-decoration: none;
 }
-.msg-ai a.file-link .fl-tag {
+.msg-ai :is(a, button).file-link .fl-tag {
   display: inline-block;
   padding: 1px 5px;
   border-radius: 4px;
-  font: 700 10px/1.35 var(--mono);
+  font: 700 11px/1.35 var(--mono);
   letter-spacing: 0.04em;
   background: var(--accent-soft);
   color: var(--accent);
 }
-.msg-ai a.file-link.fl-pdf .fl-tag { background: rgba(255, 114, 102, 0.16); color: #ff857a; }
-.msg-ai a.file-link.fl-video .fl-tag { background: var(--plum-soft); color: var(--plum); }
-.msg-ai a.file-link.fl-audio .fl-tag { background: var(--accent-soft); color: var(--accent); }
-.msg-ai a.file-link.fl-image .fl-tag { background: var(--ok-soft); color: var(--ok); }
-.msg-ai a.file-link.fl-html .fl-tag { background: var(--info-soft); color: var(--info); }
-.msg-ai a.file-link.fl-missing { opacity: 0.72; border-style: dashed; }
+.msg-ai :is(a, button).file-link.fl-pdf .fl-tag { background: rgba(255, 114, 102, 0.16); color: #ff857a; }
+.msg-ai :is(a, button).file-link.fl-video .fl-tag { background: var(--plum-soft); color: var(--plum); }
+.msg-ai :is(a, button).file-link.fl-audio .fl-tag { background: var(--accent-soft); color: var(--accent); }
+.msg-ai :is(a, button).file-link.fl-image .fl-tag { background: var(--ok-soft); color: var(--ok); }
+.msg-ai :is(a, button).file-link.fl-html .fl-tag { background: var(--info-soft); color: var(--info); }
+.msg-ai :is(a, button).file-link.fl-missing { opacity: 0.72; border-style: dashed; }
 
 /* ---------- Deliverable / Media Card Tray ---------- */
 .fc-tray {
@@ -260,7 +262,7 @@
   padding: 7px 11px;
   flex-wrap: wrap;
 }
-.fc-ref-tag { font-size: 9.5px; padding: 1px 5px; }
+.fc-ref-tag { font-size: 11px; padding: 1px 5px; }
 .fc-ref-mid {
   flex: 1 1 220px;
   min-width: 0;
@@ -356,7 +358,7 @@
   height: 430px;
   overflow: hidden;
   background: #1a1822;
-  transition: height 0.2s var(--ease);
+  transition: opacity 0.2s var(--ease);
 }
 .fc-pdf-wrap.tall { height: 740px; }
 .fc-pdf-frame {
@@ -615,7 +617,7 @@
 }
 
 /* ---------- Light theme polish ---------- */
-:root[data-theme="light"] .msg-ai a.file-link.fl-pdf .fl-tag,
+:root[data-theme="light"] .msg-ai :is(a, button).file-link.fl-pdf .fl-tag,
 :root[data-theme="light"] .fc-k-pdf {
   background: rgba(204, 51, 43, 0.1);
   color: #bd2d24;

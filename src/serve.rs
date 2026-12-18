@@ -1195,6 +1195,8 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 deliver_to: body.get("deliver_to").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
                 on_success: body.get("on_success").and_then(|v| serde_json::from_value(v.clone()).ok()),
                 on_failure: body.get("on_failure").and_then(|v| serde_json::from_value(v.clone()).ok()),
+                script: body.get("script").and_then(Value::as_str).map(str::to_string),
+                max_runs: body.get("max_runs").and_then(Value::as_u64).map(|n| n as u32),
                 // `"enabled": false` was not looked at: a task made to be switched on later was on at once.
                 off: body.get("enabled").and_then(Value::as_bool) == Some(false),
             };
@@ -1209,10 +1211,55 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                 Ok(v) => v,
                 Err((c, m)) => return (c, json!({ "error": m })),
             };
-            let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            match crate::schedule::set_enabled(id, enabled) {
+            let has_edit_fields = ["name", "when", "cron", "task", "prompt", "script", "timezone", "model", "effort", "mode", "max_retries", "max_runs"]
+                .iter()
+                .any(|k| body.get(*k).is_some());
+            if !has_edit_fields {
+                let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                return match crate::schedule::set_enabled(id, enabled) {
+                    Ok(job) => (200, json!({ "ok": true, "schedule": job })),
+                    Err(e) => (404, json!({ "error": e })),
+                };
+            }
+            let when = if let Some(cron_expr) = body.get("cron").and_then(Value::as_str).map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').trim()).filter(|s| !s.is_empty()) {
+                let tz = body.get("timezone").and_then(Value::as_str).map(str::to_string);
+                let expanded = crate::schedule::expand_cron_macro(cron_expr).to_string();
+                if let Err(e) = crate::schedule::parse_cron_expr(&expanded) {
+                    return (400, json!({ "error": e }));
+                }
+                Some(crate::schedule::When::Cron { expr: expanded, tz })
+            } else if let Some(when_str) = body.get("when").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let words: Vec<&str> = when_str.split_whitespace().collect();
+                match crate::schedule::parse_when(&words) {
+                    Ok((w, _)) => Some(w),
+                    Err(e) => return (400, json!({ "error": e })),
+                }
+            } else if let Some(w_val) = body.get("when").filter(|v| v.is_object()) {
+                match serde_json::from_value::<crate::schedule::When>(w_val.clone()) {
+                    Ok(w) => Some(w),
+                    Err(e) => return (400, json!({ "error": format!("Invalid when: {e}") })),
+                }
+            } else {
+                None
+            };
+            let opt_str = |k: &str| body.get(k).map(|v| v.as_str().map(str::to_string));
+            let patch = crate::schedule::JobPatch {
+                name: body.get("name").and_then(Value::as_str).map(str::to_string),
+                when,
+                task: body.get("task").or_else(|| body.get("prompt")).and_then(Value::as_str).map(str::to_string),
+                script: opt_str("script"),
+                mode: body.get("mode").and_then(Value::as_str).and_then(PermissionMode::from_arg),
+                timezone: opt_str("timezone"),
+                model: opt_str("model"),
+                effort: opt_str("effort"),
+                max_retries: body.get("max_retries").and_then(Value::as_u64).map(|n| n as u32),
+                max_runs: body.get("max_runs").map(|v| v.as_u64().map(|n| n as u32)),
+                enabled: body.get("enabled").and_then(Value::as_bool),
+            };
+            match crate::schedule::update_by_id(id, patch) {
                 Ok(job) => (200, json!({ "ok": true, "schedule": job })),
-                Err(e) => (404, json!({ "error": e })),
+                Err(e) if e.contains("No scheduled task") => (404, json!({ "error": e })),
+                Err(e) => (400, json!({ "error": e })),
             }
         }
         ("DELETE", p) if p.starts_with("/v1/schedules/") && !p["/v1/schedules/".len()..].contains('/') => {
@@ -1286,6 +1333,32 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                     Err(e) => (500, json!({ "error": e })),
                 },
                 other => (400, json!({ "error": format!("Unknown memory action \"{other}\".") })),
+            }
+        }
+        ("POST", "/v1/memory/curate") => {
+            let body = if req.body.is_empty() {
+                json!({})
+            } else {
+                match parse_json_body(&req.body) {
+                    Ok(v) => v,
+                    Err((c, m)) => return (c, json!({ "error": m })),
+                }
+            };
+            let cwd = effective_cwd(state, &req.query, Some(&body));
+            let scope = body.get("scope").and_then(Value::as_str).and_then(crate::memory::Scope::parse_opt);
+            let opts = crate::memory::CurateOptions {
+                dry_run: body.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+                min_similarity: body.get("min_similarity").and_then(Value::as_f64),
+                stale_days: body.get("stale_days").and_then(Value::as_u64),
+                max_prune_importance: body.get("max_prune_importance").and_then(Value::as_u64).map(|v| v as u8),
+            };
+            let res = match scope {
+                Some(sc) => crate::memory::curate(sc, &cwd, &opts),
+                None => crate::memory::curate_all(&cwd, &opts),
+            };
+            match res {
+                Ok(report) => (200, json!({ "ok": true, "report": report })),
+                Err(e) => (500, json!({ "error": e })),
             }
         }
         ("POST", "/v1/memory/search") => {
@@ -1852,7 +1925,7 @@ pub fn openapi_spec() -> Value {
             "post": op("Create a scheduled task (5-field cron, retries, delivery, chaining)", false, vec![], Some(("CreateScheduleRequest", true)), "201", "Created schedule", ref_s("ScheduleResponse"))
         })),
         ("/v1/schedules/{id}", json!({
-            "patch": op("Enable/pause a scheduled task", false, p_id(), Some(("ToggleRequest", true)), "200", "Updated schedule", ref_s("OkResponse")),
+            "patch": op("Edit a scheduled task in place or enable/pause it", false, p_id(), Some(("ToggleRequest", true)), "200", "Updated schedule", ref_s("OkResponse")),
             "delete": op("Remove a scheduled task", false, p_id(), None, "200", "Deleted schedule", ref_s("OkResponse"))
         })),
         ("/v1/schedules/{id}/run", json!({ "post": op("Trigger a scheduled task immediately", false, p_id(), None, "200", "Schedule triggered", ref_s("OkResponse")) })),
@@ -1861,6 +1934,7 @@ pub fn openapi_spec() -> Value {
             "post": op("Add, update, forget, or reindex memory facts", false, vec![], Some(("MemoryActionRequest", true)), "200", "Memory mutation result", ref_s("JsonObject"))
         })),
         ("/v1/memory/search", json!({ "post": op("BM25 ranked full-text search across persistent memory", false, vec![], Some(("MemorySearchRequest", true)), "200", "Search results", ref_s("JsonObject")) })),
+        ("/v1/memory/curate", json!({ "post": op("Deduplicate near-duplicate memory facts and optionally prune stale entries", false, vec![], Some(("CwdRequest", false)), "200", "Curation report", ref_s("JsonObject")) })),
         ("/v1/skills", json!({ "get": op("List installed skills and telemetry", false, p_cwd(), None, "200", "Installed skills", ref_s("JsonObject")) })),
         ("/v1/skills/audit", json!({ "post": op("Run automatic skill maintenance audit (duplicates, stale, failures)", false, vec![], Some(("CwdRequest", false)), "200", "Audit report", ref_s("JsonObject")) })),
         ("/v1/skills/consolidate", json!({ "post": op("Consolidate two overlapping custom skills", false, vec![], Some(("SkillConsolidateRequest", true)), "200", "Consolidation result", ref_s("JsonObject")) })),

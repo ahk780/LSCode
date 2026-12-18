@@ -228,6 +228,39 @@ pub struct Settings {
     /// tool, and shares one browser window with the other robots.
     #[serde(skip)]
     pub seat: Option<crate::crew::Seat>,
+    /// Ordered fallback models tried when the main model fails with a retryable/unavailable error.
+    #[serde(skip)]
+    pub fallback_models: Vec<String>,
+    /// Minimal/safe execution mode (never saved): skips hooks, plugins, MCP, custom agents, skills, memory and rules.
+    #[serde(skip)]
+    pub safe_mode: bool,
+    /// When true (never saved), never writes the session transcript to disk.
+    #[serde(skip)]
+    pub no_persist: bool,
+    /// When true (never saved), defers secondary built-in tools behind `tool_search`.
+    #[serde(skip)]
+    pub compact_tools: bool,
+    /// Optional explicit allowlist of tool names (`--tools`; empty list disables all tools).
+    #[serde(skip)]
+    pub tools_only: Option<Vec<String>>,
+    /// Tool names excluded from this session (`--disallowed-tools`).
+    #[serde(skip)]
+    pub tools_deny: Vec<String>,
+    /// Tool names/patterns auto-approved for this session (`--allowed-tools`).
+    #[serde(skip)]
+    pub tools_auto_allow: Vec<String>,
+    /// Optional full replacement system prompt (`--system-prompt`).
+    #[serde(skip)]
+    pub system_prompt_override: Option<String>,
+    /// Optional text appended to the system prompt (`--append-system-prompt`).
+    #[serde(skip)]
+    pub system_prompt_append: Option<String>,
+    /// Optional explicit auto-compaction trigger in tokens (`--autocompact <tokens>`).
+    #[serde(skip)]
+    pub compact_at_tokens: Option<u64>,
+    /// Maximum nesting depth for research subagents (`task` inside `task`, default 2).
+    #[serde(skip)]
+    pub subagent_max_depth: Option<u8>,
 }
 
 /// When the saved proxy is used. It only ever applies inside LS Code: its own connections and the

@@ -578,17 +578,41 @@ let drawPart = function (key, box) {
   } else if (key === "mcp") {
     drawMcpSection(box, d || { servers: [], catalog: [] });
   } else if (key === "memory") {
-    para(box, "3-tier persistent memory LS Code keeps between conversations. The AI can read, update, and search these; you can edit them here too.");
-    for (const [scope, title, ph] of [
-      ["project", "About this project (.lscode/memory.md)", "Tests run with cargo test"],
-      ["personal", "Personal memory (global facts & workflows)", "Always explain database migrations first"],
-      ["user", "User profile (USER.md — role, stack & preferences)", "Senior Rust & TypeScript engineer; prefers concise diffs"],
-    ]) {
-      box.appendChild(el("div", "sub", title));
-      (d[scope] || []).forEach((f, i) => line(box, f, "", button("Forget", () => act("memory_forget", { scope, number: i + 1 }))));
-      if (!(d[scope] || []).length) para(box, "Nothing yet.");
-      box.appendChild(button("Add a fact…", () => form(`Remember (${title.split(" (")[0]})`, [{ key: "fact", label: "One sentence", placeholder: ph }], "Remember", (v) => { if (!v.fact.trim()) return false; act("memory_add", { scope, fact: v.fact.trim() }); })));
-    }
+    para(box, "3-tier persistent memory LS Code keeps between conversations. The AI can read, update, curate, and search these; you can edit and deduplicate them here too.");
+    const memBar = el("div", "rule-head-acts");
+    const memFilter = el("input", "find");
+    memFilter.type = "search";
+    memFilter.placeholder = "Filter saved facts…";
+    memFilter.setAttribute("aria-label", "Filter saved facts");
+    memFilter.value = S.memFilter || "";
+    const listWrap = el("div", "");
+    const renderMem = () => {
+      const q = (memFilter.value || "").trim().toLowerCase();
+      S.memFilter = memFilter.value || "";
+      listWrap.innerHTML = "";
+      for (const [scope, title, ph] of [
+        ["project", "About this project (.lscode/memory.md)", "Tests run with cargo test"],
+        ["personal", "Personal memory (global facts & workflows)", "Always explain database migrations first"],
+        ["user", "User profile (USER.md — role, stack & preferences)", "Senior Rust & TypeScript engineer; prefers concise diffs"],
+      ]) {
+        const all = d[scope] || [];
+        const shown = all.map((f, i) => [f, i]).filter(([f]) => !q || String(f).toLowerCase().includes(q));
+        listWrap.appendChild(el("div", "sub", `${title} (${q ? `${shown.length}/${all.length}` : all.length})`));
+        shown.forEach(([f, i]) => line(
+          listWrap,
+          f,
+          "",
+          button("Edit", () => form(`Edit fact (${scope})`, [{ key: "fact", label: "One sentence", value: f }], "Save", (v) => { if (!v.fact.trim()) return false; act("memory_edit", { scope, number: i + 1, fact: v.fact.trim() }); })),
+          button("Forget", () => act("memory_forget", { scope, number: i + 1 }))
+        ));
+        if (!shown.length) para(listWrap, q ? "No matching facts." : "Nothing yet.");
+        listWrap.appendChild(button("Add a fact…", () => form(`Remember (${title.split(" (")[0]})`, [{ key: "fact", label: "One sentence", placeholder: ph }], "Remember", (v) => { if (!v.fact.trim()) return false; act("memory_add", { scope, fact: v.fact.trim() }); })));
+      }
+    };
+    memFilter.addEventListener("input", renderMem);
+    memBar.append(memFilter, button("Curate & deduplicate", () => act("memory_curate", { dry_run: false })));
+    box.append(memBar, listWrap);
+    renderMem();
   } else if (key === "rules") {
     const uRules = (d && Array.isArray(d.user)) ? d.user : [];
     const pRules = (d && Array.isArray(d.project)) ? d.project : [];
@@ -705,18 +729,31 @@ let drawPart = function (key, box) {
     ], "Save", (v) => { act("db_add", v); })));
   } else if (key === "schedules") {
     const items = Array.isArray(d) ? d : [];
-    para(box, "Autonomous background tasks with standard 5-field cron, timezones, retries, targeted channel delivery, and workflow/Crew chaining.");
+    const pausedAll = items.some((j) => j.paused_all === true);
+    para(box, "Autonomous background tasks with standard 5-field cron, DST-aware timezones, retries, zero-token script watchdogs, max runs, and in-place editing.");
+    if (pausedAll) para(box, "All scheduled tasks are currently paused globally.");
+    const schedFields = (j) => [
+      { key: "name", label: "Label (optional)", value: j ? (j.name || "") : "", placeholder: "Morning CI check" },
+      { key: "when", label: "Schedule or 5-field cron", value: j ? "" : "", placeholder: j ? `Leave blank to keep (${j.when})` : "daily 09:00  or  cron \"0 9 * * 1-5\"", hint: "every 30m · daily 09:00 · weekdays 9:30 · in 45m · @daily · @weekdays · cron \"0 9 * * 1-5\"" },
+      { key: "timezone", label: "Timezone (optional)", value: j ? (j.timezone || "") : "", placeholder: "Local (or UTC, America/New_York, Asia/Karachi)" },
+      { key: "max_retries", label: "Auto-retries on failure (0-5)", value: j ? String(j.max_retries || 0) : "0", placeholder: "0" },
+      { key: "max_runs", label: "Max runs (optional, blank = unlimited)", value: j && j.max_runs ? String(j.max_runs) : "", placeholder: "Unlimited" },
+      { key: "script", label: "Zero-token shell script (optional, skips LLM)", value: j ? (j.script || "") : "", placeholder: "e.g. git status --short" },
+      { key: "task", label: "The task (for LLM runs)", type: "textarea", rows: 4, value: j ? (j.task || "") : "", placeholder: "What the AI should do each time." },
+    ];
     for (const j of items) {
       const card = el("div", "sched");
       const head = el("div", "sched-head");
       const titleLabel = j.name ? `${j.name} · ${j.when}` : j.when;
       const stateText = j.running ? "Running now" : j.enabled === false ? "Paused" : j.ran ? `Last run ${ago(j.ran)}` : "Scheduled";
+      const runMeta = j.max_runs ? ` · ${j.run_count || 0}/${j.max_runs} runs` : "";
+      const kindMeta = j.script ? " · script (0 tokens)" : ` · ${j.mode} mode`;
       head.append(
         el("b", "", titleLabel),
-        el("span", "muted", `${short(j.folder)} · ${j.mode} mode${j.timezone ? ` · ${j.timezone}` : ""}${j.max_retries ? ` · ${j.max_retries} retr${j.max_retries === 1 ? "y" : "ies"}` : ""}`),
+        el("span", "muted", `${short(j.folder)}${kindMeta}${j.timezone ? ` · ${j.timezone}` : ""}${j.max_retries ? ` · ${j.max_retries} retr${j.max_retries === 1 ? "y" : "ies"}` : ""}${runMeta}`),
         el("span", "sched-state" + (j.running ? " on" : ""), stateText)
       );
-      card.append(head, folded(j.task, 3));
+      card.append(head, folded(j.script ? `$ ${j.script}${j.task ? `\n${j.task}` : ""}` : j.task, 3));
       if (Array.isArray(j.next_runs) && j.next_runs.length && j.enabled !== false) {
         card.append(el("div", "d mono", `Next runs: ${j.next_runs.join("  ·  ")}`));
       }
@@ -724,6 +761,23 @@ let drawPart = function (key, box) {
       const acts = el("div", "chips");
       if (j.run) acts.append(button(j.running ? "See the run so far" : "Open the last run", () => { $("close-settings").click(); post({ t: "resume", id: j.run }); }));
       acts.append(
+        button("Edit", () => form("Edit scheduled task", schedFields(j), "Save changes", (v) => {
+          const retries = parseInt(v.max_retries || "0", 10) || 0;
+          const mr = parseInt(v.max_runs || "0", 10) || 0;
+          const rawWhen = (v.when || "").trim();
+          const isBareCron = rawWhen.split(/\s+/).length === 5 && !/^(every|daily|weekdays|once|in|at|cron)\b/i.test(rawWhen);
+          act("schedule_edit", {
+            id: j.id || String(j.n),
+            name: (v.name || "").trim(),
+            when: isBareCron ? "" : rawWhen,
+            cron: isBareCron ? rawWhen : "",
+            timezone: (v.timezone || "").trim(),
+            max_retries: Math.max(0, Math.min(5, retries)),
+            max_runs: mr > 0 ? mr : null,
+            script: (v.script || "").trim(),
+            task: (v.task || "").trim(),
+          });
+        }, "Updates in place without losing run history.")),
         button(j.enabled === false ? "Resume" : "Pause", () => act("schedule_toggle", { id: j.id || String(j.n), enabled: j.enabled === false })),
         button("Run now", () => { S.schedWatch = Date.now() + 45000; act("schedule_run", { n: j.n }); }),
         button("Remove", () => act("schedule_remove", { n: j.n }))
@@ -733,14 +787,10 @@ let drawPart = function (key, box) {
     }
     clearTimeout(S.schedPoll);
     if (items.some((j) => j.running) || Date.now() < (S.schedWatch || 0)) S.schedPoll = setTimeout(() => { if (!$("settings").hidden && box.offsetParent !== null) post({ t: "q", what: "schedules" }); }, 4000);
-    box.appendChild(button("Schedule a task…", () => form("Schedule a task", [
-      { key: "name", label: "Label (optional)", placeholder: "Morning CI check" },
-      { key: "when", label: "Schedule or 5-field cron", placeholder: "daily 09:00  or  cron \"0 9 * * 1-5\"", hint: "every 30m · daily 09:00 · weekdays 9:30 · in 45m · @daily · @weekdays · cron \"0 9 * * 1-5\"" },
-      { key: "timezone", label: "Timezone (optional)", placeholder: "Local (or UTC, America/New_York, Asia/Karachi)" },
-      { key: "max_retries", label: "Auto-retries on failure (0-5)", placeholder: "0" },
-      { key: "task", label: "The task", type: "textarea", rows: 4, placeholder: "What the AI should do each time." },
-    ], "Schedule", (v) => {
+    const schedActs = el("div", "rule-head-acts");
+    schedActs.appendChild(button("Schedule a task…", () => form("Schedule a task", schedFields(null), "Schedule", (v) => {
       const retries = parseInt(v.max_retries || "0", 10) || 0;
+      const mr = parseInt(v.max_runs || "0", 10) || 0;
       const rawWhen = (v.when || "").trim();
       const isBareCron = rawWhen.split(/\s+/).length === 5 && !/^(every|daily|weekdays|once|in|at|cron)\b/i.test(rawWhen);
       act("schedule_add", {
@@ -749,9 +799,15 @@ let drawPart = function (key, box) {
         cron: isBareCron ? rawWhen : "",
         timezone: (v.timezone || "").trim(),
         max_retries: Math.max(0, Math.min(5, retries)),
+        max_runs: mr > 0 ? mr : null,
+        script: (v.script || "").trim(),
         task: (v.task || "").trim(),
       });
-    }, "Runs in this project folder with the active permission mode.")));
+    }, "Runs in this project folder with the active permission mode (or directly as a shell script when set).")));
+    if (items.length) {
+      schedActs.appendChild(button(pausedAll ? "Resume all" : "Pause all", () => act("schedule_pause_all", { paused: !pausedAll })));
+    }
+    box.appendChild(schedActs);
   } else if (key === "custom") {
     para(box, "Your own reusable /commands and subagents from .lscode/, .claude/, and .opencode/ (both in this project and in your home folder).");
     const cmds = d.commands || [], agents = d.agents || [];

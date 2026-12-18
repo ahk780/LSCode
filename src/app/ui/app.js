@@ -107,7 +107,7 @@ function renderLocalFileLink(labelEsc, targetEsc) {
   const shown = labelEsc && labelEsc.trim() ? fmtInline(labelEsc) : esc(parsed.line ? `${baseName}:${parsed.line}` : baseName);
   const badgeTxt = ext ? ext.toUpperCase().slice(0, 4) : "FILE";
   const lineAttr = parsed.line ? ` data-file-line="${parsed.line}"` : "";
-  return `<a class="file-link fl-${kind}" href="#" data-file-path="${esc(parsed.clean)}"${lineAttr} data-file-label="${esc(unescHtml(labelEsc || "") || baseName)}" data-file-kind="${kind}" title="${esc(parsed.line ? `${hint}:${parsed.line}` : hint)}"><span class="fl-tag">${esc(badgeTxt)}</span><span class="fl-name">${shown}</span></a>`;
+  return `<button type="button" class="file-link fl-${kind}" data-file-path="${esc(parsed.clean)}"${lineAttr} data-file-label="${esc(unescHtml(labelEsc || "") || baseName)}" data-file-kind="${kind}" title="${esc(parsed.line ? `${hint}:${parsed.line}` : hint)}"><span class="fl-tag">${esc(badgeTxt)}</span><span class="fl-name">${shown}</span></button>`;
 }
 function inline(s) {
   s = esc(s);
@@ -2590,7 +2590,7 @@ $("model-select").querySelector(".select-btn").addEventListener("click", () => {
 });
 document.addEventListener("click", (e) => {
   closeMenus();
-  const a = e.target.closest("a[href]");
+  const a = e.target.closest("a[href], button.file-link[data-file-path]");
   if (a) {
     e.preventDefault();
     if (a.classList.contains("file-link") || a.dataset.filePath) {
@@ -2634,7 +2634,7 @@ if (typeof ResizeObserver === "function") {
 }
 // A link clicked with the wheel (or any other button) goes to the user's browser too: the window never opens one of its own.
 document.addEventListener("auxclick", (e) => {
-  const a = e.target.closest && e.target.closest("a[href]");
+  const a = e.target.closest && e.target.closest("a[href], button.file-link[data-file-path]");
   if (!a) return;
   e.preventDefault();
   if (e.button === 1) {

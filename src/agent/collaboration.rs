@@ -653,6 +653,14 @@ impl Engine {
         r.evidence.read(args)
     }
 
+    pub(super) fn has_team_evidence(&self) -> bool {
+        self.collab_active
+            .as_ref()
+            .filter(|a| !a.redirected)
+            .and_then(|a| a.review.as_ref())
+            .is_some_and(|r| r.evidence.has_any())
+    }
+
     fn capable(&self, m: &Member) -> bool {
         self.models.iter().any(|info| info.id == m.model && super::helper_reader(info))
     }
@@ -713,6 +721,8 @@ impl Engine {
             secrets_visible: false,
             proxy: self.settings.proxy_mode,
             rules: self.rules.clone(),
+            depth: 0,
+            max_depth: 1,
         }
     }
 

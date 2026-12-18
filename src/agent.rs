@@ -1106,13 +1106,17 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
     let prompt_today = chrono::Local::now().format("%A, %B %-d, %Y").to_string();
     let prompt_git = crate::prompt::is_git_repo(&cfg.cwd);
     let prompt_in_repo = prompt_git || crate::worktree::in_repo(&cfg.cwd);
-    let instruction_bundle = crate::prompt::discover_instructions(&cfg.cwd);
+    let instruction_bundle = if cfg.settings.safe_mode {
+        crate::prompt::InstructionBundle::default()
+    } else {
+        crate::prompt::discover_instructions(&cfg.cwd)
+    };
     let project_instr = instruction_bundle.as_pair();
     let jit_loaded = instruction_bundle.loaded_paths.clone();
-    let has_outbound_channels = crate::channels::has_ai_outbound_configured();
+    let has_outbound_channels = if cfg.settings.safe_mode { false } else { crate::channels::has_ai_outbound_configured() };
     let has_ui_files = workspace_has_ui_files(&cfg.cwd);
-    let rules = crate::rules::RuleSet::load(&cfg.cwd);
-    let plugins = crate::plugins::PluginRuntime::load(&cfg.cwd);
+    let rules = if cfg.settings.safe_mode { crate::rules::RuleSet::default() } else { crate::rules::RuleSet::load(&cfg.cwd) };
+    let plugins = if cfg.settings.safe_mode { crate::plugins::PluginRuntime::default() } else { crate::plugins::PluginRuntime::load(&cfg.cwd) };
     let mut engine = Engine {
         collab_controls,
         collab_active: None,
@@ -1966,6 +1970,27 @@ async fn chat_retry(
     task: &str,
     cache: bool,
     cancel: &CancellationToken,
+    on_stream: impl FnMut(StreamEvent),
+    on_notice: impl FnMut(String),
+) -> Result<Completion, ApiError> {
+    chat_retry_bounded(api, model, system, messages, tool_defs, effort, max_tokens, temperature, session, task, cache, None, cancel, on_stream, on_notice).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_retry_bounded(
+    api: &Api,
+    model: &str,
+    system: &str,
+    messages: &[Msg],
+    tool_defs: &[ToolDef],
+    effort: Option<&str>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    session: &str,
+    task: &str,
+    cache: bool,
+    max_retries: Option<usize>,
+    cancel: &CancellationToken,
     mut on_stream: impl FnMut(StreamEvent),
     mut on_notice: impl FnMut(String),
 ) -> Result<Completion, ApiError> {
@@ -2007,6 +2032,7 @@ async fn chat_retry(
             // A model that fails partway through its own answer (520) gets a handful of tries.
             Err(e)
                 if e.retryable()
+                    && max_retries.is_none_or(|cap| attempt < cap)
                     && started.elapsed() < RETRY_FOR
                     && !(crate::local::is_local_id(model) && attempt >= 2)
                     && !(crate::subscriptions::uses_cli(model) && attempt >= 1)
@@ -2174,6 +2200,14 @@ struct ResearchJob {
     proxy: crate::settings::ProxyMode,
     /// Declarative permission rules inherited from the parent session so subagents cannot bypass `deny` rules.
     rules: crate::rules::RuleSet,
+    /// Current nesting depth (0 = direct child of main session).
+    depth: u8,
+    /// Maximum allowed nesting depth (default 2, allowing child subagents to spawn grandchild subagents).
+    max_depth: u8,
+}
+
+fn research_boxed(job: ResearchJob) -> std::pin::Pin<Box<dyn std::future::Future<Output = Research> + Send>> {
+    Box::pin(research(job, |_| {}))
 }
 
 /// An isolated conversation, read-only unless the planner provided a private worktree.
@@ -2207,6 +2241,10 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                 "required": ["action"]
             }),
         });
+    }
+    let allow_nested_task = !job.brief_only && !job.collaboration && job.writer.is_none() && job.depth.saturating_add(1) < job.max_depth;
+    if allow_nested_task {
+        defs.push(task_tool());
     }
     let lsp = crate::lsp::LspManager::new();
     let ctx = ToolContext { cwd: job.cwd.clone(), api: job.api.clone(), cancel: job.cancel.clone(), jobs: crate::background::Jobs::default(), proxy: job.proxy, progress: None };
@@ -2355,9 +2393,25 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
             join_all(calls.iter().map(|call| collab_writers::read(call, &ctx, &job.rules, &progress))).await
         } else {
             // All research tools are read-only, so multiple calls in one reply run concurrently.
+            // Nested `task` calls are supported while `depth + 1 < max_depth`.
+            let nested_count = calls.iter().filter(|c| c.name == "task").count().max(1);
+            let nested_budget = job.budget_usd.map(|b| ((b - spent) / nested_count as f64).max(0.01));
             let mut prepared: Vec<Result<(String, Value), ToolOutput>> = Vec::with_capacity(calls.len());
             for call in &calls {
-                if !RESEARCH_TOOLS.contains(&call.name.as_str()) {
+                if call.name == "task" {
+                    if !allow_nested_task {
+                        prepared.push(Err(ToolOutput::err(format!("Subagent nesting depth limit ({}) reached. Finish this part directly.", job.max_depth))));
+                    } else {
+                        match serde_json::from_str::<Value>(if call.arguments.trim().is_empty() { "{}" } else { &call.arguments }) {
+                            Err(e) => prepared.push(Err(ToolOutput::err(format!("The arguments were not valid JSON ({e}).")))),
+                            Ok(args) => {
+                                let desc = args.get("description").and_then(Value::as_str).unwrap_or("sub-research");
+                                progress(format!("Subagent: {}", tools::clip(desc, 60)));
+                                prepared.push(Ok((call.name.clone(), args)));
+                            }
+                        }
+                    }
+                } else if !RESEARCH_TOOLS.contains(&call.name.as_str()) {
                     prepared.push(Err(ToolOutput::err(format!("A research subagent cannot use {}. It can only read, search and look things up.", call.name))));
                 } else {
                     match serde_json::from_str::<Value>(if call.arguments.trim().is_empty() { "{}" } else { &call.arguments }) {
@@ -2392,10 +2446,50 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                     }
                 }
             }
-            if prepared.len() <= 1 {
+            let child_usages = Arc::new(Mutex::new(Vec::<Usage>::new()));
+            let make_child = |args: &Value| -> Result<ResearchJob, ToolOutput> {
+                let p = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if p.is_empty() {
+                    return Err(ToolOutput::err("The subagent needs a prompt."));
+                }
+                Ok(ResearchJob {
+                    collaboration: false,
+                    brief_only: false,
+                    writer: None,
+                    api: job.api.clone(),
+                    cwd: job.cwd.clone(),
+                    features: job.features.clone(),
+                    model: job.model.clone(),
+                    max_tokens: job.max_tokens,
+                    context_window: job.context_window,
+                    session: job.session.clone(),
+                    task: job.task.clone(),
+                    system: SUBAGENT_PROMPT.to_string(),
+                    prompt: p,
+                    budget_usd: nested_budget,
+                    effort: job.effort.clone(),
+                    cancel: job.cancel.clone(),
+                    temperature: job.temperature,
+                    max_steps: (job.max_steps / 2).max(4),
+                    secrets_visible: job.secrets_visible,
+                    proxy: job.proxy,
+                    rules: job.rules.clone(),
+                    depth: job.depth.saturating_add(1),
+                    max_depth: job.max_depth,
+                })
+            };
+            let run_out = if prepared.len() <= 1 {
                 let mut single = Vec::with_capacity(prepared.len());
                 for item in prepared {
                     single.push(match item {
+                        Ok((name, args)) if name == "task" => match make_child(&args) {
+                            Ok(cj) => {
+                                let r = research_boxed(cj).await;
+                                child_usages.lock().unwrap().extend(r.usages);
+                                ToolOutput { ok: r.ok, content: r.text }
+                            }
+                            Err(err) => err,
+                        },
                         Ok((name, args)) if name == "lsp" => {
                             let (ok, content) = lsp.run_tool(&job.cwd, &args).await;
                             ToolOutput { ok, content }
@@ -2410,7 +2504,22 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                     let ctx = &ctx;
                     let lsp = &lsp;
                     let cwd = &job.cwd;
+                    let child_usages = child_usages.clone();
+                    let built = match &item {
+                        Ok((name, args)) if name == "task" => Some(make_child(args)),
+                        _ => None,
+                    };
                     async move {
+                        if let Some(child_res) = built {
+                            return match child_res {
+                                Ok(cj) => {
+                                    let r = research_boxed(cj).await;
+                                    child_usages.lock().unwrap().extend(r.usages);
+                                    ToolOutput { ok: r.ok, content: r.text }
+                                }
+                                Err(err) => err,
+                            };
+                        }
                         match item {
                             Ok((name, args)) if name == "lsp" => {
                                 let (ok, content) = lsp.run_tool(cwd, &args).await;
@@ -2422,7 +2531,12 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                     }
                 }))
                 .await
+            };
+            for u in child_usages.lock().unwrap().drain(..) {
+                spent += u.value_usd();
+                usages.push(u);
             }
+            run_out
         };
         let mut loop_alert: Option<String> = None;
         for (call, out) in calls.iter().zip(outputs) {
@@ -3002,7 +3116,7 @@ impl Engine {
     }
 
     fn allow_remember(&self) -> bool {
-        !self.settings.worker && !self.settings.one_shot && self.settings.seat.is_none()
+        !self.settings.worker && !self.settings.one_shot && !self.settings.safe_mode && self.settings.seat.is_none()
     }
 
     fn refresh_prompt_env(&mut self) {
@@ -3169,7 +3283,7 @@ impl Engine {
         if self.saved_at.elapsed() <= Duration::from_secs(15) {
             return;
         }
-        if self.messages.is_empty() || self.settings.seat.is_some() {
+        if self.messages.is_empty() || self.settings.seat.is_some() || self.settings.no_persist {
             return;
         }
         if crate::history::is_scheduled(&self.session) && !self.settings.one_shot {
@@ -3276,7 +3390,7 @@ impl Engine {
     /// stamped yet), `updated` is refreshed to the current wall clock; otherwise it is preserved.
     fn write_to_disk(&mut self, touch_updated: bool) {
         // A robot's turn is not one of the user's conversations: what it did is on its crew's board.
-        if self.messages.is_empty() || self.settings.seat.is_some() {
+        if self.messages.is_empty() || self.settings.seat.is_some() || self.settings.no_persist {
             return;
         }
         // The saved run of a scheduled task is written by the task alone. Someone who opens it to read
@@ -3886,10 +4000,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let skills_changed = new.disabled_skills != self.settings.disabled_skills || new.enabled_skills != self.settings.enabled_skills;
         let mcp_changed = new.mcp_off != self.settings.mcp_off || new.mcp_on != self.settings.mcp_on;
         let (worker, one_shot, seat) = (self.settings.worker, self.settings.one_shot, self.settings.seat.clone());
+        let (fallback_models, safe_mode, no_persist, compact_tools) = (self.settings.fallback_models.clone(), self.settings.safe_mode, self.settings.no_persist, self.settings.compact_tools);
+        let (tools_only, tools_deny, tools_auto_allow) = (self.settings.tools_only.clone(), self.settings.tools_deny.clone(), self.settings.tools_auto_allow.clone());
+        let (system_prompt_override, system_prompt_append, compact_at_tokens, subagent_max_depth) = (self.settings.system_prompt_override.clone(), self.settings.system_prompt_append.clone(), self.settings.compact_at_tokens, self.settings.subagent_max_depth);
         // The computer's own settings never come from a screen through this door.
         let (proxy, remote_enabled) = (self.settings.proxy.clone(), self.settings.remote_enabled);
         let proxy_changed = new.proxy_mode != self.settings.proxy_mode;
-        self.settings = Settings { worker, one_shot, seat, proxy, remote_enabled, ..new };
+        self.settings = Settings { worker, one_shot, seat, proxy, remote_enabled, fallback_models, safe_mode, no_persist, compact_tools, tools_only, tools_deny, tools_auto_allow, system_prompt_override, system_prompt_append, compact_at_tokens, subagent_max_depth, ..new };
         if proxy_changed {
             // This session's own connections follow its choice from the next request on.
             self.api = self.api.for_proxy(self.settings.proxy_mode);
@@ -4267,19 +4384,30 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// The instructions for the main conversation: the base prompt plus the list of skills.
     /// Kept stable across turns so provider prompt caches stay warm.
     fn system(&self) -> String {
-        let mut s = system_prompt_with(&self.cwd, self.mode, &self.prompt_today, self.prompt_git, self.project_instr.as_ref());
-        s.push_str(&skills::prompt_section(&self.skills));
-        if !self.settings.worker && self.settings.seat.is_none() {
-            s.push_str(&crate::custom::prompt_section(&self.agents));
-        }
-        s.push_str(&self.memory_text);
-        s.push_str(&self.mcp.prompt_section());
-        s.push_str(&self.recalled);
-        if self.settings.short_replies && !self.settings.worker && self.settings.seat.is_none() {
-            s.push_str(SHORT_REPLIES_NOTE);
-        }
-        if self.settings.one_shot || self.settings.worker || self.settings.seat.is_some() {
-            s.push_str(ALONE_NOTE);
+        let mut s = if let Some(ref custom) = self.settings.system_prompt_override {
+            custom.clone()
+        } else {
+            let mut base = system_prompt_with(&self.cwd, self.mode, &self.prompt_today, self.prompt_git, self.project_instr.as_ref());
+            base.push_str(&skills::prompt_section(&self.skills));
+            if !self.settings.worker && self.settings.seat.is_none() {
+                base.push_str(&crate::custom::prompt_section(&self.agents));
+            }
+            base.push_str(&self.memory_text);
+            base.push_str(&self.mcp.prompt_section());
+            base.push_str(&self.recalled);
+            if self.settings.short_replies && !self.settings.worker && self.settings.seat.is_none() {
+                base.push_str(SHORT_REPLIES_NOTE);
+            }
+            if self.settings.one_shot || self.settings.worker || self.settings.seat.is_some() {
+                base.push_str(ALONE_NOTE);
+            }
+            base
+        };
+        if let Some(ref extra) = self.settings.system_prompt_append {
+            if !extra.trim().is_empty() {
+                s.push_str("\n\n");
+                s.push_str(extra);
+            }
         }
         s
     }
@@ -4448,9 +4576,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             .unwrap_or_default();
         self.plugins.fire_on_turn_end(&self.cwd, status, &summary);
         crate::channels::task_finished(&self.cwd, status, summary.clone(), took);
-        if let Ok(hooks) = crate::hooks::Hooks::load() {
-            if !hooks.on_finish.is_empty() {
-                crate::hooks::on_finish(&hooks, &self.cwd, status, &summary);
+        if !self.settings.safe_mode {
+            if let Ok(hooks) = crate::hooks::Hooks::load() {
+                if !hooks.on_finish.is_empty() {
+                    crate::hooks::on_finish(&hooks, &self.cwd, status, &summary);
+                }
             }
         }
     }
@@ -4472,10 +4602,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             };
             self.emit(Event::Notice(format!("Your model {m} cannot be used: {reason}. This session uses {} instead, which LessStrict bills as usual.", self.model)));
         }
-        self.skills = skills::discover(&self.cwd, &self.settings); self.agents = crate::custom::agents(&self.cwd);
-        self.memory_text = crate::memory::prompt_section_for(&self.cwd, self.allow_remember());
-        if let Err(e) = crate::hooks::Hooks::load() {
-            self.emit(Event::Error(format!("Your hooks are not running: {e}. See /hooks.")));
+        if !self.settings.safe_mode {
+            self.skills = skills::discover(&self.cwd, &self.settings);
+            self.agents = crate::custom::agents(&self.cwd);
+            self.memory_text = crate::memory::prompt_section_for(&self.cwd, self.allow_remember());
+            match crate::hooks::Hooks::load() {
+                Ok(h) if !h.on_start.is_empty() => crate::hooks::on_start(&h, &self.cwd, &self.session),
+                Err(e) => self.emit(Event::Error(format!("Your hooks are not running: {e}. See /hooks."))),
+                _ => {}
+            }
         }
         self.emit_skills();
         if self.plugins.active_count() > 0 {
@@ -4493,7 +4628,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // Start MCP servers in the background for interactive sessions so `--continue`, `/model`,
         // and early user input are never blocked for 30-80s waiting on remote or stdio MCP startups.
         let mut pending_mcp: Option<tokio::sync::oneshot::Receiver<(usize, McpManager)>> = None;
-        if self.settings.one_shot {
+        if self.settings.safe_mode {
+            // Safe/bare mode skips MCP server loading.
+        } else if self.settings.one_shot {
             self.reload_mcp().await;
         } else {
             self.start_mcp_bg(&mut pending_mcp, false);
@@ -5876,7 +6013,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return;
             }
         }
-        if let Ok(ref h) = crate::hooks::Hooks::load() {
+        if !self.settings.safe_mode && let Ok(ref h) = crate::hooks::Hooks::load() {
             if !h.before_shell.is_empty() {
                 if let Err(why) = crate::hooks::before_shell(h, &self.cwd, &cmd, cancel).await {
                     self.emit(Event::Error(why));
@@ -6371,39 +6508,69 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     }
 
     /// A request on behalf of this session. `show` streams the reply into the transcript.
+    /// When `settings.fallback_models` is configured, transient/unavailable errors fall through
+    /// to each fallback model in order while keeping the primary model for the next turn.
     #[allow(clippy::too_many_arguments)]
     async fn request(&self, system: &str, model: &str, messages: &[Msg], tool_defs: &[ToolDef], effort: Option<&str>, show: bool, cache: bool, cancel: &CancellationToken) -> Result<Completion, ApiError> {
         let (events, transcript) = (&self.events, &self.transcript);
         let task = self.task_id();
-        chat_retry(
-            &self.api,
-            model,
-            system,
-            messages,
-            tool_defs,
-            effort,
-            self.max_tokens_for(model),
-            self.settings.temperature(),
-            &self.session,
-            &task,
-            cache,
-            cancel,
-            |ev| match ev {
-                StreamEvent::Text(t) if show => tell(events, transcript, Event::Text(t)),
-                StreamEvent::Reasoning(t) if show => {
-                    let _ = events.send(Event::Reasoning(t));
+        let mut chain: Vec<&str> = Vec::with_capacity(1 + self.settings.fallback_models.len());
+        chain.push(model);
+        for fb in &self.settings.fallback_models {
+            let fb = fb.trim();
+            if !fb.is_empty() && !chain.contains(&fb) {
+                chain.push(fb);
+            }
+        }
+        let mut last_err = None;
+        for (idx, candidate) in chain.iter().enumerate() {
+            let is_last = idx + 1 == chain.len();
+            let cap = if is_last { None } else { Some(0) };
+            match chat_retry_bounded(
+                &self.api,
+                candidate,
+                system,
+                messages,
+                tool_defs,
+                effort,
+                self.max_tokens_for(candidate),
+                self.settings.temperature(),
+                &self.session,
+                &task,
+                cache,
+                cap,
+                cancel,
+                |ev| match ev {
+                    StreamEvent::Text(t) if show => tell(events, transcript, Event::Text(t)),
+                    StreamEvent::Reasoning(t) if show => {
+                        let _ = events.send(Event::Reasoning(t));
+                    }
+                    _ => {}
+                },
+                |n| tell(events, transcript, Event::Notice(n)),
+            )
+            .await
+            {
+                Ok(c) => return Ok(c),
+                Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+                Err(e) if !is_last && (e.retryable() || matches!(e.status(), 404 | 408 | 429 | 500 | 502 | 503 | 520 | 529)) => {
+                    let next = chain[idx + 1];
+                    tell(events, transcript, Event::Notice(format!("Model {candidate} unavailable ({}); falling back to {next}.", e.display_for(candidate))));
+                    last_err = Some(e);
                 }
-                _ => {}
-            },
-            |n| tell(events, transcript, Event::Notice(n)),
-        )
-        .await
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ApiError::Network("All models in fallback chain failed.".into())))
     }
 
-    fn main_tools(&self) -> Vec<ToolDef> {
+    fn main_tools_raw(&self) -> Vec<ToolDef> {
         let is_robot = self.settings.seat.is_some();
         let robot_full = is_robot && self.mode == PermissionMode::Full;
         let mut defs = tools::definitions(&self.remote.features, self.settings.proxy_mode);
+        if !self.jobs.has_any() {
+            defs.retain(|t| !matches!(t.name.as_str(), "shell_output" | "shell_stop"));
+        }
         if is_robot {
             match self.mode {
                 // Crew robots in "look" mode use PermissionMode::Ask (or Plan).
@@ -6414,7 +6581,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
         let agent_names: Vec<String> = if self.settings.worker || is_robot { Vec::new() } else { self.agents.iter().map(|a| a.name.clone()).collect() };
         defs.push(with_agents(task_tool(), &agent_names));
-        if !self.settings.worker && !is_robot {
+        if !self.settings.worker && !is_robot && !self.settings.one_shot {
             defs.push(ToolDef {
                 name: "ask_user".into(),
                 description: "Ask the user one question and wait for their answer. Use only when a wrong guess would waste real work (trade-offs, missing fact, explicit go-ahead). Offer 2-5 short options with your recommendation first. Never ask what the repo already answers.".into(),
@@ -6522,7 +6689,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["add", "replace", "forget", "list", "search", "stats", "reindex"], "description": "Default add." },
+                        "action": { "type": "string", "enum": ["add", "replace", "forget", "list", "search", "stats", "reindex", "curate"], "description": "Default add. curate merges near-duplicates and optionally prunes stale low-importance facts." },
+                        "dry_run": { "type": "boolean", "description": "For action=curate: report changes without modifying disk." },
+                        "stale_days": { "type": "integer", "minimum": 1, "description": "For action=curate: also prune unaccessed low-importance facts older than this many days." },
                         "fact": { "type": "string", "description": "Concise sentence (add/replace). Inline #tags are indexed automatically." },
                         "old_text": { "type": "string", "description": "Substring to match (replace/forget)." },
                         "query": { "type": "string", "description": "Full-text BM25 search query." },
@@ -6666,9 +6835,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             ];
             defs.retain(|t| !REVIEW_DENIED.contains(&t.name.as_str()) && (!t.name.starts_with("plugin__") || self.plugins.is_read_only_tool(&t.name)));
         }
-        if !is_robot && !crate::subscriptions::uses_cli(&self.model) && std::env::var_os("LSCODE_FULL_TOOLS").is_none() {
-            crate::catalog::defer(&mut defs, &self.selected_connectors);
-        }
+        // Deferral runs inside `main_tools` after `main_tools_raw` finishes.
         if !is_robot
             && !self.settings.worker
             && self.settings.seat.is_none()
@@ -6682,7 +6849,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                   "path":{"type":"string"},"pattern":{"type":"string"},"query":{"type":"string"},"cursor":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}})
             });
         }
-        if !is_robot {
+        if !is_robot && (self.jobs.has_evidence() || self.has_team_evidence()) {
             defs.push(ToolDef{
                 name:"read_evidence".into(),
                 description:"Read a retained log or source report by id, byte offset or literal search. Local only. Expires in 30 minutes or when its scope ends.".into(),
@@ -6694,6 +6861,23 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if let Some(tool) = self.team_consultation_tool() {
                 defs.push(tool);
             }
+        }
+        defs
+    }
+
+    fn main_tools(&self) -> Vec<ToolDef> {
+        let is_robot = self.settings.seat.is_some();
+        let mut defs = self.main_tools_raw();
+        let compact_builtins = self.settings.compact_tools
+            || (self.settings.one_shot && crate::local::is_local_id(&self.model));
+        if !is_robot && !crate::subscriptions::uses_cli(&self.model) && std::env::var_os("LSCODE_FULL_TOOLS").is_none() {
+            crate::catalog::defer_with_options(&mut defs, &self.selected_connectors, compact_builtins);
+        }
+        if let Some(ref only) = self.settings.tools_only {
+            defs.retain(|t| only.iter().any(|w| w.eq_ignore_ascii_case(&t.name)));
+        }
+        if !self.settings.tools_deny.is_empty() {
+            defs.retain(|t| !self.settings.tools_deny.iter().any(|d| d.eq_ignore_ascii_case(&t.name)));
         }
         defs
     }
@@ -7121,7 +7305,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
             // Make room before the conversation stops fitting, not after. The user is told a little
             // earlier, so they can do it at a moment of their choosing instead.
-            let (window, used, at) = (self.totals.context_window, self.totals.context_tokens, self.settings.limit("compact") as u64);
+            let window = self.totals.context_window;
+            let used = self.totals.context_tokens;
+            let mut at = self.settings.limit("compact") as u64;
+            if let Some(tok_cap) = self.settings.compact_at_tokens.filter(|&t| t > 0 && window > 0) {
+                at = ((tok_cap.saturating_mul(100)) / window).clamp(10, 95);
+            }
             // Proactively prune stale tool outputs/images once context reaches 65% of the window (or 200k+
             // on 1M models) and clearing reclaims a major share, keeping 128k–1M sessions lean without
             // thrashing warm provider prompt caches or triggering unnecessary LLM compaction.
@@ -7658,8 +7847,17 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     secrets_visible: !self.settings.secrets_hidden,
                     proxy: self.settings.proxy_mode,
                     rules: self.rules.clone(),
+                    depth: 0,
+                    max_depth: self.settings.subagent_max_depth.unwrap_or(2).clamp(1, 4),
                 },
             ));
+            if !self.settings.safe_mode {
+                if let Ok(h) = crate::hooks::Hooks::load() {
+                    if !h.on_subagent_start.is_empty() {
+                        crate::hooks::on_subagent_start(&h, &self.cwd, &description);
+                    }
+                }
+            }
         }
         if jobs.is_empty() {
             return out;
@@ -8336,11 +8534,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // has no shell under any name.
         let meant = tools::by_another_name(&call.name)
             .filter(|real| {
-                let given = self.main_tools();
+                let given = self.main_tools_raw();
                 !given.iter().any(|t| t.name == call.name) && given.iter().any(|t| t.name == *real)
             })
             .map(|real| ToolCall { name: real.to_string(), ..call.clone() });
         let call = meant.as_ref().unwrap_or(call);
+        if self.settings.tools_deny.iter().any(|d| d.eq_ignore_ascii_case(&call.name)) {
+            return ToolOutput::err(format!("Tool `{}` is disabled by --disallowed-tools for this session.", call.name));
+        }
         // Connected CLIs can also send several bridge calls in one response.
         if self.collab_active.is_some() && self.over_budget() {
             return ToolOutput::err("The collaboration budget was reached.");
@@ -8393,10 +8594,16 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             return result;
         }
         if who.is_none() && call.name == "tool_search" {
-            let mut tools = self.mcp.tool_defs();
-            tools.extend(self.plugins.tool_defs());
+            let mut tools: Vec<ToolDef> = self
+                .main_tools_raw()
+                .into_iter()
+                .filter(|t| t.name.starts_with("mcp__") || t.name.starts_with("plugin__") || crate::catalog::is_compact_deferred(&t.name))
+                .collect();
             if self.mode == PermissionMode::Plan || self.reviewing {
-                tools.retain(|t| self.mcp.says_read_only(&t.name) || self.plugins.is_read_only_tool(&t.name));
+                tools.retain(|t| {
+                    (!t.name.starts_with("mcp__") || self.mcp.says_read_only(&t.name))
+                        && (!t.name.starts_with("plugin__") || self.plugins.is_read_only_tool(&t.name))
+                });
             }
             let results = crate::catalog::find(tools, &args);
             for t in &results {
@@ -8532,11 +8739,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 _ => None,
             }
         };
-        let base_gate = match (self.gate(&prepared.access, &args), rule_match.as_ref().map(|m| m.effect)) {
-            (Gate::Refuse(msg), _) => Gate::Refuse(msg),
-            (_, Some(crate::rules::Effect::Allow)) => Gate::Allow,
-            (_, Some(crate::rules::Effect::Ask)) => Gate::Ask,
-            (g, _) => g,
+        let cli_auto_allowed = !self.settings.tools_auto_allow.is_empty()
+            && self.settings.tools_auto_allow.iter().any(|spec| {
+                let s = spec.trim();
+                if let Some((tname, rest)) = s.split_once('(') {
+                    let pat = rest.trim_end_matches(')').trim();
+                    let name_ok = tname.trim().eq_ignore_ascii_case(&call.name)
+                        || (matches!(tname.trim().to_ascii_lowercase().as_str(), "bash" | "shell") && call.name == "shell");
+                    if !name_ok {
+                        return false;
+                    }
+                    let target = args.get("command").or_else(|| args.get("path")).and_then(Value::as_str).unwrap_or("");
+                    globset::GlobBuilder::new(pat).case_insensitive(cfg!(windows)).build().ok().is_some_and(|g| g.compile_matcher().is_match(target))
+                } else {
+                    s.eq_ignore_ascii_case(&call.name)
+                        || (matches!(s.to_ascii_lowercase().as_str(), "edit" | "write") && call.name.ends_with(&format!("_{}", s.to_ascii_lowercase())))
+                        || (s.eq_ignore_ascii_case("bash") && call.name == "shell")
+                }
+            });
+        let base_gate = match (self.gate(&prepared.access, &args), rule_match.as_ref().map(|m| m.effect), cli_auto_allowed) {
+            (Gate::Refuse(msg), _, _) => Gate::Refuse(msg),
+            (_, Some(crate::rules::Effect::Allow), _) | (_, None, true) => Gate::Allow,
+            (_, Some(crate::rules::Effect::Ask), _) => Gate::Ask,
+            (g, _, _) => g,
         };
         let gate = match (base_gate, &danger) {
             (Gate::Allow, Some(_)) => Gate::Ask,
@@ -8617,7 +8842,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             ctx.clone()
         };
         // Run user pre-tool blocking hooks (`before_shell`, `before_edit`; exit code 2 deterministically blocks).
-        if let Ok(ref h) = crate::hooks::Hooks::load() {
+        if !self.settings.safe_mode && let Ok(ref h) = crate::hooks::Hooks::load() {
             if matches!(prepared.access, Access::Shell) && !h.before_shell.is_empty() {
                 let shell_cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
                 if let Err(why) = crate::hooks::before_shell(h, &self.cwd, shell_cmd, cancel).await {
@@ -8713,7 +8938,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.invalidate_read_cache_path(tp);
                 }
             }
-            let hooks = crate::hooks::Hooks::load().ok();
+            let hooks = if self.settings.safe_mode { None } else { crate::hooks::Hooks::load().ok() };
             for ep in &edited_paths {
                 if who.is_none() {
                     self.maybe_append_nested_instructions(ep, &mut out.content);
@@ -9174,6 +9399,31 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         Err(e) => ToolOutput::err(e),
                     };
                     (format!("Update {} memory: {}", scope.label(), tools::clip(fact, 60)), res)
+                }
+                "curate" => {
+                    let opts = crate::memory::CurateOptions {
+                        dry_run: args.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+                        stale_days: args.get("stale_days").and_then(Value::as_u64),
+                        min_similarity: args.get("min_similarity").and_then(Value::as_f64),
+                        max_prune_importance: args.get("max_prune_importance").and_then(Value::as_u64).map(|v| v as u8),
+                    };
+                    let res = match explicit_scope {
+                        Some(sc) => crate::memory::curate(sc, &self.cwd, &opts),
+                        None => crate::memory::curate_all(&self.cwd, &opts),
+                    };
+                    let out = match res {
+                        Ok(r) => {
+                            let tag = if r.dry_run { " (dry run)" } else { "" };
+                            let mut txt = format!("Memory curation{tag}: {} → {} facts ({} merged, {} pruned).", r.before, r.after, r.merged, r.pruned);
+                            if !r.actions.is_empty() {
+                                txt.push('\n');
+                                txt.push_str(&r.actions.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
+                            }
+                            ToolOutput::ok(txt)
+                        }
+                        Err(e) => ToolOutput::err(e),
+                    };
+                    ("Curate memory".to_string(), out)
                 }
                 "forget" | "delete" => {
                     let needle = args.get("old_text").or_else(|| args.get("fact")).and_then(Value::as_str).unwrap_or("");
@@ -10169,6 +10419,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 secrets_visible: !self.settings.secrets_hidden,
                 proxy: self.settings.proxy_mode,
                 rules: self.rules.clone(),
+                depth: 0,
+                max_depth: 1,
             },
             |_| {},
         )
@@ -11022,9 +11274,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if back.is_empty() { String::new() } else { format!(" Put back for the model: {}.", back.join(", ")) },
             format_args!(" {coverage}"),
         )));
-        if let Ok(h) = crate::hooks::Hooks::load() {
-            if !h.on_compact.is_empty() {
-                crate::hooks::on_compact(&h, &self.cwd, self.summary.as_deref().unwrap_or(""));
+        if !self.settings.safe_mode {
+            if let Ok(h) = crate::hooks::Hooks::load() {
+                if !h.on_compact.is_empty() {
+                    crate::hooks::on_compact(&h, &self.cwd, self.summary.as_deref().unwrap_or(""));
+                }
             }
         }
         self.plugins.fire_on_compact(&self.cwd, self.summary.as_deref().unwrap_or(""));

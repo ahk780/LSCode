@@ -569,6 +569,163 @@ pub fn replace_with_meta(
     Ok(format!("Saved to {} memory: \"{replacement}\"", scope.label()))
 }
 
+/// Replaces the fact at `number` (starting at 1) in place while keeping its tags and importance.
+pub fn update_by_number(scope: Scope, cwd: &Path, number: usize, new_fact: &str) -> Result<String, String> {
+    let replacement = clean_fact(new_fact)?;
+    let mut idx = sync_scope_index(scope, cwd, false);
+    if number == 0 || number > idx.docs.len() {
+        return Err(format!("There is no fact number {number}."));
+    }
+    let prev = idx.docs[number - 1].text.clone();
+    idx.docs[number - 1].text = replacement.clone();
+    for inline in extract_inline_tags(&replacement) {
+        if !idx.docs[number - 1].tags.contains(&inline) {
+            idx.docs[number - 1].tags.push(inline);
+        }
+    }
+    idx.docs[number - 1].updated_at = now_epoch();
+    persist_scope_and_index(scope, cwd, idx.docs)?;
+    Ok(format!("Updated {} memory #{number}: \"{prev}\" → \"{replacement}\"", scope.label()))
+}
+
+/// Options for automatic memory curation (near-duplicate consolidation and stale-fact pruning).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CurateOptions {
+    /// When true, compute changes without modifying memory files or indexes.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Minimum normalized token Jaccard similarity (0.0..=1.0) to merge two facts (default 0.72).
+    #[serde(default)]
+    pub min_similarity: Option<f64>,
+    /// If set, prune unpinned facts with `importance <= max_prune_importance` and `access_count == 0`
+    /// that have not been updated for at least this many days.
+    #[serde(default)]
+    pub stale_days: Option<u64>,
+    /// Highest importance eligible for stale pruning (default 2; pinned importance 5 is never pruned).
+    #[serde(default)]
+    pub max_prune_importance: Option<u8>,
+}
+
+/// Outcome of curating one or more memory tiers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CurateReport {
+    pub before: usize,
+    pub after: usize,
+    pub merged: usize,
+    pub pruned: usize,
+    pub dry_run: bool,
+    pub actions: Vec<String>,
+}
+
+fn token_set(text: &str) -> HashSet<String> {
+    tokenize(text).into_iter().collect()
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = (a.len() + b.len()) as f64 - inter;
+    inter / union
+}
+
+/// Consolidates exact and high-overlap near-duplicate facts within a scope (keeping the higher-importance
+/// or richer/newer text while unioning tags and access counts) and optionally prunes stale low-importance entries.
+pub fn curate(scope: Scope, cwd: &Path, opts: &CurateOptions) -> Result<CurateReport, String> {
+    let mut idx = sync_scope_index(scope, cwd, false);
+    let before = idx.docs.len();
+    let threshold = opts.min_similarity.unwrap_or(0.72).clamp(0.4, 1.0);
+    let now = now_epoch();
+    let max_imp = opts.max_prune_importance.unwrap_or(2).min(4);
+    let mut merged = 0usize;
+    let mut pruned = 0usize;
+    let mut actions = Vec::new();
+    let mut kept: Vec<(IndexedFact, HashSet<String>)> = Vec::with_capacity(idx.docs.len());
+
+    for doc in idx.docs.drain(..) {
+        let low = doc.text.to_ascii_lowercase();
+        let toks = token_set(&doc.text);
+        if let Some((keeper, ktoks)) = kept.iter_mut().find(|(k, kt)| {
+            let klow = k.text.to_ascii_lowercase();
+            if klow == low {
+                return true;
+            }
+            if toks.len() >= 3 && kt.len() >= 3 && jaccard(&toks, kt) >= threshold {
+                return true;
+            }
+            // Substring containment when at least 3 meaningful tokens overlap and neither is a pinned status rule.
+            toks.len() >= 3
+                && kt.len() >= 3
+                && (klow.contains(&low) || low.contains(&klow))
+                && toks.intersection(kt).count() >= 3
+        }) {
+            let prefer_new = (doc.importance > keeper.importance)
+                || (doc.importance == keeper.importance && doc.text.len() > keeper.text.len())
+                || (doc.importance == keeper.importance && doc.text.len() == keeper.text.len() && doc.updated_at > keeper.updated_at);
+            let old_text = keeper.text.clone();
+            if prefer_new {
+                keeper.text = doc.text.clone();
+                *ktoks = toks;
+            } else {
+                ktoks.extend(toks);
+            }
+            keeper.importance = keeper.importance.max(doc.importance);
+            for t in doc.tags {
+                if !keeper.tags.contains(&t) {
+                    keeper.tags.push(t);
+                }
+            }
+            keeper.tags.truncate(16);
+            keeper.access_count = keeper.access_count.saturating_add(doc.access_count);
+            keeper.created_at = keeper.created_at.min(doc.created_at);
+            keeper.updated_at = keeper.updated_at.max(doc.updated_at).max(now);
+            keeper.last_accessed_at = keeper.last_accessed_at.max(doc.last_accessed_at);
+            merged += 1;
+            actions.push(format!("[{}] merged \"{}\" + \"{}\" → \"{}\"", scope.label(), old_text, doc.text, keeper.text));
+        } else {
+            kept.push((doc, toks));
+        }
+    }
+
+    let mut final_docs: Vec<IndexedFact> = Vec::with_capacity(kept.len());
+    for (doc, _) in kept {
+        let is_stale = opts.stale_days.is_some_and(|days| {
+            let cutoff = now.saturating_sub(days.min(365_000).saturating_mul(86_400) as i64);
+            let last_seen = doc.updated_at.max(doc.last_accessed_at);
+            doc.importance <= max_imp && doc.access_count == 0 && last_seen > 0 && last_seen <= cutoff
+        });
+        if is_stale {
+            pruned += 1;
+            actions.push(format!("[{}] pruned stale (p{}): \"{}\"", scope.label(), doc.importance, doc.text));
+        } else {
+            final_docs.push(doc);
+        }
+    }
+    let after = final_docs.len();
+    if !opts.dry_run && (merged > 0 || pruned > 0) {
+        persist_scope_and_index(scope, cwd, final_docs)?;
+    }
+    Ok(CurateReport { before, after, merged, pruned, dry_run: opts.dry_run, actions })
+}
+
+/// Curates all three memory tiers (`project`, `personal`, `user`) and returns an aggregated report.
+pub fn curate_all(cwd: &Path, opts: &CurateOptions) -> Result<CurateReport, String> {
+    let mut total = CurateReport { dry_run: opts.dry_run, ..Default::default() };
+    for scope in [Scope::Project, Scope::Personal, Scope::UserProfile] {
+        let r = curate(scope, cwd, opts)?;
+        total.before += r.before;
+        total.after += r.after;
+        total.merged += r.merged;
+        total.pruned += r.pruned;
+        total.actions.extend(r.actions);
+    }
+    Ok(total)
+}
+
 /// Removes the fact at `number` (starting at 1) and returns it.
 pub fn forget(scope: Scope, cwd: &Path, number: usize) -> Result<String, String> {
     let mut idx = sync_scope_index(scope, cwd, false);
@@ -1233,6 +1390,36 @@ fn pinned_facts_are_always_in_the_prompt_whatever_else_is_there() {
         assert!(text.contains(&format!("Pinned rule {i}:")), "pinned rule {i} is in the prompt");
     }
     assert!(text.contains("Prefers short answers"), "pinned project facts do not crowd out the other kinds");
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn curate_merges_near_duplicates_and_preserves_pinned_and_tags() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+    add_with_meta(Scope::Project, &root, "Run cargo test locked before committing", &["build".into()], Some(3)).unwrap();
+    add_with_meta(Scope::Project, &root, "Run cargo test locked before committing changes", &["ci".into()], Some(4)).unwrap();
+    add_with_meta(Scope::Project, &root, "Always use ripgrep for searching", &["tools".into()], Some(5)).unwrap();
+    assert_eq!(facts(Scope::Project, &root).len(), 3);
+
+    let dry = curate(Scope::Project, &root, &CurateOptions { dry_run: true, ..Default::default() }).unwrap();
+    assert_eq!((dry.before, dry.after, dry.merged, dry.pruned), (3, 2, 1, 0));
+    assert_eq!(facts(Scope::Project, &root).len(), 3, "dry run must not mutate disk");
+
+    let live = curate(Scope::Project, &root, &CurateOptions::default()).unwrap();
+    assert_eq!((live.before, live.after, live.merged, live.pruned), (3, 2, 1, 0));
+    let remaining = facts(Scope::Project, &root);
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().any(|f| f.contains("committing changes")), "{remaining:?}");
+    let idx = sync_scope_index(Scope::Project, &root, false);
+    let kept = idx.docs.iter().find(|d| d.text.contains("committing changes")).unwrap();
+    assert!(kept.tags.contains(&"build".to_string()) && kept.tags.contains(&"ci".to_string()), "{:?}", kept.tags);
+    assert_eq!(kept.importance, 4);
+
+    update_by_number(Scope::Project, &root, 2, "Always use ripgrep (rg) for fast searching").unwrap();
+    assert!(facts(Scope::Project, &root)[1].contains("ripgrep (rg)"));
     crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
     std::fs::remove_dir_all(root).unwrap();
 }
