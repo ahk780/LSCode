@@ -736,7 +736,7 @@ fn skills_and_mcp_tools_show_what_they_are_doing() {
 }
 
 fn goal_state(phase: crate::agent::GoalPhase, round: u32) -> State {
-    State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: Some(crate::agent::GoalState { text: "make every test pass".into(), phase, round, rounds: 8 }), repeat: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() }
+    State { session: String::new(), title: String::new(), model: "ls-coder".into(), effort: None, mode: PermissionMode::Ask, budget_usd: None, goal: Some(crate::agent::GoalState { text: "make every test pass".into(), phase, round, rounds: 8, ..Default::default() }), repeat: None, jobs: Vec::new(), timers: Vec::new(), settings: None, settings_rev: 0, cwd: String::new() }
 }
 
 #[test]

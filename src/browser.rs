@@ -288,12 +288,33 @@ pub async fn start_own() -> Result<(Endpoint, Option<tokio::process::Child>), St
     if std::env::var_os("LSCODE_BROWSER_HEADLESS").is_some() {
         cmd.arg("--headless=new");
     }
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if crate::design_render::sandbox_off() {
+        cmd.arg("--no-sandbox");
+    }
+    // What the browser prints is read for as long as it runs (a pipe nobody reads would stop it once
+    // full), and its last part is kept, so a browser that does not start can say why.
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| format!("could not start {}: {e}", exe.display()))?;
+    let mut child = cmd.spawn().map_err(|e| format!("could not start {}: {e}", exe.display()))?;
     #[cfg(windows)]
     if let Some(handle) = child.raw_handle() {
         tie::to_this_program(handle as *mut std::ffi::c_void);
+    }
+    let said = Arc::new(Mutex::new(String::new()));
+    if let Some(mut out) = child.stderr.take() {
+        let said = said.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 4096];
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => keep_tail(&mut said.lock().unwrap_or_else(|e| e.into_inner()), &String::from_utf8_lossy(&buf[..n])),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
     }
     let began = Instant::now();
     while began.elapsed() < Duration::from_secs(20) {
@@ -304,7 +325,44 @@ pub async fn start_own() -> Result<(Endpoint, Option<tokio::process::Child>), St
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err("The browser was started but did not get ready in 20 seconds.".to_string())
+    let ended = child.try_wait().ok().flatten().map(|status| status.to_string());
+    let said = said.lock().map(|s| s.clone()).unwrap_or_default();
+    Err(not_ready(ended.as_deref(), &said))
+}
+
+/// How much of what the browser prints is kept: the end, which is where a browser that quits says why.
+const KEEP_SAID: usize = 4000;
+
+/// Adds what the browser printed to what is kept, and drops the oldest part past `KEEP_SAID` bytes
+/// (cut where a character starts).
+fn keep_tail(kept: &mut String, more: &str) {
+    kept.push_str(more);
+    if kept.len() > KEEP_SAID {
+        let mut cut = kept.len() - KEEP_SAID;
+        while !kept.is_char_boundary(cut) {
+            cut += 1;
+        }
+        kept.drain(..cut);
+    }
+}
+
+/// What the user is told when the browser did not get ready: whether it stopped, and the last lines
+/// it printed, which usually say why (a user it will not run as, a missing library, a profile in use).
+fn not_ready(ended: Option<&str>, said: &str) -> String {
+    let mut text = "The browser was started but did not get ready in 20 seconds.".to_string();
+    if let Some(status) = ended {
+        text.push_str(&format!(" It stopped ({status})."));
+    }
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if !lines.is_empty() {
+        let last = lines[lines.len().saturating_sub(4)..].join(" / ");
+        let mut from = last.len().saturating_sub(800);
+        while !last.is_char_boundary(from) {
+            from += 1;
+        }
+        text.push_str(&format!(" What it printed last: {}", &last[from..]));
+    }
+    text
 }
 
 /// Where the extensions shop is, opened when the user sets the browser up.
@@ -331,6 +389,9 @@ pub fn open_for_setup(url: &str) -> Result<(), String> {
     cmd.arg("--remote-debugging-port=0").arg(format!("--user-data-dir={}", dir.display())).args(["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble", "--window-size=1280,860"]);
     if std::env::var_os("LSCODE_BROWSER_HEADLESS").is_some() {
         cmd.arg("--headless=new");
+    }
+    if crate::design_render::sandbox_off() {
+        cmd.arg("--no-sandbox");
     }
     cmd.arg(url);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -2602,6 +2663,41 @@ fn gone(step: &Step) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_that_does_not_start_says_why() {
+        // What Chrome prints when it is started as root on Linux with its sandbox on, then quits.
+        let said = "[419:419:1220/031925.166437:ERROR:content/browser/zygote_host/zygote_host_impl_linux.cc:101] Running as root without --no-sandbox is not supported. See https://crbug.com/638180.\n";
+        let text = not_ready(Some("exit status: 1"), said);
+        assert!(text.starts_with("The browser was started but did not get ready in 20 seconds."), "{text}");
+        assert!(text.contains("It stopped (exit status: 1)."), "{text}");
+        assert!(text.contains("Running as root without --no-sandbox is not supported"), "{text}");
+        // A browser that printed nothing and is still running: the message is as it always was.
+        assert_eq!(not_ready(None, " \n\n"), "The browser was started but did not get ready in 20 seconds.");
+        // Only the last lines are told, and never more than a short paragraph of them.
+        let many: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        let text = not_ready(None, &many);
+        assert!(text.ends_with("line 47 / line 48 / line 49 / line 50"), "{text}");
+        let long = format!("{}\n", "é".repeat(3000));
+        assert!(not_ready(None, &long).chars().count() < 900);
+    }
+
+    #[test]
+    fn only_the_end_of_what_the_browser_prints_is_kept() {
+        let mut kept = String::new();
+        for i in 0..2000 {
+            keep_tail(&mut kept, &format!("line {i} éé\n"));
+        }
+        assert!(kept.len() <= KEEP_SAID, "{}", kept.len());
+        assert!(kept.ends_with("line 1999 éé\n"));
+        assert!(!kept.contains("line 0 "));
+        // A cut that would fall inside a character moves to the next one (two-byte characters, then
+        // one byte, so the plain cut lands in the middle of a character).
+        let mut kept = String::new();
+        keep_tail(&mut kept, &format!("{}a", "é".repeat(KEEP_SAID)));
+        assert!(kept.len() <= KEEP_SAID, "{}", kept.len());
+        assert!(kept.ends_with('a') && kept.trim_end_matches('a').chars().all(|c| c == 'é'));
+    }
 
     #[test]
     fn a_crew_is_laid_out_side_by_side_on_the_screen() {

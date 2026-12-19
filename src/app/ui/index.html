@@ -114,15 +114,20 @@
 
       <footer id="composer">
         <div id="mention-pop" class="mention-pop" hidden role="listbox" aria-label="Models, files and context"></div>
+        <section id="goal-panel" class="goal-panel" hidden aria-label="Goal progress"></section>
         <div id="plan" class="plan" hidden aria-label="Task list"></div>
         <div id="activity" class="activity" hidden></div>
         <div id="status" class="status" hidden><i class="spinner"></i><span id="status-text">Working</span><span id="status-time" class="muted"></span></div>
         <div id="goal-bar" class="goal-bar" hidden>
-          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.6"/></svg>
-          <span class="what"><b>Goal</b> · the AI works until a judge confirms it is really done</span>
-          <label>Rounds <input id="goal-rounds" type="number" min="1" max="50" placeholder="8" title="How often the judge may send the work back before LS Code stops and asks you"></label>
-          <label>Limit $ <input id="goal-budget" type="number" min="0" step="0.5" placeholder="none" title="Stop when the goal has cost this much"></label>
-          <button id="goal-off" aria-label="Turn goal off" title="Back to an ordinary message">×</button>
+          <span class="gb-ico" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.8"/><circle cx="8" cy="8" r="0.9" fill="currentColor" stroke="none"/></svg></span>
+          <span class="gb-badge">Goal</span>
+          <span class="what">Works until a judge verifies every criterion</span>
+          <div class="gb-controls">
+            <button id="goal-judge-btn" class="gb-judge" type="button" title="Choose the judge model in Settings → Judge, subagents and limits">Judge: <span id="goal-judge-name">Default</span></button>
+            <label class="gb-field"><span>Rounds</span><input id="goal-rounds" type="number" min="1" max="50" placeholder="8" title="Maximum judge rounds before pausing to ask you"></label>
+            <label class="gb-field"><span>Limit $</span><input id="goal-budget" type="number" min="0" step="0.5" placeholder="none" title="Stop when the goal has cost this much"></label>
+            <button id="goal-off" class="gb-close" type="button" aria-label="Turn goal off" title="Back to an ordinary message">×</button>
+          </div>
         </div>
         <div id="repeat-bar" class="repeat-bar" hidden>
           <span class="repeat-ico" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M12.5 5.2A5 5 0 0 0 3.7 5.6M3.5 10.8a5 5 0 0 0 8.8-.4"/><path d="M10.5 2.5h2.4v2.4M5.5 13.5H3.1v-2.4"/></svg></span>

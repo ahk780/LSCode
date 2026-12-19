@@ -1913,6 +1913,15 @@ fn write_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let existed = p.exists();
     let existing = existing_bytes(&p);
     let (bytes, note) = rewrite_image(existing.as_deref(), content);
+    // Writing what is already there changes nothing. Said plainly, so a model that writes the same
+    // file again and again in the hope of a different result is told that the cause is elsewhere.
+    if existed && existing.as_deref() == Some(bytes.as_slice()) {
+        return Ok(format!(
+            "No change: {} already has exactly this content ({} lines), so nothing was written. If something still fails, the cause is not in this file's text.",
+            display_path(&ctx.cwd, &p),
+            content.lines().count()
+        ));
+    }
     write_atomic(&p, &bytes)?;
     let note = note.map(|n| format!(", {n}")).unwrap_or_default();
     Ok(format!("{} {} ({} lines{note}).", if existed { "Rewrote" } else { "Created" }, display_path(&ctx.cwd, &p), content.lines().count()))
@@ -5036,6 +5045,29 @@ mod file_fidelity_tests {
         std::fs::write(dir.join("blob.bin2"), b"\x00\x01\x02text").unwrap();
         assert!(!execute("read_file", &json!({ "path": "blob.bin2" }), &ctx).await.ok);
         assert!(!execute("edit_file", &json!({ "path": "blob.bin2", "old_string": "text", "new_string": "x" }), &ctx).await.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn writing_what_a_file_already_holds_writes_nothing_and_says_so() {
+        let dir = scratch("same");
+        let ctx = ctx_in(&dir);
+        let args = json!({ "path": "a.py", "content": "x = 1\n" });
+        let first = execute("write_file", &args, &ctx).await;
+        assert!(first.ok && first.content.starts_with("Created"), "{}", first.content);
+        let before = std::fs::metadata(dir.join("a.py")).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let again = execute("write_file", &args, &ctx).await;
+        assert!(again.ok && again.content.starts_with("No change: a.py already has exactly this content"), "{}", again.content);
+        assert_eq!(std::fs::metadata(dir.join("a.py")).unwrap().modified().unwrap(), before, "the file was not touched");
+        // A Windows file the model writes with \n holds the same text: that is no change either.
+        std::fs::write(dir.join("win.txt"), "a\r\nb\r\n").unwrap();
+        let same = execute("write_file", &json!({ "path": "win.txt", "content": "a\nb\n" }), &ctx).await;
+        assert!(same.content.starts_with("No change"), "{}", same.content);
+        // Anything else is written as before.
+        let other = execute("write_file", &json!({ "path": "a.py", "content": "x = 2\n" }), &ctx).await;
+        assert!(other.ok && other.content.starts_with("Rewrote"), "{}", other.content);
+        assert_eq!(std::fs::read_to_string(dir.join("a.py")).unwrap(), "x = 2\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

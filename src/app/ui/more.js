@@ -214,9 +214,658 @@ function runbookDialog(list) {
   ], "Save", (v) => { act("runbook_save", { name: v.name.trim(), text: v.text, personal: v.personal }); })]]);
 }
 
-// ---------- What is going on beside the conversation: a goal, background commands, timers ----------
-const PHASES = { Planning: "working out the finish line", Review: "waiting for you to agree", Working: "working", Judging: "being checked by the judge", Paused: "paused", Approved: "approved", NotApproved: "not approved: the rounds ran out", Blocked: "needs you" };
+// ---------- Collapsible Goal monitor (default collapsed) & background activity ----------
+const GOAL_META = {
+  Planning:    { label: "Planning",     tone: "live", defaultDetail: "Inspecting project and drafting acceptance criteria…" },
+  Review:      { label: "Review",       tone: "warn", defaultDetail: "Waiting for your approval" },
+  Working:     { label: "Working",      tone: "live", defaultDetail: "Working through the criteria…" },
+  Judging:     { label: "Checking",     tone: "info", defaultDetail: "Judge is checking the work…" },
+  Paused:      { label: "Paused",       tone: "warn", defaultDetail: "Paused — carry on anytime" },
+  Approved:    { label: "Approved",     tone: "ok",   defaultDetail: "Every criterion verified" },
+  NotApproved: { label: "Not approved", tone: "bad",  defaultDetail: "Reached the round limit" },
+  Blocked:     { label: "Needs you",    tone: "warn", defaultDetail: "Waiting on your action" },
+};
+const GOAL_ITEM_LABELS = {
+  met: "Done",
+  failed: "Failed",
+  blocked: "Blocked",
+  in_progress: "Active",
+  pending: "Pending",
+};
+S.goalOpen = S.goalOpen || new Map();
+S.goalFilter = S.goalFilter || new Map();
+
+function goalSessionKey() {
+  return (S.state && S.state.session) || "__current__";
+}
+function goalModelName(id) {
+  if (!id) return "";
+  const hit = (S.models || []).find((m) => m.id === id);
+  return (hit && hit.name && hit.name.trim()) ? hit.name.trim() : id;
+}
+function resolveJudgeLabel(goal) {
+  if (goal && goal.judge_model && String(goal.judge_model).trim()) return String(goal.judge_model).trim();
+  const configured = S.settings && S.settings.model_judge;
+  if (configured) return goalModelName(configured);
+  const active = S.state && S.state.model ? goalModelName(S.state.model) : "";
+  return active ? `Default (${active})` : "Default";
+}
+function openJudgeSettings() {
+  S.settingsPage = "models";
+  if ($("settings") && $("settings").hidden && $("open-settings")) {
+    $("open-settings").click();
+  }
+  if (typeof showSettingsPage === "function") showSettingsPage("models");
+}
+function syncGoalBarMeta() {
+  const nameEl = $("goal-judge-name");
+  if (nameEl) nameEl.textContent = resolveJudgeLabel(null);
+  const roundsEl = $("goal-rounds");
+  if (roundsEl && S.settings && S.settings.goal_max_rounds) {
+    roundsEl.placeholder = String(S.settings.goal_max_rounds);
+  }
+}
+window.toggleGoalPanel = function (open) {
+  if (!(S.state && S.state.goal)) return;
+  const sid = goalSessionKey();
+  const next = open === undefined ? !S.goalOpen.get(sid) : !!open;
+  S.goalOpen.set(sid, next);
+  window.drawGoalPanel(true);
+};
+
+// ---------- Structured, readable Judge verdict card (parses Event::Judge text) ----------
+function parseJudgeText(raw) {
+  const text = String(raw || "").replace(/\r\n?/g, "\n").trim();
+  if (!text) return null;
+  const out = { goal: "", achieved: "", checkedLabel: "", checks: [], missing: "", needsYou: "", whyFinished: "", why: "", next: "", preamble: [], extra: [] };
+  const lines = text.split("\n");
+  let lastCheck = null;
+  let lastField = null;
+  const LABELS = [
+    ["Goal: ", "goal"],
+    ["Achieved: ", "achieved"],
+    ["Checked: ", "checkedLabel"],
+    ["Why it is finished: ", "whyFinished"],
+    ["Missing: ", "missing"],
+    ["Needs you: ", "needsYou"],
+    ["Why: ", "why"],
+    ["Next: ", "next"],
+  ];
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) { lastField = null; continue; }
+    if (t.startsWith("✓ ") || t.startsWith("✗ ")) {
+      lastCheck = { ok: t.startsWith("✓ "), text: t.slice(2).trim(), evidence: "", evKind: t.startsWith("✓ ") ? "Proof" : "Found" };
+      out.checks.push(lastCheck);
+      lastField = null;
+      continue;
+    }
+    if (lastCheck && (t.startsWith("Proof: ") || t.startsWith("Found: "))) {
+      lastCheck.evKind = t.startsWith("Proof: ") ? "Proof" : "Found";
+      lastCheck.evidence = t.slice(t.indexOf(": ") + 2).trim();
+      lastField = "evidence";
+      continue;
+    }
+    let matched = false;
+    for (const [prefix, key] of LABELS) {
+      if (t.startsWith(prefix)) {
+        out[key] = t.slice(prefix.length).trim();
+        lastCheck = null;
+        lastField = key;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    if (lastField === "evidence" && lastCheck) {
+      lastCheck.evidence += "\n" + t;
+    } else if (lastField && typeof out[lastField] === "string") {
+      out[lastField] += "\n" + t;
+    } else if (out.goal && !out.achieved && !out.checks.length && !out.missing && !out.needsYou && !out.whyFinished) {
+      out.preamble.push(t);
+    } else {
+      out.extra.push(t);
+    }
+  }
+  const hasStructured = !!(out.goal || out.achieved || out.checks.length || out.missing || out.needsYou || out.whyFinished || out.why || out.next);
+  return hasStructured ? out : null;
+}
+
+function judgeCardMarkdown(v, parsed, title) {
+  if (!parsed) return `## ${title}\n\n${String(v.text || "").trim()}`;
+  const lines = [`## ${title}${v.round ? ` (Round ${v.round})` : ""}`];
+  if (parsed.goal) lines.push("", `**Goal:** ${parsed.goal}`);
+  if (parsed.achieved) lines.push("", `**Achieved:** ${parsed.achieved}`);
+  if (parsed.checks.length) {
+    const met = parsed.checks.filter((c) => c.ok).length;
+    lines.push("", `### Verification Checklist (${met}/${parsed.checks.length})`);
+    parsed.checks.forEach((c, i) => {
+      lines.push(`${i + 1}. [${c.ok ? "x" : " "}] ${c.text}`);
+      if (c.evidence) lines.push(`   - **${c.evKind}:** ${c.evidence}`);
+    });
+  }
+  if (parsed.whyFinished) lines.push("", `**Why it is finished:** ${parsed.whyFinished}`);
+  if (parsed.needsYou) lines.push("", `**Needs your action:** ${parsed.needsYou}`);
+  if (parsed.missing) lines.push("", `**Missing:** ${parsed.missing}`);
+  if (parsed.why) lines.push("", `**Why:** ${parsed.why}`);
+  if (parsed.next) lines.push("", `**Next:** ${parsed.next}`);
+  return lines.join("\n");
+}
+
+function setJudgeRichText(node, text) {
+  const s = String(text || "").trim();
+  if (!s) return;
+  if (typeof inline === "function") {
+    node.innerHTML = s.split("\n").map((line) => inline(line)).join("<br>");
+  } else {
+    node.textContent = s;
+  }
+}
+
+window.renderJudgeCard = function (v) {
+  const parsed = parseJudgeText(v.text);
+  const isBlocked = !v.approved && !!(parsed && parsed.needsYou);
+  const tone = v.approved ? "ok" : isBlocked ? "warn" : v.from_report ? "warn" : "bad";
+  const card = el("section", `judge jc ${v.approved ? "yes" : "no"} tone-${tone}`);
+  const title = v.approved
+    ? "Judge approved"
+    : isBlocked
+      ? "Judge: needs your action"
+      : v.from_report
+        ? "Judge pre-check: not finished yet"
+        : "Judge: not finished yet";
+  card.setAttribute("aria-label", `${title}${v.round ? `, round ${v.round}` : ""}`);
+
+  // Header band
+  const head = el("div", "jc-head");
+  const headLeft = el("div", "jc-head-left");
+  const icon = el("span", `jc-ico tone-${tone}`);
+  icon.setAttribute("aria-hidden", "true");
+  const heading = el("strong", "jc-title", title);
+  headLeft.append(icon, heading);
+  if (v.round) headLeft.appendChild(el("span", "jc-pill", `Round ${v.round}`));
+  if (parsed && parsed.checks.length) {
+    const met = parsed.checks.filter((c) => c.ok).length;
+    const fail = parsed.checks.length - met;
+    headLeft.appendChild(el("span", `jc-pill ${fail === 0 ? "ok" : "neutral"}`, `${met}/${parsed.checks.length} verified`));
+    if (fail > 0) headLeft.appendChild(el("span", "jc-pill bad", `${fail} failed`));
+  } else if (v.from_report) {
+    headLeft.appendChild(el("span", "jc-pill neutral", "Report only"));
+  }
+  const copyBtn = el("button", "jc-copy", "Copy");
+  copyBtn.type = "button";
+  copyBtn.title = "Copy verdict as Markdown";
+  copyBtn.addEventListener("click", () => {
+    const mdText = judgeCardMarkdown(v, parsed, title);
+    const done = () => { copyBtn.textContent = "Copied"; setTimeout(() => { copyBtn.textContent = "Copy"; }, 1600); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(mdText).then(done).catch(() => {});
+    }
+  });
+  head.append(headLeft, copyBtn);
+  card.appendChild(head);
+
+  const body = el("div", "jc-body");
+  if (!parsed) {
+    const fallback = el("div", "jc-md md");
+    if (typeof md === "function") fallback.innerHTML = md(v.text || "");
+    else fallback.textContent = String(v.text || "");
+    body.appendChild(fallback);
+    card.appendChild(body);
+    return card;
+  }
+
+  // Goal summary line (compact, expandable if long)
+  if (parsed.goal) {
+    const gWrap = el("div", "jc-goal");
+    gWrap.appendChild(el("span", "jc-kicker", "Goal"));
+    const gText = el("div", "jc-goal-text");
+    setJudgeRichText(gText, parsed.goal);
+    gWrap.appendChild(gText);
+    if (parsed.goal.length > 160) {
+      gText.classList.add("clamped");
+      const more = el("button", "jc-link", "Show more");
+      more.type = "button";
+      more.addEventListener("click", () => {
+        const clamped = gText.classList.toggle("clamped");
+        more.textContent = clamped ? "Show more" : "Show less";
+      });
+      gWrap.appendChild(more);
+    }
+    body.appendChild(gWrap);
+  }
+
+  if (parsed.preamble.length) {
+    const pre = el("p", "jc-preamble");
+    setJudgeRichText(pre, parsed.preamble.join(" "));
+    body.appendChild(pre);
+  }
+
+  // Achieved summary
+  if (parsed.achieved) {
+    const sec = el("div", "jc-section");
+    sec.appendChild(el("div", "jc-kicker", "Achieved"));
+    const p = el("div", "jc-prose");
+    setJudgeRichText(p, parsed.achieved);
+    sec.appendChild(p);
+    body.appendChild(sec);
+  }
+
+  // Structured checklist
+  if (parsed.checks.length) {
+    const met = parsed.checks.filter((c) => c.ok).length;
+    const fail = parsed.checks.length - met;
+    const sec = el("div", "jc-section jc-checks-sec");
+    const bar = el("div", "jc-checks-bar");
+    const barLeft = el("div", "jc-checks-left");
+    barLeft.appendChild(el("div", "jc-kicker", `Verification checklist · ${met} of ${parsed.checks.length}`));
+    bar.appendChild(barLeft);
+
+    const barRight = el("div", "jc-checks-right");
+    let activeFilter = "all";
+    const list = el("ol", "jc-list");
+    const renderItems = () => {
+      list.textContent = "";
+      parsed.checks.forEach((c, idx) => {
+        if (activeFilter === "ok" && !c.ok) return;
+        if (activeFilter === "fail" && c.ok) return;
+        const li = el("li", `jc-item ${c.ok ? "ok" : "fail"}`);
+        const tick = el("span", "jc-tick");
+        tick.setAttribute("aria-hidden", "true");
+        const ib = el("div", "jc-item-body");
+        const top = el("div", "jc-item-top");
+        const crit = el("div", "jc-crit");
+        crit.append(el("span", "jc-num", `${idx + 1}.`), document.createTextNode(" "));
+        const critSpan = el("span");
+        setJudgeRichText(critSpan, c.text);
+        crit.appendChild(critSpan);
+        const badge = el("span", `jc-status ${c.ok ? "ok" : "fail"}`, c.ok ? "Passed" : "Failed");
+        top.append(crit, badge);
+        ib.appendChild(top);
+        if (c.evidence) {
+          const ev = el("div", `jc-ev ${c.ok ? "ok" : "fail"}`);
+          ev.appendChild(el("span", "jc-ev-lbl", c.evKind));
+          const evText = el("div", "jc-ev-text");
+          setJudgeRichText(evText, c.evidence);
+          ev.appendChild(evText);
+          ib.appendChild(ev);
+        }
+        li.append(tick, ib);
+        list.appendChild(li);
+      });
+    };
+    if (met > 0 && fail > 0) {
+      const fWrap = el("div", "jc-filters");
+      fWrap.setAttribute("role", "group");
+      fWrap.setAttribute("aria-label", "Filter judge checks");
+      const btns = [];
+      for (const [key, lbl] of [["all", `All ${parsed.checks.length}`], ["fail", `Failed ${fail}`], ["ok", `Passed ${met}`]]) {
+        const fb = el("button", `jc-fbtn${key === "all" ? " on" : ""}`, lbl);
+        fb.type = "button";
+        fb.setAttribute("aria-pressed", String(key === "all"));
+        fb.addEventListener("click", () => {
+          activeFilter = key;
+          for (const [k, b] of btns) {
+            b.classList.toggle("on", k === key);
+            b.setAttribute("aria-pressed", String(k === key));
+          }
+          renderItems();
+        });
+        btns.push([key, fb]);
+        fWrap.appendChild(fb);
+      }
+      barRight.appendChild(fWrap);
+    }
+    const collapseBtn = el("button", "jc-link", "Hide");
+    collapseBtn.type = "button";
+    collapseBtn.setAttribute("aria-expanded", "true");
+    collapseBtn.addEventListener("click", () => {
+      const hidden = !list.hidden;
+      list.hidden = hidden;
+      collapseBtn.setAttribute("aria-expanded", String(!hidden));
+      collapseBtn.textContent = hidden ? `Show ${parsed.checks.length}` : "Hide";
+    });
+    barRight.appendChild(collapseBtn);
+    bar.appendChild(barRight);
+    renderItems();
+    sec.append(bar, list);
+    body.appendChild(sec);
+  }
+
+  // Callout helper for Missing / Needs you / Why it is finished / Why
+  const addCallout = (label, value, cTone, asBullets) => {
+    if (!value) return;
+    const box = el("div", `jc-callout tone-${cTone}`);
+    box.appendChild(el("div", "jc-kicker", label));
+    const parts = asBullets && !value.includes("\n") && value.includes("; ")
+      ? value.split(/\s*;\s+/).map((s) => s.trim()).filter(Boolean)
+      : null;
+    if (parts && parts.length > 1) {
+      const ul = el("ul", "jc-bullets");
+      for (const p of parts) {
+        const li = el("li");
+        setJudgeRichText(li, p);
+        ul.appendChild(li);
+      }
+      box.appendChild(ul);
+    } else if (value.includes("\n- ") || value.startsWith("- ")) {
+      const div = el("div", "jc-md md");
+      if (typeof md === "function") div.innerHTML = md(value);
+      else div.textContent = value;
+      box.appendChild(div);
+    } else {
+      const div = el("div", "jc-prose");
+      setJudgeRichText(div, value);
+      box.appendChild(div);
+    }
+    body.appendChild(box);
+  };
+
+  addCallout("Why it is finished", parsed.whyFinished, "ok", false);
+  addCallout("Needs your action", parsed.needsYou, "warn", false);
+  addCallout("Missing", parsed.missing, v.from_report ? "warn" : "bad", v.from_report);
+  addCallout("Why", parsed.why, "neutral", false);
+
+  if (parsed.extra.length) {
+    const ex = el("div", "jc-md md");
+    if (typeof md === "function") ex.innerHTML = md(parsed.extra.join("\n"));
+    else ex.textContent = parsed.extra.join("\n");
+    body.appendChild(ex);
+  }
+
+  if (parsed.next) {
+    const foot = el("div", "jc-next");
+    const cleanNext = parsed.next.replace(/^nothing\.\s*/i, "");
+    foot.append(el("span", "jc-next-lbl", "Next"), document.createTextNode(" "));
+    const span = el("span");
+    setJudgeRichText(span, cleanNext.charAt(0).toUpperCase() + cleanNext.slice(1));
+    foot.appendChild(span);
+    body.appendChild(foot);
+  }
+
+  card.appendChild(body);
+  return card;
+};
+window.drawGoalPanel = function (force) {
+  const box = $("goal-panel");
+  if (!box) return;
+  const st = S.state;
+  const g = st && st.goal;
+  if (!g) {
+    if (!box.hidden) box.hidden = true;
+    delete box.dataset.sig;
+    delete box.dataset.open;
+    if (S.goalMode) syncGoalBarMeta();
+    return;
+  }
+  const sid = goalSessionKey();
+  // Collapsed by default per conversation until the user opens it.
+  const open = !!S.goalOpen.get(sid);
+  const items = Array.isArray(g.items) ? g.items : [];
+  const total = typeof g.total === "number" && g.total >= items.length ? g.total : items.length;
+  let met = 0, failed = 0, blocked = 0;
+  for (const it of items) {
+    if (it.status === "met") met++;
+    else if (it.status === "failed") failed++;
+    else if (it.status === "blocked") blocked++;
+  }
+  if (typeof g.met === "number" && items.length === 0) met = g.met;
+  if (typeof g.failed === "number" && items.length === 0) failed = g.failed;
+  if (typeof g.blocked === "number" && items.length === 0) blocked = g.blocked;
+  const remaining = Math.max(0, total - met - failed - blocked);
+
+  let filter = S.goalFilter.get(sid) || "all";
+  if ((filter === "failed" && failed === 0) || (filter === "blocked" && blocked === 0)) {
+    filter = "all";
+    S.goalFilter.set(sid, "all");
+  }
+
+  const meta = GOAL_META[g.phase] || { label: g.phase, tone: "live", defaultDetail: "" };
+  const isActive = g.phase === "Planning" || g.phase === "Review" || g.phase === "Working" || g.phase === "Judging";
+  const isResumable = g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved";
+  const isApproved = g.phase === "Approved";
+  const curRound = (g.phase === "Working" || g.phase === "Judging") && g.rounds
+    ? Math.min((g.round || 0) + 1, g.rounds)
+    : (g.round || 0);
+  const roundText = curRound > 0 && g.rounds ? `Round ${curRound}/${g.rounds}` : "";
+  const judgeLabel = resolveJudgeLabel(g);
+  const firstLine = String(g.text || "").trim().split(/\r?\n/)[0] || "Goal";
+
+  const sig = JSON.stringify([
+    sid, open ? 1 : 0, filter, g.phase, g.round || 0, g.rounds || 0,
+    firstLine, g.detail || "", g.pause_reason || "", g.last_note || "",
+    judgeLabel, met, failed, blocked, total,
+    open ? items.map((it) => [it.status, it.text, it.evidence || "", it.round || 0]) : null,
+  ]);
+  if (!force && !box.hidden && box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.dataset.open = open ? "1" : "";
+  box.dataset.tone = meta.tone;
+  box.dataset.phase = g.phase;
+
+  box.textContent = "";
+  const head = el("div", "gp-head");
+  const toggleBtn = el("button", "gp-toggle");
+  toggleBtn.type = "button";
+  toggleBtn.setAttribute("aria-expanded", String(open));
+  toggleBtn.setAttribute("aria-controls", "gp-body");
+  toggleBtn.title = open ? "Hide goal checklist" : "Show goal checklist and details";
+  toggleBtn.addEventListener("click", () => {
+    S.goalOpen.set(sid, !S.goalOpen.get(sid));
+    window.drawGoalPanel(true);
+  });
+
+  // Ring / status glyph mirroring #plan's progress ring.
+  const ring = el("span", "gp-ring" + (isApproved ? " ok" : g.phase === "Planning" ? " spin" : ""));
+  ring.setAttribute("aria-hidden", "true");
+  if (!isApproved && g.phase !== "Planning" && total > 0) {
+    const pMet = (met / total) * 100;
+    const pFail = ((met + failed) / total) * 100;
+    const pBlock = ((met + failed + blocked) / total) * 100;
+    ring.style.setProperty("--p-met", `${pMet.toFixed(2)}%`);
+    ring.style.setProperty("--p-fail", `${pFail.toFixed(2)}%`);
+    ring.style.setProperty("--p-block", `${pBlock.toFixed(2)}%`);
+  } else {
+    ring.style.setProperty("--p-met", isApproved ? "100%" : "0%");
+    ring.style.setProperty("--p-fail", "0%");
+    ring.style.setProperty("--p-block", "0%");
+  }
+
+  const phaseEl = el("span", "gp-phase tone-" + meta.tone);
+  const dot = el("i", "gp-dot" + (isActive ? " pulse" : ""));
+  dot.setAttribute("aria-hidden", "true");
+  phaseEl.append(dot, document.createTextNode(meta.label));
+
+  const titleEl = el("span", "gp-title", firstLine);
+  titleEl.title = g.text || firstLine;
+
+  toggleBtn.append(ring, phaseEl);
+  if (roundText) toggleBtn.appendChild(el("span", "gp-round", roundText));
+  toggleBtn.appendChild(titleEl);
+
+  const counts = el("span", "gp-counts");
+  if (failed > 0) counts.appendChild(el("span", "gp-pill bad", `${failed} failed`));
+  if (blocked > 0) counts.appendChild(el("span", "gp-pill warn", `${blocked} blocked`));
+  if (total > 0) counts.appendChild(el("span", "gp-count", `${met}/${total}`));
+  else if (g.phase === "Planning") counts.appendChild(el("span", "gp-count", "Planning…"));
+  const chev = el("span", "gp-chev chev", "›");
+  chev.setAttribute("aria-hidden", "true");
+  counts.appendChild(chev);
+  toggleBtn.appendChild(counts);
+  head.appendChild(toggleBtn);
+
+  // Sibling action buttons (never nested inside toggleBtn).
+  const actions = el("div", "gp-actions");
+  if (isActive) {
+    const pause = el("button", "gp-btn", "Pause");
+    pause.type = "button";
+    pause.title = "Pause the goal (progress is kept)";
+    pause.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (typeof stop === "function") stop();
+      else post({ t: "stop" });
+    });
+    actions.appendChild(pause);
+  } else if (isResumable) {
+    const go = el("button", "gp-btn primary", "Carry on");
+    go.type = "button";
+    go.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (idle("carry on with the goal")) post({ t: "cmd", cmd: "GoalResume" });
+    });
+    const drop = el("button", "gp-btn danger", "Drop");
+    drop.type = "button";
+    drop.addEventListener("click", (e) => {
+      e.stopPropagation();
+      post({ t: "cmd", cmd: "GoalDrop" });
+    });
+    actions.append(go, drop);
+  } else if (isApproved) {
+    const dismiss = el("button", "gp-btn", "Dismiss");
+    dismiss.type = "button";
+    dismiss.title = "Clear this completed goal banner";
+    dismiss.addEventListener("click", (e) => {
+      e.stopPropagation();
+      post({ t: "cmd", cmd: "GoalDrop" });
+    });
+    actions.appendChild(dismiss);
+  }
+  if (actions.childNodes.length) head.appendChild(actions);
+  box.appendChild(head);
+
+  // Thin segmented progress bar.
+  const bar = el("div", "gp-bar" + (g.phase === "Planning" ? " indet" : ""));
+  bar.setAttribute("aria-hidden", "true");
+  if (total > 0) {
+    const sMet = el("i", "seg-met");
+    sMet.style.width = `${(met / total) * 100}%`;
+    const sFail = el("i", "seg-fail");
+    sFail.style.width = `${(failed / total) * 100}%`;
+    const sBlock = el("i", "seg-block");
+    sBlock.style.width = `${(blocked / total) * 100}%`;
+    bar.append(sMet, sFail, sBlock);
+  } else if (g.phase === "Planning") {
+    bar.appendChild(el("i", "seg-indet"));
+  }
+  box.appendChild(bar);
+
+  // Collapsible body (only built when expanded).
+  const body = el("div", "gp-body");
+  body.id = "gp-body";
+  body.hidden = !open;
+  if (open) {
+    const metaRow = el("div", "gp-meta");
+    const fullText = String(g.text || "").trim();
+    if (fullText && (fullText !== firstLine || fullText.length > 72)) {
+      const promptEl = el("div", "gp-prompt", fullText);
+      promptEl.title = fullText;
+      metaRow.appendChild(promptEl);
+    }
+    const sub = el("div", "gp-sub");
+    const detailText = (g.detail && g.detail.trim()) || meta.defaultDetail;
+    sub.appendChild(el("span", "gp-detail", detailText));
+    const judgeWrap = el("span", "gp-judge-wrap");
+    judgeWrap.appendChild(el("span", "gp-judge-lbl", `Judge: ${judgeLabel}`));
+    const changeBtn = el("button", "gp-link", "Change");
+    changeBtn.type = "button";
+    changeBtn.addEventListener("click", openJudgeSettings);
+    judgeWrap.appendChild(changeBtn);
+    sub.appendChild(judgeWrap);
+    metaRow.appendChild(sub);
+    body.appendChild(metaRow);
+
+    if (g.pause_reason && String(g.pause_reason).trim()) {
+      const alertTone = g.phase === "NotApproved" ? "bad" : "warn";
+      const alert = el("div", "gp-alert tone-" + alertTone);
+      const heading = g.phase === "Blocked" ? "Needs your action" : g.phase === "NotApproved" ? "Why it stopped" : "Why it paused";
+      alert.append(el("strong", "", heading), document.createTextNode(String(g.pause_reason).trim()));
+      body.appendChild(alert);
+    } else if (g.last_note && String(g.last_note).trim() && !isApproved) {
+      const noteBox = el("div", "gp-alert tone-info");
+      noteBox.append(el("strong", "", "Latest check"), document.createTextNode(String(g.last_note).trim()));
+      body.appendChild(noteBox);
+    }
+
+    if (total > 0) {
+      const filters = el("div", "gp-filters");
+      filters.setAttribute("role", "group");
+      filters.setAttribute("aria-label", "Filter criteria");
+      const defs = [
+        ["all", "All", total, ""],
+        ["met", "Done", met, "ok"],
+        ["remaining", "Remaining", remaining, ""],
+      ];
+      if (failed > 0) defs.push(["failed", "Failed", failed, "bad"]);
+      if (blocked > 0) defs.push(["blocked", "Blocked", blocked, "warn"]);
+      for (const [key, label, count, cls] of defs) {
+        const fb = el("button", `gp-fbtn ${cls}${filter === key ? " on" : ""}`);
+        fb.type = "button";
+        fb.setAttribute("aria-pressed", String(filter === key));
+        fb.append(document.createTextNode(label + " "), el("span", "gp-fnum", String(count)));
+        fb.addEventListener("click", () => {
+          S.goalFilter.set(sid, key);
+          window.drawGoalPanel(true);
+        });
+        filters.appendChild(fb);
+      }
+      body.appendChild(filters);
+
+      const list = el("ol", "gp-list");
+      let shown = 0;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const stName = it.status || "pending";
+        const isRem = stName === "pending" || stName === "in_progress";
+        if (filter === "met" && stName !== "met") continue;
+        if (filter === "failed" && stName !== "failed") continue;
+        if (filter === "blocked" && stName !== "blocked") continue;
+        if (filter === "remaining" && !isRem) continue;
+        shown++;
+        const li = el("li", `gp-item st-${stName}`);
+        const tick = el("span", "gp-tick");
+        tick.setAttribute("aria-hidden", "true");
+        const ib = el("div", "gp-item-body");
+        const top = el("div", "gp-item-top");
+        const txt = el("span", "gp-item-text");
+        txt.append(el("span", "gp-item-num", `${i + 1}.`), document.createTextNode(" " + it.text));
+        const tag = el("span", `gp-tag st-${stName}`, GOAL_ITEM_LABELS[stName] || stName);
+        if (it.round && it.round > 0) {
+          tag.appendChild(el("span", "gp-tag-r", ` · R${it.round}`));
+        }
+        top.append(txt, tag);
+        ib.appendChild(top);
+        if (it.evidence && String(it.evidence).trim()) {
+          ib.appendChild(el("div", "gp-item-ev", String(it.evidence).trim()));
+        }
+        li.append(tick, ib);
+        list.appendChild(li);
+      }
+      if (shown === 0) {
+        const empty = el("li", "gp-empty", "No criteria in this group yet.");
+        list.appendChild(empty);
+      }
+      body.appendChild(list);
+    } else {
+      const empty = el("div", "gp-empty-box");
+      if (g.phase === "Planning") {
+        const sp = el("i", "gp-mini-spin");
+        sp.setAttribute("aria-hidden", "true");
+        empty.appendChild(sp);
+      }
+      empty.appendChild(document.createTextNode(g.phase === "Planning"
+        ? "Inspecting the project and drafting checkable acceptance criteria…"
+        : "No acceptance criteria recorded yet."));
+      body.appendChild(empty);
+    }
+  }
+  box.appendChild(body);
+  box.hidden = false;
+  if (S.goalMode) syncGoalBarMeta();
+  if (S.stick && !S.loading) follow();
+};
+
 window.drawActivity = function () {
+  if (window.drawGoalPanel) window.drawGoalPanel();
   const box = $("activity");
   const st = S.state;
   if (!st) {
@@ -224,9 +873,7 @@ window.drawActivity = function () {
     delete box.dataset.sig;
     return;
   }
-  const g = st.goal;
   const sig = JSON.stringify([
-    g ? [g.phase, g.round, g.rounds, g.text] : null,
     st.jobs || [],
     st.timers ? st.timers.length : 0,
   ]);
@@ -234,17 +881,6 @@ window.drawActivity = function () {
   box.dataset.sig = sig;
   box.textContent = "";
   const chip = (text, cls) => { const c = el("span", "chip " + (cls || "")); c.appendChild(el("span", "", text)); box.appendChild(c); return c; };
-  if (g) {
-    const c = chip(`Goal ${PHASES[g.phase] || g.phase}${g.round ? ` · round ${g.round} of ${g.rounds}` : ""}: ${g.text.length > 70 ? g.text.slice(0, 69) + "…" : g.text}`, g.phase === "Approved" ? "ok" : g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved" ? "warn" : "live");
-    c.title = g.text;
-    if (g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved") {
-      const go = el("button", "", "Carry on");
-      go.addEventListener("click", () => { if (idle("carry on with the goal")) post({ t: "cmd", cmd: "GoalResume" }); });
-      const drop = el("button", "", "Drop");
-      drop.addEventListener("click", () => post({ t: "cmd", cmd: "GoalDrop" }));
-      c.append(go, drop);
-    }
-  }
   if (st.jobs && st.jobs.length) { const c = chip(`${st.jobs.length} command${st.jobs.length === 1 ? "" : "s"} running in the background`, "live"); c.title = st.jobs.join("\n"); const b = el("button", "", "Show"); b.addEventListener("click", () => askList("jobs", "")); c.appendChild(b); }
   if (st.timers && st.timers.length) { const c = chip(`${st.timers.length} timer${st.timers.length === 1 ? "" : "s"} set`, ""); const b = el("button", "", "Show"); b.addEventListener("click", () => askList("timers", "")); c.appendChild(b); }
   box.hidden = !box.childNodes.length;
@@ -258,6 +894,8 @@ window.onMoreEvent = function (kind, v) {
     if (S.boot) S.boot.models = S.models;
     drawTop();
     if (typeof syncFloatingModelPickers === "function") syncFloatingModelPickers(false);
+    if (window.drawGoalPanel) window.drawGoalPanel();
+    syncGoalBarMeta();
     if (window.onCrewModelsRefreshed) window.onCrewModelsRefreshed();
     // The settings page for the user's own providers, when it is open, is brought up to date as well.
     const own = document.querySelector('.part[data-part="providers"]');
@@ -3246,16 +3884,21 @@ window.setShortReplies = function (on) {
 };
 function setGoalMode(on) {
   if (on && S.busy) { toast("A goal can be started when the running task has finished or been stopped."); return; }
-  S.goalMode = on;
-  $("goal-bar").hidden = !on;
-  $("composer").classList.toggle("goal", on);
-  if (on && !$("goal-budget").value && S.state && S.state.budget_usd) $("goal-budget").value = S.state.budget_usd;
-  $("input").placeholder = on ? "Describe the goal: what should be true when it is finished?" : S.busy ? PLAIN.busy : PLAIN.idle;
+  S.goalMode = !!on;
+  $("goal-bar").hidden = !S.goalMode;
+  $("composer").classList.toggle("goal", S.goalMode);
+  if (S.goalMode) {
+    if (!$("goal-budget").value && S.state && S.state.budget_usd) $("goal-budget").value = S.state.budget_usd;
+    syncGoalBarMeta();
+  }
+  $("input").placeholder = S.goalMode ? "Describe the goal: what should be true when it is finished?" : S.busy ? PLAIN.busy : PLAIN.idle;
   syncToolsIndicator();
   $("input").focus();
 }
+window.setGoalMode = setGoalMode;
 $("goal-toggle").addEventListener("click", () => { closeMenus(); setGoalMode(!S.goalMode); });
 $("goal-off").addEventListener("click", () => setGoalMode(false));
+if ($("goal-judge-btn")) $("goal-judge-btn").addEventListener("click", openJudgeSettings);
 window.sendGoal = function (text) {
   if (!text.trim()) return;
   if (S.busy) { $("input").value = text; grow(); return toast("A goal can be started when the running task has finished or been stopped."); }

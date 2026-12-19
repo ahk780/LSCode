@@ -1068,6 +1068,8 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
         // The page's process ended and the window started the page again (the code it ended with).
         // The fresh page is told once it has been given the conversation back.
         let mut restarted: Option<i64> = None;
+        // The launcher that started a newly installed copy waits to hear that it came up (see `install`).
+        let mut told_installer = false;
         'session: loop {
             let wanted = attach.take();
             let mut live = match open_session(&startup, &settings, &cwd, wanted.clone()).await {
@@ -1094,6 +1096,10 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                 "models": desktop_models(&startup.models), "settings": settings.session_part(), "cwd": cwd.display().to_string(),
                 "proxy": crate::settings::proxy_address().is_some(), "replaying": live.replaying, "store": crate::store::packaged(),
             }));
+            if !told_installer {
+                told_installer = true;
+                tokio::task::spawn_blocking(crate::install::confirm_running);
+            }
             if let Some(note) = startup.offline_note.take() {
                 page.send(json!({ "t": "toast", "ms": 7000, "text": note }));
             }
@@ -1471,10 +1477,10 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     }
                                 }
                                 if let Ok(next) = serde_json::from_value::<Settings>(whole) {
-                                    let kept = (settings.proxy.clone(), settings.remote_enabled, settings.worker, settings.one_shot);
+                                    let kept = (settings.proxy.clone(), settings.remote_enabled, settings.worker, settings.one_shot, settings.cli_run);
                                     let guarded = !settings.guard_off;
                                     settings = next.cleaned();
-                                    (settings.proxy, settings.remote_enabled, settings.worker, settings.one_shot) = kept;
+                                    (settings.proxy, settings.remote_enabled, settings.worker, settings.one_shot, settings.cli_run) = kept;
                                     apply(&mut settings, &mut seen, &mut rev, &live);
                                     if guarded && settings.guard_off {
                                         page.send(json!({ "t": "toast", "ms": 9000, "bad": true, "text": "The guard is off in this conversation: with full access, nothing is asked about any more, not even deleting outside the project or rewriting git history. New conversations start with it on." }));

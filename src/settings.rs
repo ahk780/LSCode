@@ -224,6 +224,11 @@ pub struct Settings {
     /// can wake it later, so it is not offered timers, and nobody is there to approve a schedule.
     #[serde(skip)]
     pub one_shot: bool,
+    /// Set for a `-p` run (never saved): one task, asked for just now by a person or their script at
+    /// the command line. Unlike a scheduled task or a robot's turn, it may keep what it is told to
+    /// remember for later sessions.
+    #[serde(skip)]
+    pub cli_run: bool,
     /// Set for the session of a crew's robot (never saved): which robot it is. It gets the board
     /// tool, and shares one browser window with the other robots.
     #[serde(skip)]
@@ -478,9 +483,9 @@ impl Settings {
 
     /// Takes over a session's settings while keeping the computer's own.
     pub fn adopt_session(&mut self, from: &Settings) {
-        let kept = (self.proxy.take(), self.remote_enabled, self.worker, self.one_shot);
+        let kept = (self.proxy.take(), self.remote_enabled, self.worker, self.one_shot, self.cli_run);
         *self = from.clone();
-        (self.proxy, self.remote_enabled, self.worker, self.one_shot) = kept;
+        (self.proxy, self.remote_enabled, self.worker, self.one_shot, self.cli_run) = kept;
     }
 
     /// Changes one thing in the shared file and nothing else, reading it fresh first, so a screen
@@ -520,6 +525,7 @@ impl Settings {
         let mut file = self.clone();
         file.worker = false;
         file.one_shot = false;
+        file.cli_run = false;
         // Which servers new sessions start with is kept in the saved list of servers itself.
         let mut servers = crate::mcp::McpConfig::read().map_err(anyhow::Error::msg)?;
         let mut changed = false;
@@ -610,6 +616,7 @@ impl Settings {
         }
         self.worker = false;
         self.one_shot = false;
+        self.cli_run = false;
         self
     }
 

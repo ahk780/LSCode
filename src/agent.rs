@@ -208,13 +208,38 @@ pub fn record(log: &mut Vec<Event>, ev: &Event) {
         // Thinking is not shown again later, Replayed is a live boundary marker, and usage only matters as its latest value.
         (_, Event::Reasoning(_) | Event::Replayed { .. }) => {}
         (Some(Event::Usage(prev)), Event::Usage(u)) => *prev = u.clone(),
+        // The checks are a state, sent again at every edit and every run: a turn keeps how they stood last.
+        (_, Event::Verification(_)) => {
+            let turn = log.iter().rposition(|e| matches!(e, Event::UserMessage(_))).map_or(0, |i| i + 1);
+            if let Some(i) = log[turn..].iter().rposition(|e| matches!(e, Event::Verification(_))) {
+                log.remove(turn + i);
+            }
+            log.push(ev.clone());
+        }
         _ => log.push(ev.clone()),
     }
 }
 
-/// The events that make up what a person reads when they come back to a session.
+/// Whether a saved transcript already shows this answer. The answer streamed in pieces, often one
+/// piece per step with tool calls between them, while the saved message holds the pieces run
+/// together; so it is compared with all the text of each turn, spacing aside.
+fn answer_in_transcript(transcript: &[Event], answer: &str) -> bool {
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let answer = squash(answer);
+    answer.is_empty()
+        || transcript.split(|e| matches!(e, Event::UserMessage(_))).any(|turn| {
+            let said: String = turn.iter().filter_map(|e| match e {
+                Event::Text(t) => Some(squash(t)),
+                _ => None,
+            }).collect();
+            said.contains(&answer)
+        })
+}
+
+/// The events that make up what a person reads when they come back to a session, the checks
+/// of the work included.
 fn in_transcript(ev: &Event) -> bool {
-    matches!(ev, Event::UserMessage(_) | Event::Text(_) | Event::ToolStarted { .. } | Event::ToolFinished { .. } | Event::Notice(_) | Event::Error(_) | Event::Judge { .. })
+    matches!(ev, Event::UserMessage(_) | Event::Text(_) | Event::ToolStarted { .. } | Event::ToolFinished { .. } | Event::Notice(_) | Event::Error(_) | Event::Judge { .. } | Event::Verification(_))
 }
 
 /// The most transcript entries a saved session keeps; older ones fall off the front.
@@ -523,9 +548,10 @@ struct Undone {
 }
 
 /// Where a goal stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GoalPhase {
     /// Working out the finish line.
+    #[default]
     Planning,
     /// Waiting for the user to agree to the finish line.
     Review,
@@ -550,14 +576,68 @@ impl GoalPhase {
     }
 }
 
+/// Status of one acceptance criterion inside a goal's checklist.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalItemStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Met,
+    Failed,
+    Blocked,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// One tracked acceptance criterion in a goal's checklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalItem {
+    pub text: String,
+    #[serde(default)]
+    pub status: GoalItemStatus,
+    /// Brief proof when met, or why it failed, is blocked, or is still missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// The round in which this item was last checked (0 = not yet checked).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub round: u32,
+}
+
 /// What a screen needs to show about the goal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GoalState {
     pub text: String,
     pub phase: GoalPhase,
     /// Rounds the judge has ruled on, and how many it may use.
     pub round: u32,
     pub rounds: u32,
+    /// Tracked checklist of acceptance criteria, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<GoalItem>,
+    /// Live substep detail while active (e.g. "Judge is reading the report…").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Why the goal paused, was blocked, or stopped without approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    /// Latest concise summary/note from the judge (or report reading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_note: Option<String>,
+    /// Display name of the judge model currently checking this goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_model: Option<String>,
+    /// How many criteria are currently met, failed, blocked, and total.
+    #[serde(default)]
+    pub met: u32,
+    #[serde(default)]
+    pub failed: u32,
+    #[serde(default)]
+    pub blocked: u32,
+    #[serde(default)]
+    pub total: u32,
 }
 
 /// A goal with its agreed finish line. Saved with the session, so quitting does not lose it.
@@ -573,6 +653,30 @@ pub struct ActiveGoal {
     /// everything again, and read by itself such a report looks unfinished every time.
     #[serde(default)]
     pub earlier: Vec<String>,
+    /// Per-criterion checklist progress. Populated lazily from `criteria` for older saved sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<GoalItem>,
+    /// Live substep detail while active (cleared when persisted as paused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Why the goal paused, was blocked, or stopped without approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    /// Latest concise summary/note from the judge (or report reading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_note: Option<String>,
+    /// Display name of the judge model last resolved for this goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_model: Option<String>,
+    /// Sorted failing-item index signature from the previous full-judge round, for stagnation detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fail_sig: Option<String>,
+    /// Consecutive full-judge rounds with the exact same failing criteria set and no new passing criteria.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub stagnant_rounds: u32,
+    /// Count of `met` criteria after the previous full-judge round.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub last_met_count: u32,
 }
 
 /// The most earlier reports the judge is given, and the most of each.
@@ -580,6 +684,249 @@ const EARLIER_KEPT: usize = 4;
 const EARLIER_CHARS: usize = 3500;
 
 impl ActiveGoal {
+    fn new(text: String, rounds: u32, judge_model: String) -> Self {
+        Self {
+            text,
+            criteria: Vec::new(),
+            phase: GoalPhase::Planning,
+            round: 0,
+            rounds,
+            earlier: Vec::new(),
+            items: Vec::new(),
+            detail: Some("Inspecting project and drafting acceptance criteria…".to_string()),
+            pause_reason: None,
+            last_note: None,
+            judge_model: if judge_model.trim().is_empty() { None } else { Some(judge_model) },
+            last_fail_sig: None,
+            stagnant_rounds: 0,
+            last_met_count: 0,
+        }
+    }
+
+    fn set_criteria(&mut self, criteria: Vec<String>) {
+        self.items = criteria.iter().map(|text| GoalItem { text: text.clone(), status: GoalItemStatus::Pending, evidence: None, round: 0 }).collect();
+        self.criteria = criteria;
+    }
+
+    fn ensure_items(&mut self) {
+        if self.items.is_empty() && !self.criteria.is_empty() {
+            self.items = self.criteria.iter().map(|text| GoalItem { text: text.clone(), status: GoalItemStatus::Pending, evidence: None, round: 0 }).collect();
+        }
+    }
+
+    fn to_state(&self) -> GoalState {
+        let items = if !self.items.is_empty() || self.criteria.is_empty() {
+            self.items.clone()
+        } else {
+            self.criteria.iter().map(|text| GoalItem { text: text.clone(), status: GoalItemStatus::Pending, evidence: None, round: 0 }).collect()
+        };
+        let mut met = 0u32;
+        let mut failed = 0u32;
+        let mut blocked = 0u32;
+        for item in &items {
+            match item.status {
+                GoalItemStatus::Met => met += 1,
+                GoalItemStatus::Failed => failed += 1,
+                GoalItemStatus::Blocked => blocked += 1,
+                GoalItemStatus::Pending | GoalItemStatus::InProgress => {}
+            }
+        }
+        let total = items.len() as u32;
+        GoalState {
+            text: self.text.clone(),
+            phase: self.phase,
+            round: self.round,
+            rounds: self.rounds,
+            items,
+            detail: self.detail.clone(),
+            pause_reason: self.pause_reason.clone(),
+            last_note: self.last_note.clone(),
+            judge_model: self.judge_model.clone(),
+            met,
+            failed,
+            blocked,
+            total,
+        }
+    }
+
+    /// Marks items flagged as missing by the judge's quick report reading without discarding
+    /// previously confirmed items that were not mentioned as missing.
+    fn apply_reading_missing(&mut self, missing: &[String], note: &str, round: u32) {
+        self.ensure_items();
+        if !self.items.is_empty() && !missing.is_empty() {
+            let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+            for (ii, item) in self.items.iter().enumerate() {
+                for (mi, miss) in missing.iter().enumerate() {
+                    let sc = criterion_match_score(&item.text, miss);
+                    if sc > 0.0 {
+                        pairs.push((sc, ii, mi));
+                    }
+                }
+            }
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut used_item = HashSet::new();
+            let mut used_miss = HashSet::new();
+            for (_, ii, mi) in pairs {
+                if used_item.insert(ii) && used_miss.insert(mi) {
+                    let reason = missing[mi].trim();
+                    self.items[ii].status = GoalItemStatus::Failed;
+                    self.items[ii].evidence = if reason.is_empty() { Some("Flagged as missing in the report.".to_string()) } else { Some(tools::clip(reason, 240)) };
+                    self.items[ii].round = round;
+                }
+            }
+        }
+        let clean_note = note.trim();
+        if !clean_note.is_empty() {
+            self.last_note = Some(tools::clip(clean_note, 320));
+        } else if !missing.is_empty() {
+            self.last_note = Some(tools::clip(&format!("Report missing: {}", missing.join("; ")), 320));
+        }
+    }
+
+    /// Updates per-criterion checklist status and stagnation counters from a full judge verdict.
+    /// Returns `(met_count, failed_count)`.
+    fn apply_verdict(&mut self, verdict: &Verdict, round: u32) -> (u32, u32) {
+        self.ensure_items();
+        let mut contradicted: HashMap<usize, &str> = HashMap::new();
+        for (idx, reason) in &verdict.contradicted_reasons {
+            contradicted.entry(*idx).or_insert(reason.as_str());
+        }
+        if !self.items.is_empty() && !verdict.checks.is_empty() {
+            let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+            for (ii, item) in self.items.iter().enumerate() {
+                for (ci, (crit, _, _)) in verdict.checks.iter().enumerate() {
+                    let sc = criterion_match_score(&item.text, crit);
+                    if sc > 0.0 {
+                        pairs.push((sc, ii, ci));
+                    }
+                }
+            }
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut used_item = HashSet::new();
+            let mut used_check = HashSet::new();
+            for (_, ii, ci) in pairs {
+                if used_item.insert(ii) && used_check.insert(ci) {
+                    let (_, met, ev) = &verdict.checks[ci];
+                    let ev_trim = ev.trim();
+                    let item = &mut self.items[ii];
+                    if let Some(reason) = contradicted.get(&ci) {
+                        item.status = GoalItemStatus::Failed;
+                        item.evidence = Some(tools::clip(reason, 240));
+                    } else if *met && !ev_trim.is_empty() {
+                        item.status = GoalItemStatus::Met;
+                        item.evidence = Some(tools::clip(ev_trim, 240));
+                    } else if *met {
+                        item.status = GoalItemStatus::Failed;
+                        item.evidence = Some("Judge marked met without concrete evidence.".to_string());
+                    } else {
+                        item.status = if verdict.kind == VerdictKind::Blocked { GoalItemStatus::Blocked } else { GoalItemStatus::Failed };
+                        item.evidence = if ev_trim.is_empty() { None } else { Some(tools::clip(ev_trim, 240)) };
+                    }
+                    item.round = round;
+                }
+            }
+        }
+        if verdict.kind == VerdictKind::Pass {
+            for item in &mut self.items {
+                item.status = GoalItemStatus::Met;
+                if item.round == 0 {
+                    item.round = round;
+                }
+            }
+            self.pause_reason = None;
+            self.last_fail_sig = None;
+            self.stagnant_rounds = 0;
+            self.last_met_count = self.items.len() as u32;
+        } else if verdict.malformed_pass {
+            for item in &mut self.items {
+                if item.status == GoalItemStatus::Pending {
+                    item.status = GoalItemStatus::Failed;
+                    item.evidence = Some("Not explicitly confirmed in the judge ruling.".to_string());
+                    item.round = round;
+                }
+            }
+        }
+        let summary = if !verdict.achieved.trim().is_empty() { verdict.achieved.trim() } else { verdict.note.trim() };
+        if !summary.is_empty() {
+            self.last_note = Some(tools::clip(summary, 320));
+        }
+        let mut met_count = 0u32;
+        let mut failed_indices: Vec<usize> = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            match item.status {
+                GoalItemStatus::Met => met_count += 1,
+                GoalItemStatus::Failed => failed_indices.push(i),
+                GoalItemStatus::Pending | GoalItemStatus::InProgress | GoalItemStatus::Blocked => {}
+            }
+        }
+        if verdict.kind == VerdictKind::Fail {
+            let sig = if !failed_indices.is_empty() {
+                Some(format!("idx:{}", failed_indices.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")))
+            } else {
+                let norm = normalize_criterion_key(&tools::clip(verdict.feedback.trim(), 200));
+                if norm.is_empty() { None } else { Some(format!("fb:{norm}")) }
+            };
+            if let Some(sig) = sig {
+                if self.last_fail_sig.as_deref() == Some(sig.as_str()) && met_count <= self.last_met_count {
+                    self.stagnant_rounds += 1;
+                } else {
+                    self.stagnant_rounds = 0;
+                }
+                self.last_fail_sig = Some(sig);
+                self.last_met_count = met_count;
+            }
+        } else if verdict.kind == VerdictKind::Blocked {
+            self.stagnant_rounds = 0;
+            self.last_fail_sig = None;
+            self.last_met_count = met_count;
+        }
+        (met_count, failed_indices.len() as u32)
+    }
+
+    /// Builds a focused resume prompt that separates already-confirmed criteria from failed and
+    /// remaining ones so the worker does not redo finished work or lose sight of why it stopped.
+    fn resume_prompt(&self) -> String {
+        let mut out = format!("Carry on with the goal from where it stopped:\n{}\n", self.text);
+        if let Some(reason) = self.pause_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(&format!("\nWhy it paused: {reason}\n"));
+        }
+        let items = if !self.items.is_empty() {
+            self.items.clone()
+        } else {
+            self.criteria.iter().map(|text| GoalItem { text: text.clone(), status: GoalItemStatus::Pending, evidence: None, round: 0 }).collect()
+        };
+        let has_progress = items.iter().any(|i| i.status != GoalItemStatus::Pending);
+        if has_progress {
+            let mut failed_lines = Vec::new();
+            let mut pending_lines = Vec::new();
+            let mut met_lines = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                let n = idx + 1;
+                let ev = item.evidence.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| format!(" — {s}")).unwrap_or_default();
+                match item.status {
+                    GoalItemStatus::Failed => failed_lines.push(format!("{n}. [FAILED] {}{ev}", item.text)),
+                    GoalItemStatus::Blocked => failed_lines.push(format!("{n}. [BLOCKED] {}{ev}", item.text)),
+                    GoalItemStatus::Pending | GoalItemStatus::InProgress => pending_lines.push(format!("{n}. {}{ev}", item.text)),
+                    GoalItemStatus::Met => met_lines.push(format!("{n}. [MET] {}{ev}", item.text)),
+                }
+            }
+            if !failed_lines.is_empty() {
+                out.push_str(&format!("\nFailed or blocked (fix these first):\n{}\n", failed_lines.join("\n")));
+            }
+            if !pending_lines.is_empty() {
+                out.push_str(&format!("\nNot yet checked:\n{}\n", pending_lines.join("\n")));
+            }
+            if !met_lines.is_empty() {
+                out.push_str(&format!("\nAlready confirmed (keep these passing; do not break them):\n{}\n", met_lines.join("\n")));
+            }
+        } else {
+            let list = items.iter().enumerate().map(|(i, c)| format!("{}. {}", i + 1, c.text)).collect::<Vec<_>>().join("\n");
+            out.push_str(&format!("\nThe judge still has to confirm every one of these:\n{list}\n"));
+        }
+        out.push_str("\nLook at what is already done before changing anything, finish what is missing or failing, verify each point by running it, then say you are done. When you finish, end with a short report the judge will read before it checks anything: for every point, what you did and the proof (the file and line, or the exact command you ran and what it printed). Say plainly if anything is not done; an honest gap costs far less time than one the judge has to find.");
+        out
+    }
+
     fn remember(&mut self, report: &str, why: &str) {
         let n = self.earlier.len() + 1;
         self.earlier.push(format!("## An earlier report\n{}\n## Why it was sent back\n{}", tools::clip_middle(report.trim(), EARLIER_CHARS), tools::clip_middle(why.trim(), EARLIER_CHARS / 2)));
@@ -587,9 +934,7 @@ impl ActiveGoal {
             self.earlier.remove(0);
         }
     }
-}
 
-impl ActiveGoal {
     /// How the goal is written to disk: one that was being worked on counts as paused, and one with
     /// nothing left to do (approved, or no finish line agreed yet) is not kept.
     fn to_save(&self) -> Option<ActiveGoal> {
@@ -597,8 +942,13 @@ impl ActiveGoal {
             return None;
         }
         let mut g = self.clone();
+        g.ensure_items();
         if g.phase.active() {
             g.phase = GoalPhase::Paused;
+            g.detail = None;
+            if g.pause_reason.is_none() {
+                g.pause_reason = Some("Session closed while the goal was running.".to_string());
+            }
         }
         Some(g)
     }
@@ -993,6 +1343,7 @@ struct Engine {
     turn_edited_files: Vec<String>,
     last_checks: Vec<PathBuf>,
     unverified: bool,
+    unverified_detail: Option<String>,
     turn_verify_cmds: Vec<String>,
     turn_last_error: Option<String>,
 }
@@ -1214,6 +1565,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         turn_edited_files: Vec::new(),
         last_checks: Vec::new(),
         unverified: false,
+        unverified_detail: None,
         turn_verify_cmds: Vec::new(),
         turn_last_error: None,
     };
@@ -1524,7 +1876,27 @@ fn detect_python_test_cmd(cwd: &std::path::Path) -> (String, &'static str) {
             .map(|s| s.contains("pytest"))
             .unwrap_or(false);
     if has_pytest_cfg || cwd.join("pyproject.toml").is_file() || cwd.join("setup.py").is_file() {
-        return ("pytest".to_string(), "Python pytest");
+        if crate::lsp::find_on_path("pytest").is_some() {
+            return ("pytest".to_string(), "Python pytest");
+        }
+        let venv_py = if cfg!(windows) {
+            cwd.join(".venv").join("Scripts").join("python.exe")
+        } else {
+            cwd.join(".venv").join("bin").join("python")
+        };
+        if venv_py.is_file() {
+            return (format!("\"{}\" -m pytest", venv_py.display()), "Python pytest");
+        }
+        // Prefer `python -m pytest` when bare `pytest` is not on PATH (common on Windows when
+        // Python's user Scripts folder is omitted from PATH).
+        let py = if crate::lsp::find_on_path("python").is_some() {
+            "python"
+        } else if crate::lsp::find_on_path("python3").is_some() {
+            "python3"
+        } else {
+            "python"
+        };
+        return (format!("{py} -m pytest"), "Python pytest");
     }
     ("python -m unittest discover".to_string(), "Python unittest")
 }
@@ -1865,6 +2237,38 @@ fn task_tool() -> ToolDef {
 /// Compact system prompt for conversation summarization — avoids wasting thousands of tokens on
 /// full coding instructions and project `LSCODE.md` while producing tighter, more accurate handoffs.
 const SUMMARIZE_SYSTEM: &str = "You are summarizing an ongoing coding session for the next turn of the same assistant. Be accurate, concrete, and concise. Preserve exact file paths, symbol names, commands, errors, architectural decisions, and unfinished items.";
+
+/// Tool calls a model wrote into its answer text instead of the tool-call field, as some local
+/// models do when their chat template slips: `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`,
+/// one block per call (the last one may be left unclosed). They are taken only when every block is
+/// a call to a tool that was offered, with arguments that are a JSON object; otherwise the text is
+/// left as it is. Returns the calls and the text without them.
+fn calls_written_as_text(text: &str, offered: &[ToolDef]) -> Option<(Vec<ToolCall>, String)> {
+    static BLOCK: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<tool_call>\s*(.*?)\s*(?:</tool_call>|\z)").unwrap());
+    if !text.contains("<tool_call>") {
+        return None;
+    }
+    let mut calls = Vec::new();
+    for block in BLOCK.captures_iter(text) {
+        let v: Value = serde_json::from_str(block.get(1)?.as_str()).ok()?;
+        let name = v.get("name")?.as_str()?.trim();
+        if !offered.iter().any(|d| d.name == name) {
+            return None;
+        }
+        let arguments = match v.get("arguments").or_else(|| v.get("parameters")) {
+            Some(Value::Object(o)) => Value::Object(o.clone()).to_string(),
+            Some(Value::String(s)) if serde_json::from_str::<Value>(s).is_ok_and(|a| a.is_object()) => s.clone(),
+            None => "{}".to_string(),
+            Some(_) => return None,
+        };
+        calls.push(ToolCall { id: format!("call_text_{}", uuid::Uuid::new_v4().simple()), name: name.to_string(), arguments });
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    Some((calls, BLOCK.replace_all(text, "").trim().to_string()))
+}
 
 /// Validates a model's tool calls before pushing them into conversation history.
 /// Truncated/malformed JSON arguments are sanitized to `{}` in history (so future requests never
@@ -2602,13 +3006,20 @@ struct Verdict {
     checks: Vec<(String, bool, String)>,
     /// The judge's own closing words, without the list of unmet points.
     note: String,
+    /// True when the judge wrote `"pass"` with no unmet/contradicted points, but was rejected for
+    /// structural issues (unproven, duplicate, blank, or missing expected criteria). Used to ask
+    /// the judge once to correct its ruling before spending a full worker round.
+    malformed_pass: bool,
+    /// Indices into `checks` whose evidence contradicted the criterion's required HTTP status,
+    /// paired with the human-readable reason.
+    contradicted_reasons: Vec<(usize, String)>,
 }
 
 impl Verdict {
     /// A ruling with no point-by-point check behind it (the judge was cut short or gave no readable answer).
     fn plain(kind: VerdictKind, feedback: impl Into<String>) -> Verdict {
         let feedback = feedback.into();
-        Verdict { kind, note: feedback.clone(), feedback, achieved: String::new(), checks: Vec::new() }
+        Verdict { kind, note: feedback.clone(), feedback, achieved: String::new(), checks: Vec::new(), malformed_pass: false, contradicted_reasons: Vec::new() }
     }
 }
 
@@ -2679,15 +3090,15 @@ fn verdict_report(goal: &str, v: &Verdict, next: &str) -> String {
     let one_line = |s: &str, max: usize| tools::clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), max);
     let mut out = vec![format!("Goal: {}", one_line(goal, 300))];
     if !v.achieved.trim().is_empty() {
-        out.push(format!("Achieved: {}", one_line(&v.achieved, 600)));
+        out.push(format!("Achieved: {}", one_line(&v.achieved, 900)));
     }
     if !v.checks.is_empty() {
         let met = v.checks.iter().filter(|c| c.1).count();
         out.push(format!("Checked: {met} of {} points hold", v.checks.len()));
         for (text, ok, evidence) in &v.checks {
-            out.push(format!("{} {}", if *ok { "✓" } else { "✗" }, one_line(text, 300)));
+            out.push(format!("{} {}", if *ok { "✓" } else { "✗" }, one_line(text, 400)));
             if !evidence.trim().is_empty() {
-                out.push(format!("{} {}", if *ok { "Proof:" } else { "Found:" }, one_line(evidence, 500)));
+                out.push(format!("{} {}", if *ok { "Proof:" } else { "Found:" }, one_line(evidence, 900)));
             }
         }
     }
@@ -2904,7 +3315,7 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
     let note = raw.feedback.trim().to_string();
     if word == "blocked" {
         let feedback = if note.is_empty() { "The judge could not say what is needed.".to_string() } else { note };
-        return Some(Verdict { kind: VerdictKind::Blocked, note: feedback.clone(), feedback, achieved, checks });
+        return Some(Verdict { kind: VerdictKind::Blocked, note: feedback.clone(), feedback, achieved, checks, malformed_pass: false, contradicted_reasons: Vec::new() });
     }
     // A point called met with nothing to show for it was not checked, and duplicate or blank
     // criterion entries must never pad the count to look like complete verification.
@@ -2926,11 +3337,13 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
     // (e.g., criterion requires HTTP 400, evidence reports HTTP 200).
     let mut contradicted: Vec<(String, String)> = Vec::new();
     let mut contradicted_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut contradicted_reasons: Vec<(usize, String)> = Vec::new();
     for (i, c) in raw.criteria.iter().enumerate() {
         if c.met && !c.evidence.trim().is_empty() {
             if let Some(reason) = evidence_contradicts_status(&c.criterion, None, &c.evidence) {
-                contradicted.push((c.criterion.trim().to_string(), reason));
+                contradicted.push((c.criterion.trim().to_string(), reason.clone()));
                 contradicted_indices.insert(i);
+                contradicted_reasons.push((i, reason));
             }
         }
     }
@@ -2966,8 +3379,9 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
         for (_, ei, ji) in pairs {
             if !matched_exp[ei] && used_judged.insert(ji) {
                 if let Some(reason) = evidence_contradicts_status(&raw.criteria[ji].criterion, Some(&expected_criteria[ei]), &raw.criteria[ji].evidence) {
-                    contradicted.push((expected_criteria[ei].trim().to_string(), reason));
+                    contradicted.push((expected_criteria[ei].trim().to_string(), reason.clone()));
                     contradicted_indices.insert(ji);
+                    contradicted_reasons.push((ji, reason));
                     continue;
                 }
                 matched_exp[ei] = true;
@@ -2989,7 +3403,7 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
         && distinct_count >= expected
         && missing_expected.is_empty()
     {
-        return Some(Verdict { kind: VerdictKind::Pass, feedback: note.clone(), note, achieved, checks });
+        return Some(Verdict { kind: VerdictKind::Pass, feedback: note.clone(), note, achieved, checks, malformed_pass: false, contradicted_reasons });
     }
     let mut lines: Vec<String> = unmet.iter().map(|c| format!("- Not met: {}{}", c.criterion.trim(), if c.evidence.trim().is_empty() { String::new() } else { format!(" ({})", c.evidence.trim()) })).collect();
     if word == "pass" {
@@ -3045,7 +3459,48 @@ fn parse_verdict_inner(text: &str, expected: usize, expected_criteria: &[String]
         lines.push("The judge did not approve but gave no reason. Re-check every criterion yourself.".into());
         note = "The judge did not approve but gave no reason.".to_string();
     }
-    Some(Verdict { kind: VerdictKind::Fail, feedback: lines.join("\n"), achieved, checks, note })
+    let malformed_pass = word == "pass"
+        && unmet.is_empty()
+        && contradicted.is_empty()
+        && (!unproven.is_empty() || !duplicates.is_empty() || blank_count > 0 || distinct_count < expected || !missing_expected.is_empty());
+    Some(Verdict { kind: VerdictKind::Fail, feedback: lines.join("\n"), achieved, checks, note, malformed_pass, contradicted_reasons })
+}
+
+/// Selects the CLI permission mode for an independent goal judge:
+/// - Full-harness CLIs (Claude Code) run every tool through LS Code's MCP bridge restricted to
+///   `JUDGE_TOOLS`, so they inherit `session_mode` while LS Code enforces read-only boundaries.
+/// - Other CLIs (Antigravity, Gemini, Codex, Copilot, etc.) auto-deny shell commands or block
+///   writes to `target/`/`__pycache__` in headless `Plan` mode (e.g. `agy --mode plan` sets
+///   `request-review` and returns empty output on every `run_command`). When the user explicitly
+///   granted `PermissionMode::Full`, run the judge with `Full` plus strict read-only instructions
+///   (and warn if any file edit is observed). Otherwise keep `Plan` so we never escalate beyond
+///   the user's granted permission level.
+fn judge_cli_mode(kind: crate::subscriptions::SubKind, session_mode: PermissionMode) -> PermissionMode {
+    if crate::sub_bridge::uses_full_harness(kind) || session_mode == PermissionMode::Full {
+        session_mode
+    } else {
+        PermissionMode::Plan
+    }
+}
+
+fn judge_denial_error(kind: crate::subscriptions::SubKind, cli_mode: PermissionMode, denials: usize, raw: Option<&str>) -> ApiError {
+    let n = denials.max(1);
+    let hint = if cli_mode != PermissionMode::Full {
+        "Switch LS Code to Full access so the CLI judge can run verification commands headlessly, or pick an API / Claude judge in Settings → Judge, subagents and limits."
+    } else {
+        "Check your CLI permission settings or pick a different judge model in Settings → Judge, subagents and limits."
+    };
+    let detail = raw.map(str::trim).filter(|s| !s.is_empty()).map(|s| format!(" ({})", tools::clip(s, 220))).unwrap_or_default();
+    ApiError::Server {
+        status: 403,
+        code: "judge_permission_denied".to_string(),
+        message: format!(
+            "{} CLI auto-denied {n} permission request{} in headless {} mode and could not finish verifying the goal.{detail} {hint}",
+            kind.name(),
+            if n == 1 { "" } else { "s" },
+            cli_mode.label()
+        ),
+    }
 }
 
 fn parse_criteria(text: &str) -> Vec<String> {
@@ -3116,7 +3571,9 @@ impl Engine {
     }
 
     fn allow_remember(&self) -> bool {
-        !self.settings.worker && !self.settings.one_shot && !self.settings.safe_mode && self.settings.seat.is_none()
+        // A `-p` run was asked for just now by its user, so what it is told to keep is kept; a
+        // scheduled task, a robot's turn and a worker do not write to memory by themselves.
+        !self.settings.worker && (!self.settings.one_shot || self.settings.cli_run) && !self.settings.safe_mode && self.settings.seat.is_none()
     }
 
     fn refresh_prompt_env(&mut self) {
@@ -3583,19 +4040,31 @@ impl Engine {
         let interrupted_spend = self.totals.task_usd;
         self.totals.task_usd = 0.0;
         self.transcript.lock().unwrap().clear();
-        self.emit(Event::Cleared);
-        let has_text = |needle: &str| saved.transcript.iter().any(|e| matches!(e, Event::Text(t) if t.trim() == needle.trim()));
+        // A run with nobody there (lscode -p --continue) has no screen to show the conversation on:
+        // it is taken back without being shown, and its transcript is kept as it was, so the saved
+        // session still holds all of it after this run.
+        let shown = !self.settings.one_shot;
+        if shown {
+            self.emit(Event::Cleared);
+        }
         let last_answer = self.messages.iter().rev().find_map(|m| match m {
             Msg::Assistant { content, .. } if !content.trim().is_empty() => Some(content.clone()),
             _ => None,
         });
-        let missing = last_answer.filter(|a| !has_text(a));
-        for ev in saved.transcript {
-            self.emit(ev);
-        }
-        // Sessions saved by older versions kept the steps but not the answers. The last answer is put back.
-        if let Some(answer) = missing {
-            self.emit(Event::Text(answer));
+        let missing = last_answer.filter(|a| !answer_in_transcript(&saved.transcript, a));
+        if shown {
+            for ev in saved.transcript {
+                self.emit(ev);
+            }
+            // Sessions saved by older versions kept the steps but not the answers. The last answer is put back.
+            if let Some(answer) = missing {
+                self.emit(Event::Text(answer));
+            }
+        } else {
+            let mut kept = self.transcript.lock().unwrap();
+            for ev in saved.transcript.iter().chain(missing.map(Event::Text).as_ref()) {
+                record(&mut kept, ev);
+            }
         }
         self.emit_checkpoints();
         let rewind = if self.checkpoints.is_empty() {
@@ -3639,6 +4108,13 @@ impl Engine {
         self.refresh_context_window();
         self.emit(Event::Usage(self.totals.clone()));
         if let Some(mut old) = saved.settings {
+            // A run with nobody there keeps the access it was started with (its --mode, or the user's
+            // default) and its guard: a conversation that once had full access does not hand it to a
+            // script that did not ask for it.
+            if self.settings.one_shot {
+                old.permission_mode = self.mode;
+                old.guard_off = self.settings.guard_off;
+            }
             // Each conversation keeps its own permission mode, so two projects can be worked on with
             // different ones. When opening it changes the mode, that is said, never done unseen.
             if old.permission_mode != self.mode {
@@ -3672,7 +4148,10 @@ impl Engine {
             self.emit_skills();
         }
         // The goal the session had comes back with it, paused, with its finish line and rounds as they were.
-        self.goal = saved.goal.filter(|g| g.phase.resumable() && !g.criteria.is_empty());
+        self.goal = saved.goal.filter(|g| g.phase.resumable() && !g.criteria.is_empty()).map(|mut g| {
+            g.ensure_items();
+            g
+        });
         self.parent_session = saved.parent_session;
         self.rules = crate::rules::RuleSet::load(&self.cwd);
         self.plugins = crate::plugins::PluginRuntime::load(&self.cwd);
@@ -3971,7 +4450,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             effort: self.effort.clone(),
             mode: self.mode,
             budget_usd: self.budget_usd,
-            goal: self.goal.as_ref().map(|g| GoalState { text: g.text.clone(), phase: g.phase, round: g.round, rounds: g.rounds }),
+            goal: self.goal.as_ref().map(ActiveGoal::to_state),
             repeat: self.repeat.lock().unwrap().state.clone(),
             jobs: self.running_jobs(),
             timers: self.timers.all().iter().map(|t| (t.due, tools::clip(t.note.lines().next().unwrap_or(""), 80))).collect(),
@@ -3999,14 +4478,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let new = new.cleaned();
         let skills_changed = new.disabled_skills != self.settings.disabled_skills || new.enabled_skills != self.settings.enabled_skills;
         let mcp_changed = new.mcp_off != self.settings.mcp_off || new.mcp_on != self.settings.mcp_on;
-        let (worker, one_shot, seat) = (self.settings.worker, self.settings.one_shot, self.settings.seat.clone());
+        let (worker, one_shot, cli_run, seat) = (self.settings.worker, self.settings.one_shot, self.settings.cli_run, self.settings.seat.clone());
         let (fallback_models, safe_mode, no_persist, compact_tools) = (self.settings.fallback_models.clone(), self.settings.safe_mode, self.settings.no_persist, self.settings.compact_tools);
         let (tools_only, tools_deny, tools_auto_allow) = (self.settings.tools_only.clone(), self.settings.tools_deny.clone(), self.settings.tools_auto_allow.clone());
         let (system_prompt_override, system_prompt_append, compact_at_tokens, subagent_max_depth) = (self.settings.system_prompt_override.clone(), self.settings.system_prompt_append.clone(), self.settings.compact_at_tokens, self.settings.subagent_max_depth);
         // The computer's own settings never come from a screen through this door.
         let (proxy, remote_enabled) = (self.settings.proxy.clone(), self.settings.remote_enabled);
         let proxy_changed = new.proxy_mode != self.settings.proxy_mode;
-        self.settings = Settings { worker, one_shot, seat, proxy, remote_enabled, fallback_models, safe_mode, no_persist, compact_tools, tools_only, tools_deny, tools_auto_allow, system_prompt_override, system_prompt_append, compact_at_tokens, subagent_max_depth, ..new };
+        self.settings = Settings { worker, one_shot, cli_run, seat, proxy, remote_enabled, fallback_models, safe_mode, no_persist, compact_tools, tools_only, tools_deny, tools_auto_allow, system_prompt_override, system_prompt_append, compact_at_tokens, subagent_max_depth, ..new };
         if proxy_changed {
             // This session's own connections follow its choice from the next request on.
             self.api = self.api.for_proxy(self.settings.proxy_mode);
@@ -4378,7 +4857,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 
     /// A model's name as the user knows it.
     fn model_label(&self, id: &str) -> String {
-        self.models.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| id.to_string())
+        self.models.iter().find(|m| m.id == id).filter(|m| !m.name.trim().is_empty()).map(|m| m.name.clone()).unwrap_or_else(|| id.to_string())
     }
 
     /// The instructions for the main conversation: the base prompt plus the list of skills.
@@ -4781,6 +5260,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.turn_edited_files.clear();
                     self.turn_verify_cmds.clear();
                     self.unverified = false;
+                    self.unverified_detail = None;
                     self.turn_last_error = None;
                     let began = std::time::Instant::now();
                     self.woken = true;
@@ -4947,6 +5427,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.turn_edited_files.clear();
                     self.turn_verify_cmds.clear();
                     self.unverified = false;
+                    self.unverified_detail = None;
                     self.turn_last_error = None;
                     self.messages.push(message);
                     let began = std::time::Instant::now();
@@ -6241,9 +6722,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             Command::Rename(name) => self.rename(&name),
             // Dropping is only for a goal that is not being worked on; a running one is stopped first.
             Command::GoalDrop => {
-                if self.goal.as_ref().is_some_and(|g| !g.phase.active()) {
+                if let Some(phase) = self.goal.as_ref().map(|g| g.phase).filter(|p| !p.active()) {
                     self.drop_goal();
-                    self.emit(Event::Notice("Goal dropped.".to_string()));
+                    self.emit(Event::Notice(if phase == GoalPhase::Approved { "Goal dismissed." } else { "Goal dropped." }.to_string()));
                     // Saved at once, so it does not come back when the session is resumed.
                     self.save_metadata();
                 }
@@ -7459,8 +7940,20 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.emit(Event::Notice("The team reached its spending limit before running the requested tools.".into()));
                 return TurnEnd::BudgetReached;
             }
-            let (mut calls, bad_call_errs) = sanitize_tool_calls(&completion.tool_calls, &completion.finish_reason);
+            let (mut calls, mut bad_call_errs) = sanitize_tool_calls(&completion.tool_calls, &completion.finish_reason);
             self.as_meant(&mut calls);
+            // A tool call written into the answer instead of the tool-call field (a local model's chat
+            // template slipping) does nothing by itself, and the turn would end on it. It is run as the
+            // call it was meant to be, through the same permission checks as any other call.
+            let mut completion = completion;
+            if calls.is_empty() && completion.finish_reason != "length" && let Some((written, rest)) = calls_written_as_text(&completion.text, &defs) {
+                let names: Vec<&str> = written.iter().map(|c| c.name.as_str()).collect();
+                self.emit(Event::Notice(format!("The model wrote a call to {} into its answer instead of calling the tool. LS Code runs it as the call it meant.", names.join(", "))));
+                completion.text = rest;
+                bad_call_errs = vec![None; written.len()];
+                calls = written;
+                self.as_meant(&mut calls);
+            }
             // A draft can still trigger a completion check, a follow-up or a
             // request to finish work. Review only an answer ready to return.
             let candidate = hold_draft && calls.is_empty() && completion.finish_reason != "length";
@@ -10378,6 +10871,27 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         self.emit(Event::State(self.state()));
     }
 
+    /// Updates the goal's live substep description and broadcasts updated state to every screen.
+    fn goal_detail(&mut self, detail: impl Into<String>) {
+        if let Some(g) = &mut self.goal {
+            g.detail = Some(detail.into());
+        }
+        self.emit(Event::State(self.state()));
+    }
+
+    /// Moves the goal into a paused/stopped phase with a user-visible reason, clears transient
+    /// detail, and notifies every screen (and persists so reopening keeps the exact state).
+    fn pause_goal(&mut self, phase: GoalPhase, reason: impl Into<String>) {
+        if let Some(g) = &mut self.goal {
+            g.phase = phase;
+            g.detail = None;
+            let clean = reason.into();
+            g.pause_reason = if clean.trim().is_empty() { None } else { Some(tools::clip(clean.trim(), 280)) };
+        }
+        self.emit(Event::State(self.state()));
+        self.save_metadata();
+    }
+
     fn drop_goal(&mut self) {
         if self.goal.take().is_some() {
             self.emit(Event::State(self.state()));
@@ -10391,9 +10905,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             return TurnEnd::Failed;
         }
         let rounds = rounds.map(|r| r.clamp(1, 50)).unwrap_or_else(|| self.settings.limit("rounds"));
-        self.goal = Some(ActiveGoal { text: goal.clone(), criteria: Vec::new(), phase: GoalPhase::Planning, round: 0, rounds, earlier: Vec::new() });
-        self.goal_phase(GoalPhase::Planning);
         let judge_model = self.judge_model();
+        let judge_label = self.model_label(&judge_model);
+        self.goal = Some(ActiveGoal::new(goal.clone(), rounds, judge_label));
+        self.goal_phase(GoalPhase::Planning);
         self.emit(Event::Notice("Looking at the project to work out what \"finished\" means for this goal...".to_string()));
         // The finish line is written by someone who has seen the project, so it does not ask for things that are not there.
         let found = research(
@@ -10446,6 +10961,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             return TurnEnd::Failed;
         }
 
+        if let Some(g) = &mut self.goal {
+            g.set_criteria(criteria.clone());
+            g.detail = Some(if self.mode == PermissionMode::Full { "Starting work…".to_string() } else { "Waiting for your approval…".to_string() });
+        }
         self.goal_phase(GoalPhase::Review);
         if self.mode == PermissionMode::Full {
             // Full access asks nothing: the finish line is shown, and the work starts.
@@ -10465,21 +10984,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
 
         let list = criteria.iter().enumerate().map(|(i, c)| format!("{}. {c}", i + 1)).collect::<Vec<_>>().join("\n");
-        if let Some(g) = &mut self.goal {
-            g.criteria = criteria;
-        }
         self.last_user_ask = Some(tools::clip_middle(&goal, 8_000));
         self.messages.push(Msg::User {
             content: format!(
                 "{goal}\n\nThis task has a strict finish line. When you say you are done, an independent judge inspects the project and runs its own checks. You are finished only when the judge confirms every one of these:\n{list}\n\nKeep working until all of them are truly met, and every part of the task above is done: the judge also counts anything the task asks for that this list leaves out. Do each part the way the task asks for it: if that way fails, keep working at it instead of replacing it with something different, and remember that a script or instructions are not the thing done unless the task asked for exactly that. Do not skip a part, call it out of scope, or leave it for later; a part that is not done sends the whole task back. If a part truly cannot be done without the user, say exactly what you need from them. Check each one yourself before you stop, and never claim something works without having run it. When you finish, end with a short report the judge will read before it checks anything: for every point, what you did and the proof (the file and line, or the exact command you ran and what it printed). Say plainly if anything is not done; an honest gap costs far less time than one the judge has to find."
             ),
         });
+        self.save();
         self.goal_work(cancel).await
     }
 
     /// Carries on with a goal that was paused, or that stopped before the judge approved it.
     async fn goal_resume(&mut self, cancel: &CancellationToken) -> TurnEnd {
-        let Some(g) = self.goal.clone().filter(|g| g.phase.resumable()) else {
+        let Some(mut g) = self.goal.clone().filter(|g| g.phase.resumable()) else {
             self.emit(Event::Error("There is no goal to carry on with. Start one with /goal.".to_string()));
             return TurnEnd::Failed;
         };
@@ -10487,26 +11004,32 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::Error("A goal needs to change files and run checks, which plan mode does not allow. Switch mode with shift+tab and resume the goal again.".to_string()));
             return TurnEnd::Failed;
         }
+        g.ensure_items();
+        let prompt = g.resume_prompt();
         // A goal that ran out of rounds, or was waiting on the user, gets a fresh set of rounds.
-        if g.phase != GoalPhase::Paused {
-            if let Some(g) = &mut self.goal {
-                g.round = 0;
+        if let Some(cur) = &mut self.goal {
+            cur.ensure_items();
+            if cur.phase != GoalPhase::Paused {
+                cur.round = 0;
             }
+            cur.pause_reason = None;
+            cur.stagnant_rounds = 0;
+            cur.last_fail_sig = None;
         }
-        let list = g.criteria.iter().enumerate().map(|(i, c)| format!("{}. {c}", i + 1)).collect::<Vec<_>>().join("\n");
         self.last_user_ask = Some(tools::clip_middle(&g.text, 8_000));
-        self.messages.push(Msg::User {
-            content: format!(
-                "Carry on with the goal from where it stopped:\n{}\n\nThe judge still has to confirm every one of these:\n{list}\n\nLook at what is already done before changing anything, finish what is missing, verify each point by running it, then say you are done. When you finish, end with a short report the judge will read before it checks anything: for every point, what you did and the proof (the file and line, or the exact command you ran and what it printed). Say plainly if anything is not done; an honest gap costs far less time than one the judge has to find.",
-                g.text
-            ),
-        });
+        self.messages.push(Msg::User { content: prompt });
         self.goal_work(cancel).await
     }
 
     /// One stretch of work by the worker, up to where it stops and reports. Err is how the goal ends when the work
     /// did not finish (stopped, failed, out of budget); the goal is then paused, to be carried on later.
     async fn work(&mut self, cancel: &CancellationToken) -> Result<String, TurnEnd> {
+        self.unverified = false;
+        self.unverified_detail = None;
+        self.turn_last_error = None;
+        if let Some(g) = &mut self.goal {
+            g.pause_reason = None;
+        }
         self.goal_phase(GoalPhase::Working);
         let outcome = if crate::subscriptions::uses_cli(&self.model) {
             let prompt = self
@@ -10524,13 +11047,25 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         };
         match outcome {
             TurnEnd::Done if self.unverified => {
-                self.goal_phase(GoalPhase::Paused);
-                self.emit(Event::Notice("Goal paused. A required check remains unverified.".into()));
+                let reason = match self.unverified_detail.as_deref() {
+                    Some(d) if !d.is_empty() => format!("Required check remained unverified: {d}"),
+                    _ => "A required check remains unverified.".to_string(),
+                };
+                self.pause_goal(GoalPhase::Paused, &reason);
+                self.emit(Event::Notice(format!("Goal paused. {reason}")));
                 return Err(TurnEnd::Failed);
             }
             TurnEnd::Done => {}
             other => {
-                self.goal_phase(GoalPhase::Paused);
+                let reason = match other {
+                    TurnEnd::Cancelled => "Paused by you.".to_string(),
+                    TurnEnd::BudgetReached => {
+                        let budget = self.budget_usd.unwrap_or(0.0);
+                        format!("Reached the task budget of ${budget:.2}.")
+                    }
+                    _ => self.turn_last_error.clone().unwrap_or_else(|| "Stopped after an error.".to_string()),
+                };
+                self.pause_goal(GoalPhase::Paused, reason);
                 if other != TurnEnd::Cancelled {
                     self.emit(Event::Notice("The goal is paused. Type /goal to carry on with it, or to drop it.".to_string()));
                 }
@@ -10555,7 +11090,6 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// Most unfinished work is caught in the first two steps, which take seconds; the slow check is kept for
     /// work that has earned it. Stopping in the middle pauses the goal; it stays resumable with /goal.
     async fn goal_work(&mut self, cancel: &CancellationToken) -> TurnEnd {
-        let judge_model = self.judge_model();
         // Sending work back on its report alone costs almost nothing, so it does not use up a round. It
         // happens at most once in a round: if the next report still reads as unfinished, the work itself is
         // checked, which settles it either way and uses the round up. So every second report at the latest
@@ -10563,12 +11097,18 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let mut read_back_in = 0u32;
         loop {
             let Some(g) = self.goal.clone() else { return TurnEnd::Failed };
+            let judge_model = self.judge_model();
+            let judge_label = self.model_label(&judge_model);
+            if let Some(cur) = &mut self.goal {
+                cur.judge_model = Some(judge_label.clone());
+            }
             if g.round >= g.rounds {
-                self.goal_phase(GoalPhase::NotApproved);
+                self.pause_goal(GoalPhase::NotApproved, format!("Reached the limit of {} rounds without approval.", g.rounds));
                 self.emit(Event::Notice(format!("Stopped after {} rounds without the judge's approval. The judge's last findings are above. Type /goal to give it more rounds, or to drop it.", g.rounds)));
                 return TurnEnd::Failed;
             }
             let round = g.round + 1;
+            self.goal_detail(format!("Working on round {round} of {}…", g.rounds));
             let report = match self.work(cancel).await {
                 Ok(r) => r,
                 Err(end) => return end,
@@ -10578,18 +11118,36 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let max_questions = self.settings.limit("questions");
             let (mut asked, mut talk, mut claims, mut sent_back) = (0u32, String::new(), Vec::new(), false);
             let mut still_open: Vec<String> = Vec::new();
+            let mut read_err: Option<String> = None;
             let earlier = self.goal.as_ref().map(|g| g.earlier.clone()).unwrap_or_default();
             loop {
+                if let Some(cur) = &mut self.goal {
+                    cur.detail = Some(if asked == 0 {
+                        "Reading the report…".to_string()
+                    } else {
+                        format!("Reading answers ({asked}/{max_questions})…")
+                    });
+                }
                 self.goal_phase(GoalPhase::Judging);
                 self.emit(Event::Notice(if asked == 0 { format!("The judge is reading the report (round {round} of up to {})...", g.rounds) } else { "The judge is reading the answers...".to_string() }));
                 let reading = match self.read_report(&g.text, &g.criteria, &report, &earlier, &talk, asked < max_questions, &judge_model, cancel).await {
                     Ok(r) => r,
                     Err(ApiError::Cancelled) => {
-                        self.goal_phase(GoalPhase::Paused);
+                        self.pause_goal(GoalPhase::Paused, "Paused by you.");
                         return TurnEnd::Cancelled;
                     }
+                    // Permanent auth/billing/missing-model errors on an API judge will also fail the full check.
+                    Err(e @ ApiError::Server { status: 401 | 402 | 403 | 404, .. }) if !crate::subscriptions::uses_cli(&judge_model) => {
+                        let shown = e.display_for(&judge_model);
+                        self.pause_goal(GoalPhase::Paused, format!("Judge ({judge_label}) failed: {shown}"));
+                        self.emit(Event::Error(format!("The judge ({judge_label}) could not finish its check: {shown} The goal is paused; type /goal to carry on.")));
+                        return TurnEnd::Failed;
+                    }
                     // Reading is a shortcut. If it cannot be done, the real check still can.
-                    Err(_) => Reading::complete(),
+                    Err(e) => {
+                        read_err = Some(e.display_for(&judge_model));
+                        Reading::complete()
+                    }
                 };
                 match reading.kind {
                     ReadKind::Unfinished if read_back_in != round => {
@@ -10601,9 +11159,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         }
                         text.push("Next: sent straight back to be finished, without spending a full check on it.".to_string());
                         self.emit(Event::Judge { approved: false, round, text: text.join("\n"), from_report: true });
-                        if let Some(g) = &mut self.goal {
-                            g.remember(&report, &list);
+                        if let Some(cur) = &mut self.goal {
+                            cur.apply_reading_missing(&reading.missing, &reading.note, round);
+                            cur.remember(&report, &list);
                         }
+                        self.emit(Event::State(self.state()));
+                        self.save();
                         self.messages.push(Msg::User {
                             content: format!("The judge read your report and, going by your own words, the work is not finished:\n{list}\n\nFinish these the way the task asks and check each one by running it. If one of them is in fact already done, say so and show the proof. Then report again on the whole task, not only on these points: for every part of it, what was done and the proof (file and line, or the exact command and what it printed). Your next report is followed by a check of the work itself."),
                         });
@@ -10613,10 +11174,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     ReadKind::Questions => {
                         asked += 1;
                         let qs = numbered(&reading.questions);
+                        let q_count = reading.questions.len();
                         self.emit(Event::Notice(format!("Before checking, the judge asks the worker ({asked} of up to {max_questions}):\n{qs}")));
                         self.messages.push(Msg::User {
                             content: format!("Before checking the project, the judge read your report and has questions. Answer each one plainly and exactly, by its number: the file and line, or the exact command you ran and what it really printed. If answering shows that something is not actually done, or was never run, do it now and then answer. Do not repeat your whole report.\n\n{qs}"),
                         });
+                        self.goal_detail(format!("Answering {q_count} judge question{}…", if q_count == 1 { "" } else { "s" }));
                         let answer = match self.work(cancel).await {
                             Ok(a) => a,
                             Err(end) => return end,
@@ -10642,7 +11205,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if sent_back {
                 if self.over_budget() {
                     let budget = self.budget_usd.unwrap_or(0.0);
-                    self.goal_phase(GoalPhase::Paused);
+                    self.pause_goal(GoalPhase::Paused, format!("Reached the budget limit of ${budget:.2}."));
                     self.emit(Event::Notice(format!("The goal is not approved yet, but this task reached its budget of ${budget:.2}. It is paused: raise the limit with /budget, then type /goal to carry on.")));
                     return TurnEnd::BudgetReached;
                 }
@@ -10650,8 +11213,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
 
             // Step 3: it reads as finished, so now it is checked for real.
+            if let Some(cur) = &mut self.goal {
+                cur.detail = Some("Checking the work with tools…".to_string());
+            }
             self.goal_phase(GoalPhase::Judging);
-            self.emit(Event::Notice(if still_open.is_empty() {
+            self.emit(Event::Notice(if let Some(ref err) = read_err {
+                format!("The judge ({judge_label}) could not pre-read the report ({err}); checking the work itself (round {round} of up to {})...", g.rounds)
+            } else if still_open.is_empty() {
                 format!("The report reads as finished, so the judge is checking the work itself (round {round} of up to {})...", g.rounds)
             } else {
                 format!("The report was sent back once and still reads as unfinished, so the judge stops reading and checks the work itself (round {round} of up to {})...", g.rounds)
@@ -10659,51 +11227,82 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let verdict = match self.judge(&g.text, &g.criteria, &report, &earlier, &claims, &talk, &judge_model, cancel).await {
                 Ok(v) => v,
                 Err(ApiError::Cancelled) => {
-                    self.goal_phase(GoalPhase::Paused);
+                    self.pause_goal(GoalPhase::Paused, "Paused by you.");
                     return TurnEnd::Cancelled;
                 }
                 Err(e) => {
-                    self.goal_phase(GoalPhase::Paused);
-                    self.emit(Event::Error(format!("The judge could not finish its check: {e} The goal is paused; type /goal to carry on.")));
+                    let shown = e.display_for(&judge_model);
+                    self.pause_goal(GoalPhase::Paused, format!("Judge ({judge_label}) failed: {shown}"));
+                    self.emit(Event::Error(format!("The judge ({judge_label}) could not finish its check: {shown} The goal is paused; type /goal to carry on.")));
                     return TurnEnd::Failed;
                 }
             };
-            if let Some(g) = &mut self.goal {
-                g.round = round;
-            }
+            let stagnant = if let Some(cur) = &mut self.goal {
+                cur.round = round;
+                cur.apply_verdict(&verdict, round);
+                cur.stagnant_rounds
+            } else {
+                0
+            };
             match verdict.kind {
                 VerdictKind::Pass => {
+                    if let Some(cur) = &mut self.goal {
+                        cur.detail = None;
+                        cur.pause_reason = None;
+                    }
                     self.goal_phase(GoalPhase::Approved);
                     self.emit(Event::Judge { approved: true, round, text: verdict_report(&g.text, &verdict, &format!("nothing. The goal is finished, approved in round {round}.")), from_report: false });
+                    self.save();
                     return TurnEnd::Done;
                 }
                 VerdictKind::Blocked => {
-                    self.goal_phase(GoalPhase::Blocked);
+                    self.pause_goal(GoalPhase::Blocked, verdict.feedback.clone());
                     self.emit(Event::Judge { approved: false, round, text: verdict_report(&g.text, &verdict, "the work waits for you. It cannot be finished without the above."), from_report: false });
                     self.emit(Event::Notice("When you have dealt with that, type /goal to carry on.".to_string()));
                     return TurnEnd::Failed;
                 }
                 VerdictKind::Fail => {
+                    let stuck = stagnant >= 2;
                     let next = if self.over_budget() {
                         "the task has reached its budget, so the goal is paused here.".to_string()
+                    } else if stuck {
+                        "the exact same criteria failed 3 rounds in a row with no new progress, so the goal is paused here for your input.".to_string()
                     } else if round >= g.rounds {
                         format!("that was the last of {} rounds, so the work stops here. /goal gives it more rounds.", g.rounds)
                     } else {
                         format!("sent back to be fixed, then checked again (round {} of up to {}).", round + 1, g.rounds)
                     };
                     self.emit(Event::Judge { approved: false, round, text: verdict_report(&g.text, &verdict, &next), from_report: false });
-                    if let Some(g) = &mut self.goal {
-                        g.remember(&report, &verdict.feedback);
+                    if let Some(cur) = &mut self.goal {
+                        cur.remember(&report, &verdict.feedback);
                     }
-                    self.messages.push(Msg::User {
-                        content: format!("The judge checked the project and did not approve the work yet:\n\n{}\n\nFix every point, verify each fix by running it, then finish again with a report on the whole task, not only on these points: for every part of it, what was done and the proof.", verdict.feedback),
-                    });
+                    self.emit(Event::State(self.state()));
+                    self.save();
+                    if stuck {
+                        let reason = "Paused to avoid looping: the same criteria failed 3 rounds in a row with no new progress. Inspect the failing items below or give guidance, then resume.";
+                        self.pause_goal(GoalPhase::Paused, reason);
+                        self.emit(Event::Notice(reason.to_string()));
+                        return TurnEnd::Failed;
+                    }
                     if self.over_budget() {
                         let budget = self.budget_usd.unwrap_or(0.0);
-                        self.goal_phase(GoalPhase::Paused);
+                        self.pause_goal(GoalPhase::Paused, format!("Reached the budget limit of ${budget:.2}."));
                         self.emit(Event::Notice(format!("The goal is not approved yet, but this task reached its budget of ${budget:.2}. It is paused: raise the limit with /budget, then type /goal to carry on.")));
                         return TurnEnd::BudgetReached;
                     }
+                    if round >= g.rounds {
+                        self.pause_goal(GoalPhase::NotApproved, format!("Reached the limit of {} rounds without approval.", g.rounds));
+                        self.emit(Event::Notice(format!("Stopped after {} rounds without the judge's approval. The judge's last findings are above. Type /goal to give it more rounds, or to drop it.", g.rounds)));
+                        return TurnEnd::Failed;
+                    }
+                    let nudge = if stagnant == 1 {
+                        "\n\nImportant: the exact same criteria failed on the previous round with no new criteria passing. Do not repeat the same attempt — inspect the root cause, verify your diagnosis with a command, try a different approach, or state plainly if the remaining step requires the user."
+                    } else {
+                        ""
+                    };
+                    self.messages.push(Msg::User {
+                        content: format!("The judge checked the project and did not approve the work yet:\n\n{}\n\nFix every point, verify each fix by running it, then finish again with a report on the whole task, not only on these points: for every part of it, what was done and the proof.{nudge}", verdict.feedback),
+                    });
                 }
             }
         }
@@ -10746,7 +11345,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             first.push_str(&format!("\n\n# Test these claims first (the most doubtful first)\n{}", numbered(claims)));
         }
         let mut messages = vec![Msg::User { content: first.clone() }];
-        let mut reminded = false;
+        let (mut reminded, mut fixed_format) = (false, false);
         // An approval counts only from a judge that looked for itself.
         let (mut looked, mut told_to_look) = (false, false);
         let max_steps = self.settings.limit("judge");
@@ -10759,6 +11358,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     let mut sys = system.clone();
                     if full_harness {
                         sys.push_str("\n\nAll built-in CLI tools are disabled on purpose. Use the `lscode` MCP server tools (`mcp__lscode__*`) to read files, search, and run verification commands (`read_file`, `list_dir`, `glob`, `grep`, `repo_map`, `shell`, `shell_output`, `shell_stop`, `web_search`, `web_fetch`).");
+                    } else {
+                        sys.push_str("\n\nCRITICAL: You are running as a strictly READ-ONLY judge. NEVER create, edit, write, or delete any file in the project, and NEVER run mutating git commands (commit, push, reset, checkout). Only inspect files and run read-only verification or test commands, then output ONLY the JSON verdict object.");
                     }
                     let bridge_env = crate::sub_bridge::BridgeEnv {
                         url: bridge.url.clone(),
@@ -10771,8 +11372,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     let mut judge_prompt = first;
                     let mut resume_id: Option<String> = None;
                     let mut call_seq = 0usize;
-                    let cli_mode = if full_harness { self.mode } else { PermissionMode::Plan };
-                    for _ in 0..4 {
+                    let mut judge_checks = 0usize;
+                    let mut last_detail_at = std::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(std::time::Instant::now);
+                    let cli_mode = judge_cli_mode(kind, self.mode);
+                    for _ in 0..5 {
                         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<crate::subscriptions::SubEvent>();
                         let model_c = model.to_string();
                         let prompt_c = judge_prompt.clone();
@@ -10801,8 +11404,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         let res = loop {
                             tokio::select! {
                                 Some(ev) = ev_rx.recv() => {
-                                    if matches!(ev, crate::subscriptions::SubEvent::ToolStarted { .. }) {
+                                    if let crate::subscriptions::SubEvent::ToolStarted { summary, .. } = ev {
                                         looked = true;
+                                        judge_checks += 1;
+                                        let now = std::time::Instant::now();
+                                        if now.duration_since(last_detail_at) >= Duration::from_millis(800) {
+                                            last_detail_at = now;
+                                            self.goal_detail(format!("Checking work ({judge_checks} check{}): {}", if judge_checks == 1 { "" } else { "s" }, tools::clip(&summary, 68)));
+                                        }
                                     }
                                 }
                                 Some(call) = bridge.calls_rx.recv() => {
@@ -10810,6 +11419,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     call_seq += 1;
                                     let tc = ToolCall { id: format!("judge-bridge-{call_seq}"), name: call.name.clone(), arguments: call.arguments.to_string() };
                                     looked |= JUDGE_TOOLS.contains(&tc.name.as_str());
+                                    if JUDGE_TOOLS.contains(&tc.name.as_str()) {
+                                        judge_checks += 1;
+                                        let now = std::time::Instant::now();
+                                        if now.duration_since(last_detail_at) >= Duration::from_millis(800) {
+                                            last_detail_at = now;
+                                            self.goal_detail(format!("Checking work ({judge_checks} check{}): {}", if judge_checks == 1 { "" } else { "s" }, tc.name));
+                                        }
+                                    }
                                     let out = if JUDGE_TOOLS.contains(&tc.name.as_str()) {
                                         self.run_tool(&tc, &ctx, cancel, Some("Judge")).await
                                     } else {
@@ -10822,6 +11439,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     while let Ok(ev) = ev_rx.try_recv() {
                                         if matches!(ev, crate::subscriptions::SubEvent::ToolStarted { .. }) {
                                             looked = true;
+                                            judge_checks += 1;
                                         }
                                     }
                                     break match joined {
@@ -10830,13 +11448,35 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     };
                                 }
                             }
-                        }?;
+                        };
+                        let res = match res {
+                            Ok(r) => r,
+                            Err(ApiError::Server { code, message, .. }) if code == "subscription_permission_denied" => {
+                                return Err(judge_denial_error(kind, cli_mode, 1, Some(&message)));
+                            }
+                            Err(e) => return Err(e),
+                        };
                         if let Some(sid) = res.session_id.filter(|s| !s.is_empty()) {
                             resume_id = Some(sid);
                         }
                         self.add_usage(&res.usage, false);
+                        if res.saw_file_edit {
+                            let touched = if res.edited_paths.is_empty() {
+                                "one or more files".to_string()
+                            } else {
+                                res.edited_paths.join(", ")
+                            };
+                            self.emit(Event::Notice(format!("Warning: the judge ({}) unexpectedly modified {touched}. Review git status/diff before continuing.", kind.name())));
+                        }
                         let text = res.text;
                         if let Some(v) = parse_verdict_for_criteria(&text, criteria) {
+                            if v.malformed_pass && !fixed_format {
+                                fixed_format = true;
+                                self.goal_detail("Asking judge to complete its JSON ruling…");
+                                let look_hint = if !looked { " Use your tools first to verify every point directly if you have not yet." } else { "" };
+                                judge_prompt = format!("Your JSON ruling said \"pass\", but was rejected as incomplete:\n{}\n{look_hint}List every numbered criterion once using its exact wording, with concrete evidence from your own checks (or mark any unmet point false, or use \"blocked\" if only the user can act). Reply with only the corrected JSON object.", v.feedback);
+                                continue;
+                            }
                             if v.kind != VerdictKind::Pass || looked {
                                 return Ok(v);
                             }
@@ -10844,16 +11484,32 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 return Ok(Verdict::plain(VerdictKind::Fail, "The judge approved without checking anything itself, which does not count as an approval. Re-check every point yourself, by running it, before you say you are done."));
                             }
                             told_to_look = true;
+                            self.goal_detail("Asking judge to verify directly with tools…");
                             judge_prompt = "You approved without reading a file or running a command, so nothing in that ruling was checked by you. Go through every point now with your tools, then give the JSON verdict again.".to_string();
                             continue;
                         }
+                        if res.permission_denials > 0 && text.trim().is_empty() {
+                            return Err(judge_denial_error(kind, cli_mode, res.permission_denials, None));
+                        }
                         if reminded {
-                            return Ok(Verdict::plain(VerdictKind::Fail, if text.trim().is_empty() { "The judge gave no ruling. Re-check every criterion yourself.".to_string() } else { text.trim().to_string() }));
+                            if text.trim().is_empty() {
+                                return Err(ApiError::Server {
+                                    status: 502,
+                                    code: "judge_no_ruling".to_string(),
+                                    message: format!("{} CLI returned an empty response twice without giving a ruling.", kind.name()),
+                                });
+                            }
+                            return Ok(Verdict::plain(VerdictKind::Fail, text.trim().to_string()));
                         }
                         reminded = true;
+                        self.goal_detail("Asking judge to output its JSON verdict…");
                         judge_prompt = "Reply with only the JSON verdict object described in your instructions, nothing else.".to_string();
                     }
-                    return Ok(Verdict::plain(VerdictKind::Fail, "The judge ran out of rounds before it could finish checking."));
+                    return Err(ApiError::Server {
+                        status: 504,
+                        code: "judge_no_ruling".to_string(),
+                        message: format!("{} CLI ran out of judge turns before giving a valid verdict.", kind.name()),
+                    });
                 }
             }
         }
@@ -10865,6 +11521,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             messages.push(Msg::Assistant { content: done.text, tool_calls: done.tool_calls, reasoning_details: done.reasoning_details });
             if calls.is_empty() {
                 if let Some(v) = parse_verdict_for_criteria(&text, criteria) {
+                    if v.malformed_pass && !fixed_format {
+                        fixed_format = true;
+                        let look_hint = if !looked { " Use your tools first to verify every point directly if you have not yet." } else { "" };
+                        messages.push(Msg::User { content: format!("Your JSON ruling said \"pass\", but was rejected as incomplete:\n{}\n{look_hint}List every numbered criterion once using its exact wording, with concrete evidence from your own checks (or mark any unmet point false, or use \"blocked\" if only the user can act). Reply with only the corrected JSON object.", v.feedback) });
+                        continue;
+                    }
                     if v.kind != VerdictKind::Pass || looked {
                         return Ok(v);
                     }
@@ -10876,8 +11538,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     continue;
                 }
                 if reminded {
+                    if text.trim().is_empty() {
+                        return Err(ApiError::Server {
+                            status: 502,
+                            code: "judge_no_ruling".to_string(),
+                            message: "The judge returned an empty response twice without giving a ruling.".to_string(),
+                        });
+                    }
                     // Unreadable twice: that is not an approval. The worker gets the judge's words as they are.
-                    return Ok(Verdict::plain(VerdictKind::Fail, if text.trim().is_empty() { "The judge gave no ruling. Re-check every criterion yourself.".to_string() } else { text.trim().to_string() }));
+                    return Ok(Verdict::plain(VerdictKind::Fail, text.trim().to_string()));
                 }
                 reminded = true;
                 messages.push(Msg::User { content: "Reply with only the JSON verdict object described in your instructions, nothing else.".to_string() });
@@ -11338,9 +12007,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 /// service's choice for the job is not, the job stays on the session's model. Someone who picked
 /// the free model expects the whole session to cost nothing; before this, its subagents ran on the
 /// service's usual model and were billed, on a session that said "it costs nothing". And when the
-/// session runs on a model of the user's own (their key, their provider), its side jobs run there
-/// too: they chose where this work goes and who bills it. What the user picked for the job
-/// themselves is always kept.
+/// session runs on a model of the user's own (their key, their provider, local model, or connected
+/// subscription), its side jobs run there too: they chose where this work goes and who bills it.
+/// What the user picked for the job themselves is always kept.
 fn side_model(mine: Option<&str>, servers: Option<&str>, session: &str, models: &[ModelInfo]) -> String {
     let known = |m: &&str| models.is_empty() || models.iter().any(|x| x.id == *m);
     if let Some(m) = mine.filter(known) {
@@ -11348,7 +12017,9 @@ fn side_model(mine: Option<&str>, servers: Option<&str>, session: &str, models: 
     }
     let free = |id: &str| models.iter().any(|m| m.id == id && m.free);
     let here = models.iter().find(|m| m.id == session);
-    let own = here.is_some_and(|m| !m.provider.is_empty() || m.local);
+    let own = here.is_some_and(|m| !m.provider.is_empty() || m.local || !m.subscription.is_empty())
+        || crate::subscriptions::is_subscription_id(session)
+        || crate::local::is_local_id(session);
     let able = here.is_some_and(|m| m.free);
     match servers.filter(known) {
         Some(_) if own => session.to_string(),
@@ -11969,6 +12640,17 @@ mod tests {
         assert_eq!(side_model(None, Some("gift"), "openai:gpt", &models), "openai:gpt");
         assert_eq!(side_model(Some("usual"), Some("gift"), "openai:gpt", &models), "usual", "unless they picked a model for the job");
         assert_eq!(side_model(None, Some("usual"), "pricey", &models), "usual", "and a LessStrict session is as before");
+        // Connected subscriptions (e.g. Antigravity / Claude Code) and local models leave `provider`
+        // empty, yet must still keep default side jobs (judge, fast, summary) on the session model
+        // instead of silently redirecting to LessStrict's cloud model.
+        let mut sub = model("sub:agy/gemini-4-neon", false, true);
+        sub.subscription = "Antigravity · Google AI".to_string();
+        models.push(sub);
+        assert_eq!(side_model(None, Some("usual"), "sub:agy/gemini-4-neon", &models), "sub:agy/gemini-4-neon");
+        assert_eq!(side_model(None, Some("gift"), "sub:agy/gemini-4-neon", &models), "sub:agy/gemini-4-neon");
+        assert_eq!(side_model(Some("usual"), Some("gift"), "sub:agy/gemini-4-neon", &models), "usual");
+        assert_eq!(side_model(None, Some("usual"), "sub:agy/gemini-4-neon", &[]), "sub:agy/gemini-4-neon");
+        assert_eq!(side_model(None, Some("usual"), "local:ollama/qwen3", &[]), "local:ollama/qwen3");
     }
 
     #[test]
@@ -12436,6 +13118,245 @@ mod tests {
 
         let ids: Vec<String> = crate::history::conversations().into_iter().map(|s| s.id).collect();
         assert_eq!(ids, vec!["s_old_b".to_string(), "s_old_a".to_string()]);
+    }
+
+    /// A saved conversation whose answer streamed in two pieces with a step between them, saved
+    /// with the pieces run together (as a subscription CLI's bridge does), and full access.
+    fn saved_in_pieces(id: &str, cwd: &std::path::Path) -> crate::history::Saved {
+        let step = |id: &str| [
+            Event::ToolStarted { id: id.into(), summary: "Run the tests".into(), detail: None, access: Access::Shell },
+            Event::ToolFinished { id: id.into(), ok: true, output: "OK".into() },
+        ];
+        let mut transcript = vec![Event::UserMessage("Add slugify".into()), Event::Text("I'll check the tests first.".into())];
+        transcript.extend(step("t1"));
+        transcript.push(Event::Text("All 5 tests passed.".into()));
+        crate::history::Saved {
+            id: id.to_string(),
+            cwd: cwd.display().to_string(),
+            title: "Add slugify".into(),
+            named: false,
+            updated: 1_700_000_300,
+            model: String::new(),
+            messages: vec![
+                Msg::User { content: "Add slugify".into() },
+                Msg::Assistant { content: "I'll check the tests first.All 5 tests passed.".into(), tool_calls: Vec::new(), reasoning_details: Vec::new() },
+            ],
+            transcript,
+            totals: Totals::default(),
+            goal: None,
+            collab_checkpoint: None,
+            settings: Some(Settings { permission_mode: PermissionMode::Full, ..Settings::default() }),
+            summary: None,
+            ledger: compact::Ledger::default(),
+            timers: crate::wake::Timers::default(),
+            external_sessions: HashMap::new(),
+            parent_session: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_streamed_in_pieces_is_found_in_the_transcript() {
+        let saved = saved_in_pieces("s_x", std::path::Path::new("."));
+        let answer = "I'll check the tests first.All 5 tests passed.";
+        assert!(answer_in_transcript(&saved.transcript, answer), "the pieces, spacing aside, are the answer");
+        assert!(answer_in_transcript(&saved.transcript, "  All 5 tests\npassed. "));
+        assert!(!answer_in_transcript(&saved.transcript, "Something else entirely."));
+        // Sessions saved by older versions kept the steps but not the answers: that answer is missing.
+        let steps_only: Vec<Event> = saved.transcript.iter().filter(|e| !matches!(e, Event::Text(_))).cloned().collect();
+        assert!(!answer_in_transcript(&steps_only, answer));
+        // An answer is not made up of pieces from two different turns.
+        let two_turns = vec![Event::UserMessage("a".into()), Event::Text("All 5".into()), Event::UserMessage("b".into()), Event::Text("tests passed.".into())];
+        assert!(!answer_in_transcript(&two_turns, "All 5 tests passed."));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_session_shows_its_answer_once() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir().join(format!("lscode_resume_once_{}", uuid::Uuid::new_v4().simple()));
+        let (home, proj) = (tmp.join("home"), tmp.join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        struct HomeGuard(PathBuf);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _guard = HomeGuard(tmp.clone());
+        crate::history::save(&saved_in_pieces("s_pieces", &proj)).unwrap();
+        let (handle, mut events) = spawn(EngineConfig { api: Api::new(None).unwrap(), cwd: proj.clone(), settings: Settings::default(), remote: RemoteConfig::guest(), models: Vec::new() }).unwrap();
+        handle.send(Command::Resume("s_pieces".into()));
+        let mut texts = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("engine ended") {
+                    Event::Text(t) => texts.push(t),
+                    Event::State(s) if s.session == "s_pieces" => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the session was not taken back");
+        // The two pieces are shown, as they were; the run-together copy of them is not added again.
+        assert_eq!(texts, vec!["I'll check the tests first.".to_string(), "All 5 tests passed.".to_string()]);
+    }
+
+    fn proof(id: &str, status: &str) -> Proof {
+        Proof { id: id.into(), revision: 1, cwd: ".".into(), command: "pytest -q".into(), status: status.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_turn_keeps_its_checks_once_as_they_stood_last() {
+        // The way the engine shows events and keeps them for the saved session.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let kept = Mutex::new(Vec::new());
+        for ev in [
+            Event::UserMessage("Add slugify".into()),
+            Event::Verification(vec![proof("V1", "pending")]),
+            Event::Text("Running the tests.".into()),
+            Event::Verification(vec![proof("V1", "failed")]),
+            Event::Verification(vec![proof("V1", "passed")]),
+            Event::UserMessage("Now the docs".into()),
+            Event::Verification(vec![proof("V2", "pending")]),
+        ] {
+            tell(&tx, &kept, ev);
+        }
+        let log = kept.into_inner().unwrap();
+        let checks: Vec<String> = log.iter().filter_map(|e| match e {
+            Event::Verification(rows) => Some(format!("{} {}", rows[0].id, rows[0].status)),
+            _ => None,
+        }).collect();
+        // One entry for each turn, the latest; the answer between them stays where it was.
+        assert_eq!(checks, ["V1 passed", "V2 pending"]);
+        assert!(matches!(&log[1], Event::Text(t) if t == "Running the tests."));
+        assert_eq!(log.len(), 5);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_session_brings_back_its_checks() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir().join(format!("lscode_resume_checks_{}", uuid::Uuid::new_v4().simple()));
+        let (home, proj) = (tmp.join("home"), tmp.join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        struct HomeGuard(PathBuf);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _guard = HomeGuard(tmp.clone());
+        let mut saved = saved_in_pieces("s_checks", &proj);
+        saved.transcript.push(Event::Verification(vec![proof("V1", "passed")]));
+        crate::history::save(&saved).unwrap();
+        // Saved and read back from disk, the checks are still there.
+        let loaded = crate::history::load("s_checks").expect("saved session");
+        assert!(loaded.transcript.iter().any(|e| matches!(e, Event::Verification(rows) if rows[0].id == "V1")));
+
+        let (handle, mut events) = spawn(EngineConfig { api: Api::new(None).unwrap(), cwd: proj.clone(), settings: Settings::default(), remote: RemoteConfig::guest(), models: Vec::new() }).unwrap();
+        handle.send(Command::Resume("s_checks".into()));
+        let mut shown = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("engine ended") {
+                    Event::Verification(rows) => shown.extend(rows.into_iter().map(|r| format!("{} {}", r.id, r.status))),
+                    Event::State(s) if s.session == "s_checks" => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the session was not taken back");
+        assert_eq!(shown, ["V1 passed"], "the checks of the work are shown again after resuming");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_with_nobody_there_takes_a_session_back_unseen_and_keeps_its_own_access() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir().join(format!("lscode_resume_quiet_{}", uuid::Uuid::new_v4().simple()));
+        let (home, proj) = (tmp.join("home"), tmp.join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        struct HomeGuard(PathBuf);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+        let _guard = HomeGuard(tmp.clone());
+        crate::history::save(&saved_in_pieces("s_quiet", &proj)).unwrap();
+        // Like lscode -p: one task, from the command line, in ask mode.
+        let settings = Settings { one_shot: true, cli_run: true, permission_mode: PermissionMode::Ask, ..Settings::default() };
+        let (handle, mut events) = spawn(EngineConfig { api: Api::new(None).unwrap(), cwd: proj.clone(), settings, remote: RemoteConfig::guest(), models: Vec::new() }).unwrap();
+        handle.send(Command::Resume("s_quiet".into()));
+        let mut seen = Vec::new();
+        let state = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("engine ended") {
+                    Event::State(s) if s.session == "s_quiet" => return s,
+                    ev => seen.push(ev),
+                }
+            }
+        })
+        .await
+        .expect("the session was not taken back");
+        // Nothing of the old conversation is shown again: there is no screen, and a script's output
+        // must hold only this run's work.
+        assert!(!seen.iter().any(|e| matches!(e, Event::Cleared | Event::Text(_) | Event::UserMessage(_) | Event::ToolStarted { .. } | Event::ToolFinished { .. })), "{seen:?}");
+        // The conversation had full access; this run was started in ask mode and stays so.
+        assert_eq!(state.mode, PermissionMode::Ask);
+        // The conversation itself is all there in the engine, to be saved again with this run's work
+        // after it: a fork (lscode -p --continue --fork) saves it whole under a new id.
+        handle.send(Command::Fork { index: None, label: None });
+        let forked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Event::State(s)) = events.recv().await && s.session != "s_quiet" && !s.session.is_empty() {
+                    return s.session;
+                }
+            }
+        })
+        .await
+        .expect("the fork was not made");
+        let copy = crate::history::load(&forked).unwrap();
+        assert_eq!(copy.messages.len(), 2);
+        assert!(copy.transcript.iter().any(|e| matches!(e, Event::Text(t) if t == "All 5 tests passed.")), "{:?}", copy.transcript);
+        assert_eq!(copy.parent_session.as_deref(), Some("s_quiet"));
+    }
+
+    #[test]
+    fn a_tool_call_written_as_text_is_taken_as_the_call() {
+        let offered = vec![
+            ToolDef { name: "shell".into(), description: String::new(), parameters: json!({"type": "object"}) },
+            ToolDef { name: "read_file".into(), description: String::new(), parameters: json!({"type": "object"}) },
+        ];
+        let (calls, rest) = calls_written_as_text("<tool_call>\n{\"name\": \"shell\", \"arguments\": {\"command\": \"python probe.py mark a\"}}\n</tool_call>", &offered).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap()["command"], "python probe.py mark a");
+        assert!(calls[0].id.starts_with("call_text_"));
+        assert_eq!(rest, "");
+        // Two calls, words around them, arguments given as a JSON string, the last block left open.
+        let (calls, rest) = calls_written_as_text(
+            "Reading both.\n<tool_call>{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\"}</tool_call>\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.py\"}}",
+            &offered,
+        )
+        .unwrap();
+        assert_eq!(calls.iter().map(|c| c.arguments.as_str()).collect::<Vec<_>>(), vec![r#"{"path":"a.py"}"#, r#"{"path":"b.py"}"#]);
+        assert_eq!(rest, "Reading both.");
+        // Not taken: a tool that was not offered, arguments that are not an object, text that is not JSON, no block at all.
+        assert!(calls_written_as_text("<tool_call>{\"name\":\"delete_everything\",\"arguments\":{}}</tool_call>", &offered).is_none());
+        assert!(calls_written_as_text("<tool_call>{\"name\":\"shell\",\"arguments\":[1,2]}</tool_call>", &offered).is_none());
+        assert!(calls_written_as_text("<tool_call>shell: ls</tool_call>", &offered).is_none());
+        assert!(calls_written_as_text("I would call {\"name\": \"shell\"} here.", &offered).is_none());
+        // One good block and one bad one: nothing is taken, the text stays an answer.
+        assert!(calls_written_as_text("<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}</tool_call><tool_call>{\"name\":\"nope\"}</tool_call>", &offered).is_none());
     }
 
     #[tokio::test]
@@ -13262,7 +14183,12 @@ mod tests {
         assert_eq!(detect_check_command(&pnpm_d, "lint").unwrap().0, "pnpm lint");
 
         std::fs::write(py_d.join("pyproject.toml"), "[project]\nname=\"demo\"\n").unwrap();
-        assert!(detect_check_command(&py_d, "test").unwrap().0.contains("pytest"));
+        let py_cmd = detect_check_command(&py_d, "test").unwrap().0;
+        assert!(py_cmd.contains("pytest"), "got: {py_cmd}");
+        if crate::lsp::find_on_path("pytest").is_none() {
+            assert_ne!(py_cmd, "pytest", "must fall back to `python -m pytest` when bare `pytest` is not on PATH");
+            assert!(py_cmd.ends_with("-m pytest"), "got: {py_cmd}");
+        }
 
         std::fs::write(go_d.join("go.mod"), "module demo\n").unwrap();
         assert_eq!(detect_check_command(&go_d, "test").unwrap().0, "go test ./...");
@@ -14179,5 +15105,135 @@ mod tests {
             {"criterion":"GET /items?limit=0 returns HTTP 400 or 422","met":true,"evidence":"returned HTTP 422"}
         ]}"#;
         assert_eq!(parse_verdict(ev_422, 1).unwrap().kind, VerdictKind::Pass);
+    }
+
+    #[test]
+    fn goal_legacy_json_deserializes_and_tracks_checklist_progress() {
+        let legacy = r#"{"text":"Ship /health","criteria":["The /health route returns HTTP 200","cargo test passes"],"phase":"Paused","round":1,"rounds":8,"earlier":[]}"#;
+        let mut g: ActiveGoal = serde_json::from_str(legacy).expect("legacy ActiveGoal must deserialize");
+        assert!(g.items.is_empty());
+        let st = g.to_state();
+        assert_eq!(st.total, 2);
+        assert_eq!(st.met, 0);
+        assert_eq!(st.failed, 0);
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(st.items[0].status, GoalItemStatus::Pending);
+        assert!(g.resume_prompt().contains("The judge still has to confirm every one of these:"));
+
+        // Quick reading flags only the second item as missing.
+        g.apply_reading_missing(&["cargo test passes — no test output shown".to_string()], "Missing test proof.", 1);
+        assert_eq!(g.items[0].status, GoalItemStatus::Pending);
+        assert_eq!(g.items[1].status, GoalItemStatus::Failed);
+        assert_eq!(g.last_note.as_deref(), Some("Missing test proof."));
+
+        // Full judge verdict passes #1, fails #2 with evidence.
+        let v_json = r#"{"verdict":"fail","achieved":"Health route works.","criteria":[{"criterion":"The /health route returns HTTP 200","met":true,"evidence":"curl /health -> 200"},{"criterion":"cargo test passes","met":false,"evidence":"1 test failed: test_db"}],"feedback":"Fix test_db"}"#;
+        let v = parse_verdict_for_criteria(v_json, &g.criteria).unwrap();
+        assert!(!v.malformed_pass);
+        let (met, failed) = g.apply_verdict(&v, 2);
+        assert_eq!((met, failed), (1, 1));
+        assert_eq!(g.items[0].status, GoalItemStatus::Met);
+        assert_eq!(g.items[0].evidence.as_deref(), Some("curl /health -> 200"));
+        assert_eq!(g.items[1].status, GoalItemStatus::Failed);
+        assert_eq!(g.stagnant_rounds, 0);
+
+        // Saving while active converts to paused with preserved items and default pause_reason.
+        g.phase = GoalPhase::Working;
+        g.pause_reason = None;
+        let saved = g.to_save().expect("active goal with criteria should save");
+        assert_eq!(saved.phase, GoalPhase::Paused);
+        assert_eq!(saved.items[0].status, GoalItemStatus::Met);
+        assert!(saved.pause_reason.is_some());
+
+        // Resume prompt highlights pause reason and groups items by status.
+        g.pause_reason = Some("Judge timed out.".to_string());
+        let rp = g.resume_prompt();
+        assert!(rp.contains("Why it paused: Judge timed out."));
+        assert!(rp.contains("Failed or blocked"));
+        assert!(rp.contains("[FAILED] cargo test passes"));
+        assert!(rp.contains("[MET] The /health route returns HTTP 200"));
+
+        // Identical failure on next round increments stagnant_rounds; new pass resets it.
+        g.apply_verdict(&v, 3);
+        assert_eq!(g.stagnant_rounds, 1);
+        g.apply_verdict(&v, 4);
+        assert_eq!(g.stagnant_rounds, 2);
+
+        let pass_json = r#"{"verdict":"pass","achieved":"All green.","criteria":[{"criterion":"The /health route returns HTTP 200","met":true,"evidence":"curl -> 200"},{"criterion":"cargo test passes","met":true,"evidence":"12 passed, 0 failed"}],"feedback":"Done."}"#;
+        let vp = parse_verdict_for_criteria(pass_json, &g.criteria).unwrap();
+        assert_eq!(vp.kind, VerdictKind::Pass);
+        g.apply_verdict(&vp, 5);
+        assert_eq!(g.stagnant_rounds, 0);
+        assert!(g.items.iter().all(|i| i.status == GoalItemStatus::Met));
+        g.phase = GoalPhase::Approved;
+        assert!(g.to_save().is_none(), "approved goal is not persisted");
+    }
+
+    #[test]
+    fn goal_verdict_malformed_pass_distinguishes_format_from_contradiction() {
+        let req = vec!["POST /items rejects empty body with HTTP 400".to_string(), "tests pass".to_string()];
+        // Unproven pass -> malformed_pass = true (judge gets 1 retry).
+        let unproven = r#"{"verdict":"pass","achieved":"ok","criteria":[{"criterion":"POST /items rejects empty body with HTTP 400","met":true,"evidence":""},{"criterion":"tests pass","met":true,"evidence":"ok"}]}"#;
+        let vu = parse_verdict_for_criteria(unproven, &req).unwrap();
+        assert_eq!(vu.kind, VerdictKind::Fail);
+        assert!(vu.malformed_pass);
+
+        // Missing expected criterion -> malformed_pass = true.
+        let missing = r#"{"verdict":"pass","achieved":"ok","criteria":[{"criterion":"tests pass","met":true,"evidence":"ok"}]}"#;
+        let vm = parse_verdict_for_criteria(missing, &req).unwrap();
+        assert_eq!(vm.kind, VerdictKind::Fail);
+        assert!(vm.malformed_pass);
+
+        // Contradicted HTTP status -> malformed_pass = false (worker must fix code!), and apply_verdict marks Failed.
+        let contra = r#"{"verdict":"pass","achieved":"ok","criteria":[{"criterion":"POST /items rejects empty body with HTTP 400","met":true,"evidence":"POST /items returned HTTP 200"},{"criterion":"tests pass","met":true,"evidence":"3 passed"}]}"#;
+        let vc = parse_verdict_for_criteria(contra, &req).unwrap();
+        assert_eq!(vc.kind, VerdictKind::Fail);
+        assert!(!vc.malformed_pass);
+        let mut g = ActiveGoal::new("test".into(), 5, "Judge".into());
+        g.set_criteria(req);
+        g.apply_verdict(&vc, 1);
+        assert_eq!(g.items[0].status, GoalItemStatus::Failed);
+        assert_eq!(g.items[1].status, GoalItemStatus::Met);
+    }
+
+    #[test]
+    fn judge_cli_mode_respects_full_access_and_never_escalates_lower_modes() {
+        use crate::subscriptions::SubKind;
+        // Full-harness CLI (Claude) inherits every mode since LS Code's MCP bridge enforces JUDGE_TOOLS.
+        assert_eq!(judge_cli_mode(SubKind::Claude, PermissionMode::Ask), PermissionMode::Ask);
+        assert_eq!(judge_cli_mode(SubKind::Claude, PermissionMode::AutoEdit), PermissionMode::AutoEdit);
+        assert_eq!(judge_cli_mode(SubKind::Claude, PermissionMode::Full), PermissionMode::Full);
+
+        // Non-full-harness CLIs (Agy, Gemini, Codex) get Full when the user granted Full (so headless
+        // verification commands are not auto-denied), and stay in Plan under Ask/AutoEdit.
+        for kind in [SubKind::Antigravity, SubKind::Gemini, SubKind::Codex, SubKind::Copilot] {
+            assert_eq!(judge_cli_mode(kind, PermissionMode::Full), PermissionMode::Full);
+            assert_eq!(judge_cli_mode(kind, PermissionMode::Ask), PermissionMode::Plan);
+            assert_eq!(judge_cli_mode(kind, PermissionMode::AutoEdit), PermissionMode::Plan);
+            assert_eq!(judge_cli_mode(kind, PermissionMode::Plan), PermissionMode::Plan);
+        }
+
+        // Denial error gives an actionable hint when not in Full mode.
+        let err = judge_denial_error(SubKind::Antigravity, PermissionMode::Plan, 2, Some("bash denied"));
+        let msg = err.to_string();
+        assert!(msg.contains("2 permission requests") && msg.contains("Full access") && msg.contains("bash denied"));
+    }
+
+    #[test]
+    fn goal_stagnation_tracks_repeated_plain_failures_without_checks() {
+        let mut g = ActiveGoal::new("Check app".into(), 10, "Gemini Neon".into());
+        g.set_criteria(vec!["Build passes".into(), "Tests pass".into()]);
+        let plain = Verdict::plain(VerdictKind::Fail, "The judge used all steps without a ruling.");
+        g.apply_verdict(&plain, 1);
+        assert_eq!(g.stagnant_rounds, 0);
+        g.apply_verdict(&plain, 2);
+        assert_eq!(g.stagnant_rounds, 1);
+        g.apply_verdict(&plain, 3);
+        assert_eq!(g.stagnant_rounds, 2);
+
+        // Distinct failure feedback resets stagnation.
+        let other = Verdict::plain(VerdictKind::Fail, "Different prose explanation.");
+        g.apply_verdict(&other, 4);
+        assert_eq!(g.stagnant_rounds, 0);
     }
 }

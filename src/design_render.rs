@@ -58,6 +58,14 @@ pub fn find_browser() -> Option<PathBuf> {
         .clone()
 }
 
+/// Whether the browser must be started without its sandbox. Chrome on Linux will not start as the
+/// root user with its sandbox on: it prints "Running as root without --no-sandbox is not supported"
+/// and quits. So as root on Linux the sandbox is turned off; for any other user, and on Windows and
+/// macOS, it stays on.
+pub fn sandbox_off() -> bool {
+    cfg!(target_os = "linux") && whoami::username().map(|u| u == "root").unwrap_or(false)
+}
+
 /// Turns what the model gave (an address, or a file in the project) into an address a browser opens.
 pub fn address(cwd: &Path, given: &str) -> Result<String, String> {
     let g = given.trim();
@@ -295,7 +303,7 @@ async fn run(browser: &Path, address: &str, keep: &Path) -> Result<Rendered, Str
     let mut cmd = tokio::process::Command::new(browser);
     cmd.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--disable-background-networking"]);
     cmd.arg(format!("--user-data-dir={}", profile.display()));
-    if cfg!(target_os = "linux") && whoami::username().map(|u| u == "root").unwrap_or(false) {
+    if sandbox_off() {
         cmd.arg("--no-sandbox");
     }
     cmd.arg("about:blank").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);

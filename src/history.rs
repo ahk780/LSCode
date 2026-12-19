@@ -1638,6 +1638,30 @@ fn entry_has_any_term(entry: &FtsEntry, term: &str) -> bool {
         || entry.tf_tools.contains_key(term)
 }
 
+/// Weight of a term that only begins a word of the conversation (`slug` in `slugify`), so that
+/// conversations holding the whole word still come first.
+const PREFIX_MATCH_WEIGHT: f64 = 0.6;
+
+/// `entry_weighted_tf`, except that a term of 3 or more characters that is not a whole word of the
+/// conversation also matches the words that begin with it: searching "slug" finds "slugify".
+fn entry_term_tf(entry: &FtsEntry, term: &str, role_filter: Option<&str>) -> f64 {
+    let exact = entry_weighted_tf(entry, term, role_filter);
+    if exact > 0.0 || term.chars().count() < 3 {
+        return exact;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut sum = 0.0;
+    for map in [&entry.tf_title, &entry.tf_user, &entry.tf_assistant, &entry.tf_files, &entry.tf_tools] {
+        for k in map.keys() {
+            // Each word once: `entry_weighted_tf` already adds up every field it appears in.
+            if k.len() > term.len() && k.starts_with(term) && seen.insert(k.as_str()) {
+                sum += entry_weighted_tf(entry, k, role_filter);
+            }
+        }
+    }
+    sum * PREFIX_MATCH_WEIGHT
+}
+
 /// Pure-Rust persistent BM25+ / BM25F + phrase + qualifier full-text search across saved conversations.
 /// Powers `session_search`, `/search`, `lscode search`, Desktop sidebar/modal search, and `/v1/sessions/search`.
 pub fn search_bm25(query: &str, cwd_filter: Option<&Path>, limit: usize, max_age_days: Option<u64>) -> Vec<SessionSearchHit> {
@@ -1663,7 +1687,8 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
         return Vec::new();
     }
 
-    let mut candidates: Vec<&FtsEntry> = Vec::new();
+    // Each candidate with the weight of every query term in it, worked out once per conversation.
+    let mut candidates: Vec<(&FtsEntry, Vec<f64>)> = Vec::new();
     let mut df: HashMap<&str, usize> = HashMap::new();
     let mut total_docs = 0usize;
     let mut total_len = 0u64;
@@ -1705,17 +1730,17 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
         total_docs += 1;
         total_len += e.doc_len as u64;
 
-        let matches_terms = q.terms.is_empty()
-            || q.terms.iter().any(|t| entry_weighted_tf(e, t, q.role_filter.as_deref()) > 0.0);
+        let tfs: Vec<f64> = q.terms.iter().map(|t| entry_term_tf(e, t, q.role_filter.as_deref())).collect();
+        let matches_terms = q.terms.is_empty() || tfs.iter().any(|f| *f > 0.0);
         if !matches_terms {
             continue;
         }
-        for t in &q.terms {
-            if entry_weighted_tf(e, t, q.role_filter.as_deref()) > 0.0 {
+        for (t, f) in q.terms.iter().zip(&tfs) {
+            if *f > 0.0 {
                 *df.entry(t.as_str()).or_insert(0) += 1;
             }
         }
-        candidates.push(e);
+        candidates.push((e, tfs));
     }
 
     if candidates.is_empty() {
@@ -1738,11 +1763,10 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
 
     let mut scored: Vec<SessionSearchHit> = candidates
         .into_iter()
-        .map(|e| {
+        .map(|(e, tfs)| {
             let mut score = if q.terms.is_empty() { 1.0 } else { 0.0 };
             let mut matched_terms = Vec::new();
-            for term in &q.terms {
-                let f = entry_weighted_tf(e, term, q.role_filter.as_deref());
+            for (term, &f) in q.terms.iter().zip(&tfs) {
                 if f <= 0.0 {
                     continue;
                 }
@@ -2214,6 +2238,48 @@ mod tests {
         assert_eq!(st.input_tokens, 14_000);
         assert_eq!(st.output_tokens, 800);
         assert!(st.format_report(None).contains("50% cached"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_start_of_a_word_finds_the_whole_word_but_whole_words_come_first() {
+        let root = std::env::temp_dir().join(format!("lscode-prefix-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let make = |id: &str, title: &str, user_msg: &str| {
+            let s = Saved {
+                id: id.into(),
+                cwd: root.display().to_string(),
+                title: title.into(),
+                named: false,
+                updated: now(),
+                model: "m".into(),
+                messages: vec![Msg::User { content: user_msg.into() }, Msg::Assistant { content: "Done.".into(), tool_calls: Vec::new(), reasoning_details: Vec::new() }],
+                transcript: Vec::new(),
+                totals: Totals::default(),
+                goal: None,
+                collab_checkpoint: None,
+                settings: None,
+                summary: None,
+                ledger: Default::default(),
+                timers: Default::default(),
+                external_sessions: HashMap::new(),
+                parent_session: None,
+            };
+            std::fs::write(root.join(format!("{id}.json")), serde_json::to_string(&s).unwrap()).unwrap();
+        };
+        make("s_slugify", "Add a slugify function to utils", "Write slugify(text) that lowercases and joins words with dashes");
+        make("s_slug", "Fix the slug of blog posts", "The URL slug is wrong");
+        make("s_css", "CSS navbar alignment", "Center the navbar button");
+
+        // UI-1: "slug" used to find only the conversation with the whole word.
+        let ids: Vec<String> = search_bm25_in(&root, "slug", None, 10, None).into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, ["s_slug", "s_slugify"], "the start of a word matches, the whole word first");
+        // The whole word is found as before, and two letters are too few to stand for a word.
+        assert_eq!(search_bm25_in(&root, "slugify", None, 10, None)[0].id, "s_slugify");
+        assert!(search_bm25_in(&root, "sl", None, 10, None).is_empty());
+        // Leaving a word out stays exact: "-slug" does not drop the slugify conversation.
+        let ids: Vec<String> = search_bm25_in(&root, "words -slug", None, 10, None).into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, ["s_slugify"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

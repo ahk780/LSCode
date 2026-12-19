@@ -152,6 +152,8 @@
   .settings-name { display: none; }
   #settings-nav { display: flex; overflow-x: auto; gap: 4px; }
   #settings-nav button { white-space: nowrap; }
+  /* The group headings belong to the side list; in the one-line row of tabs they only push the tabs apart. */
+  #settings-nav .set-group-h { display: none; }
   #mode.seg button { padding: 0 7px; }
 }
 

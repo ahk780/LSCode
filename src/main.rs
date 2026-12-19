@@ -20,10 +20,13 @@ mod design_skill;
 mod channels;
 mod auth;
 mod background;
+mod bgtask;
 mod daemon;
 mod dbs;
 mod history;
 mod hooks;
+mod install;
+mod install_core;
 mod images;
 mod local;
 mod lock;
@@ -77,6 +80,7 @@ use tools::Access;
 
 #[derive(Parser)]
 #[command(name = "lscode", version, about = "LS Code: an AI coding agent in your terminal, by LessStrict")]
+#[command(group(clap::ArgGroup::new("carry").args(["carry_on", "session"]).multiple(false)))]
 struct Cli {
     #[command(subcommand)]
     command: Option<Sub>,
@@ -139,16 +143,21 @@ struct Cli {
     #[arg(long, requires = "print")]
     goal: bool,
 
-    /// Carry on with the most recent session in this folder.
-    #[arg(short = 'c', long = "continue", conflicts_with_all = ["print", "resume"])]
+    /// Carry on with the most recent session in this folder. With -p the task is added to that
+    /// session (when there is none, it starts a new one).
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     carry_on: bool,
 
     /// Choose an earlier session in this folder to carry on with.
     #[arg(long, conflicts_with = "print")]
     resume: bool,
 
-    /// With --continue: branch off into a fresh forked session instead of modifying the original.
-    #[arg(long, requires = "carry_on")]
+    /// With -p: carry on with the saved session that has this id (the session_id of an earlier result).
+    #[arg(long, value_name = "ID", requires = "print", conflicts_with = "resume")]
+    session: Option<String>,
+
+    /// With --continue or --session: branch off into a fresh forked session instead of modifying the original.
+    #[arg(long, requires = "carry")]
     fork: bool,
 
     /// Comma-separated fallback models tried in order when the primary model is unavailable or rate-limited.
@@ -164,7 +173,7 @@ struct Cli {
     safe_mode: bool,
 
     /// Run inside a disposable isolated git worktree snapshot (with -p).
-    #[arg(short = 'w', long, requires = "print")]
+    #[arg(short = 'w', long, requires = "print", conflicts_with = "carry")]
     worktree: bool,
 
     /// Attach an extra read-only directory to this session (repeatable).
@@ -254,6 +263,33 @@ enum Sub {
     },
     /// Open a background session again. Without an id: the one used most recently.
     Attach { id: Option<String> },
+    /// Background tasks: work that goes on with nobody watching, after the window or the terminal
+    /// that started it is closed, and is carried on if the background service ends unexpectedly.
+    /// Without an action: the list.
+    Bg {
+        #[command(subcommand)]
+        action: Option<BgAction>,
+    },
+    /// Put this build (or --from FILE) where LS Code is installed, keeping the copy there to go back
+    /// to. A folder LS Code runs from gets it the next time LS Code is opened from there; the
+    /// launcher then watches it come up and goes back to the earlier copy when it does not.
+    Install {
+        /// The install folder (the one with lscode.exe). Can be given more than once.
+        #[arg(long, required = true)]
+        into: Vec<std::path::PathBuf>,
+        /// The program to install. Default: this one.
+        #[arg(long)]
+        from: Option<std::path::PathBuf>,
+        /// The launcher (lscode-app) to install with it. Default: the one next to the program.
+        #[arg(long)]
+        app: Option<std::path::PathBuf>,
+        /// Only say what is installed there, what waits, and what can be gone back to.
+        #[arg(long, conflicts_with = "rollback")]
+        status: bool,
+        /// Go back to the copy that ran before the last switch.
+        #[arg(long)]
+        rollback: bool,
+    },
     /// The background service that keeps sessions running. Started automatically.
     #[command(hide = true)]
     Daemon {
@@ -724,6 +760,53 @@ enum MarketplaceAction {
         op: String,
         target: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum BgAction {
+    /// Start a task in the background service. It keeps going when this terminal closes.
+    Start {
+        /// What to do.
+        #[arg(required = true, num_args = 1..)]
+        task: Vec<String>,
+        /// Work until an independent judge confirms it is finished.
+        #[arg(long)]
+        goal: bool,
+        /// The folder to work in (default: the current one).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<std::path::PathBuf>,
+        /// The model (default: your setting).
+        #[arg(long)]
+        model: Option<String>,
+        /// ask, auto-edit, full or plan (default: your setting). Steps the mode does not allow wait
+        /// for you: answer them in the window or with lscode attach.
+        #[arg(long)]
+        mode: Option<String>,
+        /// How hard the model thinks (default: your setting).
+        #[arg(long)]
+        effort: Option<String>,
+        /// Stop when the task has cost this much (USD).
+        #[arg(long, value_name = "USD")]
+        budget: Option<f64>,
+        /// Stop after this many hours.
+        #[arg(long, value_name = "HOURS")]
+        hours: Option<f64>,
+        /// Print the task as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the background tasks and how each stands.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a task: the step under way is stopped; resume carries on from there.
+    Pause { id: String },
+    /// Carry on with a task that is paused, stopped, failed or interrupted.
+    Resume { id: String },
+    /// Stop a task for good (it can still be resumed).
+    Stop { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1378,6 +1461,12 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Some(Sub::Sessions) => run_sessions().await,
+        Some(Sub::Bg { action }) => run_bg(action).await,
+        Some(Sub::Install { into, from, app, status, rollback }) => {
+            let said = tokio::task::spawn_blocking(move || install::run(install::Request { into, from, app, status, rollback })).await??;
+            print!("{said}");
+            Ok(())
+        }
         Some(Sub::DesignCheck { path, url, json, all }) => run_design_check(path, url, json, all).await,
         Some(Sub::Doctor { json }) => run_doctor(json).await,
         Some(Sub::PromptSize { json, compact }) => run_prompt_size(json, compact),
@@ -2940,6 +3029,65 @@ fn run_daemon(action: Option<String>) -> BoxFut {
 }
 
 #[inline(never)]
+fn run_bg(action: Option<BgAction>) -> BoxFut {
+    Box::pin(async move {
+        let action = action.unwrap_or(BgAction::List { json: false });
+        let (verb, payload, json) = match action {
+            BgAction::Start { task, goal, cwd, model, mode, effort, budget, hours, json } => {
+                let mode = match mode.as_deref() {
+                    Some(m) => Some(PermissionMode::from_arg(m).ok_or_else(|| anyhow!("Unknown mode \"{m}\". Use ask, auto-edit, full or plan."))?),
+                    None => None,
+                };
+                let here = std::env::current_dir()?;
+                let cwd = match cwd {
+                    Some(c) => std::path::absolute(here.join(c))?,
+                    None => here,
+                };
+                let start = bgtask::Start { cwd, task: task.join(" "), goal, model, mode, effort, budget, hours };
+                ("start", serde_json::to_value(start)?, json)
+            }
+            BgAction::List { json } => ("list", serde_json::Value::Null, json),
+            BgAction::Pause { id } => ("pause", serde_json::json!({ "id": id }), false),
+            BgAction::Resume { id } => ("resume", serde_json::json!({ "id": id }), false),
+            BgAction::Stop { id } => ("stop", serde_json::json!({ "id": id }), false),
+        };
+        if verb == "list" {
+            // The service is started only when a task on disk needs one: it was running under a
+            // service that has ended, and is carried on as soon as a service is up.
+            let on_disk = bgtask::all();
+            let needs = on_disk.iter().any(|t| matches!(t.state, bgtask::State::Running | bgtask::State::Pausing | bgtask::State::Stopping));
+            let list: Vec<bgtask::Task> = match daemon::background_rpc("list", payload, needs).await {
+                Ok(data) => serde_json::from_value(data)?,
+                Err(_) if !needs => on_disk,
+                Err(e) => bail!(e),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                print!("{}", bgtask::describe(&list));
+            }
+            return Ok(());
+        }
+        let data = daemon::background_rpc(verb, payload, matches!(verb, "start" | "resume")).await.map_err(|e| anyhow!(e))?;
+        let task: bgtask::Task = serde_json::from_value(data)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&task)?);
+            return Ok(());
+        }
+        match verb {
+            "start" => println!(
+                "Started background task {id} in {cwd}.\nIt keeps going when this terminal or the window closes.\n  watch it:  lscode attach {live}   (or open it in the LS Code window)\n  see all:   lscode bg list\n  pause:     lscode bg pause {id}\n  stop:      lscode bg stop {id}",
+                id = task.id,
+                cwd = task.start.cwd.display(),
+                live = task.live
+            ),
+            _ => print!("{}", bgtask::describe(std::slice::from_ref(&task))),
+        }
+        Ok(())
+    })
+}
+
+#[inline(never)]
 fn run_crew(action: Option<String>, name: Vec<String>) -> BoxFut {
     Box::pin(async move {
             let Some(action) = action else {
@@ -3584,6 +3732,8 @@ fn run_session_entry(cli: Cli) -> BoxFut {
     let sys_append = cli.append_system_prompt;
     let autocompact_raw = cli.autocompact;
     let subagent_depth = cli.subagent_depth;
+    // Said on the command line for this run: with --continue they also stand over what the saved session had.
+    let (effort_given, budget_given) = (cli.effort.is_some(), cli.budget.is_some());
     let (mode, model, effort, short, budget, no_guard) = (cli.mode, cli.model, cli.effort, cli.short, cli.budget, cli.no_guard);
     // Worked out inside each branch, so that with -p a wrong --mode is reported the way the
     // script asked for (as a result object), not only as a line on standard error.
@@ -3644,12 +3794,9 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                     cwd = t.cwd.clone();
                     temp_tree = Some(t);
                 }
+                let temp_refs = pilots::TempRefGuard::attach(&cwd, &add_dirs)?;
                 for (i, dir) in add_dirs.iter().enumerate() {
-                    if !dir.is_dir() {
-                        bail!("--add-dir path is not a folder: {}", dir.display());
-                    }
                     let alias = format!("add-dir-{i}");
-                    let _ = pilots::reference(&cwd, Some(alias.clone()), Some(dir.clone()), false);
                     let note = format!("Additional read-only directory attached as reference `{alias}`: {}", dir.display());
                     settings.system_prompt_append = Some(match settings.system_prompt_append.take() {
                         Some(prev) => format!("{prev}\n{note}"),
@@ -3708,7 +3855,32 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                     }
                     bail!("{}", providers::gone(m));
                 }
-                let res = headless(s, settings, cwd, task, goal, format, contract.map(|(_,v)|v), cli.repair_output, cli.metrics.as_deref(), usage_file_ref.as_deref()).await;
+                // --continue and --session: the task is added to a saved conversation. A session named
+                // by its id that cannot be read ends the run here, before any work is done elsewhere.
+                let carry = if cli.carry_on || cli.session.is_some() {
+                    let id = match cli.session.as_deref().map(str::trim) {
+                        Some(id) => {
+                            let (dir, wanted) = (history::sessions_dir(), id.to_string());
+                            tokio::task::spawn_blocking(move || history::load_in(&dir, &wanted).map(drop))
+                                .await
+                                .map_err(|e| anyhow!("The session could not be read: {e}"))?
+                                .map_err(anyhow::Error::msg)?;
+                            Some(id.to_string())
+                        }
+                        None => history::list(&cwd).first().map(|s| s.id.clone()),
+                    };
+                    Some(Carry {
+                        id,
+                        fork: cli.fork,
+                        model: asked_model.clone(),
+                        effort: effort_given.then(|| settings.effort.clone()),
+                        budget: budget_given.then_some(settings.task_budget_usd),
+                    })
+                } else {
+                    None
+                };
+                let res = headless(s, settings, cwd, task, goal, format, contract.map(|(_,v)|v), cli.repair_output, cli.metrics.as_deref(), usage_file_ref.as_deref(), carry).await;
+                drop(temp_refs);
                 if let Some(t) = temp_tree {
                     t.remove().await;
                 }
@@ -3940,7 +4112,19 @@ impl Gathered {
 /// mode already allows it. Returns the word for how it ended (see `exit_code`); by then the result
 /// has been printed.
 #[allow(clippy::too_many_arguments)]
-async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, task: String, goal: bool, format: Output, validator: Option<jsonschema::Validator>, repair:bool, metrics:Option<&std::path::Path>, usage_file:Option<&std::path::Path>) -> Result<&'static str> {
+/// What a -p run carries on with (--continue, --session): the saved session, and what the command
+/// line said for this run that stands over the session's own settings.
+struct Carry {
+    /// None: --continue found no earlier session in this folder, so the task starts a new one.
+    id: Option<String>,
+    /// Branch off into a new session first; the saved one stays as it was.
+    fork: bool,
+    model: Option<String>,
+    effort: Option<Option<String>>,
+    budget: Option<Option<f64>>,
+}
+
+async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, task: String, goal: bool, format: Output, validator: Option<jsonschema::Validator>, repair:bool, metrics:Option<&std::path::Path>, usage_file:Option<&std::path::Path>, carry: Option<Carry>) -> Result<&'static str> {
     let text = format == Output::Text;
     // With json the steps still go to standard error, where a script's output is not; a stream has them as lines.
     let quiet = format == Output::StreamJson;
@@ -3952,8 +4136,9 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
     let mut model = settings.model_main.clone().unwrap_or_default();
     let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let folder = cwd.display().to_string();
-    // One task and out: nothing could wake this session later.
+    // One task and out: nothing could wake this session later. It was asked for at the command line.
     settings.one_shot = true;
+    settings.cli_run = true;
     let (handle, mut events) = agent::spawn(EngineConfig { api: s.api, cwd, settings, remote: s.remote, models: s.models }).map_err(|e| anyhow!(e))?;
     // Ctrl+C once asks the task to stop, and the result then says "stopped". A second one ends
     // the run at once, for when stopping itself hangs (a command that will not die).
@@ -3973,7 +4158,38 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
             }
         });
     }
+    // Carrying on: the saved conversation is taken back first, branched off with --fork (so the
+    // original stays as it was), and then what the command line said for this run is applied to it.
+    // The engine takes these one after another, all before the task.
+    let mut no_earlier = false;
+    if let Some(c) = &carry {
+        match &c.id {
+            Some(id) => {
+                handle.send(Command::Resume(id.clone()));
+                if c.fork {
+                    handle.send(Command::Fork { index: None, label: None });
+                }
+                if let Some(m) = &c.model {
+                    handle.send(Command::SetModel(m.clone()));
+                }
+                if let Some(e) = &c.effort {
+                    handle.send(Command::SetEffort(e.clone()));
+                }
+                if let Some(b) = c.budget {
+                    handle.send(Command::SetBudget(b));
+                }
+            }
+            None => no_earlier = true,
+        }
+    }
     handle.send(if goal { Command::Goal(task) } else { Command::Submit(task) });
+    // Until the task starts, what is said belongs to taking the session back: the first line of a
+    // stream waits for it, so that it names the session the task is really added to, and the lines
+    // said meanwhile follow it.
+    let mut hold_open = carry.as_ref().is_some_and(|c| c.id.is_some());
+    let mut held: Vec<serde_json::Value> = Vec::new();
+    // A conversation shown again for screens (a fork does that) is not this run's work.
+    let mut replaying = false;
     let mut wrote_text = false;
     let mut cost = 0.0;
     let mut first_text=None;
@@ -3997,7 +4213,11 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
                 item["schema_version"]=serde_json::json!(2);
                 item["elapsed_ms"]=serde_json::json!(began.elapsed().as_millis());
                 item["role"]=serde_json::json!("lead");
-                out!(&format!("{}\n", item));
+                if hold_open {
+                    held.push(item);
+                } else {
+                    out!(&format!("{}\n", item));
+                }
             }
         };
     }
@@ -4064,6 +4284,14 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
                 }
                 let session = Some(got.session.as_str()).filter(|s| !s.is_empty());
                 line!(serde_json::json!({ "type": "start", "model": model, "session_id": session, "folder": folder, "version": api::VERSION }));
+                for item in std::mem::take(&mut held) {
+                    out!(&format!("{}\n", item));
+                }
+                if no_earlier {
+                    let note = "There is no earlier session in this folder to continue, so this is a new one.";
+                    say!("{note}");
+                    line!(serde_json::json!({ "type": "notice", "text": note }));
+                }
             }
         };
     }
@@ -4073,9 +4301,29 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
                 Some(ev) => ev,
                 None => break,
             },
-            _ = force.notified() => finish!("stopped"),
+            _ = force.notified() => {
+                hold_open = false;
+                open!();
+                finish!("stopped")
+            }
         };
-        if !matches!(ev, Event::State(_)) {
+        match &ev {
+            Event::Cleared => {
+                replaying = true;
+                continue;
+            }
+            Event::Replayed { .. } => {
+                replaying = false;
+                continue;
+            }
+            Event::TurnStarted => {
+                replaying = false;
+                hold_open = false;
+            }
+            _ if replaying => continue,
+            _ => {}
+        }
+        if !hold_open && !matches!(ev, Event::State(_)) {
             open!();
         }
         // The answer streams to stdout without a line end; anything else starts on a fresh line.
@@ -4096,7 +4344,9 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
             Event::State(state) => {
                 model = state.model;
                 got.session = state.session;
-                open!();
+                if !hold_open {
+                    open!();
+                }
             }
             Event::ToolStarted { id, summary, .. } => {
                 first_tool.get_or_insert(began.elapsed().as_millis());
@@ -4188,6 +4438,7 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
     // as one: a script waiting for the result must not be left with nothing and a 0.
     let gone = "LS Code stopped before the task finished.";
     say!("Error: {gone}");
+    hold_open = false;
     open!();
     line!(serde_json::json!({ "type": "error", "text": gone }));
     got.errors.push(gone.to_string());
@@ -4267,6 +4518,30 @@ mod print_tests {
     }
 
     #[test]
+    fn a_script_can_carry_on_a_session() {
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("lscode").chain(args.iter().copied()));
+        // -p with --continue (the latest session here) or --session (one by its id), forked or not.
+        let cli = parse(&["-p", "and now the docs", "--continue"]).unwrap();
+        assert!(cli.carry_on && cli.session.is_none() && !cli.fork);
+        let cli = parse(&["-p", "x", "-c", "--fork", "--mode", "full"]).unwrap();
+        assert!(cli.carry_on && cli.fork);
+        let cli = parse(&["-p", "x", "--session", "s_0123", "--fork"]).unwrap();
+        assert_eq!(cli.session.as_deref(), Some("s_0123"));
+        // The full-screen interface keeps its own: --continue, --continue --fork, --resume.
+        assert!(parse(&["--continue", "--fork"]).is_ok());
+        assert!(parse(&["--resume"]).is_ok());
+        // What cannot go together is refused before anything runs.
+        let refused = |args: &[&str]| parse(args).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{args:?} was taken"));
+        assert!(refused(&["--session", "s_1"]).contains("--print"));
+        assert!(refused(&["-p", "x", "--fork"]).contains("--fork"));
+        assert!(refused(&["-p", "x", "--continue", "--session", "s_1"]).contains("cannot be used with"));
+        assert!(refused(&["-p", "x", "--continue", "-w"]).contains("cannot be used with"));
+        assert!(refused(&["--resume", "--continue"]).contains("cannot be used with"));
+        // Asked with --validate-only, as a script checks whether this version can carry on at all.
+        assert!(parse(&["-p", "x", "--continue", "--validate-only"]).is_ok());
+    }
+
+    #[test]
     fn cli_flags_and_subcommands_parse_with_full_ui_parity() {
         // Top-level --effort and --short work in headless -p mode
         let cli = Cli::try_parse_from(["lscode", "--model", "ls-coder", "--effort", "high", "--short", "-p", "hi"]).unwrap();
@@ -4316,6 +4591,24 @@ mod print_tests {
 
         // Local & Subscriptions parity
         assert!(matches!(Cli::try_parse_from(["lscode", "local", "unload"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Unload { id: None }) })));
+        // Background tasks: the words of the task need no quotes, and a bare `lscode bg` is the list.
+        match Cli::try_parse_from(["lscode", "bg", "start", "--goal", "--hours", "2", "--mode", "auto-edit", "make", "the", "tests", "pass"]).unwrap().command {
+            Some(Sub::Bg { action: Some(BgAction::Start { task, goal, hours, mode, budget, .. }) }) => {
+                assert_eq!((task.join(" ").as_str(), goal, hours, mode.as_deref(), budget), ("make the tests pass", true, Some(2.0), Some("auto-edit"), None));
+            }
+            _ => panic!("bg start did not parse"),
+        }
+        assert!(matches!(Cli::try_parse_from(["lscode", "bg"]).unwrap().command, Some(Sub::Bg { action: None })));
+        assert!(matches!(Cli::try_parse_from(["lscode", "bg", "pause", "bg0123abcd"]).unwrap().command, Some(Sub::Bg { action: Some(BgAction::Pause { ref id }) }) if id == "bg0123abcd"));
+        assert!(Cli::try_parse_from(["lscode", "bg", "start"]).is_err(), "a task needs words");
+        match Cli::try_parse_from(["lscode", "install", "--into", "a", "--into", "b", "--from", "x.exe"]).unwrap().command {
+            Some(Sub::Install { into, from, app, status, rollback }) => {
+                assert_eq!((into.len(), from.is_some(), app, status, rollback), (2, true, None, false, false));
+            }
+            _ => panic!("install did not parse"),
+        }
+        assert!(Cli::try_parse_from(["lscode", "install"]).is_err(), "install needs a folder");
+        assert!(Cli::try_parse_from(["lscode", "install", "--into", "a", "--status", "--rollback"]).is_err());
         assert!(matches!(Cli::try_parse_from(["lscode", "local", "idle", "turn"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Idle { value: Some(ref v) }) }) if v == "turn"));
         assert!(matches!(Cli::try_parse_from(["lscode", "local", "unload-on-switch", "on"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::UnloadOnSwitch { value: Some(ref v) }) }) if v == "on"));
         assert!(matches!(Cli::try_parse_from(["lscode", "local", "context", "local:ollama/qwen", "65536"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Context { tokens: 65536, .. }) })));

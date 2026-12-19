@@ -118,5 +118,22 @@ pub(super) async fn collect_turn_output(
         on_event(SubEvent::Text(state.result_text.clone()));
         state.emitted_text = state.result_text.clone();
     }
+    if state.emitted_text.trim().is_empty() && state.permission_denials > 0 {
+        let stderr_text = String::from_utf8_lossy(&tail);
+        let n = state.permission_denials;
+        let message = if !stderr_text.trim().is_empty() {
+            friendly_cli_error(state.kind, stderr_text.trim())
+        } else {
+            format!(
+                "{name} produced no output because {n} tool permission request{} auto-denied in headless mode.",
+                if n == 1 { " was" } else { "s were" }
+            )
+        };
+        return Err(ApiError::Server {
+            status: 403,
+            code: "subscription_permission_denied".to_string(),
+            message,
+        });
+    }
     Ok(())
 }

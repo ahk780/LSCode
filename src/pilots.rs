@@ -75,6 +75,64 @@ pub fn reference(cwd: &Path, name: Option<String>, root: Option<PathBuf>, remove
     Ok(())
 }
 
+/// Temporarily attaches a read-only reference directory for a single headless run without writing
+/// to stdout, and automatically restores or removes it when dropped.
+pub struct TempRefGuard {
+    cwd: PathBuf,
+    entries: Vec<(String, Option<Reference>)>,
+}
+
+impl TempRefGuard {
+    pub fn attach(cwd: &Path, dirs: &[PathBuf]) -> Result<Self> {
+        let mut entries = Vec::new();
+        if dirs.is_empty() {
+            return Ok(Self { cwd: cwd.to_path_buf(), entries });
+        }
+        let mut all = refs(cwd)?;
+        let cwd_canon = cwd.canonicalize()?;
+        for (i, dir) in dirs.iter().enumerate() {
+            if !dir.is_dir() {
+                bail!("--add-dir path is not a folder: {}", dir.display());
+            }
+            let canon = dir.canonicalize()?;
+            if canon.parent().is_none() || canon == cwd_canon {
+                bail!("--add-dir requires a separate project directory: {}", dir.display());
+            }
+            let alias = format!("add-dir-{i}");
+            let prev = all.insert(alias.clone(), Reference { revision: revision(&canon), root: canon });
+            entries.push((alias, prev));
+        }
+        let path = storage(cwd)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::mcp_auth::write_private(&path, &serde_json::to_string(&all)?)?;
+        Ok(Self { cwd: cwd.to_path_buf(), entries })
+    }
+}
+
+impl Drop for TempRefGuard {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if let Ok(mut all) = refs(&self.cwd) {
+            for (alias, prev) in self.entries.drain(..) {
+                if let Some(old) = prev {
+                    all.insert(alias, old);
+                } else {
+                    all.remove(&alias);
+                }
+            }
+            if let Ok(path) = storage(&self.cwd) {
+                if let Ok(json) = serde_json::to_string(&all) {
+                    let _ = crate::mcp_auth::write_private(&path, &json);
+                }
+            }
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub struct Runner {
     /// An installed Linux image. No pulls or network access.

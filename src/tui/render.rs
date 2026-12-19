@@ -795,6 +795,15 @@ pub fn tray_spans(app: &App, width: usize) -> Vec<Span<'static>> {
         spans.push(mark);
         spans.push(Span::styled(" Goal ", theme::bold()));
         spans.push(Span::styled(words, style));
+        if g.total > 0 {
+            spans.push(Span::styled(format!(" · {}/{} done", g.met, g.total), if g.met == g.total { theme::ok() } else { theme::dim() }));
+            if g.failed > 0 {
+                spans.push(Span::styled(format!(" · {} failed", g.failed), theme::bad()));
+            }
+            if g.blocked > 0 {
+                spans.push(Span::styled(format!(" · {} blocked", g.blocked), theme::bad()));
+            }
+        }
         let used: usize = spans.iter().map(|s| s.content.width()).sum();
         // The goal's own words take whatever room is left.
         let room = width.saturating_sub(used + jobs_w + 6);

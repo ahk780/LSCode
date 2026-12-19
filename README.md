@@ -99,13 +99,13 @@ Most coding agents force a choice between a bare CLI or a heavy Electron app, or
 | **Embeddable HTTP/SSE/JSON-RPC API & SDKs** | Run `lscode serve` for a local OpenAPI 3.1 HTTP/1.1 + SSE + JSON-RPC 2.0 server with bearer auth, plus zero-dependency **TypeScript/JS** (`sdk/typescript/`) and **Python** (`sdk/python/`) SDKs to automate sessions, BM25 memory, skills, plugins, and webhooks from your own apps. |
 | **Plugin Runtime & Unified Marketplace** | Extend LS Code with `lscode-plugin.json` plugins (lifecycle hooks `before_tool`/`after_tool`/`before_prompt`/`on_turn_end`/`on_compact`, custom `plugin__` tools, and custom slash commands with explicit project trust gating), plus browse, security-scan, install, and test **Official MCP Registry** servers, **Agent Skills (`skills.sh`)**, and **Open Plugin Directories** with Unicode/injection/SSRF protection. |
 | **Atomic Patching, LSP & Auto-Verification** | Multi-file atomic `apply_patch` (Create, Move, Delete, Multi-hunk Edit with fuzzy fallback, CRLF preservation, secret guard, and automatic rollback), live **LSP diagnostics** (`rust-analyzer`, `vtsls`/`typescript-language-server`, `pyright`, `gopls`, `clangd`), and **mandatory executable completion checks** (auto-running LSP & build/test checks before accepting code edits as finished). |
-| **BM25+ Memory, Self-Improving Skills & Background Compaction** | Three-tier persistent memory (`project`, `personal`, `user`) with persistent **BM25+ full-text search** (`#tags`, importance, recency/access scoring), automatic **skill health audits & atomic consolidation**, and **speculative background context compaction** that pre-warms summaries before hitting context limits. |
-| **HMAC Webhook Workflows & Automation** | Trigger autonomous agent runs from **GitHub, Stripe, Sentry, or custom webhooks** (`lscode workflows` + `POST /v1/webhooks/:slug`) with `ring::hmac` SHA-256 verification, delivery-ID deduplication, cooldowns, secret-redacted `{{payload.*}}` templating, and run history. |
+| **BM25+ Memory, Self-Improving Skills & Background Compaction** | Three-tier persistent memory (`project`, `personal`, `user`) with persistent **BM25+ full-text search** (`#tags`, importance, recency/access scoring), automatic **memory curation & near-duplicate merging** (CLI, REST, UI), automatic **skill health audits & atomic consolidation**, and **speculative background context compaction** that pre-warms summaries before hitting context limits. |
+| **HMAC Webhook Workflows, Schedules & Persistent Background Tasks** | Trigger autonomous agent runs from **GitHub, Stripe, Sentry, or custom webhooks** (`lscode workflows` + `POST /v1/webhooks/:slug`) with `ring::hmac` SHA-256 verification and deduplication; run cron schedules with **in-place edits, zero-token script watchdogs, `max_runs`, and global pause/resume** (`lscode schedule`); and launch **persistent background tasks** (`lscode bg`) that outlive the window, terminal, and daemon with automatic restart recovery. |
 | **Connected AI Subscriptions** | Auto-detect and use your existing **Claude Code, Google Antigravity, Kimi Code (with video + 1M context), OpenAI Codex, Gemini CLI, Z.AI GLM Coding Plan, GitHub Copilot, and OpenCode** subscriptions with dynamic model discovery, reasoning efforts, live quota, and video/audio capabilities. |
 | **Local GPU Models + Auto-Unload** | Native **Ollama** (`/api/chat` with `num_ctx` & `<think>`), **LM Studio**, and built-in **`llama.cpp` GGUF runner** — with hardware fit badges, resumable Hugging Face downloads, live `tok/s` benchmarks, configurable **idle auto-unload**, unload-on-switch, and one-click **Unload GPU**. |
 | **Private BYOK Providers** | Connect **OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Mistral, Groq, OpenRouter**, or any OpenAI-compatible server. API keys stay strictly in your OS keychain; requests go directly to your provider; transcripts stay on your machine. |
 | **Autonomous Multi-Agent Crews** | Orchestrate teams of specialized agents passing items across a Kanban stage board — rich searchable per-robot model picker (with pinned favorites, subscription CLIs via built-in board bridge, local GPU, Team, BYOK & Cloud), human approval gates, non-stop execution, live animated mission control, and mobile Crew alerts & approvals. |
-| **Goal Mode, Repeat Prompt & Short Replies** | Run `--goal` or `/goal` with an independent read-only **judge model**, arm `/repeat` to keep iterating automatically after each turn, or toggle `/short` for concise mobile-friendly replies. |
+| **Goal Mode, Repeat Prompt & Short Replies** | Run `--goal` or `/goal` with an independent read-only **judge model**, live **collapsible per-criterion checklist** (with filters, evidence, stagnation guard & pause reasons), structured **Judge verdict cards** with Markdown copy, arm `/repeat` to keep iterating automatically after each turn, or toggle `/short` for concise mobile-friendly replies. |
 | **Inline Media, PDFs & Deliverables** | When the AI creates PDFs, videos, audio, images, or reports, LS Code renders rich inline cards showing both the exact filename and full folder location — with embedded PDF slide viewing, streaming video/audio playback, fullscreen zoom lightbox, Quick View, compact referenced-files dropdown, one-click Open, Show in folder, and Copy path. |
 | **Workspace Diffs, Edit/Delete & Rewind** | Live Git status, unified & split diff viewer, `@` fuzzy file mentions, inline message **Edit** (desktop & full multi-line TUI `/edit`) & **Delete** (prune turns from live LLM context), automatic pre-turn checkpoints, and instant `/undo`, `/rewind` & `/redo`. |
 | **Real Browser Automation** | Drives your own Chrome (with your existing logins) or an isolated LS Code browser window in background tabs, with a live visual pointer when you watch — never hijacking your mouse or keyboard. |
@@ -301,10 +301,13 @@ For ongoing work that doesn't fit a single prompt — keeping tests green, triag
 ```bash
 lscode                              # Interactive terminal TUI in current directory
 lscode app                          # Native Desktop Studio window
-lscode -p "task"                    # Headless single-task run (--effort, --short, --output json)
+lscode -p "task"                    # Headless single-task run (--continue, --session, --fork, --bare, --safe-mode, --worktree, --add-dir, --fallback-model, --compact-tools)
 lscode -p "task" --goal             # Goal mode with independent judge verification
+lscode bg start | list | pause | resume | stop # Persistent background tasks that outlive window, terminal & daemon
 lscode --continue | --resume        # Continue latest or pick an earlier session
 lscode sessions | attach [id]       # List or re-attach to background daemon sessions
+lscode memory | schedule | hooks    # Manage curated BM25+ memory, zero-token script watchdogs, and lifecycle hooks
+lscode doctor | prompt-size | completions <shell> # Diagnostics, tool-schema payload audit, and shell completions
 lscode channels [doctor | whatsapp pair | connect <platform> | pairs | allow | test --file]
 lscode serve [--port 4096]          # Start HTTP/SSE + JSON-RPC 2.0 + OpenAPI 3.1 + Webhook server
 lscode plugins [list | create | trust | enable | disable]
@@ -317,7 +320,8 @@ lscode local hardware | scan | unload # Inspect GPU hardware, local models, or f
 lscode providers add | list         # Manage local keychain BYOK providers
 lscode team [use <name|personal>]   # View budgets or switch LessStrict Team workspaces
 lscode acp                          # Start Agent Client Protocol server for editors
-lscode design-check [path | url]    # Run 39-rule UI craft & accessibility audit
+lscode design-check [path | url]    # Run 39-rule UI craft & accessibility audit (--json, --all)
+lscode install --into DIR [--status | --rollback] # Atomic staged local install with automatic rollback
 lscode update                       # Verified Ed25519-signed self-update
 ```
 

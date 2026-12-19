@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow};
 use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::text::Line;
 
-use crate::agent::{self, CheckpointInfo, Command, Decision, EngineConfig, EngineHandle, Event, GoalPhase, State, Totals, TurnEnd, command_key};
+use crate::agent::{self, CheckpointInfo, Command, Decision, EngineConfig, EngineHandle, Event, GoalItemStatus, GoalPhase, State, Totals, TurnEnd, command_key};
 use crate::api::{ModelInfo, VERSION};
 use crate::mcp::{self, ServerInfo};
 use crate::servers::{self, NewServer, Policy, Vault};
@@ -1283,6 +1283,39 @@ impl App {
                         _ => self.flash("No goal is being worked on"),
                     },
                     "resume" | "continue" => self.resume_goal(),
+                    "status" | "list" | "items" => {
+                        if let Some(g) = self.state.goal.clone() {
+                            let mut lines = vec![format!("Goal ({:?} · {}/{} met): {}", g.phase, g.met, g.total, g.text.lines().next().unwrap_or(""))];
+                            if let Some(jm) = g.judge_model.as_deref() {
+                                lines.push(format!("Judge: {jm}"));
+                            }
+                            if let Some(reason) = g.pause_reason.as_deref() {
+                                lines.push(format!("Reason: {reason}"));
+                            } else if let Some(detail) = g.detail.as_deref() {
+                                lines.push(format!("Status: {detail}"));
+                            }
+                            if g.items.is_empty() {
+                                lines.push("  (no acceptance criteria yet)".to_string());
+                            } else {
+                                for (i, item) in g.items.iter().enumerate() {
+                                    let mark = match item.status {
+                                        GoalItemStatus::Met => "✓",
+                                        GoalItemStatus::Failed => "✗",
+                                        GoalItemStatus::Blocked => "!",
+                                        GoalItemStatus::InProgress => "◐",
+                                        GoalItemStatus::Pending => "○",
+                                    };
+                                    lines.push(format!("  {mark} {}. {}", i + 1, item.text));
+                                    if let Some(ev) = item.evidence.as_deref().filter(|s| !s.is_empty()) {
+                                        lines.push(format!("      → {ev}"));
+                                    }
+                                }
+                            }
+                            self.push(Kind::Notice(lines.join("\n")));
+                        } else {
+                            self.flash("There is no active goal in this session");
+                        }
+                    }
                     "drop" | "cancel" | "forget" => match phase {
                         Some(p) if p.active() => self.flash("Pause the goal first (esc esc), then drop it"),
                         Some(_) => self.handle.send(Command::GoalDrop),

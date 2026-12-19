@@ -190,6 +190,47 @@ fn empty_suite(output: &str) -> bool {
     ran <= skipped && (skipped != 0 || ZERO.is_match(output) || SKIPPED.is_match(output))
 }
 
+/// Whether a check could not run at all because its program is not installed here: the shell
+/// cannot find the program (`pytest: command not found`, "'pytest' is not recognized ..."), or
+/// Python has no module of the name it was asked to run (`python -m pytest` and "No module named
+/// pytest"). Such a run says nothing about the change, so it is not a failed check; no fix of the
+/// code could make it pass. A module of the project's own that is missing is still a failure: only
+/// the module named after `-m` counts.
+fn runner_missing(cmd: &str, output: &str) -> bool {
+    // The command itself, after a leading `cd somewhere &&` and any VAR=value settings.
+    let cmd = cmd.rsplit("&&").next().unwrap_or(cmd);
+    let words: Vec<&str> = cmd.split_whitespace().skip_while(|w| !w.starts_with('-') && w.contains('=')).collect();
+    let Some(first) = words.first() else { return false };
+    let name = first.trim_matches(['"', '\'', '&', ' ']).rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    let program = name.strip_suffix(".exe").unwrap_or(&name);
+    if program.is_empty() {
+        return false;
+    }
+    let said = output.to_ascii_lowercase();
+    let unknown = [
+        format!("{program}: command not found"),
+        format!("{program}: not found"),
+        format!("'{program}' is not recognized as an internal or external command"),
+        format!("the term '{program}' is not recognized"),
+    ];
+    if unknown.iter().any(|u| said.contains(u.as_str())) {
+        return true;
+    }
+    if !matches!(program, "python" | "python3" | "py") {
+        return false;
+    }
+    // Windows' stand-in for a Python that is not installed.
+    if said.contains("python was not found") {
+        return true;
+    }
+    let Some(module) = words.iter().position(|w| *w == "-m").and_then(|i| words.get(i + 1)) else { return false };
+    let top = module.split('.').next().unwrap_or("").to_ascii_lowercase();
+    if top.is_empty() {
+        return false;
+    }
+    regex::Regex::new(&format!(r"no module named '?{}'?(?:$|[\s.;,])", regex::escape(&top))).is_ok_and(|re| re.is_match(&said))
+}
+
 fn result(ok: bool, blocked: bool, is_test: bool, output: &str) -> &'static str {
     if blocked {
         return "blocked";
@@ -516,14 +557,27 @@ impl Checks {
         output: &ToolOutput,
         blocked: bool,
     ) -> &'static str {
-        let status = result(output.ok, blocked, self.is_test(dir, cmd), &output.content);
-        if !blocked {
+        let status = if !output.ok && !blocked && runner_missing(cmd, &output.content) {
+            "unavailable"
+        } else {
+            result(output.ok, blocked, self.is_test(dir, cmd), &output.content)
+        };
+        // A runner that is not installed is not a way to say the words of this check: another
+        // spelling of it is not to be swapped for one that cannot run.
+        if !blocked && status != "unavailable" {
             self.said.insert((tools::display_path(root, dir), key(cmd)), cmd.trim().to_string());
         }
+        let missing;
         let detail = if status == "uncovered" {
             "The test command exited successfully without reporting results. Enable test output to verify this check."
         } else if status == "pending" {
             "Started in the background; cannot be marked verified until it finishes in the foreground."
+        } else if status == "unavailable" {
+            missing = format!(
+                "Not run: its program is not installed here, so this says nothing about the change. Use a runner the project has.\n{}",
+                tools::clip_tail_heavy(&output.content, 600)
+            );
+            &missing
         } else {
             &output.content
         };
@@ -688,6 +742,13 @@ impl Engine {
         if checks.files.is_empty() {
             return None;
         }
+        // Files changed after the last edit by other means (a command deleted a scratch file, a
+        // formatter ran): the checks are worked out again for the files as they are now. What the
+        // checks below find changed afterwards was then really changed while they ran, and is not
+        // blamed on a deletion that happened before them.
+        if checks.initial.iter().any(|(p, h)| fingerprint(p) != *h) {
+            checks.edited(&self.cwd, checks.files[0].clone());
+        }
         self.last_checks = checks.files.clone();
         let skip = self.settings.verify_on_finish_off || no_exec(&self.turn_prompt);
         for (idx, (dir, cmd, label)) in checks.required.clone().into_iter().enumerate() {
@@ -699,7 +760,7 @@ impl Engine {
                 // exact command can also replace them via note_check.
                 if matches!(
                     row.status.as_str(),
-                    "passed" | "failed" | "blocked" | "empty" | "uncovered"
+                    "passed" | "failed" | "blocked" | "empty" | "uncovered" | "unavailable"
                 ) {
                     continue;
                 }
@@ -826,8 +887,11 @@ impl Engine {
         let failed = checks
             .rows
             .iter()
+            // Nothing about the change can fix a check that could not run (its program is not
+            // installed, or there was nothing for it to look at): that leaves the work unverified,
+            // which is said, but it is not a failure to be fixed.
             .filter(|r| {
-                r.status != "passed" && !matches!(r.status.as_str(), "skipped" | "uncovered")
+                r.status != "passed" && !matches!(r.status.as_str(), "skipped" | "uncovered" | "unavailable")
             })
             .map(|r| {
                 format!(
@@ -841,6 +905,19 @@ impl Engine {
             .collect::<Vec<_>>();
         let partial = checks.rows.iter().any(|r| r.status != "passed");
         self.unverified = partial;
+        self.unverified_detail = if !failed.is_empty() {
+            Some(tools::clip(&failed.join("; "), 240))
+        } else if partial {
+            let names: Vec<String> = checks
+                .rows
+                .iter()
+                .filter(|r| r.status != "passed")
+                .map(|r| format!("{} [{}]", r.command, r.status))
+                .collect();
+            Some(tools::clip(&names.join(", "), 240))
+        } else {
+            None
+        };
         if !failed.is_empty() {
             let summary = tools::clip(&failed.join("\n"), 1500);
             return Some(VerifyOutcome::Failed {
@@ -865,6 +942,44 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_whose_program_is_not_installed_could_not_run_and_did_not_fail() {
+        // The module after -m is missing: the runner is not installed.
+        assert!(runner_missing("python -m pytest tests/ -v", "Exit code 1.\nC:\\Python314\\python.exe: No module named pytest"));
+        assert!(runner_missing("python3 -m pytest", "/usr/bin/python3: No module named pytest\n"));
+        assert!(runner_missing("cd api && PYTHONPATH=. python -m pytest -q", "python: No module named pytest"));
+        assert!(runner_missing("py -3 -m pytest", "No module named 'pytest'"));
+        assert!(runner_missing("python -m pytest", "No module named pytest.__main__; 'pytest' is a package and cannot be directly executed"));
+        // The program itself is missing, in the words of sh, cmd and PowerShell, and Windows' stand-in for Python.
+        assert!(runner_missing("pytest -q", "bash: pytest: command not found"));
+        assert!(runner_missing("jest", "sh: 1: jest: not found"));
+        assert!(runner_missing("pytest", "'pytest' is not recognized as an internal or external command,\noperable program or batch file."));
+        assert!(runner_missing("pytest", "pytest : The term 'pytest' is not recognized as the name of a cmdlet, function, script file, or operable program."));
+        assert!(runner_missing("python -m unittest", "Python was not found; run without arguments to install from the Microsoft Store"));
+        // A failure of the project itself stays a failure: a module of its own, or of a test, is missing.
+        assert!(!runner_missing("python -m pytest", "E   ModuleNotFoundError: No module named 'shopkit'"));
+        assert!(!runner_missing("python -m pytest", "ModuleNotFoundError: No module named 'pytest_mock'"));
+        assert!(!runner_missing("python -m unittest discover", "ImportError: Failed to import test module: test_app\nNo module named 'syncer.v2'"));
+        assert!(!runner_missing("npm test", "1 failing\n  AssertionError: expected 2 to equal 3"));
+        assert!(!runner_missing("cargo test", "error[E0425]: cannot find value `x` in this scope"));
+        // Another program's absence is not this check's: a test that runs `git` and finds it missing fails.
+        assert!(!runner_missing("python -m pytest", "FAILED test_vcs.py::test_log - git: command not found"));
+        assert!(!runner_missing("", "command not found"));
+    }
+
+    #[test]
+    fn a_runner_that_is_not_installed_leaves_the_work_unverified_not_failed() {
+        let mut c = Checks::default();
+        let root = std::env::temp_dir();
+        let missing = ToolOutput { ok: false, content: "Exit code 1.\nC:\\Python314\\python.exe: No module named pytest".into() };
+        assert_eq!(c.record_result(&root, &root, "python -m pytest -q", &missing, false), "unavailable");
+        assert!(c.rows[0].detail.starts_with("Not run: its program is not installed here"), "{}", c.rows[0].detail);
+        // Its words are not kept as the spelling to run that check with again.
+        assert!(c.said.is_empty());
+        let failing = ToolOutput { ok: false, content: "FAILED test_a.py::test_x - assert 1 == 2".into() };
+        assert_eq!(c.record_result(&root, &root, "python -m pytest -q", &failing, false), "failed");
+    }
 
     #[test]
     fn a_whole_run_of_the_tests_has_one_name_and_a_part_of_them_keeps_its_own() {

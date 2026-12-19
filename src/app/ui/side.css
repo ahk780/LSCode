@@ -120,9 +120,9 @@
 #scroll { transition: opacity 0.1s linear; }
 #main.swapping #scroll { opacity: 0; transition-duration: 0.06s; pointer-events: none; }
 #main.holding #feed { visibility: hidden; }
-#main.swapping :is(#sheet, #plan, #activity, #status, #attention, #to-bottom) { opacity: 0 !important; pointer-events: none; transition: opacity 0.06s linear; }
+#main.swapping :is(#sheet, #goal-panel, #plan, #activity, #status, #attention, #to-bottom) { opacity: 0 !important; pointer-events: none; transition: opacity 0.06s linear; }
 #main.arriving #scroll { animation: conv-fade 0.12s linear both; }
-#main.arriving :is(#sheet, #plan, #activity, #status, #attention) { animation: conv-fade 0.12s linear both; }
+#main.arriving :is(#sheet, #goal-panel, #plan, #activity, #status, #attention) { animation: conv-fade 0.12s linear both; }
 @keyframes conv-fade { from { opacity: 0; } to { opacity: 1; } }
 /* Only a conversation that takes long to arrive says that it is on its way. */
 #main.slow::after {

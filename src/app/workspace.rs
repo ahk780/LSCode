@@ -91,6 +91,25 @@ pub fn resolve_inside(cwd: &Path, rel: &str) -> Result<(PathBuf, String), String
     Ok((canonical, display))
 }
 
+/// Folders that only ever hold build output or caches. Their untracked files are left out of the
+/// Changes list (and out of "Stage all") even when the project has no .gitignore for them: running
+/// the tests of a Python project otherwise fills the list with `__pycache__/*.pyc`.
+const GENERATED_DIRS: [&str; 9] = ["__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".turbo", ".venv"];
+/// Extensions of compiled files that are build output wherever they are.
+const GENERATED_EXTS: [&str; 2] = ["pyc", "pyo"];
+
+/// Whether an untracked path (relative, `/`-separated) is build output by `GENERATED_DIRS` / `GENERATED_EXTS`.
+/// Changes to tracked files are always listed, wherever they are.
+fn is_generated_untracked(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    // The last part counts as a folder too: git may list an untracked folder as a whole ("node_modules/").
+    if path.split('/').any(|part| GENERATED_DIRS.contains(&part)) {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(_, ext)| GENERATED_EXTS.iter().any(|g| ext.eq_ignore_ascii_case(g)))
+}
+
 /// Current git branch, ahead/behind counts, and working-tree changed files with +/- line stats.
 pub fn git_info(cwd: &Path) -> Value {
     let Some(out) = git_cmd(cwd, &["status", "--porcelain=v1", "-b", "-uall"]) else {
@@ -137,6 +156,9 @@ pub fn git_info(cwd: &Path) -> Value {
         // Renamed entries look like "old -> new".
         let path = raw_path.rsplit(" -> ").next().unwrap_or(raw_path).trim_matches('"').replace('\\', "/");
         if path.is_empty() {
+            continue;
+        }
+        if x == '?' && y == '?' && is_generated_untracked(&path) {
             continue;
         }
         let status = if x == '?' && y == '?' {
@@ -385,7 +407,18 @@ pub fn git_stage(cwd: &Path, rel: Option<&str>) -> Result<String, String> {
         let out = git_write_cmd(cwd, &["add", "--", &clean]).ok_or("git is not available.")?;
         (out, format!("Staged {clean}."))
     } else {
-        let out = git_write_cmd(cwd, &["add", "-A"]).ok_or("git is not available.")?;
+        // Stage what the Changes list shows: every change to a tracked file, then the untracked files
+        // of the whole repository except build output (`is_generated_untracked`).
+        let tracked = git_write_cmd(cwd, &["add", "-u", "--", ":/"]).ok_or("git is not available.")?;
+        let out = if tracked.status.success() {
+            let mut args: Vec<String> = ["add", "-A", "--", ":/"].iter().map(|s| s.to_string()).collect();
+            args.extend(GENERATED_DIRS.iter().map(|d| format!(":(top,exclude,glob)**/{d}/**")));
+            args.extend(GENERATED_EXTS.iter().map(|e| format!(":(top,exclude,glob,icase)**/*.{e}")));
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            git_write_cmd(cwd, &refs).ok_or("git is not available.")?
+        } else {
+            tracked
+        };
         (out, "Staged all changes.".to_string())
     };
     if !out.status.success() {
@@ -963,6 +996,49 @@ mod tests {
             assert!(d_unstaged["diff"].as_str().unwrap().contains("+unstaged line"), "{d_unstaged}");
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changes_leave_out_build_output_that_gitignore_does_not_cover() {
+        let root = std::env::temp_dir().join(format!("lscode-ws-generated-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("pkg/__pycache__")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/left-pad")).unwrap();
+        let run_git = |args: &[&str]| git_write_cmd(&root, args).is_some_and(|o| o.status.success());
+        if !run_git(&["init"]) {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // no git on this machine
+        }
+        assert!(run_git(&["config", "user.email", "test@lscode.dev"]));
+        assert!(run_git(&["config", "user.name", "LSCode Test"]));
+        // A package tracked on purpose: its changes must still show, inside node_modules or not.
+        std::fs::write(root.join("node_modules/left-pad/index.js"), "module.exports = 1;\n").unwrap();
+        assert!(git_stage(&root, Some("node_modules/left-pad/index.js")).is_ok());
+        git_commit(&root, "vendored").unwrap();
+
+        std::fs::write(root.join("app.py"), "print(1)\n").unwrap();
+        std::fs::write(root.join("pkg/mod.py"), "X = 1\n").unwrap();
+        std::fs::write(root.join("pkg/__pycache__/mod.cpython-312.pyc"), [0x55u8, 0x0d, 0x0d, 0x0a, 0, 0]).unwrap();
+        std::fs::write(root.join("stray.PYC"), [0u8, 1]).unwrap();
+        std::fs::write(root.join("node_modules/left-pad/index.js"), "module.exports = 2;\n").unwrap();
+        std::fs::write(root.join("node_modules/left-pad/package.json"), "{}\n").unwrap();
+
+        let info = git_info(&root);
+        let mut listed: Vec<String> = info["files"].as_array().unwrap().iter().map(|f| format!("{} {}", f["status"].as_str().unwrap(), f["path"].as_str().unwrap())).collect();
+        listed.sort();
+        assert_eq!(listed, ["M node_modules/left-pad/index.js", "U app.py", "U pkg/mod.py"], "{info}");
+
+        // "Stage all" stages exactly what the list shows.
+        git_stage(&root, None).unwrap();
+        let out = git_cmd(&root, &["diff", "--cached", "--name-only"]).unwrap();
+        let mut staged: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        staged.sort();
+        assert_eq!(staged, ["app.py", "node_modules/left-pad/index.js", "pkg/mod.py"]);
+
+        assert!(is_generated_untracked("node_modules/"));
+        assert!(is_generated_untracked("a/b/__pycache__/x.cpython-312.pyc"));
+        assert!(!is_generated_untracked("src/pycache_helpers.py"));
+        assert!(!is_generated_untracked("target/notes.md"), "folder names that are also ordinary words stay listed");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

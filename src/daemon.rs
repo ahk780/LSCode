@@ -56,6 +56,8 @@ pub enum Hello {
     Crew { crew: String, on: bool, by: String },
     /// Control live messaging channels (WhatsApp QR/pairing, outbound send, reload, status).
     Channel { action: String, payload: serde_json::Value },
+    /// Background tasks (`lscode bg`): list, start, pause, resume, stop. See `bgtask`.
+    Background { action: String, payload: serde_json::Value },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,6 +143,8 @@ pub enum ToClient {
     Crew { ok: bool, text: String },
     /// The answer to [`Hello::Channel`].
     Channel { ok: bool, data: serde_json::Value, error: Option<String> },
+    /// The answer to [`Hello::Background`].
+    Background { ok: bool, data: serde_json::Value, error: Option<String> },
     Error(String),
     Done,
     /// The service has handed over to a new copy of the program, at a moment when nothing was
@@ -744,7 +748,20 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
             let _ = send(&mut write, &reply).await;
             return;
         }
+        Hello::Background { action, payload } => {
+            // As with crews: anyone who has the token may look, pause or stop; that work is started
+            // or carried on is believed of LS Code only.
+            let own = matches!(action.as_str(), "start" | "resume") && is_lscode(ends).await;
+            let reply = match crate::bgtask::act(&sessions, &action, payload, own).await {
+                Ok(data) => ToClient::Background { ok: true, data, error: None },
+                Err(e) => ToClient::Background { ok: false, data: serde_json::Value::Null, error: Some(e) },
+            };
+            let _ = send(&mut write, &reply).await;
+            return;
+        }
         Hello::Stop => {
+            // Stopped by the user: its background tasks are paused, not carried on by the next service.
+            crate::bgtask::service_stopping();
             crate::channels::shutdown_all().await;
             let all: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
             for s in &all {
@@ -1007,6 +1024,7 @@ pub async fn serve() -> Result<()> {
     tokio::spawn(crate::schedule::run(sessions.clone()));
     tokio::spawn(crate::workflows::run_scheduled(sessions.clone()));
     tokio::spawn(crate::crew::run(sessions.clone()));
+    tokio::spawn(crate::bgtask::run(sessions.clone()));
     {
         let (sessions, clients) = (sessions.clone(), clients.clone());
         tokio::spawn(async move {
@@ -1325,6 +1343,34 @@ pub async fn channel_rpc(action: &str, payload: serde_json::Value, start_if_need
         ToClient::Channel { ok: false, error, .. } => Err(error.unwrap_or_else(|| "Channel action failed.".to_string())),
         ToClient::Error(e) => Err(e),
         _ => Err("Unexpected response from background service (it may be an older version; restart LS Code).".to_string()),
+    }
+}
+
+/// Asks the background service to do something with background tasks (see `bgtask::act`). Starts the
+/// service when `start_if_needed` is true.
+pub async fn background_rpc(action: &str, payload: serde_json::Value, start_if_needed: bool) -> Result<serde_json::Value, String> {
+    let lock = if start_if_needed {
+        ensure(false).await.map_err(|e| format!("Could not start the LS Code background service: {e}"))?.0
+    } else {
+        match running().await {
+            Some((l, _)) => l,
+            None => return Err("The LS Code background service is not running.".to_string()),
+        }
+    };
+    let (mut lines, _write) = dial(&lock, Hello::Background { action: action.to_string(), payload })
+        .await
+        .map_err(|e| format!("Could not talk to the background service: {e}"))?;
+    // Starting a task opens a session, which can take a while on a cold service.
+    let line = tokio::time::timeout(Duration::from_secs(90), lines.next_line())
+        .await
+        .map_err(|_| "Timed out waiting for the background service.".to_string())?
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "The background service closed the connection. It may be an older copy of LS Code: close LS Code and open it again.".to_string())?;
+    match serde_json::from_str::<ToClient>(&line).map_err(|e| e.to_string())? {
+        ToClient::Background { ok: true, data, .. } => Ok(data),
+        ToClient::Background { ok: false, error, .. } => Err(error.unwrap_or_else(|| "The background task action failed.".to_string())),
+        ToClient::Error(e) => Err(e),
+        _ => Err("Unexpected answer from the background service (it may be an older copy; close LS Code and open it again).".to_string()),
     }
 }
 
@@ -1746,5 +1792,10 @@ mod tests {
         let ev = ToClient::Event(Event::PermissionNeeded { id: 3, summary: "Run x".into(), detail: Some("x".into()), access: crate::tools::Access::Shell, call: None, guarded: false });
         let back: ToClient = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
         assert!(matches!(back, ToClient::Event(Event::PermissionNeeded { id: 3, .. })));
+        // Background tasks: what `lscode bg` sends, and the answer, in the words a program outside would use.
+        let first: First = serde_json::from_str(r#"{"token":"t","version":"1","op":"background","action":"pause","payload":{"id":"bg0123abcd"}}"#).unwrap();
+        assert!(matches!(&first.hello, Hello::Background { action, payload } if action == "pause" && payload["id"] == "bg0123abcd"));
+        let said = serde_json::to_value(ToClient::Background { ok: false, data: serde_json::Value::Null, error: Some("no".into()) }).unwrap();
+        assert_eq!(said, serde_json::json!({ "background": { "ok": false, "data": null, "error": "no" } }));
     }
 }

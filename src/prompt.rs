@@ -781,6 +781,7 @@ First take a brief look at the project with your tools (what files it has, how i
 - When the task asks for something to be done (run, sent, deployed, changed, fixed), the criterion is that the result is really there, not that a script or instructions for it were written.\n\
 - Cover what the task asks for and nothing it does not ask for.\n\
 - If the task changes code, one criterion is that the project's own checks (build, tests, linter, whichever it has) still pass.\n\
+- Keep each criterion concise (one clear sentence). Avoid self-defeating checks that would kill the active session (such as closing or restarting the host application window currently running this agent): verify the staged build or an isolated test instance instead, and label any strictly user-only final action as requiring the user.\n\
 - Say what must be true, not how to do it.\n\
 \n\
 Reply with only a JSON array of strings, for example [\"The /health route returns HTTP 200\", \"npm test passes\"].";
@@ -803,7 +804,7 @@ You may also be given the worker's earlier reports on this same task, with the r
 \n\
 \"questions\": the report claims the work is done, but for some points you cannot tell from it whether they were really done and really checked: a claim with no evidence behind it (which file, which command, what it printed), a \"should work\", a point mentioned only in passing, something that sounds like a different thing than was asked. Ask short, pointed questions, five at most, each answerable with a fact: the file and line, the exact command that was run and what it really printed, or a plain yes or no. Ask only what you need in order to decide, and never what the report already answers. This is only allowed while questions remain.\n\
 \n\
-\"complete\": every part of the task and every criterion is claimed as done, with concrete evidence for each, and nothing in the report or the answers suggests otherwise. This is not approval. It only means the work is worth checking for real, which happens next; list the claims that the check should test, the most doubtful first.\n\
+\"complete\": every part of the task and every criterion is claimed as done, with concrete evidence for each, and nothing in the report or the answers suggests otherwise. This is not approval. It only means the work is worth checking for real, which happens next; list the claims that the check should test, the most doubtful first. Also choose \"complete\" when the only remaining gap is a strictly user-only action the worker cannot perform (such as missing credentials or restarting the host app running this session), so the full judge can verify everything else and mark it \"blocked\" if appropriate instead of looping.\n\
 \n\
 Be quick, and be hard to fool: a confident tone is not evidence, a long report is not a complete one, and \"all done\" covers nothing. Count the parts of the task and see that each one is accounted for. If you are torn between unfinished and questions, ask. If no questions remain, choose between unfinished and complete. Do not ask the worker to do your checking for you, and do not rule on anything you would have to look at the project to know.\n\
 \n\
@@ -827,7 +828,7 @@ You are strict and you rely only on what you check yourself:\n\
 - Look for the ways the work could be fake: tests that were deleted, skipped or weakened, hard-coded answers, error handling that hides failures, a build that was never run, files that were described but not written.\n\
 - You cannot change files. Do not fix anything; report what is wrong.\n\
 - Do not invent requirements that neither the task nor the criteria state, and do not fail the work for style.\n\
-- Use \"blocked\" only when the task cannot be finished without the user: missing access, a secret you do not have, or a decision only they can make. Say exactly what is needed. \"Blocked\" is never a softer word for a part the worker did not do: if the worker could still do it, the verdict is \"fail\".\n\
+- Use \"blocked\" only when the task cannot be finished without the user: missing access, a secret you do not have, a decision only they can make, or an action that would terminate the host application window currently running this session (once everything else is already done and verified). Say exactly what is needed. \"Blocked\" is never a softer word for a part the worker did not do: if the worker could still do it, the verdict is \"fail\".\n\
 \n\
 Work fast without getting softer:\n\
 - The report was already read and reads as finished. Your job now is to find out whether that is true, not to explore the project.\n\
@@ -838,7 +839,7 @@ Work fast without getting softer:\n\
 When you have checked everything, reply with only this JSON object:\n\
 {\"verdict\": \"pass\" | \"fail\" | \"blocked\", \"achieved\": \"<one or two sentences: what the work really does now, going only by what you checked yourself>\", \"criteria\": [{\"criterion\": \"<the criterion>\", \"met\": true | false, \"evidence\": \"<the command you ran or the file you read, and what you saw>\"}], \"feedback\": \"<for fail: exactly what is missing or wrong and how you know, written to the worker; for blocked: what is needed from the user; for pass: one sentence on why this counts as finished>\"}\n\
 \n\
-Rule on every criterion, and on every further thing the task asks for that the criteria left out, each as its own distinct entry (never duplicate a criterion or leave a criterion name blank). If existing tests do not exercise an explicit requirement or edge case from the task, test it directly yourself before passing. The verdict is \"pass\" only if every one of them is met. For a fail, the feedback lists every part that is missing or wrong, not only the first one you found.\n\
+Rule on every criterion, and on every further thing the task asks for that the criteria left out, each as its own distinct entry (copy each numbered criterion's wording verbatim, preserving required numbers, paths, and HTTP status codes; never duplicate a criterion or leave a criterion name blank). If existing tests do not exercise an explicit requirement or edge case from the task, test it directly yourself before passing. The verdict is \"pass\" only if every one of them is met. For a fail, the feedback lists every part that is missing or wrong, not only the first one you found.\n\
 The user reads this ruling to see why the work was approved or sent back, so it must stand on its own: \"achieved\" is never empty, and every \"evidence\" names the real command or file and its real result (for example \"ran npm test: 42 passed, 0 failed\" or \"read src/app.ts line 30: the route is not registered\"), never just \"checked\" or \"looks fine\".";
 
 #[cfg(test)]

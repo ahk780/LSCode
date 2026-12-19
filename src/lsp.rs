@@ -156,7 +156,7 @@ fn language_id_for_path(path: &Path) -> &'static str {
     }
 }
 
-fn find_on_path(bin: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
     let exts: &[&str] = &[".exe", ".cmd", ".bat", ""];

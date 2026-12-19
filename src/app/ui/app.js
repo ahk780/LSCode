@@ -885,7 +885,7 @@ function onEvent(ev) {
     case "PermissionNeeded": endThinking(); S.permission = v; drawSheet(); break;
     case "GoalReview": S.permission = { id: v.id, summary: "The task counts as finished only when every point below is verified:", detail: v.criteria.map((c, i) => `${i + 1}. ${c}`).join("\n"), access: "Read", title: "Work until a judge confirms all of this?" }; drawSheet(); break;
     case "Question": endThinking(); S.question = v; note(`The AI asks: ${v.question}`); drawSheet(); break;
-    case "Judge": { endStream(); const j = el("div", "judge " + (v.approved ? "yes" : "no")); j.appendChild(el("b", "", v.approved ? `Judge approved (round ${v.round})` : v.from_report ? `Judge read the report: not finished yet (round ${v.round})` : `Judge: not finished yet (round ${v.round})`)); j.appendChild(document.createTextNode(v.text)); add(j); break; }
+    case "Judge": { endStream(); const j = window.renderJudgeCard ? window.renderJudgeCard(v) : (() => { const d = el("div", "judge " + (v.approved ? "yes" : "no")); d.appendChild(el("b", "", v.approved ? `Judge approved (round ${v.round})` : v.from_report ? `Judge read the report: not finished yet (round ${v.round})` : `Judge: not finished yet (round ${v.round})`)); d.appendChild(document.createTextNode(v.text)); return d; })(); add(j); break; }
     case "Usage": S.totals = v; drawUsage(); break;
     case "Notice": { const n = note(v); if (window.onNotice) window.onNotice(v, n); break; }
     case "Attention": note(v); $("attention-text").textContent = v; $("attention").classList.remove("calm"); $("attention").hidden = false; break;
@@ -919,6 +919,7 @@ function onEvent(ev) {
       if (typeof syncFloatingModelPickers === "function") syncFloatingModelPickers(!!v.settings);
       if (!$("settings").hidden) drawSettingsIfChanged();
       if (window.drawActivity) window.drawActivity();
+      if (window.drawGoalPanel) window.drawGoalPanel();
       if (window.drawRepeatBar) window.drawRepeatBar();
       if (window.syncToolsIndicator) window.syncToolsIndicator();
       break;
@@ -936,7 +937,7 @@ function onEvent(ev) {
       // Its task list is its own: the one on screen goes, and comes back when its conversation does.
       if (window.clearStudioFind) window.clearStudioFind(true);
       beginLoad(null, true);
-      $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); endStream(); S.thinking = null; S.lastThink = null; S.asked = ""; S.lastUserPrompt = ""; if (S.state) S.state.repeat = null; forgetPlan(); drawTop(); if (window.drawRepeatBar) window.drawRepeatBar();
+      $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); endStream(); S.thinking = null; S.lastThink = null; S.asked = ""; S.lastUserPrompt = ""; if (S.state) { S.state.repeat = null; S.state.goal = null; } forgetPlan(); drawTop(); if (window.drawGoalPanel) window.drawGoalPanel(true); if (window.drawRepeatBar) window.drawRepeatBar();
       break;
     case "Replayed":
       S.replaying = false;
@@ -2227,7 +2228,40 @@ function submit() {
     if (name === "review" && S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish first"); }
     if (name === "review") { const typed = `/review${rest.trim() ? " " + rest.trim() : ""}`; userMessage(typed, S.busy); S.own.push(typed); return post({ t: "cmd", cmd: { Submit: typed } }); }
     if (name === "export") return post({ t: "cmd", cmd: { Export: rest.trim() } });
-    if (name === "goal" && rest.trim()) { userMessage(text, false); S.own.push(`/goal ${rest.trim()}`); return post({ t: "cmd", cmd: { Goal: rest.trim() } }); }
+    if (name === "goal") {
+      const arg = rest.trim();
+      const lower = arg.toLowerCase();
+      const g = S.state && S.state.goal;
+      const gActive = g && (g.phase === "Planning" || g.phase === "Review" || g.phase === "Working" || g.phase === "Judging");
+      const gResumable = g && (g.phase === "Paused" || g.phase === "Blocked" || g.phase === "NotApproved");
+      if (!arg) {
+        if (g && window.toggleGoalPanel) { window.toggleGoalPanel(); return; }
+        if (window.setGoalMode) { window.setGoalMode(!S.goalMode); return; }
+        return;
+      }
+      if (lower === "status" || lower === "list" || lower === "items") {
+        if (g && window.toggleGoalPanel) window.toggleGoalPanel(true);
+        else toast("There is no active goal in this conversation.");
+        return;
+      }
+      if (lower === "resume" || lower === "continue") {
+        if (!gResumable) return toast("There is no paused or stopped goal to carry on with.");
+        if (S.busy) return toast("Wait for the current task to finish first.");
+        userMessage(text, false); S.own.push("/goal resume");
+        return post({ t: "cmd", cmd: "GoalResume" });
+      }
+      if (lower === "pause" || lower === "stop") {
+        if (gActive && S.busy) { stop(); return; }
+        return toast("No goal is currently running.");
+      }
+      if (lower === "drop" || lower === "cancel" || lower === "forget") {
+        if (!g) return toast("There is no goal to drop.");
+        if (gActive) return toast("Pause the goal first, then drop it.");
+        return post({ t: "cmd", cmd: "GoalDrop" });
+      }
+      if (S.busy) { input.value = text; grow(); return toast("A goal can be started when the running task has finished or been stopped."); }
+      userMessage(text, false); S.own.push(`/goal ${arg}`); return post({ t: "cmd", cmd: { Goal: arg } });
+    }
     if (name === "repeat") {
       const arg = rest.trim();
       const lower = arg.toLowerCase();
@@ -2472,7 +2506,7 @@ window.ls = {
         // Another session takes the screen. What it holds follows, and is shown when it is all here.
         if (window.clearStudioFind) window.clearStudioFind(true);
         beginLoad(null, true);
-        S.asked = ""; S.lastUserPrompt = ""; $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); S.streaming = null; S.thinking = null; S.lastThink = null; S.question = null; S.permission = null; S.state = null; S.totals = null; drawUsage(); setBusy(false); forgetPlan(); drawSheet(); if (window.drawRepeatBar) window.drawRepeatBar();
+        S.asked = ""; S.lastUserPrompt = ""; $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); S.streaming = null; S.thinking = null; S.lastThink = null; S.question = null; S.permission = null; S.state = null; S.totals = null; drawUsage(); setBusy(false); forgetPlan(); drawSheet(); if (window.drawGoalPanel) window.drawGoalPanel(true); if (window.drawRepeatBar) window.drawRepeatBar();
         break;
       default: if (window.onStudioMsg) window.onStudioMsg(m); break;
     }

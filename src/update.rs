@@ -89,6 +89,11 @@ pub fn may_update_itself(latest: &str, running: &str) -> bool {
     if !allowed(cfg!(debug_assertions), crate::store::packaged(), latest, running) || tried_lately(latest) {
         return false;
     }
+    // A build made and checked on this computer and put in place with `lscode install` is not
+    // swapped for a release behind the user's back; asking for it (/update) still does.
+    if crate::install::managed() {
+        return false;
+    }
     !TRIED.swap(true, std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -280,7 +285,7 @@ fn held_for_a_moment(e: &std::io::Error) -> bool {
 
 /// What the program at `path` prints when it is started with `arg`, or none when it does not start
 /// or ends with a failure.
-fn printed_by(path: &Path, arg: &str) -> Option<String> {
+pub(crate) fn printed_by(path: &Path, arg: &str) -> Option<String> {
     let mut tries = 0;
     let out = loop {
         match std::process::Command::new(path).arg(arg).stdin(std::process::Stdio::null()).quiet().output() {
@@ -300,7 +305,7 @@ fn printed_by(path: &Path, arg: &str) -> Option<String> {
 }
 
 /// The version the program at `path` says it is ("0.38.0"), or none when it does not start.
-fn version_of(path: &Path) -> Option<String> {
+pub(crate) fn version_of(path: &Path) -> Option<String> {
     printed_by(path, "--version")?.split_whitespace().last().map(str::to_string)
 }
 
@@ -461,11 +466,17 @@ async fn fetch_and_swap(base: &str, latest: Option<&str>, file: &str, exe: &Path
     // server that hands out an old build must not be able to take a fix away again).
     let staged_owned = staged.to_path_buf();
     let got = tokio::task::spawn_blocking(move || version_of(&staged_owned)).await.ok().flatten();
-    match got {
+    let version = match got {
         None => bail!("The new version did not start on this computer, so nothing was changed. Your current version keeps working. To install the new version another way, run: {}", install_command()),
         Some(v) if newer(running, &v) => bail!("The download server offered an older version ({v}) than the one you have ({running}), so nothing was changed."),
-        Some(_) => {}
-    }
+        Some(v) => v,
+    };
+    // Never at the same moment as `lscode install` or the launcher changing this folder.
+    let at = dir.to_path_buf();
+    let held = tokio::task::spawn_blocking(move || crate::install::hold_for_update(&at)).await.unwrap_or(Ok(None));
+    let Ok(held) = held else {
+        bail!("LS Code's folder is being changed by an install right now, so nothing was changed. Try again in a moment.");
+    };
 
     if cfg!(windows) {
         // A file that is held open by a running copy of LS Code can be renamed but not deleted, and
@@ -481,6 +492,11 @@ async fn fetch_and_swap(base: &str, latest: Option<&str>, file: &str, exe: &Path
     } else {
         std::fs::rename(staged, exe).map_err(denied)?;
     }
+    if held.is_some() {
+        let at = dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || crate::install::updated(&at, &version)).await;
+    }
+    drop(held);
     Ok(Outcome::Updated { path: exe.to_path_buf() })
 }
 
