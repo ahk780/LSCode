@@ -1,6 +1,6 @@
 # LS Code v0.58.0 Competitive Results & Verification Record
 
-**Date:** 19 December 2026, ~04:01 PKT (18 December 2026, ~23:01 UTC); updated 19 December 2026, ~05:39 PKT (00:39 UTC) after live host window reopen  
+**Date:** 19 December 2026, ~04:01 PKT (18 December 2026, ~23:01 UTC); updated 19 December 2026, ~05:43 PKT (00:43 UTC) after live host window reopen and post-reopen audit  
 **Baseline research document:** [COMPETITIVE-RESEARCH-2026-12-19.md](COMPETITIVE-RESEARCH-2026-12-19.md)  
 **Baseline version / commit:** `lscode 0.57.0` (`141065590f7cb8aec01b3e359cc5abbd398a824e`, `lscode.exe` SHA-256 `83F4EF8F8B366BECE5911B56A1181CFF2403BE2F7DF955CCA4C65B0FFB5E516A`, `44,873,728` B; `lscode-app.exe` SHA-256 `45751C7119FB04E6851A9B4A7423D21651A55ADD4ADBE1AB92698CEA4AEE0E97`, `255,488` B)  
 **Release version / commit:** `lscode 0.58.0` (`be61846ae73c21ac585b7484af89df8cb0964545`)  
@@ -187,3 +187,7 @@ The user then closed the `0.57.0` host window (`PID 35288` / daemon `PID 52436`,
   - `python dev/check-surface.py browser` → `Ran 65 tests in 51.945s — OK (skipped=3)`.
   - `python dev/check-surface.py windows-engine` → `Ran 3 tests in 44.574s — OK`.
   - `python dev/test-collaboration-webview.py` → exit `0` (`aligned: true, answers: 2, final: true, focused: true, participants: 3, sharedPins: true, twoRounds: true`).
+  - `python dev/test-evidence-replay.py C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe` → exit `0` (`recovered: 2, read_back_ms: 3.84, repeat_build_ms: 293.97`).
+  - `python dev/test-isolate.py C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe` → exit `0`; `python dev/paired-pilot.py self-test` → exit `0`.
+  - `node dev/e2e/{coding,reliability,memory,intelligence}.mjs C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe` → **28/28 passed** (`coding` 15/15 [simple edit `56 ms`], `reliability` 7/7 [clean profile `46 ms`], `memory` 3/3 [`116–155 ms`], `intelligence` 3/3 [`58–75 ms`; Pyright skipped — absent on PATH]).
+  - Named unit-test filters verified individually: `cargo test --locked --offline curate_merges_near_duplicates` (`1 passed`), `update_in_place_script_watchdog` (`1 passed`), `color_mix_and_delegated_focus_ring_are_not_false_positives` (`1 passed`).
