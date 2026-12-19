@@ -1,10 +1,10 @@
 # LS Code v0.58.0 Competitive Results & Verification Record
 
-**Date:** 19 December 2026, ~04:01 PKT (18 December 2026, ~23:01 UTC)  
+**Date:** 19 December 2026, ~04:01 PKT (18 December 2026, ~23:01 UTC); updated 19 December 2026, ~05:39 PKT (00:39 UTC) after live host window reopen  
 **Baseline research document:** [COMPETITIVE-RESEARCH-2026-12-19.md](COMPETITIVE-RESEARCH-2026-12-19.md)  
 **Baseline version / commit:** `lscode 0.57.0` (`141065590f7cb8aec01b3e359cc5abbd398a824e`, `lscode.exe` SHA-256 `83F4EF8F8B366BECE5911B56A1181CFF2403BE2F7DF955CCA4C65B0FFB5E516A`, `44,873,728` B; `lscode-app.exe` SHA-256 `45751C7119FB04E6851A9B4A7423D21651A55ADD4ADBE1AB92698CEA4AEE0E97`, `255,488` B)  
-**Release version:** `lscode 0.58.0`  
-**Final release `lscode.exe`:** `45,594,624` B (43.48 MiB), SHA-256 `15DF43D3F3B304E4BCADDDB89CB4C0FD41C1615E2EF16E4D8E30844C542809B2`  
+**Release version / commit:** `lscode 0.58.0` (`be61846ae73c21ac585b7484af89df8cb0964545`)  
+**Release `lscode.exe` (`be61846`):** `45,594,624` B (43.48 MiB), SHA-256 `15DF43D3F3B304E4BCADDDB89CB4C0FD41C1615E2EF16E4D8E30844C542809B2` *(subsequently rebuilt by the user with 12 separate uncommitted Goal Mode/UI edits to `F54A648E...` before reopening — see §6.3)*  
 **Final release `lscode-app.exe`:** `255,488` B, SHA-256 `FA757764DF4A1AD930E8FAC7DC00F6666EDA303BEC4E297D8906141EC11F9D42`  
 **Version files bumped (`0.57.0` → `0.58.0`):** `Cargo.toml`, `Cargo.lock` (workspace `lscode` package entry only; zero new dependencies), `sdk/python/pyproject.toml`, `sdk/typescript/package.json`.  
 **Test host:** Windows 11 (x86_64), PowerShell 5.1, local Ollama (`127.0.0.1:11434`) running `qwen3.5:35b` (`Q4_K_M`, 32,768-token context, 100% GPU), Rust stable (edition 2024), Python 3.14, Node 22.
@@ -43,7 +43,7 @@ No area is left silently behind any competitor. Every area is either ahead with 
 | **Agentic Coding** | 19-task `qwen3.5:35b` final (`b058f`): **224/285 (78.6%)**, 23/57 solved, 57/57 done, 15/15 verified, 0 non-zero exits, **5.3 s** median, **330** reqs; 6-attempt mean (`b058`+`b058f`, 114 runs): **445/570 (78.07%, 222.5/285)**; subagent depth **2** (1..=4); `--fallback-model`; LSP + encoding fidelity + `apply_patch` | Subagents, worktrees, `--fallback-model`; Anthropic-only | Subagents, `run_workflow` DAG; Gemini-only | **222/285 (77.9%)**, 24/57 solved, 0 non-zero exits, 7.9 s median, 362 reqs; depth-2; no LSP | **204/285 (71.6%)**, 11/57 solved, 0 non-zero exits, 29.9 s median, 282 reqs | **AHEAD** on 19-task `qwen3.5:35b` points, speed, requests, depth configurability, and LSP (**Open gap:** `solved` 23/57 vs 24/57, prior `0.56.5` 228/285, and proprietary-model competitors — §3.1, §3.2) |
 | **Speed** | Idle `--version` median **19.73 ms** (min 18.69 ms); smoke edit **1.27 s** (`--bare` **1.17 s**); `repo_map` warm **3.33 ms** (cold **3.59 ms**); headless replay **32.56 ms**; 19-task median **5.3 s** | 36.35 ms `--version` | 156.79 ms `--version` | 126.84 ms `--version`; 3.59 s smoke; 7.9 s 19-task | 382.62 ms `--version`; 15.55 s smoke; 29.9 s 19-task | **AHEAD of all 4** on every measured latency (1.84×–19.39× faster startup, 2.83×–12.2× faster smoke edit) |
 | **Efficiency** | **45.6 MB** (`45,594,624` B) single binary; **11** tools / **7,746** tool B / **3,523** `prompt_tokens` (`--bare` **3,319**); **3,641** median first-prompt tokens on 19-task suite | 326.5 MB (7.16×) | 308.2 MB CLI (6.76×) / 988.8 MB total (21.69×) | 271.8 MB (5.96×); 12 tools / 14,202 tool B / 9,620 tokens | 273.7 MB (6.00×); 18 tools / 32,536 tool B / 12,373 tokens | **AHEAD of all 4** on binary/install size, tool count, tool schema bytes, and prompt tokens |
-| **Other Everyday Uses** | 3-tier BM25+ memory + curation + edit (CLI/REST/UI); schedules with cron, DST, recovery, in-place edit, 0-token script watchdogs, `max_runs`, `pause-all`; typed runbooks; 11+6 channels; OpenAPI 3.1 + TS/Python SDKs; SSH/DB vaults; `on_start`/`on_subagent_start` hooks | Auto-memory, `doctor`, hooks, remote control | `MaxIterations`, jitter, remote agents | Automations workbench w/ in-place edit, SDK | Auto-curated memory, 0-token watchdogs, `pause`/`resume`, 20+ platforms | **AHEAD** on integrated everyday workflow breadth (**Open gap:** 9 extra messaging adapters — §3.5; live host window awaiting user reopen — §3.6) |
+| **Other Everyday Uses** | 3-tier BM25+ memory + curation + edit (CLI/REST/UI); schedules with cron, DST, recovery, in-place edit, 0-token script watchdogs, `max_runs`, `pause-all`; typed runbooks; 11+6 channels; OpenAPI 3.1 + TS/Python SDKs; SSH/DB vaults; `on_start`/`on_subagent_start` hooks | Auto-memory, `doctor`, hooks, remote control | `MaxIterations`, jitter, remote agents | Automations workbench w/ in-place edit, SDK | Auto-curated memory, 0-token watchdogs, `pause`/`resume`, 20+ platforms | **AHEAD** on integrated everyday workflow breadth (**Open gap:** 9 extra messaging adapters — §3.5) |
 
 ---
 
@@ -54,8 +54,7 @@ No area is left silently behind any competitor. Every area is either ahead with 
 3. **Custom GPU desktop renderer (vs OpenCode 2.6.x Rune):** LS Code's desktop window uses Wry/WebView2 (`src/app/mod.rs`) rather than a custom Rust GPU renderer like Rune. Replacing WebView2 is a multi-month architectural rewrite out of scope for `0.58.0`.
 4. **Cross-IDE proprietary extensions (vs Antigravity):** LS Code exposes ACP (`src/acp.rs`) and CLI/SDK/MCP surfaces rather than proprietary standalone extensions for Xcode/Visual Studio/VS Code forks.
 5. **Messaging gateway adapter count (vs Hermes 1.0.6):** LS Code ships 11 native two-way channels plus 6 outbound webhook targets (17 total) vs Hermes Agent's 20+ messaging platform adapters.
-6. **Live host LS Code window reopen (Criterion 11):** Closing the live host window **PID `35288`** (`lscode.exe app`) or its child daemon **PID `52436`** (`lscode.exe daemon`) terminates this running `agy.exe` agent session (**PID `52764`**). Therefore, close-and-reopen was executed and verified against an **isolated `LSCODE_HOME`** using the exact **installed** launcher `C:\Users\abuhu\AppData\Local\lscode\window\lscode-app.exe` (§6 below), while live host PID `35288` / PID `52436` were left running `0.57.0` until the user performs the 1-step close and reopen of their window.
-7. **Advisory `design-check` `CONSIDER` items (`152`):** Zero `MUST FIX` and zero `SHOULD FIX` remain; the 152 `CONSIDER` items (including 143 `small-text` at 11–11.9 px, 4 `emoji-icon`, `important`, `many-colours`, `many-radii`, `many-sizes`, `off-scale-spacing`) remain as optional design-token consolidation work.
+6. **Advisory `design-check` `CONSIDER` items (`152` at `be61846`; `160` after subsequent uncommitted Goal Mode UI CSS edits):** Zero `MUST FIX` and zero `SHOULD FIX` remain on `src/app/ui`; the advisory `CONSIDER` items (including `small-text` at 11–11.9 px, 4 `emoji-icon`, `important`, `many-colours`, `many-radii`, `many-sizes`, `off-scale-spacing`) remain as optional design-token consolidation work. *(Note: running `design-check` on `src/app/ui/channels.css` standalone also reports `1 SHOULD FIX` `[no-reduced-motion]` only because single-file mode does not read the global `@media (prefers-reduced-motion: reduce)` rule in `src/app/ui/app.css:37`; exit code is `0`.)*
 
 ---
 
@@ -157,5 +156,34 @@ Using an isolated `LSCODE_HOME` (`E:\Programming\Lscode\target\reopen-058-home`,
 | **Launch 2 (Reopen)** | `2026-12-18T23:00:10Z` | `61892` (distinct) | `...\window\lscode.exe` | `0.58.0` | `6098558` (`responding: true`, title `LS Code`) | `60640` | `61280` / `57515` (listening, distinct) | `0.58.0` |
 
 - **Workspace & improvement persistence across close/reopen:** `projects.json` retained `"pinned": ["E:\\Programming\\Lscode"]`; `window/` WebView2 profile and `window.json` persisted; `doctor --json` returned `ok: true, version: "0.58.0"`; `design-check src/app/ui --json` returned `counts: {must: 0, should: 0, consider: 152, total: 152}` (`files: 18`); `memory curate` merged a seeded duplicate (`merged: 1`) and the test project-memory line was immediately removed afterward with `lscode memory remove --scope project 2` (verified absent from `.lscode/memory.md`); `schedule list --json` retained the in-place edited zero-token script schedule (`id: "a98be05e"`, `script: "echo ok"`, `max_runs: 5`, `folder: "E:\\Programming\\Lscode"`, `paused_all: false`); `prompt-size --compact --json` returned `12` tools / `7,512` B; `verify-competitive.py` passed directly on the installed `lscode.exe`.
-- **Live host protection:** PIDs `35288` (`lscode.exe app`), `52436` (`lscode.exe daemon`), `52764` (`agy.exe`), and `53904` (`lscode.exe mcp-serve --bridge`) were untouched before and after (`live_pids_untouched: true`).
-- **Action needed from user to activate in the live host window:** Close this running LS Code window and reopen it from the Start Menu (`LSCode Window`); because `lscode-app.exe` and `lscode.exe` are already replaced on disk, the reopened window will launch `0.58.0` (`15DF43D3...809B2`) and automatically replace/hand over from the `0.57.0` daemon.
+- **Live host protection during isolated test:** PIDs `35288` (`lscode.exe app`), `52436` (`lscode.exe daemon`), `52764` (`agy.exe`), and `53904` (`lscode.exe mcp-serve --bridge`) were untouched before and after (`live_pids_untouched: true`).
+
+### 6.3 Live Host Window Reopen & Post-Reopen Verification (`target/reopen-058-live.json`)
+
+**Live reopen passed.** Between `04:20` and `04:43 PKT` (after commit `be61846`), 12 separate uncommitted Goal Mode/UI files (`src/agent.rs`, `src/agent/verification.rs`, `src/app/ui/{app.js,index.html,more.js,side.css,studio.css}`, `src/lsp.rs`, `src/prompt.rs`, `src/tui/{mod.rs,render.rs,screen_tests.rs}`) were edited outside this session (adding per-criterion Goal checklist UI, stagnation detection, judge prompt refinements, and `detect_python_test_cmd`), rebuilt into `target\release\lscode.exe` at `04:56:54 PKT` (`45,735,424` B, SHA-256 `F54A648EE49881DDDB23747605EB0EB178DD2AEA3DFBDD5C87526BFEF4FBF659`), and copied to `window\lscode.exe` and `bin\lscode.exe`. Those 12 files were left untouched in the working tree (neither reverted nor mixed into our commit).
+
+The user then closed the `0.57.0` host window (`PID 35288` / daemon `PID 52436`, started `2026-12-18T21:27:43.334Z`) and reopened LS Code at `2026-12-19T00:13:18Z` (`05:13:18 PKT`):
+
+| Role | PID | Parent PID | Started (UTC) | Module Path | Version / Status |
+|---|---:|---:|---|---|---|
+| **App window** | `63688` | `40316` | `2026-12-19T00:13:18.1018277Z` | `C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe` | HWND `2297836`, `responding: true`, title `I want to give you a goal and that is research and make our ... · LS Code` |
+| **WebView2** | `63968` | `63688` | — | `msedgewebview2.exe` | Hosted by PID `63688` |
+| **Daemon** | `36944` | `63688` | `2026-12-19T00:13:19.3581127Z` | `C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe` | `C:\Users\abuhu\.lscode\daemon.json`: `pid: 36944`, `port: 52902`, **`version: 0.58.0`** |
+
+- **Current installed binary parity (re-verified `05:32 PKT`):** `target\release\lscode.exe`, `window\lscode.exe`, and `bin\lscode.exe` all match SHA-256 `F54A648EE49881DDDB23747605EB0EB178DD2AEA3DFBDD5C87526BFEF4FBF659` (`45,735,424` B, `--version` prints `lscode 0.58.0`); `lscode-app.exe` matches `FA757764DF4A1AD930E8FAC7DC00F6666EDA303BEC4E297D8906141EC11F9D42` (`255,488` B); `LSCode Window.lnk` still targets `window\lscode-app.exe` (`WorkDir: E:\Programming\Lscode`).
+- **Workspace & conversation restored:** Working directory `E:\Programming\Lscode`; `projects.json` contains `E:\Programming\Lscode` (`workspace_pinned: true`); `window.json` is `{"l":78,"t":78,"r":1274,"b":917,"max":true}`; window title reflects the resumed goal conversation.
+- **Improvements verified live through the reopened `0.58.0` bridge (`PID 36944`):**
+  - `lscode tool remember --arg action=curate --arg dry_run=true` → `Memory curation (dry run): 13 → 13 facts (0 merged, 0 pruned).` (`GAP-5` executing live in the reopened daemon).
+  - `lscode tool schedule --arg action=list` → `No scheduled tasks.`
+- **Post-reopen regression checks against the current working tree & installed `F54A648E...`:**
+  - `cargo test --locked --offline` → `ok. 670 passed; 0 failed; 3 ignored; finished in 60.50s` (`lscode-app`: 0 passed, 0 failed).
+  - `python dev/verify-competitive.py C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe --out target/post-comp-058-live.json` → exit `0`, `"ok": true`.
+  - `C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe design-check src/app/ui` → exit `0`, `18 files, 160 findings` (**0 `MUST FIX`**, **0 `SHOULD FIX`**, `160 CONSIDER`).
+  - `python dev/verify-release.py C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe` → exit `0` (`warm` median `2.39 ms`, `query` `2.41 ms`, `baseline` `2.41 ms`, 10/10 rank 1.0).
+  - `python dev/test-headless-replay.py C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe` → exit `0` (32 cases, `median_ms: 40.95`, `traced_ms: 41.47`, `overhead_pct: 1.27`).
+  - `LSCODE_TEST_BIN=C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe python dev/check-surface.py python` → `Ran 4 tests in 7.547s — OK` (plus earlier `python -m pytest -v` in `sdk/python`: `4 passed, 1 warning in 7.52s`).
+  - `LSCODE_TEST_BIN=C:\Users\abuhu\AppData\Local\lscode\window\lscode.exe python dev/check-surface.py typescript` → `# tests 5, # pass 5, # fail 0, # skipped 0` (`3667.4737 ms`).
+  - `python dev/check-surface.py self-test` → exit `0`.
+  - `python dev/check-surface.py browser` → `Ran 65 tests in 51.945s — OK (skipped=3)`.
+  - `python dev/check-surface.py windows-engine` → `Ran 3 tests in 44.574s — OK`.
+  - `python dev/test-collaboration-webview.py` → exit `0` (`aligned: true, answers: 2, final: true, focused: true, participants: 3, sharedPins: true, twoRounds: true`).
