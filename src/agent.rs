@@ -12167,7 +12167,7 @@ fn normalize_exec_basename(tok: &str) -> String {
     base
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum VerifyKind {
     None,
     StaticCheck,
@@ -12361,13 +12361,31 @@ fn classify_segment_verification(seg: &str) -> VerifyKind {
             _ => VerifyKind::None,
         },
         "node" => {
-            if rest.iter().any(|t| t == "--test") {
-                VerifyKind::TestRun
-            } else if rest.iter().any(|t| t == "--check" || t == "-c") {
-                VerifyKind::StaticCheck
-            } else {
-                VerifyKind::None
+            // Only scan Node interpreter flags before `-e`/`--eval`/`-p`/`--print`/`--` or a script path,
+            // so `node -e "console.log('--test')"` or `node app.js -c` is never misclassified as verification.
+            let mut i = 0usize;
+            while i < rest.len() {
+                let tok = rest[i].as_str();
+                if tok == "--test" {
+                    return VerifyKind::TestRun;
+                }
+                if tok == "--check" || tok == "-c" {
+                    return VerifyKind::StaticCheck;
+                }
+                if matches!(tok, "-e" | "--eval" | "-p" | "--print" | "--" | "-")
+                    || tok.starts_with("--eval=")
+                    || tok.starts_with("--print=")
+                    || !tok.starts_with('-')
+                {
+                    break;
+                }
+                if matches!(tok, "-r" | "--require" | "--import" | "--loader" | "--conditions" | "-C" | "--env-file" | "--title") {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
             }
+            VerifyKind::None
         }
         "dotnet" => match sub1 {
             "test" => VerifyKind::TestRun,
@@ -12393,6 +12411,84 @@ fn classify_segment_verification(seg: &str) -> VerifyKind {
     }
 }
 
+/// Splits a shell command into top-level segments separated by `&&`, `||`, `;`, or newlines,
+/// strictly respecting single/double quotes and backslash escapes so multi-line quoted strings
+/// (e.g. `node -e "..."` or `python -c "..."`) are never torn apart into fake commands.
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_single && ch == '\\' && i + 1 < chars.len() {
+            cur.push(ch);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if i + 1 < chars.len() && ((ch == '&' && chars[i + 1] == '&') || (ch == '|' && chars[i + 1] == '|')) {
+                let s = cur.trim();
+                if !s.is_empty() && !s.starts_with('#') {
+                    out.push(s.to_string());
+                }
+                cur.clear();
+                i += 2;
+                continue;
+            }
+            if matches!(ch, ';' | '\r' | '\n') {
+                let s = cur.trim();
+                if !s.is_empty() && !s.starts_with('#') {
+                    out.push(s.to_string());
+                }
+                cur.clear();
+                i += 1;
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    let s = cur.trim();
+    if !s.is_empty() && !s.starts_with('#') {
+        out.push(s.to_string());
+    }
+    out
+}
+
+/// True for harmless directory/environment setup segments (`cd ...`, `Set-Location ...`, `export K=V`).
+fn is_shell_setup_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let low = normalize_exec_basename(first);
+    if matches!(low.as_str(), "cd" | "chdir" | "set-location" | "sl" | "push-location" | "pushd" | "export" | "set") {
+        return true;
+    }
+    // PowerShell `$env:FOO = "bar"` or POSIX `FOO=bar` assignment-only segment.
+    if first.to_ascii_lowercase().starts_with("$env:") {
+        return true;
+    }
+    !trimmed.contains(' ') && trimmed.contains('=') && !trimmed.starts_with('-')
+}
+
 /// Classifies a shell command into `TestRun` (executable behavioral test suite), `StaticCheck`
 /// (compiler/typecheck/lint), or `None` (ordinary shell command, config read, or masked failure).
 fn classify_verification_shell_cmd(cmd: &str) -> VerifyKind {
@@ -12408,30 +12504,30 @@ fn classify_verification_shell_cmd(cmd: &str) -> VerifyKind {
     {
         return VerifyKind::None;
     }
-    let mut normalized = String::with_capacity(cmd.len());
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if i + 1 < chars.len() && chars[i] == '&' && chars[i + 1] == '&' {
-            normalized.push('\n');
-            i += 2;
-        } else if chars[i] == ';' || chars[i] == '\r' || chars[i] == '\n' {
-            normalized.push('\n');
-            i += 1;
-        } else {
-            normalized.push(chars[i]);
-            i += 1;
-        }
-    }
     let mut best = VerifyKind::None;
-    for seg in normalized.split('\n') {
-        match classify_segment_verification(seg) {
+    for seg in split_shell_segments(cmd) {
+        match classify_segment_verification(&seg) {
             VerifyKind::TestRun => return VerifyKind::TestRun,
             VerifyKind::StaticCheck => best = VerifyKind::StaticCheck,
             VerifyKind::None => {}
         }
     }
     best
+}
+
+/// True when EVERY non-setup top-level segment of `cmd` is itself a verification command.
+/// Prevents mixed compound shell commands (e.g. `node -e "<file edit>"\nnpx tsc --noEmit` or
+/// `npx tsc --noEmit; node .lscode/probe.mjs`) from polluting the verification ledger as permanent
+/// obligations.
+fn is_pure_verification_shell_cmd(cmd: &str) -> bool {
+    if classify_verification_shell_cmd(cmd) == VerifyKind::None {
+        return false;
+    }
+    let segs: Vec<String> = split_shell_segments(cmd)
+        .into_iter()
+        .filter(|s| !is_shell_setup_segment(s))
+        .collect();
+    !segs.is_empty() && segs.iter().all(|s| classify_segment_verification(s) != VerifyKind::None)
 }
 
 /// Strictly checks whether a shell command actually invokes a real build, typecheck, lint, or test

@@ -641,6 +641,63 @@ impl Checks {
             self.rows.push(row);
         }
     }
+
+    /// Removes obsolete non-required ad-hoc failures from earlier revisions (`r.revision < self.revision`)
+    /// when a required check of the same verification kind (`StaticCheck` or `TestRun`) in the same
+    /// package has subsequently PASSED at `self.revision`.
+    ///
+    /// Invariants preserved:
+    /// - Required checks are NEVER dropped.
+    /// - Failures on the current revision (`r.revision == self.revision`) are NEVER dropped.
+    /// - An earlier `TestRun` failure is never cleared by a `StaticCheck` passing (and vice versa).
+    pub(super) fn prune_superseded_adhoc(&mut self, root: &Path) {
+        let mut passed_required: std::collections::HashSet<(String, VerifyKind)> = std::collections::HashSet::new();
+        let mut required_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for (dir, cmd, label) in &self.required {
+            let cwd = tools::display_path(root, dir);
+            let k = key(cmd);
+            required_keys.insert((cwd.clone(), k.clone()));
+            let passed_now = self
+                .rows
+                .iter()
+                .any(|r| r.cwd == cwd && key(&r.command) == k && r.revision == self.revision && r.status == "passed");
+            if passed_now {
+                let kind = if label.ends_with(" test") || classify_verification_shell_cmd(cmd) == VerifyKind::TestRun {
+                    VerifyKind::TestRun
+                } else if label == "design" || label.ends_with(" check") || label == "configured static" || classify_verification_shell_cmd(cmd) == VerifyKind::StaticCheck {
+                    VerifyKind::StaticCheck
+                } else {
+                    VerifyKind::None
+                };
+                if kind != VerifyKind::None {
+                    passed_required.insert((cwd, kind));
+                }
+            }
+        }
+        let cur_rev = self.revision;
+        self.rows.retain(|r| {
+            // Never prune required checks, LSP diagnostics, passing rows, or anything from the current revision.
+            if r.revision >= cur_rev
+                || r.status == "passed"
+                || r.command == "LSP diagnostics"
+                || required_keys.contains(&(r.cwd.clone(), key(&r.command)))
+            {
+                return true;
+            }
+            // Obsolete ad-hoc failure from an earlier revision: superseded once the matching required
+            // check kind for the same package passed at the current revision.
+            let kind = classify_verification_shell_cmd(&r.command);
+            match kind {
+                VerifyKind::StaticCheck | VerifyKind::TestRun => !passed_required.contains(&(r.cwd.clone(), kind)),
+                VerifyKind::None => {
+                    // Legacy/non-verification ad-hoc row from an older revision: clear once any required
+                    // check in the same package has passed at the current revision.
+                    !(passed_required.contains(&(r.cwd.clone(), VerifyKind::StaticCheck))
+                        || passed_required.contains(&(r.cwd.clone(), VerifyKind::TestRun)))
+                }
+            }
+        });
+    }
 }
 
 fn changed_paths(
@@ -679,23 +736,32 @@ impl Engine {
         if checks.files.is_empty() {
             return;
         }
-        let (dir, cmd) = if let Some((cd, cmd)) = cmd
+        // Strip leading `# comment` lines models often prepend to shell commands.
+        let cmd = cmd
+            .lines()
+            .skip_while(|l| {
+                let t = l.trim();
+                t.is_empty() || t.starts_with('#')
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cmd = cmd.trim();
+        let (dir, cmd) = if let Some((cd, rest)) = cmd
             .split_once("&&")
             .filter(|(s, _)| s.trim().starts_with("cd "))
         {
             (
                 tools::resolve(&self.cwd, cd.trim()[3..].trim_matches(['\'', '"'])),
-                cmd.trim(),
+                rest.trim(),
             )
         } else {
             (self.cwd.clone(), cmd)
         };
-        if classify_verification_shell_cmd(cmd) == VerifyKind::None
-            && !checks
-                .required
-                .iter()
-                .any(|(d, c, _)| d == &dir && key(c) == key(cmd))
-        {
+        let is_required = checks
+            .required
+            .iter()
+            .any(|(d, c, _)| d == &dir && key(c) == key(cmd));
+        if !is_required && !is_pure_verification_shell_cmd(cmd) {
             return;
         }
         let state = checks.record_result(&self.cwd, &dir, cmd, output, self.last_tool_rejected);
@@ -883,6 +949,10 @@ impl Engine {
                 &errors.join("\n"),
             );
         }
+        // Clear obsolete non-required ad-hoc failures from *earlier* revisions once a required
+        // check of the same kind (StaticCheck / TestRun) in the same package has passed at the
+        // current revision. Failures on the current revision or required checks are never dropped.
+        checks.prune_superseded_adhoc(&self.cwd);
         self.report_checks(checks);
         let failed = checks
             .rows
@@ -894,10 +964,10 @@ impl Engine {
                 r.status != "passed" && !matches!(r.status.as_str(), "skipped" | "uncovered" | "unavailable")
             })
             .map(|r| {
+                let single_cmd = tools::clip(&r.command.replace(['\r', '\n'], " "), 140);
+                let scope = if r.cwd == "." { String::new() } else { format!("{}: ", r.cwd) };
                 format!(
-                    "{} {} [{}] {}",
-                    r.cwd,
-                    r.command,
+                    "• {scope}{single_cmd} [{}] {}",
                     r.status,
                     tools::clip_tail_heavy(&r.detail, 400)
                 )
@@ -1337,5 +1407,57 @@ mod tests {
         assert_eq!(st, "pending");
         assert!(!Proof::verified("done", &c.rows), "background test must never mark verification passed");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_node_eval_scripts_never_pollute_and_stale_adhoc_failures_are_superseded() {
+        // 1. Quote-aware classification & strict Node flag scanning.
+        assert_eq!(classify_verification_shell_cmd(r#"node -e "console.log('--test'); console.log('tsc --noEmit')""#), VerifyKind::None);
+        assert_eq!(classify_verification_shell_cmd("node script.js --test"), VerifyKind::None);
+        assert_eq!(classify_verification_shell_cmd("node script.js -c"), VerifyKind::None);
+        assert_eq!(classify_verification_shell_cmd("node --test tests/app.test.js"), VerifyKind::TestRun);
+        assert_eq!(classify_verification_shell_cmd("node --check src/index.js"), VerifyKind::StaticCheck);
+        assert_eq!(classify_verification_shell_cmd("node -c src/index.js"), VerifyKind::StaticCheck);
+
+        // 2. Mixed compound commands (file-patching `node -e` + `npx tsc`, or `npx tsc; custom probe`) are NOT pure checks.
+        let mixed_patch = "node -e \"\nconst fs=require('fs');\nfs.writeFileSync('a.ts','x');\n\"\nnpx tsc --noEmit 2>&1 | Select-Object -First 30";
+        assert!(!is_pure_verification_shell_cmd(mixed_patch), "mixed node -e file edit + tsc must not pollute ledger");
+        assert!(!is_pure_verification_shell_cmd("npx tsc --noEmit 2>&1 | Select-Object -First 20; node .lscode/run-live-checks.mjs"));
+        assert!(is_pure_verification_shell_cmd("npx tsc --noEmit 2>&1 | Select-Object -First 40"));
+        assert!(is_pure_verification_shell_cmd("cd packages/web && npm run typecheck"));
+        assert!(is_pure_verification_shell_cmd("cargo check && cargo test"));
+
+        // 3. Stale ad-hoc failure from an earlier revision is superseded when required check of the same kind passes at current revision.
+        let root = std::env::temp_dir().join(format!("lscode-prune-adhoc-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"app","scripts":{"typecheck":"tsc --noEmit","test":"node --test"}}"#).unwrap();
+        std::fs::write(root.join("a.ts"), "export const x: number = 'bad';\n").unwrap();
+
+        let mut c = Checks::default();
+        c.edited(&root, root.join("a.ts")); // rev 1
+        // Ad-hoc piped tsc fails at rev 1, and ad-hoc filtered test fails at rev 1.
+        c.record_result(&root, &root, "npx tsc --noEmit 2>&1 | Select-Object -First 40", &ToolOutput::err("TS2741"), false);
+        c.record_result(&root, &root, "node --test tests/only-one.test.js", &ToolOutput::err("1 failed"), false);
+
+        // Model fixes a.ts -> rev 2.
+        std::fs::write(root.join("a.ts"), "export const x: number = 1;\n").unwrap();
+        c.edited(&root, root.join("a.ts")); // rev 2
+        // Required static check passes at rev 2, but required test has NOT passed yet!
+        c.record_result(&root, &root, "npm run typecheck", &ToolOutput::ok(""), false);
+        c.prune_superseded_adhoc(&root);
+        assert!(!c.rows.iter().any(|r| r.command.contains("Select-Object")), "stale rev 1 piped tsc should be superseded by passing rev 2 typecheck");
+        assert!(c.rows.iter().any(|r| r.command.contains("only-one.test.js") && r.status == "failed"), "stale TestRun failure must NOT be cleared by StaticCheck alone");
+
+        // Now required TestRun passes at rev 2 -> stale rev 1 TestRun is superseded too!
+        c.record_result(&root, &root, "npm test", &ToolOutput::ok("3 passed"), false);
+        c.prune_superseded_adhoc(&root);
+        assert!(c.rows.iter().all(|r| r.status == "passed"), "all obsolete rev 1 failures cleared after rev 2 required checks pass: {:?}", c.rows);
+
+        // 4. An ad-hoc failure on the CURRENT revision (rev 2) is NEVER dropped even though required checks passed!
+        c.record_result(&root, &root, "npx tsc --noEmit 2>&1 | Select-Object -First 40", &ToolOutput::err("still failing"), false);
+        c.prune_superseded_adhoc(&root);
+        assert!(c.rows.iter().any(|r| r.command.contains("Select-Object") && r.status == "failed"), "current-revision failure must NEVER be pruned");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

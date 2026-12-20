@@ -206,6 +206,7 @@ def main():
     if build.returncode:
         raise RuntimeError(build.stderr + build.stdout[-4000:])
     libs = {}
+    dep_dirs = set()
     linked_paths = set()
     test = None
     for raw in build.stdout.splitlines():
@@ -216,6 +217,9 @@ def main():
             continue
         if artifact.get("reason") != "compiler-artifact":
             continue
+        for filename in artifact.get("filenames") or []:
+            if filename.endswith((".rlib", ".dll", ".lib", ".so", ".dylib")):
+                dep_dirs.add(str(Path(filename).parent))
         name = artifact["target"]["name"]
         if name in {"wry", "tao", "serde_json", "windows_core"}:
             for filename in artifact["filenames"]:
@@ -236,7 +240,7 @@ def main():
         source = folder / "host.rs"
         source.write_text(host, encoding="utf-8")
         exe = folder / "host.exe"
-        dep_dirs = {str(test.parent)} | {str(Path(lib).parent) for lib in libs.values()}
+        dep_dirs.add(str(test.parent))
         command = ["rustc", "--edition", "2024", "-C", "debug-assertions=no"]
         for d in sorted(dep_dirs):
             command += ["-L", f"dependency={d}"]
