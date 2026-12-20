@@ -90,6 +90,11 @@ fn app() -> (App, UnboundedReceiver<Command>) {
         mcp: Vec::new(),
         skills: Vec::new(),
         plugin_badge: String::new(),
+        latest_version: None,
+        staged_version: None,
+        service_stale: None,
+        daemon_session_id: None,
+        async_tx: tokio::sync::mpsc::unbounded_channel().0,
         replaying: false,
         own_messages: std::collections::VecDeque::new(),
         user_turns: Vec::new(),
@@ -2356,4 +2361,20 @@ fn screen_wave4_streamed_diff_fence_context_ctrl_t_and_multiline_history() {
     // Cursor is at end (line 2); ArrowDown is at last line so it moves forward in history to "second prompt"!
     key(&mut app, KeyCode::Down);
     assert_eq!(app.input, "second prompt");
+}
+
+#[test]
+fn footer_shows_update_and_stale_service_badges() {
+    let (mut app, _rx) = app();
+    app.latest_version = Some("0.99.0".into());
+    let s1 = screen(&mut app, 120, 30);
+    assert!(s1.contains("↑ 0.99.0 (/update)"), "{s1}");
+
+    app.staged_version = Some("0.99.1".into());
+    let s2 = screen(&mut app, 120, 30);
+    assert!(s2.contains("↑ 0.99.1 ready (reopen)"), "{s2}");
+
+    app.service_stale = Some("0.56.5".into());
+    let s3 = screen(&mut app, 120, 30);
+    assert!(s3.contains("service 0.56.5 (/daemon)"), "{s3}");
 }

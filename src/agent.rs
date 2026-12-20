@@ -5534,6 +5534,16 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 Command::Resume(id) => self.resume(&id).await,
                 Command::Rename(name) => self.rename(&name),
                 Command::Update => {
+                    if crate::store::packaged() {
+                        let opened = tokio::task::spawn_blocking(crate::store::open_store).await.ok().and_then(Result::ok).is_some();
+                        let msg = if opened {
+                            format!("Opened Microsoft Store for LS Code ({}). {}", crate::store::STORE_WEB_URL, crate::store::UPDATE_NOTE)
+                        } else {
+                            crate::store::UPDATE_NOTE.to_string()
+                        };
+                        self.emit(Event::Notice(msg));
+                        continue;
+                    }
                     self.emit(Event::TurnStarted);
                     // Stoppable like any task: a download on a bad connection can take minutes.
                     let cancel = self.fresh_cancel();
@@ -5543,16 +5553,35 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     };
                     let end = match outcome {
                         Some(Ok(crate::update::Outcome::Current)) => {
-                            self.emit(Event::Notice("You already have the newest version of LS Code.".to_string()));
+                            let status = crate::daemon::inspect().await;
+                            if status.running && status.stale {
+                                let blockers = crate::daemon::format_blockers_inline(&status.blockers, 3);
+                                let held = if blockers.is_empty() { String::new() } else { format!(" Held by: {blockers}.") };
+                                self.emit(Event::Notice(format!(
+                                    "You already have the newest LS Code ({}), but the background service is still {}.{held} Run /daemon to inspect or switch it now.",
+                                    crate::api::VERSION,
+                                    status.daemon_version
+                                )));
+                            } else {
+                                self.emit(Event::Notice("You already have the newest version of LS Code.".to_string()));
+                            }
                             TurnEnd::Done
                         }
                         Some(Ok(crate::update::Outcome::Updated { path })) => {
                             let version = crate::update::version_label(&path);
-                            self.emit(Event::Notice(format!("LS Code{version} is installed. Close LS Code and start it again to use it.")));
+                            let status = crate::daemon::inspect().await;
+                            if status.running && !status.blockers.is_empty() {
+                                let blockers = crate::daemon::format_blockers_inline(&status.blockers, 3);
+                                self.emit(Event::Notice(format!(
+                                    "LS Code{version} is installed. Background service is currently held by: {blockers}. Close LS Code and reopen, or run /daemon (or `lscode daemon restart --force`) to stop them and switch immediately."
+                                )));
+                            } else {
+                                self.emit(Event::Notice(format!("LS Code{version} is installed. Close LS Code and start it again to use it.")));
+                            }
                             TurnEnd::Done
                         }
                         Some(Err(e)) => {
-                            self.emit(Event::Error(format!("The update did not work. {e}")));
+                            self.emit(Event::Error(format!("The update did not work. {e}\nManual download: {}", crate::update::RELEASES_URL)));
                             TurnEnd::Done
                         }
                         None => {

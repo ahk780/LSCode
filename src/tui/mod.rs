@@ -121,7 +121,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand { name: "detach", about: "Leave this session running and close the screen", group: "Workspace", in_root: false },
     SlashCommand { name: "sites", about: "List or delete your published sites", group: "Work & verify", in_root: false },
     SlashCommand { name: "refresh", about: "Pick up new models and settings without restarting", group: "Workspace", in_root: false },
-    SlashCommand { name: "update", about: "Install the newest version of LS Code", group: "Workspace", in_root: false },
+    SlashCommand { name: "daemon", about: "Inspect tasks holding the background service, stop blockers, or restart & switch version", group: "Workspace", in_root: false },
+    SlashCommand { name: "update", about: "Install the newest version of LS Code (or open Microsoft Store)", group: "Workspace", in_root: false },
     SlashCommand { name: "logout", about: "Sign this computer out", group: "Workspace", in_root: false },
 ];
 
@@ -297,6 +298,14 @@ pub enum PickKind {
     Mention,
     /// Turn-timeline jump picker (`Ctrl+G` / `/jump`).
     Jump,
+    /// Background service status, blockers, and restart/switch menu (`/daemon`).
+    Daemon,
+}
+
+enum AsyncUpdate {
+    DaemonPicker(crate::daemon::ServiceStatus),
+    UpdateHint { latest: Option<String>, staged: Option<String> },
+    ServiceSwitched { message: String, quit: bool },
 }
 
 /// What `lscode` opens with.
@@ -395,6 +404,16 @@ pub struct App {
     skills: Vec<(String, String, String)>,
     /// Cached footer badge for active/untrusted plugins (updated on startup & ReloadPlugins, zero disk I/O per draw).
     pub plugin_badge: String,
+    /// Newer version available (if any) for footer indicator & notices.
+    pub latest_version: Option<String>,
+    /// Version of a staged `lscode.next` build waiting on disk for next reopen, if any.
+    pub staged_version: Option<String>,
+    /// Version of an older background service still running (shown in footer until switched).
+    pub service_stale: Option<String>,
+    /// Current daemon session ID (when connected to the background service).
+    daemon_session_id: Option<String>,
+    /// Async results for `/daemon` inspection, update checks, and service restarts.
+    async_tx: tokio::sync::mpsc::UnboundedSender<AsyncUpdate>,
     /// True while the background service is replaying what happened before this screen attached.
     replaying: bool,
     /// Messages sent from this screen that the engine has not echoed back yet. An echo of one of
@@ -1071,10 +1090,23 @@ impl App {
                         item.cache = None;
                     }
                 }
-                // The Store copy is updated by the Store, usually a few days after a release.
-                // With automatic updates on, the engine fetches it and says how that went.
-                if let Some(latest) = latest_version.filter(|l| newer(l, VERSION) && !crate::store::packaged() && (self.settings.auto_update_off || cfg!(debug_assertions))) {
-                    self.push(Kind::Notice(format!("LS Code {latest} is available (you have {VERSION}). Type /update to install it.")));
+                // Notify both Store and direct installs whenever a newer release exists.
+                if let Some(latest) = latest_version.filter(|l| newer(l, VERSION)) {
+                    let already = self.latest_version.as_deref() == Some(latest.as_str());
+                    self.latest_version = Some(latest.clone());
+                    if !already {
+                        if crate::store::packaged() {
+                            self.push(Kind::Notice(format!(
+                                "LS Code {latest} is available (you have {VERSION}). Type /update to open Microsoft Store, or visit {}.",
+                                crate::store::STORE_WEB_URL
+                            )));
+                        } else if self.settings.auto_update_off || crate::install::managed() || cfg!(debug_assertions) {
+                            self.push(Kind::Notice(format!(
+                                "LS Code {latest} is available (you have {VERSION}). Type /update to install it, or download at {}.",
+                                crate::update::RELEASES_URL
+                            )));
+                        }
+                    }
                 }
             }
             Event::UserMessage(t) => {
@@ -1972,12 +2004,124 @@ impl App {
                 }
                 self.handle.send(Command::Sites(arg.trim().to_string()));
             }
+            "daemon" | "service" => {
+                let sub = arg.trim();
+                let mut parts = sub.split_whitespace();
+                let verb = parts.next().unwrap_or("");
+                let rest = parts.next().unwrap_or("");
+                match verb {
+                    "" => {
+                        let tx = self.async_tx.clone();
+                        self.flash("Checking background service…");
+                        tokio::spawn(async move {
+                            let status = crate::daemon::inspect().await;
+                            let _ = tx.send(AsyncUpdate::DaemonPicker(status));
+                        });
+                    }
+                    "status" => {
+                        let notes = self.notes.clone();
+                        tokio::spawn(async move {
+                            let status = crate::daemon::inspect().await;
+                            let _ = notes.send(Kind::Notice(crate::daemon::format_status_text(&status)));
+                        });
+                    }
+                    "restart" => {
+                        let force = rest == "--force" || rest == "force" || sub.contains("--force");
+                        let tx = self.async_tx.clone();
+                        let notes = self.notes.clone();
+                        self.push(Kind::Notice(if force {
+                            "Stopping blocking tasks and switching the background service…".to_string()
+                        } else {
+                            "Restarting the background service…".to_string()
+                        }));
+                        tokio::spawn(async move {
+                            match crate::daemon::restart(force, None).await {
+                                Ok(crate::daemon::RestartOutcome::Switched { from_version, to_version, stopped_blockers }) => {
+                                    let extra = if stopped_blockers > 0 {
+                                        format!(" ({stopped_blockers} active item{} stopped/paused)", if stopped_blockers == 1 { "" } else { "s" })
+                                    } else {
+                                        String::new()
+                                    };
+                                    let _ = tx.send(AsyncUpdate::ServiceSwitched {
+                                        message: format!("Background service switched from LS Code {from_version} to LS Code {to_version}{extra}. Start `lscode` again to continue."),
+                                        quit: true,
+                                    });
+                                }
+                                Ok(crate::daemon::RestartOutcome::Started { version }) => {
+                                    let _ = tx.send(AsyncUpdate::ServiceSwitched {
+                                        message: format!("Started background service (LS Code {version})."),
+                                        quit: false,
+                                    });
+                                }
+                                Ok(crate::daemon::RestartOutcome::Blocked { status }) => {
+                                    let _ = notes.send(Kind::Notice(format!(
+                                        "{}\nRun `/daemon restart --force` (or open `/daemon`) to stop those tasks and switch immediately.",
+                                        crate::daemon::format_status_text(&status)
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = notes.send(Kind::Error(format!("Could not restart background service: {e}")));
+                                }
+                            }
+                        });
+                    }
+                    "stop" => {
+                        let tx = self.async_tx.clone();
+                        let notes = self.notes.clone();
+                        tokio::spawn(async move {
+                            match crate::daemon::stop_and_wait(Duration::from_secs(8)).await {
+                                Ok(true) => {
+                                    let _ = tx.send(AsyncUpdate::ServiceSwitched {
+                                        message: "Background service stopped. Start `lscode` again when ready.".to_string(),
+                                        quit: true,
+                                    });
+                                }
+                                Ok(false) => {
+                                    let _ = notes.send(Kind::Notice("The background service is not running.".to_string()));
+                                }
+                                Err(e) => {
+                                    let _ = notes.send(Kind::Error(format!("Could not stop background service: {e}")));
+                                }
+                            }
+                        });
+                    }
+                    "cancel" => {
+                        let target = rest.trim().to_string();
+                        if target.is_empty() {
+                            return self.push(Kind::Error("Usage: /daemon cancel <session-id|bg-id>  (or open /daemon to pick from the list).".to_string()));
+                        }
+                        let notes = self.notes.clone();
+                        let end = sub.contains("--force");
+                        tokio::spawn(async move {
+                            match crate::daemon::stop_session(&target, end).await {
+                                Ok(msg) => {
+                                    let _ = notes.send(Kind::Notice(msg));
+                                }
+                                Err(e) => {
+                                    let _ = notes.send(Kind::Error(format!("Could not stop {target}: {e}")));
+                                }
+                            }
+                        });
+                    }
+                    _ => {
+                        self.push(Kind::Notice(
+                            "Background service commands:\n  /daemon                   inspect tasks holding handover and stop/restart interactively\n  /daemon status            show detailed service version and active blockers\n  /daemon restart --force   stop active tasks and switch immediately to this LS Code version\n  /daemon cancel <id>       stop a single blocking session or background task\n  /daemon stop              stop the background service cleanly".to_string()
+                        ));
+                    }
+                }
+            }
             "update" => {
                 if self.busy {
                     return self.flash("Wait for the current task to finish, then update");
                 }
                 if crate::store::packaged() {
-                    return self.push(Kind::Notice(crate::store::UPDATE_NOTE.to_string()));
+                    let opened = crate::store::open_store().is_ok();
+                    let msg = if opened {
+                        format!("Opened Microsoft Store for LS Code ({}). {}", crate::store::STORE_WEB_URL, crate::store::UPDATE_NOTE)
+                    } else {
+                        crate::store::UPDATE_NOTE.to_string()
+                    };
+                    return self.push(Kind::Notice(msg));
                 }
                 self.push(Kind::Notice("Checking for a newer version...".to_string()));
                 self.handle.send(Command::Update);
@@ -5262,6 +5406,34 @@ impl App {
                     }
                 }
             }
+            PickKind::Daemon => {
+                if value == "restart_force" {
+                    self.run_slash("daemon", "restart --force");
+                } else if value == "restart" {
+                    self.run_slash("daemon", "restart");
+                } else if value == "stop_service" {
+                    self.run_slash("daemon", "stop");
+                } else if value == "refresh" {
+                    self.run_slash("daemon", "");
+                } else if let Some(id) = value.strip_prefix("stop:") {
+                    let id = id.to_string();
+                    let tx = self.async_tx.clone();
+                    let notes = self.notes.clone();
+                    self.flash(format!("Stopping {id}…"));
+                    tokio::spawn(async move {
+                        match crate::daemon::stop_session(&id, true).await {
+                            Ok(msg) => {
+                                let _ = notes.send(Kind::Notice(msg));
+                                let status = crate::daemon::inspect().await;
+                                let _ = tx.send(AsyncUpdate::DaemonPicker(status));
+                            }
+                            Err(e) => {
+                                let _ = notes.send(Kind::Error(format!("Could not stop {id}: {e}")));
+                            }
+                        }
+                    });
+                }
+            }
             PickKind::Mention => {
                 // Omit trailing space on prefix tokens like `symbol:` so `@symbol:Name` stays one token.
                 let token = if value.ends_with(':') { format!("@{value}") } else { format!("@{value} ") };
@@ -6328,8 +6500,14 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
     // Sessions live in the background service so they survive this window. Open the daemon FIRST so
     // we reuse its cached startup metadata instead of running a duplicate connect() in the CLI.
     let mut start_note;
+    let mut initial_service_stale: Option<String> = None;
+    let mut daemon_session_id: Option<String> = None;
     let (handle, mut engine_events, cwd, signed_in, remote, models) = match crate::daemon::open(hello).await {
         Ok(link) => {
+            daemon_session_id = Some(link.session.clone());
+            if let Some(k) = link.kept.as_ref() {
+                initial_service_stale = Some(k.daemon_version.clone());
+            }
             let (signed_in, remote, models, offline_note) = match link.startup {
                 Some(meta) => (meta.signed_in, meta.remote, meta.models, meta.offline_note),
                 None => {
@@ -6366,6 +6544,13 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
     let handle_is_remote = handle.is_remote();
     let (notes_tx, mut notes_rx) = tokio::sync::mpsc::unbounded_channel::<Kind>();
     let (paste_tx, mut paste_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<AsyncUpdate>();
+    let cached_latest = crate::update::pick_latest(
+        remote.latest_version.as_deref(),
+        crate::update::cached_latest_version().as_deref(),
+    )
+    .filter(|l| newer(l, VERSION));
+    let initial_staged = crate::install::staged_version();
     let mut app = App {
         cwd,
         email: if signed_in { remote.account.email.clone() } else { "Local mode".to_string() },
@@ -6403,6 +6588,11 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         mcp: Vec::new(),
         skills: Vec::new(),
         plugin_badge: String::new(),
+        latest_version: cached_latest.clone(),
+        staged_version: initial_staged,
+        service_stale: initial_service_stale,
+        daemon_session_id,
+        async_tx: async_tx.clone(),
         replaying: handle_is_remote,
         own_messages: std::collections::VecDeque::new(),
         user_turns: Vec::new(),
@@ -6444,11 +6634,28 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
             None => app.push(Kind::Notice("There is no earlier session in this folder to fork, so this is a new one.".to_string())),
         },
     }
-    if let Some(latest) = remote.latest_version.as_deref() {
-        // With automatic updates on, the engine fetches it and says how that went.
-        if newer(latest, VERSION) && !crate::store::packaged() && (settings.auto_update_off || cfg!(debug_assertions)) {
-            app.push(Kind::Notice(format!("LS Code {latest} is available (you have {VERSION}). Type /update to install it.")));
+    if let Some(latest) = app.latest_version.clone() {
+        if crate::store::packaged() {
+            app.push(Kind::Notice(format!(
+                "LS Code {latest} is available (you have {VERSION}). Type /update to open Microsoft Store, or visit {}.",
+                crate::store::STORE_WEB_URL
+            )));
+        } else if settings.auto_update_off || crate::install::managed() || cfg!(debug_assertions) {
+            app.push(Kind::Notice(format!(
+                "LS Code {latest} is available (you have {VERSION}). Type /update to install it, or download at {}.",
+                crate::update::RELEASES_URL
+            )));
         }
+    }
+    // Non-blocking background release check (so local/guest & Store users see updates too).
+    {
+        let tx = async_tx.clone();
+        let remote_latest = remote.latest_version.clone();
+        tokio::spawn(async move {
+            let latest = crate::update::latest_version_hint(remote_latest.as_deref()).await;
+            let staged = tokio::task::spawn_blocking(crate::install::staged_version).await.ok().flatten();
+            let _ = tx.send(AsyncUpdate::UpdateHint { latest, staged });
+        });
     }
     // A model that is free right now is worth knowing about before the first message.
     if matches!(open, Open::Fresh) && !attaching {
@@ -6586,6 +6793,133 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
             pasted = paste_rx.recv() => {
                 if let Some(res) = pasted {
                     app.on_pasted_image(res);
+                    immediate_draw = true;
+                }
+            }
+            upd = async_rx.recv() => {
+                if let Some(ev) = upd {
+                    match ev {
+                        AsyncUpdate::UpdateHint { latest, staged } => {
+                            if let Some(l) = latest.filter(|v| newer(v, VERSION)) {
+                                if app.latest_version.as_deref() != Some(l.as_str()) {
+                                    app.latest_version = Some(l.clone());
+                                    if crate::store::packaged() {
+                                        app.push(Kind::Notice(format!(
+                                            "LS Code {l} is available (you have {VERSION}). Type /update to open Microsoft Store, or visit {}.",
+                                            crate::store::STORE_WEB_URL
+                                        )));
+                                    } else if app.settings.auto_update_off || crate::install::managed() || cfg!(debug_assertions) {
+                                        app.push(Kind::Notice(format!(
+                                            "LS Code {l} is available (you have {VERSION}). Type /update to install it, or download at {}.",
+                                            crate::update::RELEASES_URL
+                                        )));
+                                    }
+                                }
+                            }
+                            app.staged_version = staged;
+                        }
+                        AsyncUpdate::ServiceSwitched { message, quit } => {
+                            app.service_stale = None;
+                            if quit {
+                                app.farewell = Some(message);
+                                app.quit = true;
+                            } else {
+                                app.push(Kind::Notice(message));
+                            }
+                        }
+                        AsyncUpdate::DaemonPicker(status) => {
+                            app.service_stale = if status.running && status.stale {
+                                Some(status.daemon_version.clone())
+                            } else {
+                                None
+                            };
+                            let mut items = Vec::new();
+                            if !status.running {
+                                items.push(PickItem {
+                                    label: "Start background service".to_string(),
+                                    hint: format!("start LS Code {VERSION} service"),
+                                    value: "restart".to_string(),
+                                    current: false,
+                                    section: "Actions",
+                                });
+                            } else if status.stale {
+                                items.push(PickItem {
+                                    label: if status.blockers.is_empty() {
+                                        format!("Switch service to LS Code {VERSION} now")
+                                    } else {
+                                        format!("Stop all {} item(s) & switch to LS Code {VERSION}", status.blockers.len())
+                                    },
+                                    hint: format!("replaces LS Code {} (saves conversations, pauses bg tasks)", status.daemon_version),
+                                    value: "restart_force".to_string(),
+                                    current: false,
+                                    section: "Actions",
+                                });
+                            } else {
+                                items.push(PickItem {
+                                    label: "Restart background service".to_string(),
+                                    hint: format!("currently LS Code {}", status.daemon_version),
+                                    value: if status.blockers.is_empty() { "restart" } else { "restart_force" }.to_string(),
+                                    current: false,
+                                    section: "Actions",
+                                });
+                            }
+                            if status.running {
+                                items.push(PickItem {
+                                    label: "Refresh status".to_string(),
+                                    hint: "re-check active sessions and tasks".to_string(),
+                                    value: "refresh".to_string(),
+                                    current: false,
+                                    section: "Actions",
+                                });
+                                items.push(PickItem {
+                                    label: "Stop background service".to_string(),
+                                    hint: "ends service and pauses background tasks".to_string(),
+                                    value: "stop_service".to_string(),
+                                    current: false,
+                                    section: "Actions",
+                                });
+                            }
+                            for b in &status.blockers {
+                                let is_here = app.daemon_session_id.as_deref() == Some(b.id.as_str());
+                                let label = if is_here {
+                                    format!("{} (this terminal)", b.label)
+                                } else {
+                                    b.label.clone()
+                                };
+                                let hint = if b.stoppable && !b.id.is_empty() {
+                                    format!("Enter to stop · {}", b.detail)
+                                } else {
+                                    b.detail.clone()
+                                };
+                                items.push(PickItem {
+                                    label,
+                                    hint,
+                                    value: if b.stoppable && !b.id.is_empty() {
+                                        format!("stop:{}", b.id)
+                                    } else {
+                                        "refresh".to_string()
+                                    },
+                                    current: is_here,
+                                    section: "Holding the service",
+                                });
+                            }
+                            let title = if !status.running {
+                                "Background service: not running".to_string()
+                            } else if status.stale {
+                                format!("Background service: {} → {} ({} holding)", status.daemon_version, status.binary_version, status.blockers.len())
+                            } else {
+                                format!("Background service: LS Code {} ({} active)", status.daemon_version, status.blockers.len())
+                            };
+                            app.overlay = Some(Overlay::Picker {
+                                title,
+                                kind: PickKind::Daemon,
+                                items,
+                                selected: 0,
+                                filter: String::new(),
+                            });
+                        }
+                    }
+                    app.dirty = true;
                     immediate_draw = true;
                 }
             }

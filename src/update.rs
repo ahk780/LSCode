@@ -37,6 +37,185 @@ fn signed_by_us(message: &[u8], signature: &[u8]) -> bool {
 
 /// Used when the server does not name a download address (for example before signing in).
 const DEFAULT_BASE: &str = "https://dl.lessstrict.com/lscode";
+/// Direct GitHub Releases page for non-Store installations.
+pub const RELEASES_URL: &str = "https://github.com/ahk780/LSCode/releases/latest";
+/// Public LS Code download page on LessStrict.
+pub const DOWNLOAD_PAGE_URL: &str = "https://lessstrict.com/lscode";
+/// Public GitHub API endpoint used as a fallback latest-version check (including local/guest mode).
+const GITHUB_LATEST_API: &str = "https://api.github.com/repos/ahk780/LSCode/releases/latest";
+const LATEST_CACHE_TTL_SECS: u64 = 1800;
+
+/// Describes how this copy of LS Code was installed and where updates come from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstallSource {
+    /// `"microsoft_store"`, `"local_install"`, or `"direct"`.
+    pub kind: String,
+    /// Short human-readable label (e.g. `"Microsoft Store"` or `"Direct install"`).
+    pub label: String,
+    /// True when running inside a Windows MSIX Microsoft Store package.
+    pub store: bool,
+    /// True when this copy can run in-place signed self-updates (`lscode update`).
+    pub can_self_update: bool,
+    /// Protocol URI for Microsoft Store (`ms-windows-store://...`), when Store-packaged.
+    pub store_uri: Option<String>,
+    /// Primary link for updates (Microsoft Store web link for Store, GitHub Releases otherwise).
+    pub update_url: String,
+    /// GitHub Releases page link.
+    pub releases_url: String,
+    /// LessStrict LS Code page link.
+    pub download_page_url: String,
+    /// Version of a staged `lscode.next` build waiting to take effect on next reopen, if any.
+    pub staged_version: Option<String>,
+    /// True when the binary on disk has already been replaced since this process started.
+    pub replaced_on_disk: bool,
+}
+
+fn build_install_source(store: bool, managed: bool, debug: bool, staged_version: Option<String>, replaced_on_disk: bool) -> InstallSource {
+    let (kind, label) = if store {
+        ("microsoft_store", "Microsoft Store")
+    } else if managed {
+        ("local_install", "Local install")
+    } else {
+        ("direct", "Direct install")
+    };
+    InstallSource {
+        kind: kind.to_string(),
+        label: label.to_string(),
+        store,
+        can_self_update: !debug && !store,
+        store_uri: store.then(|| crate::store::STORE_URI.to_string()),
+        update_url: if store { crate::store::STORE_WEB_URL.to_string() } else { RELEASES_URL.to_string() },
+        releases_url: RELEASES_URL.to_string(),
+        download_page_url: DOWNLOAD_PAGE_URL.to_string(),
+        staged_version,
+        replaced_on_disk,
+    }
+}
+
+/// Returns how this copy of LS Code was installed and where users should update it.
+pub fn install_source() -> InstallSource {
+    build_install_source(
+        crate::store::packaged(),
+        crate::install::managed(),
+        cfg!(debug_assertions),
+        crate::install::staged_version(),
+        crate::copy::replaced_by().is_some(),
+    )
+}
+
+/// Opens the right external update destination for this install: Microsoft Store app/page for Store
+/// copies, or the latest GitHub release page for direct installs.
+pub fn open_update_page(preferred_url: Option<&str>) -> Result<String> {
+    if crate::store::packaged() {
+        if preferred_url == Some(crate::store::STORE_WEB_URL) {
+            open::that(crate::store::STORE_WEB_URL).map_err(|e| anyhow::anyhow!("Could not open browser: {e}"))?;
+            return Ok(crate::store::STORE_WEB_URL.to_string());
+        }
+        crate::store::open_store()?;
+        return Ok(crate::store::STORE_WEB_URL.to_string());
+    }
+    let url = match preferred_url {
+        Some(u) if u == DOWNLOAD_PAGE_URL || u == RELEASES_URL || u == crate::store::STORE_WEB_URL => u,
+        _ => RELEASES_URL,
+    };
+    open::that(url).map_err(|e| anyhow::anyhow!("Could not open browser: {e}"))?;
+    Ok(url.to_string())
+}
+
+fn clean_version(v: &str) -> Option<String> {
+    let s = v.trim().trim_start_matches('v').trim();
+    if s.is_empty() || !s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Returns the newer of two optional version strings, normalized without a leading `v`.
+pub fn pick_latest(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    let a = a.and_then(clean_version);
+    let b = b.and_then(clean_version);
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if newer(&y, &x) { y } else { x }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LatestCache {
+    version: String,
+    checked_at: u64,
+}
+
+fn latest_cache_path() -> PathBuf {
+    crate::settings::home_dir().join("latest-release.json")
+}
+
+/// Fast synchronous read of the cached latest published release version (if checked recently).
+pub fn cached_latest_version() -> Option<String> {
+    let text = std::fs::read_to_string(latest_cache_path()).ok()?;
+    let cache: LatestCache = serde_json::from_str(&text).ok()?;
+    if now_secs().saturating_sub(cache.checked_at) <= LATEST_CACHE_TTL_SECS * 12 {
+        clean_version(&cache.version)
+    } else {
+        None
+    }
+}
+
+async fn fetch_github_latest(force: bool) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let cache_path = latest_cache_path();
+    if !force {
+        if let Ok(text) = std::fs::read_to_string(&cache_path) {
+            if let Ok(cache) = serde_json::from_str::<LatestCache>(&text) {
+                if now_secs().saturating_sub(cache.checked_at) < LATEST_CACHE_TTL_SECS {
+                    return clean_version(&cache.version);
+                }
+            }
+        }
+    }
+    let http = crate::settings::http_client()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let resp = http
+        .get(GITHUB_LATEST_API)
+        .header("User-Agent", format!("LSCode/{}", crate::api::VERSION))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return cached_latest_version();
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let tag = body.get("tag_name").and_then(|v| v.as_str()).and_then(clean_version)?;
+    let _ = crate::settings::ensure_home();
+    if let Ok(json) = serde_json::to_string(&LatestCache { version: tag.clone(), checked_at: now_secs() }) {
+        let tmp = cache_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &cache_path);
+        }
+    }
+    Some(tag)
+}
+
+/// Returns the latest known LS Code version, combining LessStrict's `remote_latest` with a cached
+/// public GitHub Releases lookup so local/guest users and Store users also see available updates.
+pub async fn latest_version_hint(remote_latest: Option<&str>) -> Option<String> {
+    let gh = fetch_github_latest(false).await;
+    pick_latest(remote_latest, gh.as_deref())
+}
+
+/// Forces a live check for the newest published LS Code version (bypassing the local cache).
+pub async fn check_latest_fresh(remote_latest: Option<&str>) -> Option<String> {
+    let gh = fetch_github_latest(true).await;
+    pick_latest(remote_latest, gh.as_deref())
+}
 
 /// A version as three numbers and whether it is a finished release ("0.39.0-beta.1" is not).
 /// A try-out build sorts below the finished release of the same numbers.
@@ -649,5 +828,37 @@ mod tests {
         assert_eq!(clean_base(Some("http://evil.example.com")), DEFAULT_BASE);
         assert_eq!(clean_base(None), DEFAULT_BASE);
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn install_source_routes_store_and_direct_installs_properly() {
+        let store = build_install_source(true, false, false, None, false);
+        assert!(store.store);
+        assert!(!store.can_self_update);
+        assert_eq!(store.kind, "microsoft_store");
+        assert_eq!(store.store_uri.as_deref(), Some(crate::store::STORE_URI));
+        assert_eq!(store.update_url, crate::store::STORE_WEB_URL);
+
+        let direct = build_install_source(false, false, false, None, false);
+        assert!(!direct.store);
+        assert!(direct.can_self_update);
+        assert_eq!(direct.kind, "direct");
+        assert_eq!(direct.store_uri, None);
+        assert_eq!(direct.update_url, RELEASES_URL);
+
+        let local = build_install_source(false, true, false, Some("0.59.0".to_string()), true);
+        assert_eq!(local.kind, "local_install");
+        assert!(local.can_self_update);
+        assert_eq!(local.staged_version.as_deref(), Some("0.59.0"));
+        assert!(local.replaced_on_disk);
+    }
+
+    #[test]
+    fn pick_latest_chooses_higher_normalized_version() {
+        assert_eq!(pick_latest(Some("0.58.0"), Some("v0.59.0")), Some("0.59.0".to_string()));
+        assert_eq!(pick_latest(Some("v0.60.0"), Some("0.59.0")), Some("0.60.0".to_string()));
+        assert_eq!(pick_latest(None, Some("v0.58.1")), Some("0.58.1".to_string()));
+        assert_eq!(pick_latest(Some("bad"), Some("v0.58.0")), Some("0.58.0".to_string()));
+        assert_eq!(pick_latest(None, None), None);
     }
 }

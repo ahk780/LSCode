@@ -26,14 +26,364 @@ function dialog(title, build, actions) {
   if (first) first.focus();
 }
 function closeDialog() { if (typeof closeFloatingModelPicker === "function") closeFloatingModelPicker(false); $("modal").hidden = true; S.dialog = null; }
-// A background service left running from before an update, which cannot hand over to the new
-// program by itself. It runs the crews and the scheduled tasks, so the user is offered to restart it.
-function serviceOld() {
-  dialog("The background service is from before the update", (body) => {
-    body.appendChild(el("p", "d", "LS Code was updated, but the background service that runs your crews, scheduled tasks and conversations is still the earlier copy, because it had work in progress. Until it is restarted, they keep working the old way."));
-    body.appendChild(el("p", "d", "Restarting stops what is running in it right now. A robot in the middle of a turn takes its items up again afterwards. A task running in another conversation stops, and you can tell it to continue."));
-  }, [["Restart it now", "primary", () => { closeDialog(); post({ t: "service_restart" }); }]]);
+// ---------- Updates & Background Service center (Store + Direct + exact handover blockers) ----------
+function getInstallSource() {
+  if (S.installSource) return S.installSource;
+  const store = !!(S.boot && S.boot.store);
+  return {
+    kind: store ? "microsoft_store" : "direct",
+    label: store ? "Microsoft Store" : "Direct install",
+    store,
+    can_self_update: !store,
+    store_uri: store ? "ms-windows-store://pdp/?ProductId=9N17VM1CXMHM" : null,
+    update_url: store ? "https://apps.microsoft.com/detail/9N17VM1CXMHM" : "https://github.com/ahk780/LSCode/releases/latest",
+    releases_url: "https://github.com/ahk780/LSCode/releases/latest",
+    download_page_url: "https://lessstrict.com/lscode",
+    staged_version: null,
+    replaced_on_disk: false,
+  };
 }
+
+function blockerKindLabel(kind) {
+  switch (kind) {
+    case "session_busy": return "Working";
+    case "session_waiting": return "Waiting";
+    case "session_pending": return "Timer / Repeat";
+    case "session_attached": return "Open terminal";
+    case "bg_task": return "Background task";
+    case "robot": return "Crew / Schedule";
+    case "work_in_progress": return "Starting";
+    default: return "Active";
+  }
+}
+
+function syncUpdateChrome() {
+  const sideBtn = $("update-btn");
+  const topBtn = $("top-update-btn");
+  const banner = $("service-banner");
+  const bannerText = $("service-banner-text");
+  if (!S.boot) return;
+  const ver = S.boot.version || "";
+  const src = getInstallSource();
+  const svc = S.serviceStatus;
+  const isStale = !!(svc && svc.running && svc.stale);
+  const blockers = (svc && Array.isArray(svc.blockers)) ? svc.blockers : [];
+  const stagedVer = src.staged_version || (src.replaced_on_disk ? (S.latestVersion || "update") : "");
+  const hasNewer = !!(S.latestVersion && newer(S.latestVersion, ver));
+
+  let pillMode = "";
+  let pillLabel = "";
+  let pillSub = "";
+  let pillTitle = "";
+  let focusTab = "update";
+
+  if (isStale) {
+    pillMode = "warn";
+    pillLabel = `Service ${svc.daemon_version}`;
+    pillSub = blockers.length ? `${blockers.length} holding · Switch` : "Switch now";
+    pillTitle = `Background service is LS Code ${svc.daemon_version} (this window is ${ver}). Click to see what is holding handover and switch.`;
+    focusTab = "service";
+  } else if (stagedVer) {
+    pillMode = "ready";
+    pillLabel = `Update ${stagedVer} ready`;
+    pillSub = "Reopen";
+    pillTitle = `LS Code ${stagedVer} is installed and waiting. Click to check service handover or reopen.`;
+    focusTab = "update";
+  } else if (hasNewer) {
+    pillMode = "update";
+    pillLabel = `Update ${S.latestVersion}`;
+    pillSub = src.store ? "Store" : "Install";
+    pillTitle = src.store
+      ? `LS Code ${S.latestVersion} is available (you have ${ver}). Open Microsoft Store to update.`
+      : `LS Code ${S.latestVersion} is available (you have ${ver}). Click to update or download.`;
+    focusTab = "update";
+  }
+
+  for (const btn of [sideBtn, topBtn]) {
+    if (!btn) continue;
+    if (!pillMode) {
+      btn.hidden = true;
+      btn.dataset.mode = "";
+      continue;
+    }
+    btn.hidden = false;
+    btn.dataset.mode = pillMode;
+    btn.dataset.focus = focusTab;
+    btn.title = pillTitle;
+    btn.textContent = "";
+    const icon = el("span", "up-ico", pillMode === "warn" ? "!" : "↑");
+    icon.setAttribute("aria-hidden", "true");
+    const main = el("span", "up-main", pillLabel);
+    const sub = el("span", "up-sub", pillSub);
+    btn.append(icon, main, sub);
+  }
+
+  if (banner && bannerText) {
+    const dismissKey = isStale ? `${svc.daemon_version}:${blockers.length}` : "";
+    if (isStale && S.serviceBannerDismissed !== dismissKey) {
+      const names = blockers.slice(0, 2).map((b) => b.label).join(", ");
+      const more = blockers.length > 2 ? ` +${blockers.length - 2} more` : "";
+      bannerText.textContent = blockers.length
+        ? `Background service is still LS Code ${svc.daemon_version} (this is ${ver}) — held by ${names}${more}.`
+        : `Background service is still LS Code ${svc.daemon_version} (this is ${ver}) and is ready to switch.`;
+      banner.hidden = false;
+      banner.dataset.key = dismissKey;
+    } else {
+      banner.hidden = true;
+    }
+  }
+}
+window.syncUpdateChrome = syncUpdateChrome;
+
+function renderUpdateCenterBody(body) {
+  const ver = (S.boot && S.boot.version) || "";
+  const src = getInstallSource();
+  const svc = S.serviceStatus;
+  const hasNewer = !!(S.latestVersion && newer(S.latestVersion, ver));
+  const stagedVer = src.staged_version || (src.replaced_on_disk ? (S.latestVersion || "new build") : "");
+  const isStale = !!(svc && svc.running && svc.stale);
+  const blockers = (svc && Array.isArray(svc.blockers)) ? svc.blockers : [];
+
+  // Section 1: App version & update source
+  const appCard = el("div", "uc-card");
+  const appHead = el("div", "uc-head");
+  const verMeta = el("div", "uc-meta");
+  verMeta.append(
+    el("div", "uc-title", `LS Code ${ver}`),
+    el("div", "uc-sub", `Source: ${src.label}`)
+  );
+  const badge = el(
+    "span",
+    `uc-badge ${stagedVer ? "is-ok" : hasNewer ? "is-accent" : "is-muted"}`,
+    stagedVer ? `${stagedVer} ready` : hasNewer ? `${S.latestVersion} available` : "Up to date"
+  );
+  appHead.append(verMeta, badge);
+  appCard.appendChild(appHead);
+
+  if (stagedVer) {
+    appCard.appendChild(el("p", "d uc-copy", `LS Code ${stagedVer} is already installed on disk. Close and reopen LS Code Window to launch the updated interface.`));
+  } else if (hasNewer) {
+    appCard.appendChild(el("p", "d uc-copy", src.store
+      ? `LS Code ${S.latestVersion} is available (you have ${ver}). Open Microsoft Store to check for and install the update. Store packages can appear shortly after a GitHub release.`
+      : `LS Code ${S.latestVersion} is available (you have ${ver}). Install the signed update in place below, or open the release page to download it manually.`));
+  } else {
+    appCard.appendChild(el("p", "d uc-copy", src.store
+      ? "This copy is managed by Microsoft Store. Use Open Microsoft Store anytime to check for Store updates."
+      : "This copy is on the latest published release. Click Check again to verify against GitHub Releases."));
+  }
+
+  if (S.updateInstalling) {
+    appCard.appendChild(el("div", "uc-notice", "Downloading and verifying the signed LS Code update…"));
+  } else if (S.updateResult && S.updateResult.message) {
+    appCard.appendChild(el("div", `uc-notice ${S.updateResult.ok ? "is-ok" : "is-bad"}`, S.updateResult.message));
+  }
+
+  const appActs = el("div", "uc-actions");
+  if (src.store) {
+    appActs.appendChild(button(hasNewer ? `Update ${S.latestVersion} in Microsoft Store` : "Open Microsoft Store", () => {
+      post({ t: "open_update_url" });
+    }, "primary"));
+    appActs.appendChild(button("Open Store in browser", () => {
+      post({ t: "open_update_url", url: src.update_url || "https://apps.microsoft.com/detail/9N17VM1CXMHM" });
+    }));
+  } else {
+    if (src.can_self_update && !stagedVer) {
+      const instBtn = button(
+        S.updateInstalling ? "Updating…" : hasNewer ? `Install LS Code ${S.latestVersion}` : "Check & install update",
+        () => {
+          if (S.updateInstalling) return;
+          S.updateInstalling = true;
+          S.updateResult = null;
+          if (S.dialog === "update_center") openUpdateCenter(S.updateFocus || "update", true);
+          post({ t: "install_update", force: false });
+        },
+        hasNewer ? "primary" : ""
+      );
+      instBtn.disabled = !!S.updateInstalling;
+      appActs.appendChild(instBtn);
+    }
+    appActs.appendChild(button("Download release (GitHub)", () => {
+      post({ t: "open_update_url", url: src.releases_url || "https://github.com/ahk780/LSCode/releases/latest" });
+    }));
+  }
+  appActs.appendChild(button("Check again", () => {
+    S.updateResult = null;
+    post({ t: "check_update" });
+    toast("Checking for updates…");
+  }));
+  appCard.appendChild(appActs);
+
+  // Section 2: Background service & exact handover blockers
+  const svcCard = el("div", `uc-card${isStale ? " is-warn" : ""}`);
+  const svcHead = el("div", "uc-head");
+  const svcMeta = el("div", "uc-meta");
+  const svcTitle = !svc
+    ? "Background service"
+    : !svc.running
+      ? "Background service · Stopped"
+      : `Background service · LS Code ${svc.daemon_version}`;
+  const svcSub = !svc
+    ? "Loading active sessions and tasks…"
+    : !svc.running
+      ? "Starts automatically when needed."
+      : `${svc.pid ? `PID ${svc.pid} · ` : ""}${svc.sessions_total || 0} session${svc.sessions_total === 1 ? "" : "s"} in memory`;
+  svcMeta.append(el("div", "uc-title", svcTitle), el("div", "uc-sub", svcSub));
+  const svcBadge = el(
+    "span",
+    `uc-badge ${!svc ? "is-muted" : isStale ? "is-warn" : svc.running ? "is-ok" : "is-muted"}`,
+    !svc ? "Checking" : isStale ? `Older (${svc.daemon_version} → ${ver})` : svc.running ? "Matched" : "Stopped"
+  );
+  svcHead.append(svcMeta, svcBadge);
+  svcCard.appendChild(svcHead);
+
+  if (isStale) {
+    svcCard.appendChild(el("p", "d uc-copy", blockers.length
+      ? `The background service stayed on LS Code ${svc.daemon_version} because ${blockers.length} item${blockers.length === 1 ? " is" : "s are"} currently active or attached. Stop individual items below, or switch all at once (conversations are saved and background tasks pause cleanly).`
+      : `The background service is still LS Code ${svc.daemon_version}, and nothing is blocking handover now.`));
+  } else if (svc && svc.running && blockers.length) {
+    svcCard.appendChild(el("p", "d uc-copy", `Currently active in the background service (${blockers.length} item${blockers.length === 1 ? "" : "s"}):`));
+  } else if (svc && svc.running) {
+    svcCard.appendChild(el("p", "d uc-copy", "No active tasks or open terminals are holding the background service."));
+  }
+
+  if (blockers.length) {
+    const list = el("div", "uc-blockers");
+    for (const b of blockers) {
+      const isSelf = !!(b.id && S.currentDaemonSession && b.id === S.currentDaemonSession);
+      const item = el("div", "uc-blocker");
+      const info = el("div", "uc-blocker-info");
+      const top = el("div", "uc-blocker-top");
+      top.append(
+        el("span", `uc-kind k-${b.kind || "other"}`, blockerKindLabel(b.kind)),
+        el("span", "uc-blocker-name", isSelf ? `${b.label} (this window)` : b.label)
+      );
+      info.appendChild(top);
+      if (b.detail) info.appendChild(el("div", "uc-blocker-detail", b.detail));
+      item.appendChild(info);
+      if (b.stoppable && b.id) {
+        const stopBtn = button(isSelf ? "Stop task" : "Stop", () => {
+          post({ t: "service_stop_blocker", id: b.id, end: !isSelf });
+        });
+        item.appendChild(stopBtn);
+      }
+      list.appendChild(item);
+    }
+    svcCard.appendChild(list);
+  }
+
+  const svcActs = el("div", "uc-actions");
+  if (svc && svc.running) {
+    if (isStale || src.replaced_on_disk) {
+      const switchLabel = blockers.length
+        ? `Stop all & switch to ${src.replaced_on_disk ? (S.latestVersion || "new version") : ver}`
+        : `Switch to ${src.replaced_on_disk ? (S.latestVersion || "new version") : ver} now`;
+      svcActs.appendChild(button(switchLabel, () => {
+        closeDialog();
+        post({ t: "service_restart", force: true });
+      }, "primary"));
+    } else {
+      svcActs.appendChild(button(blockers.length ? "Stop all & restart service" : "Restart service", () => {
+        closeDialog();
+        post({ t: "service_restart", force: true });
+      }));
+    }
+  }
+  svcActs.appendChild(button("Refresh status", () => {
+    post({ t: "service_status" });
+  }));
+  svcCard.appendChild(svcActs);
+
+  if (S.updateFocus === "service") {
+    body.append(svcCard, appCard);
+  } else {
+    body.append(appCard, svcCard);
+  }
+}
+
+function openUpdateCenter(focus = "update", skipFetch = false) {
+  S.updateFocus = focus;
+  S.dialog = "update_center";
+  const title = focus === "service" ? "Background service & handover" : "Updates & background service";
+  dialog(title, (body) => {
+    renderUpdateCenterBody(body);
+  }, []);
+  if (!skipFetch) {
+    post({ t: "service_status" });
+  }
+}
+window.openUpdateCenter = openUpdateCenter;
+
+// A background service left running from before an update: opens the live blocker inspector so
+// the user sees every exact task/session holding it and can stop them or switch immediately.
+function serviceOld() {
+  openUpdateCenter("service");
+}
+
+window.onUpdateInfo = function (m) {
+  if (m.latest_version) S.latestVersion = m.latest_version;
+  if (m.install_source) S.installSource = m.install_source;
+  syncUpdateChrome();
+  if (S.dialog === "update_center") openUpdateCenter(S.updateFocus || "update", true);
+  if (!$("settings").hidden) drawSettingsIfChanged();
+  if (m.checked && S.boot) {
+    const hasNewer = !!(S.latestVersion && newer(S.latestVersion, S.boot.version));
+    if (hasNewer) {
+      toast(`LS Code ${S.latestVersion} is available (you have ${S.boot.version}).`, 5000);
+    } else {
+      toast(`LS Code ${S.boot.version} is up to date.`, 3500);
+    }
+  }
+};
+
+window.onServiceStatus = function (m) {
+  S.serviceStatus = m.data || null;
+  if (m.current_session !== undefined) S.currentDaemonSession = m.current_session;
+  syncUpdateChrome();
+  if (m.open_modal) {
+    openUpdateCenter("service", true);
+  } else if (S.dialog === "update_center") {
+    openUpdateCenter(S.updateFocus || "service", true);
+  }
+  if (!$("settings").hidden) drawSettingsIfChanged();
+};
+
+window.onUpdateInstallResult = function (m) {
+  S.updateInstalling = false;
+  S.updateResult = { ok: !!m.ok, status: m.status || "", message: m.message || "" };
+  if (m.service) S.serviceStatus = m.service;
+  if (m.install_source) S.installSource = m.install_source;
+  if (m.current_session !== undefined) S.currentDaemonSession = m.current_session;
+  syncUpdateChrome();
+  if (S.dialog === "update_center") {
+    openUpdateCenter(S.updateFocus || "update", true);
+  } else if (m.message) {
+    toast(m.message, m.ok ? 7000 : 8000, !m.ok);
+  }
+  if (!$("settings").hidden) drawSettingsIfChanged();
+};
+
+(function bindUpdateChrome() {
+  const openFromBtn = (btn) => {
+    if (!btn) return;
+    btn.addEventListener("click", () => {
+      openUpdateCenter(btn.dataset.focus || "update");
+    });
+  };
+  openFromBtn($("update-btn"));
+  openFromBtn($("top-update-btn"));
+  if ($("service-banner-inspect")) {
+    $("service-banner-inspect").addEventListener("click", () => openUpdateCenter("service"));
+  }
+  if ($("service-banner-close")) {
+    $("service-banner-close").addEventListener("click", () => {
+      const b = $("service-banner");
+      if (b) {
+        S.serviceBannerDismissed = b.dataset.key || "1";
+        b.hidden = true;
+      }
+    });
+  }
+})();
 // fields: [{key, label, type: text|password|textarea|number|select|model|check, placeholder, value, options, hint}]
 function form(title, fields, go, onSubmit, hint) {
   const inputs = {};
@@ -179,7 +529,7 @@ const MORE = [
       body.appendChild(el("p", "d", "What your plan covers is not charged to the wallet."));
     });
   }],
-  ["Check for updates", "Look for a newer LS Code", () => { if (!idle("update")) return; post({ t: "cmd", cmd: "Refresh" }); post({ t: "cmd", cmd: "Update" }); }],
+  ["Check for updates", "Check updates, open Store/release link, or inspect background service", () => { openUpdateCenter("update"); post({ t: "check_update" }); }],
 ];
 (function buildMore() {
   const menu = $("more").querySelector(".menu");
@@ -996,7 +1346,7 @@ function drawProviders(box, d) {
   if (d.providers.some((p) => p.shown > 0 && (p.has_key || p.preset === "custom"))) {
     const stale = el("div", "byo-stale");
     stale.hidden = true;
-    stale.append(el("span", "", "These models are not in your model list yet: the background service is an older copy of LS Code."), button("Restart service", () => post({ t: "service_restart" })));
+    stale.append(el("span", "", "These models are not in your model list yet: the background service is an older copy of LS Code."), button("Inspect & switch", () => openUpdateCenter("service")));
     box.appendChild(stale);
     clearTimeout(drawProviders.timer);
     drawProviders.timer = setTimeout(() => { stale.hidden = S.models.some((m) => m.provider); }, 2500);
@@ -1638,16 +1988,26 @@ const moreEvents = window.onMoreEvent;
 window.onMoreEvent = function (kind, v) {
   moreEvents(kind, v);
   if (kind === "Skills") S.skills = v || [];
-  if (kind === "Refreshed" && v.latest_version && S.boot && !S.boot.store && newer(v.latest_version, S.boot.version) && !S.toldUpdate && S.settings && S.settings.auto_update_off) {
-    S.toldUpdate = true;
-    toast(`LS Code ${v.latest_version} is available (you have ${S.boot.version}). Choose "Check for updates" in the menu at the top right.`, 9000);
+  if (kind === "Refreshed" && v.latest_version && S.boot) {
+    if (newer(v.latest_version, S.latestVersion || S.boot.version)) S.latestVersion = v.latest_version;
+    syncUpdateChrome();
+    if (newer(v.latest_version, S.boot.version) && !S.toldUpdate && (S.boot.store || (S.settings && S.settings.auto_update_off))) {
+      S.toldUpdate = true;
+      toast(
+        S.boot.store
+          ? `LS Code ${v.latest_version} is available (you have ${S.boot.version}). Click Update in the sidebar to open Microsoft Store.`
+          : `LS Code ${v.latest_version} is available (you have ${S.boot.version}). Click Update in the sidebar to install it.`,
+        9000
+      );
+    }
   }
 };
 function newer(a, b) {
-  const [x, y] = [a, b].map((v) => String(v).split(".").map((n) => parseInt(n, 10) || 0));
+  const [x, y] = [a, b].map((v) => String(v || "").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0));
   for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
   return false;
 }
+window.isNewerVersion = newer;
 
 // ---------- Keys and tips ----------
 MORE.push(["Keys and tips", "Keyboard shortcuts and slash commands (Ctrl+/)", () => {
@@ -4270,6 +4630,8 @@ const SLASH = [
   ["timers", "Timers the AI set to wake itself later", "", "Workspace"],
   ["plugins", "Open Settings → Plugins (hooks, custom tools, /commands & trust)", "", "Workspace"],
   ["workflows", "Open Settings → Workflows (HMAC webhooks & cron automations)", "", "Workspace"],
+  ["daemon", "Inspect tasks holding the background service, stop blockers, or switch version", "", "Workspace"],
+  ["update", "Check for updates, open Microsoft Store / release link, or install in place", "", "Workspace"],
   ["settings", "Open Settings (models, subscriptions, providers, MCP, skills & more)", "", "Workspace"],
 ];
 const slashBox = el("div", "slash");

@@ -1981,6 +1981,8 @@ function nameRowFields(title, about, ...controls) {
 function settingsSig() {
   const s = S.settings || {};
   const b = S.boot || {};
+  const src = S.installSource || {};
+  const svc = S.serviceStatus || null;
   return JSON.stringify([
     !!b.signedIn, b.version || "", b.email || "", b.plan || "", !!b.store,
     S.state ? S.state.budget_usd ?? "" : "",
@@ -1988,6 +1990,8 @@ function settingsSig() {
     !!s.short_replies, !!s.auto_route, !!s.compact_off, !!s.verify_on_finish_off, s.temperature ?? "",
     !!s.guard_off, !!s.browser_sensitive_off, !!s.secrets_hidden, !!s.auto_update_off,
     S.browserInfo ? (S.browserInfo.extensions || []).join("|") : "",
+    S.latestVersion || "", src.label || "", src.staged_version || "", !!src.replaced_on_disk,
+    svc ? `${svc.running}:${svc.daemon_version}:${svc.stale}:${(svc.blockers || []).length}` : "",
   ]);
 }
 function drawSettingsIfChanged() {
@@ -2098,11 +2102,62 @@ function drawSettingsNow() {
   row(g2, "Secret firewall", "Hides keys and passwords found in files and output from the AI.", sw(!!s.secrets_hidden, (on) => set({ secrets_hidden: on })));
 
   const g5 = group("About");
+  const src = S.installSource || {
+    store: !!S.boot.store,
+    label: S.boot.store ? "Microsoft Store" : "Direct install",
+    can_self_update: !S.boot.store,
+    update_url: S.boot.store ? "https://apps.microsoft.com/detail/9N17VM1CXMHM" : "https://github.com/ahk780/LSCode/releases/latest",
+    releases_url: "https://github.com/ahk780/LSCode/releases/latest",
+  };
   if (S.boot.signedIn) {
-    row(g5, `LS Code ${S.boot.version}`, `${S.boot.email}${S.boot.plan ? ` · ${S.boot.plan} plan` : ""}`, (() => { const b = el("button", "btn small", "Sign out"); b.addEventListener("click", () => { if (S.busy) return toast("Stop the running task first."); post({ t: "signout" }); }); return b; })());
+    row(g5, `LS Code ${S.boot.version}`, `${S.boot.email}${S.boot.plan ? ` · ${S.boot.plan} plan` : ""} · ${src.label}`, (() => { const b = el("button", "btn small", "Sign out"); b.addEventListener("click", () => { if (S.busy) return toast("Stop the running task first."); post({ t: "signout" }); }); return b; })());
   } else {
-    row(g5, `LS Code ${S.boot.version}`, "Local mode — no LessStrict account required. Sign in anytime for cloud models, free offers, Remote Control, and site deploys.", (() => { const b = el("button", "btn small primary", "Sign in"); b.addEventListener("click", () => { $("settings").hidden = true; openSignIn(true); }); return b; })());
+    row(g5, `LS Code ${S.boot.version}`, `Local mode (${src.label}) — no LessStrict account required. Sign in anytime for cloud models, free offers, Remote Control, and site deploys.`, (() => { const b = el("button", "btn small primary", "Sign in"); b.addEventListener("click", () => { $("settings").hidden = true; openSignIn(true); }); return b; })());
   }
+  const hasNewer = !!(S.latestVersion && window.isNewerVersion && window.isNewerVersion(S.latestVersion, S.boot.version));
+  const stagedVer = src.staged_version || (src.replaced_on_disk ? (S.latestVersion || "new build") : "");
+  const updDesc = stagedVer
+    ? `LS Code ${stagedVer} is already installed on disk. Reopen LS Code to switch to it.`
+    : hasNewer
+      ? (src.store
+          ? `LS Code ${S.latestVersion} is available. Open Microsoft Store to check and install updates.`
+          : `LS Code ${S.latestVersion} is available (you have ${S.boot.version}). Update in place or download from GitHub Releases.`)
+      : (src.store
+          ? "Installed from Microsoft Store. Updates are managed through the Store."
+          : `Up to date on ${S.boot.version}. Check anytime or open GitHub Releases.`);
+  const updBtns = el("div", "about-acts");
+  if (src.store) {
+    const storeBtn = el("button", hasNewer ? "btn small primary" : "btn small", hasNewer ? `Update ${S.latestVersion} in Store` : "Open Microsoft Store");
+    storeBtn.type = "button";
+    storeBtn.addEventListener("click", () => post({ t: "open_update_url" }));
+    const chkBtn = el("button", "btn small", "Check now");
+    chkBtn.type = "button";
+    chkBtn.addEventListener("click", () => { post({ t: "check_update" }); toast("Checking for updates…"); });
+    updBtns.append(storeBtn, chkBtn);
+  } else {
+    const goBtn = el("button", (hasNewer || stagedVer) ? "btn small primary" : "btn small", stagedVer ? "Manage update" : hasNewer ? `Update to ${S.latestVersion}` : "Check for updates");
+    goBtn.type = "button";
+    goBtn.addEventListener("click", () => { $("settings").hidden = true; if (window.openUpdateCenter) window.openUpdateCenter("update"); });
+    const linkBtn = el("button", "btn small", "Release page");
+    linkBtn.type = "button";
+    linkBtn.addEventListener("click", () => post({ t: "open_update_url", url: src.releases_url || "https://github.com/ahk780/LSCode/releases/latest" }));
+    updBtns.append(goBtn, linkBtn);
+  }
+  row(g5, "Updates", updDesc, updBtns);
+
+  const svc = S.serviceStatus;
+  const svcDesc = !svc
+    ? "Checks sessions, background tasks, crews, and automatic version handover."
+    : !svc.running
+      ? "Background service is currently stopped."
+      : svc.stale
+        ? `Running LS Code ${svc.daemon_version} (older than this window ${S.boot.version}) · ${(svc.blockers || []).length} item${(svc.blockers || []).length === 1 ? "" : "s"} holding handover.`
+        : `Running LS Code ${svc.daemon_version}${svc.pid ? ` (PID ${svc.pid})` : ""} · ${(svc.blockers || []).length} active item${(svc.blockers || []).length === 1 ? "" : "s"}.`;
+  const svcBtn = el("button", svc && svc.stale ? "btn small primary" : "btn small", svc && svc.stale ? "Inspect & switch" : "Inspect service");
+  svcBtn.type = "button";
+  svcBtn.addEventListener("click", () => { $("settings").hidden = true; if (window.openUpdateCenter) window.openUpdateCenter("service"); });
+  row(g5, "Background service", svcDesc, svcBtn);
+
   if (!S.boot.store) row(g5, "Update automatically", "A newer LS Code is fetched when you start it and used from the next start. Off: you are told, and choose when.", sw(!s.auto_update_off, (on) => set({ auto_update_off: !on })));
   g5.appendChild(el("div", "d muted", "What you change here applies to this conversation and is where new ones start. Conversations that are already open elsewhere keep their own settings. The terminal shows the same settings and the same sessions: it is the same LS Code."));
   if (window.moreSettings) window.moreSettings(body);
@@ -2158,6 +2213,8 @@ function submit() {
       return post({ t: "do", what: "local_unload" });
     }
     if (name === "settings") { $("open-settings").click(); return; }
+    if (name === "update") { if (window.openUpdateCenter) window.openUpdateCenter("update"); return; }
+    if (name === "daemon" || name === "service") { if (window.openUpdateCenter) window.openUpdateCenter("service"); return; }
     // These answer in the conversation, and take the same words as in the terminal (/jobs stop 2, /sites delete name).
     if (name === "jobs") return post({ t: "cmd", cmd: { Jobs: rest.trim() } });
     if (name === "timers") return post({ t: "cmd", cmd: { Timers: rest.trim() } });
@@ -2390,6 +2447,8 @@ window.ls = {
       case "boot": {
         const booted = !!(m.ready || m.signedIn);
         S.boot = m; S.models = m.models || []; S.settings = m.settings || {}; S.cwd = m.cwd || "";
+        if (m.latest_version) S.latestVersion = m.latest_version;
+        if (m.install_source) S.installSource = m.install_source;
         $("boot").hidden = true;
         $("signin").hidden = booted;
         $("shell").hidden = !booted;
@@ -2406,6 +2465,7 @@ window.ls = {
           $("welcome-folder").textContent = short(S.cwd);
           drawWelcomeSetup();
           if (window.syncToolsIndicator) window.syncToolsIndicator();
+          if (window.syncUpdateChrome) window.syncUpdateChrome();
           post({ t: "sessions" });
           $("input").focus();
           // A session of this window's own has nothing to replay: it is here already.
@@ -2448,6 +2508,9 @@ window.ls = {
       case "image": S.attached.push({ path: m.path, name: m.name }); drawAttached(); break;
       case "toast": toast(m.text, m.ms || 3200, m.bad); break;
       case "service_old": serviceOld(); break;
+      case "update_info": if (window.onUpdateInfo) window.onUpdateInfo(m); break;
+      case "service_status": if (window.onServiceStatus) window.onServiceStatus(m); break;
+      case "update_install_result": if (window.onUpdateInstallResult) window.onUpdateInstallResult(m); break;
       case "recovered": recovered(); break;
       // What "don't ask again" would cover for the command that is about to be asked about.
       case "scope": S.scopes.set(m.id, m.key || ""); if (S.scopes.size > 200) S.scopes.delete(S.scopes.keys().next().value); break;

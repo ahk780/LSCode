@@ -711,6 +711,18 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         let style = if app.plugin_badge.contains("untrusted") { theme::accent() } else { theme::info() };
         left.push(Span::styled(format!("  ·  {}", app.plugin_badge), style));
     }
+    if let Some(stale_ver) = &app.service_stale {
+        left.push(Span::styled(format!("  ·  service {stale_ver} (/daemon)"), theme::accent_bold()));
+    } else if let Some(staged) = &app.staged_version {
+        left.push(Span::styled(format!("  ·  ↑ {staged} ready (reopen)"), theme::ok()));
+    } else if let Some(latest) = &app.latest_version {
+        let badge = if crate::store::packaged() {
+            format!("  ·  ↑ {latest} (Store · /update)")
+        } else {
+            format!("  ·  ↑ {latest} (/update)")
+        };
+        left.push(Span::styled(badge, theme::accent_bold()));
+    }
     // While a sent message is edited, "/" types a slash and opens no commands (the input box says how the edit ends).
     if app.editing.is_none() {
         left.push(Span::styled("  ·  / commands", theme::faint()));

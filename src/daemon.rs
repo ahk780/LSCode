@@ -58,6 +58,14 @@ pub enum Hello {
     Channel { action: String, payload: serde_json::Value },
     /// Background tasks (`lscode bg`): list, start, pause, resume, stop. See `bgtask`.
     Background { action: String, payload: serde_json::Value },
+    /// Detailed status of the running service and anything holding handover (sessions, jobs, timers, clients).
+    Status,
+    /// Cancel active work in a specific session (and optionally end/close the session).
+    CancelSession {
+        id: String,
+        #[serde(default)]
+        end: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,6 +104,108 @@ pub struct SessionInfo {
     /// True when the session has an active Repeat Prompt loop armed or running.
     #[serde(default)]
     pub repeating: bool,
+}
+
+/// Per-session live details reported by [`Hello::Status`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionDetail {
+    pub id: String,
+    pub cwd: String,
+    pub title: String,
+    pub busy: bool,
+    pub waiting: bool,
+    pub attached: usize,
+    pub idle_secs: u64,
+    #[serde(default)]
+    pub robot: bool,
+    #[serde(default)]
+    pub saved: String,
+    #[serde(default)]
+    pub repeating: bool,
+    #[serde(default)]
+    pub jobs: Vec<String>,
+    #[serde(default)]
+    pub timers: usize,
+}
+
+impl From<SessionInfo> for SessionDetail {
+    fn from(s: SessionInfo) -> Self {
+        Self {
+            id: s.id,
+            cwd: s.cwd,
+            title: s.title,
+            busy: s.busy,
+            waiting: s.waiting,
+            attached: s.attached,
+            idle_secs: s.idle_secs,
+            robot: s.robot,
+            saved: s.saved,
+            repeating: s.repeating,
+            jobs: Vec::new(),
+            timers: 0,
+        }
+    }
+}
+
+/// Wire payload returned by [`Hello::Status`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceDetails {
+    pub version: String,
+    #[serde(default)]
+    pub build: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub replaced: bool,
+    #[serde(default)]
+    pub at_work: usize,
+    #[serde(default)]
+    pub clients: usize,
+    #[serde(default)]
+    pub non_following_clients: usize,
+    #[serde(default)]
+    pub sessions: Vec<SessionDetail>,
+}
+
+/// A single active session, background task, robot, or open client holding the background service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockerItem {
+    /// `"session_busy"`, `"session_waiting"`, `"session_pending"`, `"session_attached"`, `"robot"`, `"bg_task"`, `"client"`, or `"work_in_progress"`.
+    pub kind: String,
+    /// Session ID or background task ID (empty for generic client / starting work).
+    pub id: String,
+    /// Short human-readable title (e.g. `Session "Dnox.io"` or `Background task bg1234abcd`).
+    pub label: String,
+    /// Concise status summary including working directory and why it holds the service.
+    pub detail: String,
+    /// Working directory of the session/task, when known.
+    pub cwd: String,
+    /// Whether this item can be stopped individually from CLI, TUI, or Desktop UI.
+    pub stoppable: bool,
+    pub busy: bool,
+    pub waiting: bool,
+    pub attached: usize,
+    pub robot: bool,
+}
+
+/// Complete, client-ready status snapshot of the background service (works with both new and older daemons).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub daemon_version: String,
+    pub binary_version: String,
+    /// True when the running service is an older copy than this process.
+    pub stale: bool,
+    /// True when the running service is newer than this process.
+    pub newer_daemon: bool,
+    pub replaced_on_disk: bool,
+    /// True when the running service knows how to hand over automatically once blockers clear.
+    pub by_itself: bool,
+    pub blockers: Vec<BlockerItem>,
+    pub sessions_total: usize,
+    pub attached_clients: usize,
+    pub active_bg_tasks: usize,
 }
 
 /// Startup account, feature flags, and model catalog returned alongside [`ToClient::Attached`] so
@@ -145,6 +255,8 @@ pub enum ToClient {
     Channel { ok: bool, data: serde_json::Value, error: Option<String> },
     /// The answer to [`Hello::Background`].
     Background { ok: bool, data: serde_json::Value, error: Option<String> },
+    /// The answer to [`Hello::Status`].
+    Status(ServiceDetails),
     Error(String),
     Done,
     /// The service has handed over to a new copy of the program, at a moment when nothing was
@@ -410,6 +522,32 @@ pub fn info(s: &Session) -> SessionInfo {
     };
     let repeating = matches!(&sh.current.state, Some(Event::State(st)) if st.repeat.is_some());
     SessionInfo { id: s.id.clone(), cwd, title: sh.title.clone(), busy: sh.busy, waiting: sh.pending.is_some(), attached: sh.subs.iter().filter(|t| !t.is_closed()).count(), idle_secs: sh.last_active.elapsed().as_secs(), robot: s.robot, saved, repeating }
+}
+
+fn detail(s: &Session) -> SessionDetail {
+    let sh = s.shared.lock().unwrap();
+    let cwd = match &sh.current.state {
+        Some(Event::State(st)) if !st.cwd.is_empty() => st.cwd.clone(),
+        _ => s.cwd.display().to_string(),
+    };
+    let (saved, repeating, jobs, timers) = match &sh.current.state {
+        Some(Event::State(st)) => (st.session.clone(), st.repeat.is_some(), st.jobs.clone(), st.timers.len()),
+        _ => (String::new(), false, Vec::new(), 0),
+    };
+    SessionDetail {
+        id: s.id.clone(),
+        cwd,
+        title: sh.title.clone(),
+        busy: sh.busy,
+        waiting: sh.pending.is_some(),
+        attached: sh.subs.iter().filter(|t| !t.is_closed()).count(),
+        idle_secs: sh.last_active.elapsed().as_secs(),
+        robot: s.robot,
+        saved,
+        repeating,
+        jobs,
+        timers,
+    }
 }
 
 /// Which session [`Hello::Attach`] opens. A full id opens exactly that session, whatever it is.
@@ -757,6 +895,61 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
                 Err(e) => ToClient::Background { ok: false, data: serde_json::Value::Null, error: Some(e) },
             };
             let _ = send(&mut write, &reply).await;
+            return;
+        }
+        Hello::Status => {
+            let snap: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
+            let mut list: Vec<SessionDetail> = snap.iter().map(|s| detail(s)).collect();
+            list.sort_by_key(|s| s.idle_secs);
+            let (total_clients, non_following_clients) = {
+                let c = clients.lock().unwrap();
+                let mine = crate::copy::id();
+                let non_follow = c.values().filter(|cl| !cl.follows || cl.build.is_empty() || cl.build == mine).count();
+                (c.len(), non_follow)
+            };
+            let at_work = GATE.lock().unwrap().at_work;
+            let details = ServiceDetails {
+                version: VERSION.to_string(),
+                build: crate::copy::id().to_string(),
+                pid: std::process::id(),
+                replaced: REPLACED_ON_DISK.load(Ordering::Relaxed),
+                at_work,
+                clients: total_clients,
+                non_following_clients,
+                sessions: list,
+            };
+            let _ = send(&mut write, &ToClient::Status(details)).await;
+            return;
+        }
+        Hello::CancelSession { id, end } => {
+            let target = {
+                let map = sessions.lock().unwrap();
+                map.get(&id).cloned().or_else(|| {
+                    let mut matches = map.values().filter(|s| {
+                        s.id.starts_with(&id)
+                            || s.shared.lock().ok().and_then(|sh| sh.current.state().map(|st| st.session == id)).unwrap_or(false)
+                    });
+                    let first = matches.next().cloned();
+                    if matches.next().is_some() { None } else { first }
+                })
+            };
+            match target {
+                Some(s) => {
+                    s.handle.cancel();
+                    if end {
+                        {
+                            let mut sh = s.shared.lock().unwrap();
+                            sh.ended = true;
+                            sh.subs.clear();
+                        }
+                        sessions.lock().unwrap().remove(&s.id);
+                    }
+                    let _ = send(&mut write, &ToClient::Done).await;
+                }
+                None => {
+                    let _ = send(&mut write, &ToClient::Error(format!("No active session found matching \"{id}\"."))).await;
+                }
+            }
             return;
         }
         Hello::Stop => {
@@ -1199,7 +1392,294 @@ fn spawn_service(exe: &std::path::Path) -> Result<()> {
 /// stopping it: a task running, a question waiting for an answer, or a window looking at a session.
 /// Sessions that are only sitting there are saved on disk and can be resumed, so they do not count.
 fn in_use(sessions: &[SessionInfo]) -> bool {
-    sessions.iter().any(|s| s.busy || s.waiting || s.attached > 0)
+    sessions.iter().any(|s| s.busy || s.waiting || s.attached > 0 || s.repeating)
+}
+
+fn short_folder(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        trimmed.to_string()
+    } else {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
+}
+
+/// Builds a human-readable, deduplicated list of every session, robot, background task, or client
+/// currently keeping the background service busy or attached.
+pub fn build_blockers(
+    sessions: &[SessionDetail],
+    bg_tasks: &[crate::bgtask::Task],
+    at_work: usize,
+    non_following_clients: usize,
+    total_clients: usize,
+) -> Vec<BlockerItem> {
+    use crate::bgtask::State as BgState;
+    let mut out = Vec::new();
+    let active_bg: Vec<&crate::bgtask::Task> = bg_tasks
+        .iter()
+        .filter(|t| matches!(t.state, BgState::Running | BgState::Pausing | BgState::Stopping))
+        .collect();
+    let mut matched_bg = std::collections::HashSet::new();
+    let mut saw_robot = false;
+    let mut accounted_clients = 0usize;
+
+    for s in sessions {
+        accounted_clients = accounted_clients.saturating_add(s.attached);
+        let bg = active_bg.iter().copied().find(|t| !t.live.is_empty() && t.live == s.id);
+        let pending = s.repeating || !s.jobs.is_empty() || s.timers > 0;
+        let holds = bg.is_some() || s.busy || s.waiting || pending || s.attached > 0 || (s.robot && (s.busy || s.waiting));
+        if !holds {
+            continue;
+        }
+        let mut reasons: Vec<String> = Vec::new();
+        if s.busy {
+            reasons.push("working".to_string());
+        }
+        if s.waiting {
+            reasons.push("waiting for your answer".to_string());
+        }
+        if s.repeating {
+            reasons.push("repeat loop armed".to_string());
+        }
+        if !s.jobs.is_empty() {
+            reasons.push(if s.jobs.len() == 1 {
+                "1 background command".to_string()
+            } else {
+                format!("{} background commands", s.jobs.len())
+            });
+        }
+        if s.timers > 0 {
+            reasons.push(if s.timers == 1 {
+                "1 active timer".to_string()
+            } else {
+                format!("{} active timers", s.timers)
+            });
+        }
+        if s.attached > 0 {
+            reasons.push(if s.attached == 1 {
+                "1 open terminal/window".to_string()
+            } else {
+                format!("{} open terminals/windows", s.attached)
+            });
+        }
+        let folder = short_folder(&s.cwd);
+        if !folder.is_empty() {
+            reasons.push(folder);
+        }
+        if let Some(task) = bg {
+            matched_bg.insert(task.id.clone());
+            let snippet = crate::tools::clip(task.start.task.lines().next().unwrap_or("").trim(), 48);
+            let label = if snippet.is_empty() {
+                format!("Background task {}", task.id)
+            } else {
+                format!("Background task {}: \"{}\"", task.id, snippet)
+            };
+            if reasons.is_empty() {
+                reasons.push(task.state.word().to_string());
+            }
+            out.push(BlockerItem {
+                kind: "bg_task".to_string(),
+                id: task.id.clone(),
+                label,
+                detail: reasons.join(" · "),
+                cwd: s.cwd.clone(),
+                stoppable: true,
+                busy: s.busy || task.busy,
+                waiting: s.waiting || task.waiting,
+                attached: s.attached,
+                robot: false,
+            });
+            continue;
+        }
+        if s.robot {
+            saw_robot = true;
+            let name = crate::tools::clip(s.title.trim(), 48);
+            let label = if name.is_empty() {
+                format!("Crew robot / scheduled run ({})", s.id)
+            } else {
+                format!("Crew robot / scheduled run: \"{name}\"")
+            };
+            out.push(BlockerItem {
+                kind: "robot".to_string(),
+                id: s.id.clone(),
+                label,
+                detail: reasons.join(" · "),
+                cwd: s.cwd.clone(),
+                stoppable: true,
+                busy: s.busy,
+                waiting: s.waiting,
+                attached: s.attached,
+                robot: true,
+            });
+            continue;
+        }
+        let kind = if s.busy {
+            "session_busy"
+        } else if s.waiting {
+            "session_waiting"
+        } else if pending {
+            "session_pending"
+        } else {
+            "session_attached"
+        };
+        let title = crate::tools::clip(s.title.trim(), 48);
+        let label = if title.is_empty() {
+            format!("Session {}", s.id)
+        } else {
+            format!("Session \"{title}\" ({})", s.id)
+        };
+        out.push(BlockerItem {
+            kind: kind.to_string(),
+            id: s.id.clone(),
+            label,
+            detail: reasons.join(" · "),
+            cwd: s.cwd.clone(),
+            stoppable: true,
+            busy: s.busy,
+            waiting: s.waiting,
+            attached: s.attached,
+            robot: false,
+        });
+    }
+
+    for task in active_bg {
+        if matched_bg.contains(&task.id) {
+            continue;
+        }
+        let snippet = crate::tools::clip(task.start.task.lines().next().unwrap_or("").trim(), 48);
+        let label = if snippet.is_empty() {
+            format!("Background task {}", task.id)
+        } else {
+            format!("Background task {}: \"{}\"", task.id, snippet)
+        };
+        let mut parts = vec![task.state.word().to_string()];
+        let folder = short_folder(&task.start.cwd.display().to_string());
+        if !folder.is_empty() {
+            parts.push(folder);
+        }
+        out.push(BlockerItem {
+            kind: "bg_task".to_string(),
+            id: task.id.clone(),
+            label,
+            detail: parts.join(" · "),
+            cwd: task.start.cwd.display().to_string(),
+            stoppable: true,
+            busy: task.busy,
+            waiting: task.waiting,
+            attached: 0,
+            robot: false,
+        });
+    }
+
+    if at_work > 0 && !saw_robot {
+        out.push(BlockerItem {
+            kind: "work_in_progress".to_string(),
+            id: String::new(),
+            label: if at_work == 1 {
+                "Crew robot or scheduled run starting".to_string()
+            } else {
+                format!("{at_work} crew robots or scheduled runs active")
+            },
+            detail: "in progress".to_string(),
+            cwd: String::new(),
+            stoppable: false,
+            busy: true,
+            waiting: false,
+            attached: 0,
+            robot: true,
+        });
+    }
+
+    let extra = total_clients.saturating_sub(accounted_clients).max(if accounted_clients == 0 { non_following_clients } else { 0 });
+    if extra > 0 {
+        out.push(BlockerItem {
+            kind: "client".to_string(),
+            id: String::new(),
+            label: if extra == 1 {
+                "1 open terminal or window".to_string()
+            } else {
+                format!("{extra} open terminals or windows")
+            },
+            detail: "attached to the background service".to_string(),
+            cwd: String::new(),
+            stoppable: false,
+            busy: false,
+            waiting: false,
+            attached: extra,
+            robot: false,
+        });
+    }
+
+    out
+}
+
+/// Compact one-line summary of what is currently holding the background service.
+pub fn format_blockers_inline(blockers: &[BlockerItem], max_items: usize) -> String {
+    if blockers.is_empty() {
+        return String::new();
+    }
+    let cap = max_items.max(1);
+    let mut parts: Vec<String> = blockers
+        .iter()
+        .take(cap)
+        .map(|b| if b.detail.is_empty() { b.label.clone() } else { format!("{} ({})", b.label, b.detail) })
+        .collect();
+    if blockers.len() > cap {
+        parts.push(format!("+{} more", blockers.len() - cap));
+    }
+    parts.join("; ")
+}
+
+/// Multi-line plain-text report of the background service and any active blockers.
+pub fn format_status_text(status: &ServiceStatus) -> String {
+    if !status.running {
+        return format!("Background service: not running (this LS Code is {VERSION}).");
+    }
+    let pid_part = status.pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+    let mut out = String::new();
+    if status.stale {
+        out.push_str(&format!(
+            "Background service: LS Code {}{pid_part} — older than this LS Code ({}).\n",
+            status.daemon_version, status.binary_version
+        ));
+    } else if status.newer_daemon {
+        out.push_str(&format!(
+            "Background service: LS Code {}{pid_part} — newer than this LS Code ({}).\n",
+            status.daemon_version, status.binary_version
+        ));
+    } else {
+        out.push_str(&format!("Background service: LS Code {}{pid_part} — up to date.\n", status.daemon_version));
+    }
+    if status.blockers.is_empty() {
+        out.push_str(&format!(
+            "Active blockers: none ({} saved/idle session{} in memory).\n",
+            status.sessions_total,
+            if status.sessions_total == 1 { "" } else { "s" }
+        ));
+        if status.stale {
+            out.push_str("Switch now: run `lscode daemon restart` (or `/daemon restart`).");
+        }
+    } else {
+        out.push_str(&format!(
+            "Holding the service ({} item{}):\n",
+            status.blockers.len(),
+            if status.blockers.len() == 1 { "" } else { "s" }
+        ));
+        for b in &status.blockers {
+            let detail = if b.detail.is_empty() { String::new() } else { format!(" — {}", b.detail) };
+            out.push_str(&format!("  • {}{}\n", b.label, detail));
+        }
+        if status.stale {
+            out.push_str("Stop a single item: `lscode daemon cancel <id>`  ·  Stop all & switch now: `lscode daemon restart --force`");
+        } else {
+            out.push_str("Stop a single item: `lscode daemon cancel <id>`  ·  Stop service: `lscode daemon stop`");
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// A service that is an earlier copy of the program, kept because it is in the middle of something.
@@ -1208,6 +1688,8 @@ pub struct Kept {
     /// It hands over to the new copy by itself when its work is done. A service from before they
     /// could has to be restarted by the user.
     pub by_itself: bool,
+    /// Version reported by the older running service.
+    pub daemon_version: String,
     /// What to tell the user, in a terminal's words.
     pub note: String,
 }
@@ -1231,18 +1713,55 @@ fn is_stale(service: &Answer, mine: &str, outdated: bool) -> bool {
     }
 }
 
-fn kept_note(service: &Answer, busy: bool) -> Kept {
+fn kept_note(service: &Answer, busy: bool, blockers: &[BlockerItem]) -> Kept {
     let which = if service.version == VERSION { "the copy of LS Code from before the update".to_string() } else { format!("LS Code {} (this is {VERSION})", service.version) };
-    let why = if busy { "it has work in progress" } else { "the session you opened lives in it" };
+    let why = if !blockers.is_empty() {
+        format!("of: {}", format_blockers_inline(blockers, 3))
+    } else if busy {
+        "it has work in progress".to_string()
+    } else {
+        "the session you opened lives in it".to_string()
+    };
     // Only a service that has seen another copy in its own place hands over. One from before
     // services could, and one that was installed somewhere else (its file is still there), do not.
     let by_itself = service.replaced;
     let note = if by_itself {
-        format!("The background service is still {which}, kept running because {why}. It hands over to the new one by itself, as soon as nothing is running in it and no terminal has a session open in it.")
+        if !blockers.is_empty() {
+            format!("The background service is still {which}, kept running because {why}. It hands over to the new one by itself once that finishes, or run /daemon (or `lscode daemon restart --force`) to stop them and switch now.")
+        } else {
+            format!("The background service is still {which}, kept running because {why}. It hands over to the new one by itself, as soon as nothing is running in it and no terminal has a session open in it. Run /daemon or `lscode daemon restart --force` to inspect or switch now.")
+        }
+    } else if !blockers.is_empty() {
+        format!("The background service is still {which}, kept running because {why}. Crews, scheduled tasks and anything added since work the old way until it is restarted: run /daemon, `lscode daemon restart --force`, or `lscode daemon stop` to switch now.")
     } else {
-        format!("The background service is still {which}, kept running because {why}. Crews, scheduled tasks and anything added since work the old way until it is restarted: when that work is done, close LS Code and run  lscode daemon stop  , then open it again.")
+        format!("The background service is still {which}, kept running because {why}. Crews, scheduled tasks and anything added since work the old way until it is restarted: when that work is done, close LS Code and run  lscode daemon stop  (or  lscode daemon restart --force  ), then open it again.")
     };
-    Kept { by_itself, note }
+    Kept { by_itself, daemon_version: service.version.clone(), note }
+}
+
+/// Fetches detailed session/blocker info from a running service, falling back seamlessly to
+/// `Hello::List` when talking to an older daemon (such as 0.56.5) that predates `Hello::Status`.
+async fn query_blockers(lock: &Lock, service: &Answer) -> (Vec<BlockerItem>, usize, usize, bool) {
+    let bg_tasks = tokio::task::spawn_blocking(crate::bgtask::all).await.unwrap_or_default();
+    if let Ok(ToClient::Status(details)) = ask(lock, Hello::Status).await {
+        let blockers = build_blockers(&details.sessions, &bg_tasks, details.at_work, details.non_following_clients, details.clients);
+        let busy = !blockers.is_empty();
+        return (blockers, details.sessions.len(), details.clients, busy);
+    }
+    match ask(lock, Hello::List).await {
+        Ok(ToClient::Sessions(list)) => {
+            let details: Vec<SessionDetail> = list.iter().cloned().map(SessionDetail::from).collect();
+            let attached_total: usize = list.iter().map(|s| s.attached).sum();
+            let blockers = build_blockers(&details, &bg_tasks, 0, 0, attached_total);
+            let busy = in_use(&list) || !blockers.is_empty();
+            (blockers, list.len(), attached_total, busy)
+        }
+        _ => {
+            // Could not query sessions: assume active work rather than silently cutting off an older service.
+            let blockers = build_blockers(&[], &bg_tasks, 0, 0, 0);
+            (blockers, service.sessions, 0, service.sessions > 0 || !bg_tasks.is_empty())
+        }
+    }
 }
 
 /// Makes sure a service of this copy of the program is running and returns how to reach it, with a
@@ -1254,18 +1773,20 @@ async fn ensure(keep: bool) -> Result<(Lock, Option<Kept>)> {
         if !is_stale(&service, crate::copy::id(), crate::copy::replaced_by().is_some()) {
             return Ok((lock, None));
         }
-        let busy = service.sessions > 0
-            && match ask(&lock, Hello::List).await {
-                Ok(ToClient::Sessions(list)) => in_use(&list),
-                // It could not say: assume it is working rather than cut it off.
-                _ => true,
-            };
+        let (blockers, _, _, busy) = if service.sessions > 0 {
+            query_blockers(&lock, &service).await
+        } else {
+            let bg_tasks = tokio::task::spawn_blocking(crate::bgtask::all).await.unwrap_or_default();
+            let blockers = build_blockers(&[], &bg_tasks, 0, 0, 0);
+            let has_bg = !blockers.is_empty();
+            (blockers, 0, 0, has_bg)
+        };
         if keep || busy {
-            return Ok((lock, Some(kept_note(&service, busy))));
+            return Ok((lock, Some(kept_note(&service, busy, &blockers))));
         }
         let _ = ask(&lock, Hello::Stop).await;
         // Give it a moment to let go of its port and files.
-        for _ in 0..20 {
+        for _ in 0..25 {
             tokio::time::sleep(Duration::from_millis(150)).await;
             if running().await.is_none() {
                 break;
@@ -1511,6 +2032,156 @@ pub async fn stop() -> Result<bool> {
     Ok(true)
 }
 
+/// Stops the service and waits up to `timeout` for it to finish flushing and exit cleanly.
+pub async fn stop_and_wait(timeout: Duration) -> Result<bool> {
+    let Some((lock, _)) = running().await else { return Ok(false) };
+    let _ = ask(&lock, Hello::Stop).await;
+    let until = Instant::now() + timeout;
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if running().await.is_none() {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+/// Inspects the running background service and lists every exact session, background task, robot,
+/// or attached terminal/window currently holding it. Works seamlessly against older daemons too.
+pub async fn inspect() -> ServiceStatus {
+    let replaced_local = crate::copy::replaced_by().is_some();
+    let Some((lock, service)) = running().await else {
+        return ServiceStatus {
+            running: false,
+            pid: None,
+            daemon_version: String::new(),
+            binary_version: VERSION.to_string(),
+            stale: false,
+            newer_daemon: false,
+            replaced_on_disk: replaced_local,
+            by_itself: false,
+            blockers: Vec::new(),
+            sessions_total: 0,
+            attached_clients: 0,
+            active_bg_tasks: 0,
+        };
+    };
+    let (blockers, sessions_total, attached_clients, _) = query_blockers(&lock, &service).await;
+    let active_bg_tasks = blockers.iter().filter(|b| b.kind == "bg_task").count();
+    let stale = is_stale(&service, crate::copy::id(), replaced_local);
+    let newer_daemon = crate::update::newer(&service.version, VERSION);
+    ServiceStatus {
+        running: true,
+        pid: Some(lock.pid),
+        daemon_version: service.version,
+        binary_version: VERSION.to_string(),
+        stale,
+        newer_daemon,
+        replaced_on_disk: service.replaced || replaced_local,
+        by_itself: service.replaced,
+        blockers,
+        sessions_total,
+        attached_clients,
+        active_bg_tasks,
+    }
+}
+
+/// Cancels active work in a specific session (or pauses/stops a background task by ID).
+/// Falls back cleanly to `Hello::Attach` + `ToDaemon::Cancel`/`End` on older daemons without `CancelSession`.
+pub async fn stop_session(id: &str, end: bool) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        bail!("Specify a session or background task ID to stop.");
+    }
+    if crate::bgtask::valid_id(id) {
+        let action = if end { "stop" } else { "pause" };
+        match background_rpc(action, serde_json::json!({ "id": id }), false).await {
+            Ok(_) => return Ok(format!("{} background task {id}.", if end { "Stopped" } else { "Paused" })),
+            Err(e) => bail!("{e}"),
+        }
+    }
+    let Some((lock, _)) = running().await else {
+        bail!("The background service is not running.");
+    };
+    match ask(&lock, Hello::CancelSession { id: id.to_string(), end }).await {
+        Ok(ToClient::Done) => Ok(format!("{} session {id}.", if end { "Stopped" } else { "Cancelled active work in" })),
+        Ok(ToClient::Error(e)) => bail!("{e}"),
+        _ => {
+            // Backwards compatibility with older daemons (e.g. 0.56.5) that predate Hello::CancelSession:
+            // attach briefly and send Cancel / End directly.
+            let (mut lines, mut write) = dial(&lock, Hello::Attach { session: Some(id.to_string()) }).await?;
+            let first = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .map_err(|_| anyhow!("The background service did not answer."))??
+                .ok_or_else(|| anyhow!("The background service closed the connection."))?;
+            match serde_json::from_str::<ToClient>(&first)? {
+                ToClient::Attached { .. } => {
+                    let msg = if end { ToDaemon::End } else { ToDaemon::Cancel };
+                    let mut line = serde_json::to_string(&msg)?;
+                    line.push('\n');
+                    write.write_all(line.as_bytes()).await?;
+                    if !end {
+                        let mut detach = serde_json::to_string(&ToDaemon::Detach)?;
+                        detach.push('\n');
+                        let _ = write.write_all(detach.as_bytes()).await;
+                    }
+                    let _ = write.shutdown().await;
+                    Ok(format!("{} session {id}.", if end { "Stopped" } else { "Cancelled active work in" }))
+                }
+                ToClient::Error(e) => bail!("{e}"),
+                _ => bail!("Unexpected response from background service."),
+            }
+        }
+    }
+}
+
+/// Outcome of [`restart`].
+#[derive(Debug)]
+pub enum RestartOutcome {
+    Started { version: String },
+    Switched { from_version: String, to_version: String, stopped_blockers: usize },
+    Blocked { status: ServiceStatus },
+}
+
+/// Restarts the background service cleanly onto `target_exe` (or the current executable).
+/// When `force` is false and active work/terminals are holding the service, returns
+/// [`RestartOutcome::Blocked`] with the exact blocker list instead of interrupting work.
+pub async fn restart(force: bool, target_exe: Option<&std::path::Path>) -> Result<RestartOutcome> {
+    let status = inspect().await;
+    if status.running && !force && !status.blockers.is_empty() {
+        return Ok(RestartOutcome::Blocked { status });
+    }
+    let was_running = status.running;
+    let from_version = status.daemon_version.clone();
+    let stopped_blockers = status.blockers.len();
+    if was_running {
+        let _ = stop_and_wait(Duration::from_secs(8)).await?;
+    }
+    let _ = std::fs::remove_file(lock_path());
+    let exe = match target_exe {
+        Some(p) => p.to_path_buf(),
+        None => crate::update::exe_path().unwrap_or(std::env::current_exe()?),
+    };
+    spawn_service(&exe)?;
+    for attempt in 0..64 {
+        let wait_ms = match attempt {
+            0 => 40,
+            1 => 60,
+            2 => 100,
+            _ => 150,
+        };
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        if let Some((_, ans)) = running().await {
+            return Ok(if was_running {
+                RestartOutcome::Switched { from_version, to_version: ans.version, stopped_blockers }
+            } else {
+                RestartOutcome::Started { version: ans.version }
+            });
+        }
+    }
+    bail!("The background service did not start after restart.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,14 +2267,36 @@ mod tests {
         assert!(!is_stale(&a("9.9.9", "new", false), "me", false), "never downgrade a newer running service from an older copy");
 
         // A service that can hand over by itself is not something the user has to do anything about.
-        let by_itself = kept_note(&a(VERSION, "old", true), true);
+        let by_itself = kept_note(&a(VERSION, "old", true), true, &[]);
         assert!(by_itself.by_itself && by_itself.note.contains("by itself") && !by_itself.note.contains("daemon stop"));
-        let by_hand = kept_note(&a("0.1.2", "", false), true);
+        let by_hand = kept_note(&a("0.1.2", "", false), true, &[]);
         assert!(!by_hand.by_itself && by_hand.note.contains("lscode daemon stop") && by_hand.note.contains("LS Code 0.1.2"));
-        let elsewhere = kept_note(&a("0.1.2", "its-own", false), true);
+        let elsewhere = kept_note(&a("0.1.2", "its-own", false), true, &[]);
         assert!(!elsewhere.by_itself, "a service whose own file was not replaced will not hand over, whatever version it is");
-        let same_number = kept_note(&a(VERSION, "", false), false);
+        let same_number = kept_note(&a(VERSION, "", false), false, &[]);
         assert!(!same_number.by_itself && same_number.note.contains("from before the update") && same_number.note.contains("the session you opened lives in it"));
+
+        // When exact blockers are known, kept_note names them explicitly so users see what is holding handover.
+        let s = SessionDetail {
+            id: "s1234567".into(),
+            cwd: "/home/ubuntu/myproj".into(),
+            title: "Dnox.io".into(),
+            busy: true,
+            waiting: false,
+            attached: 1,
+            idle_secs: 4,
+            robot: false,
+            saved: String::new(),
+            repeating: true,
+            jobs: vec!["npm run dev".into()],
+            timers: 1,
+        };
+        let blockers = build_blockers(&[s], &[], 0, 1, 1);
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].kind, "session_busy");
+        assert!(blockers[0].label.contains("Dnox.io") && blockers[0].detail.contains("working") && blockers[0].detail.contains("repeat loop") && blockers[0].detail.contains("1 background command"));
+        let detailed = kept_note(&a("0.56.5", "old", true), true, &blockers);
+        assert!(detailed.note.contains("Dnox.io") && detailed.note.contains("lscode daemon restart --force") && detailed.note.contains("by itself"));
     }
 
     #[test]
@@ -1797,5 +2490,85 @@ mod tests {
         assert!(matches!(&first.hello, Hello::Background { action, payload } if action == "pause" && payload["id"] == "bg0123abcd"));
         let said = serde_json::to_value(ToClient::Background { ok: false, data: serde_json::Value::Null, error: Some("no".into()) }).unwrap();
         assert_eq!(said, serde_json::json!({ "background": { "ok": false, "data": null, "error": "no" } }));
+        // Status & CancelSession survive the wire too.
+        let st: First = serde_json::from_str(r#"{"token":"t","version":"1","op":"status"}"#).unwrap();
+        assert!(matches!(st.hello, Hello::Status));
+        let cn: First = serde_json::from_str(r#"{"token":"t","version":"1","op":"cancel_session","id":"s1","end":true}"#).unwrap();
+        assert!(matches!(cn.hello, Hello::CancelSession { id, end: true } if id == "s1"));
+    }
+
+    #[test]
+    fn build_blockers_separates_idle_sessions_from_active_work_bg_tasks_and_robots() {
+        let idle = SessionDetail {
+            id: "idle0001".into(),
+            cwd: "/home/ubuntu/old".into(),
+            title: "Finished chat".into(),
+            busy: false,
+            waiting: false,
+            attached: 0,
+            idle_secs: 300,
+            robot: false,
+            saved: "hist1".into(),
+            repeating: false,
+            jobs: Vec::new(),
+            timers: 0,
+        };
+        let bg_sess = SessionDetail {
+            id: "livebg01".into(),
+            cwd: "/home/ubuntu/app".into(),
+            title: "Build release".into(),
+            busy: true,
+            waiting: false,
+            attached: 0,
+            idle_secs: 2,
+            robot: false,
+            saved: "hist2".into(),
+            repeating: false,
+            jobs: Vec::new(),
+            timers: 0,
+        };
+        let robot = SessionDetail {
+            id: "rob00001".into(),
+            cwd: "/home/ubuntu/lab".into(),
+            title: "QA Verifier".into(),
+            busy: true,
+            waiting: false,
+            attached: 0,
+            idle_secs: 1,
+            robot: true,
+            saved: String::new(),
+            repeating: false,
+            jobs: Vec::new(),
+            timers: 0,
+        };
+        let bg_task = crate::bgtask::Task {
+            id: "bg1234abcd".into(),
+            start: crate::bgtask::Start {
+                cwd: PathBuf::from("/home/ubuntu/app"),
+                task: "Run nightly checks".into(),
+                ..Default::default()
+            },
+            state: crate::bgtask::State::Running,
+            note: String::new(),
+            created: 1,
+            updated: 2,
+            deadline: None,
+            owner: "1-abc".into(),
+            live: "livebg01".into(),
+            saved: "hist2".into(),
+            recoveries: 0,
+            turns: 1,
+            cost_usd: 0.0,
+            busy: true,
+            waiting: false,
+        };
+        let blockers = build_blockers(&[idle, bg_sess, robot], &[bg_task], 1, 0, 0);
+        assert_eq!(blockers.len(), 2, "idle unattached session is excluded; bg_task + robot are listed");
+        assert_eq!(blockers[0].kind, "bg_task");
+        assert_eq!(blockers[0].id, "bg1234abcd");
+        assert!(blockers[0].label.contains("Run nightly checks"));
+        assert_eq!(blockers[1].kind, "robot");
+        assert_eq!(blockers[1].id, "rob00001");
+        assert!(blockers[1].label.contains("QA Verifier"));
     }
 }

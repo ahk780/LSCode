@@ -6,8 +6,24 @@
 
 use std::path::{Path, PathBuf};
 
+/// Windows protocol URI that opens LS Code directly inside the Microsoft Store app.
+pub const STORE_URI: &str = "ms-windows-store://pdp/?ProductId=9N17VM1CXMHM";
+/// Web fallback URL for LS Code on the Microsoft Store.
+pub const STORE_WEB_URL: &str = "https://apps.microsoft.com/detail/9N17VM1CXMHM";
+
 /// What `lscode update` and `/update` say in the Store copy.
-pub const UPDATE_NOTE: &str = "This copy of LS Code came from the Microsoft Store, which keeps it up to date. To get an update now, open Microsoft Store, go to Downloads and choose \"Check for updates\".";
+pub const UPDATE_NOTE: &str = "This copy of LS Code came from the Microsoft Store, which keeps it up to date. Open Microsoft Store (https://apps.microsoft.com/detail/9N17VM1CXMHM) or go to Downloads and choose \"Check for updates\".";
+
+/// Opens LS Code's listing in the Microsoft Store app, falling back to the Store web page.
+pub fn open_store() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        if open::that(STORE_URI).is_ok() {
+            return Ok(());
+        }
+    }
+    open::that(STORE_WEB_URL).map_err(|e| anyhow::anyhow!("Could not open Microsoft Store: {e}"))
+}
 
 /// Whether this program is running as a Store (packaged) install.
 #[cfg(windows)]

@@ -1088,6 +1088,11 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             *PROJECT.lock().unwrap() = Some(cwd.clone());
             page.send(json!({ "t": "reset" }));
             let tp = team_payload(&startup);
+            let boot_latest = crate::update::pick_latest(
+                startup.remote.latest_version.as_deref(),
+                crate::update::cached_latest_version().as_deref(),
+            );
+            let boot_source = serde_json::to_value(crate::update::install_source()).unwrap_or(Value::Null);
             page.send(json!({
                 "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION,
                 "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
@@ -1095,6 +1100,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                 "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"],
                 "models": desktop_models(&startup.models), "settings": settings.session_part(), "cwd": cwd.display().to_string(),
                 "proxy": crate::settings::proxy_address().is_some(), "replaying": live.replaying, "store": crate::store::packaged(),
+                "latest_version": boot_latest, "install_source": boot_source,
             }));
             if !told_installer {
                 told_installer = true;
@@ -1110,11 +1116,35 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             if let Some(code) = restarted.take() {
                 page.send(json!({ "t": "recovered", "code": code }));
             }
-            // A service from before the update that cannot hand over by itself: the user is offered
-            // to restart it, since crews and scheduled tasks work the old way until then.
-            if live.kept.as_ref().is_some_and(|k| !k.by_itself) && !told_old_service {
-                told_old_service = true;
-                page.send(json!({ "t": "service_old" }));
+            // Background release & daemon status check (non-blocking): informs both Store and direct
+            // installs of newer releases, staged updates, and exact tasks holding an older daemon.
+            {
+                let page_bg = page.clone();
+                let remote_latest = startup.remote.latest_version.clone();
+                let cur_sess = live.session.clone();
+                let should_prompt_old = live.kept.as_ref().is_some_and(|k| !k.by_itself) && !told_old_service;
+                if should_prompt_old {
+                    told_old_service = true;
+                }
+                tokio::spawn(async move {
+                    let (latest, status) = tokio::join!(
+                        crate::update::latest_version_hint(remote_latest.as_deref()),
+                        crate::daemon::inspect()
+                    );
+                    let source = serde_json::to_value(crate::update::install_source()).unwrap_or(Value::Null);
+                    page_bg.send(json!({
+                        "t": "update_info",
+                        "latest_version": latest,
+                        "install_source": source,
+                        "checked": false,
+                    }));
+                    page_bg.send(json!({
+                        "t": "service_status",
+                        "data": status,
+                        "current_session": cur_sess,
+                        "open_modal": should_prompt_old,
+                    }));
+                });
             }
             // Which saved conversation is on screen, for opening it again after the service moved.
             let mut saved = String::new();
@@ -1410,20 +1440,195 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             // The window says the page's process ended and it has started the page again.
                             // The fresh page announces itself next ("ready") and is told then.
                             "display_restarted" => restarted = Some(msg["code"].as_i64().unwrap_or(0)),
+                            // Inspect exact tasks/sessions holding the background service.
+                            "service_status" => {
+                                let page_c = page.clone();
+                                let cur_sess = live.session.clone();
+                                let open_modal = msg["open_modal"].as_bool().unwrap_or(false);
+                                tokio::spawn(async move {
+                                    let status = crate::daemon::inspect().await;
+                                    page_c.send(json!({
+                                        "t": "service_status",
+                                        "data": status,
+                                        "current_session": cur_sess,
+                                        "open_modal": open_modal,
+                                    }));
+                                });
+                            }
+                            // Stop or cancel a single blocking session or background task by ID.
+                            "service_stop_blocker" => {
+                                let id = msg["id"].as_str().unwrap_or("").trim().to_string();
+                                let end = msg["end"].as_bool().unwrap_or(true);
+                                let cur_sess = live.session.clone();
+                                if !id.is_empty() && cur_sess.as_deref() == Some(id.as_str()) {
+                                    live.handle.cancel();
+                                    let page_c = page.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(350)).await;
+                                        let status = crate::daemon::inspect().await;
+                                        page_c.send(json!({
+                                            "t": "service_status",
+                                            "data": status,
+                                            "current_session": cur_sess,
+                                        }));
+                                        page_c.toast("Stopped the active task in this window.");
+                                    });
+                                } else if !id.is_empty() {
+                                    let page_c = page.clone();
+                                    tokio::spawn(async move {
+                                        match crate::daemon::stop_session(&id, end).await {
+                                            Ok(said) => page_c.toast(said),
+                                            Err(e) => page_c.send(json!({ "t": "toast", "text": format!("Could not stop {id}: {e}"), "ms": 6000, "bad": true })),
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        let status = crate::daemon::inspect().await;
+                                        page_c.send(json!({
+                                            "t": "service_status",
+                                            "data": status,
+                                            "current_session": cur_sess,
+                                        }));
+                                    });
+                                }
+                            }
+                            // Check live for a newer published release + current install source + daemon status.
+                            "check_update" => {
+                                let page_c = page.clone();
+                                let remote_latest = startup.remote.latest_version.clone();
+                                let cur_sess = live.session.clone();
+                                tokio::spawn(async move {
+                                    let (latest, status) = tokio::join!(
+                                        crate::update::check_latest_fresh(remote_latest.as_deref()),
+                                        crate::daemon::inspect()
+                                    );
+                                    let source = serde_json::to_value(crate::update::install_source()).unwrap_or(Value::Null);
+                                    page_c.send(json!({
+                                        "t": "update_info",
+                                        "latest_version": latest,
+                                        "install_source": source,
+                                        "checked": true,
+                                    }));
+                                    page_c.send(json!({
+                                        "t": "service_status",
+                                        "data": status,
+                                        "current_session": cur_sess,
+                                    }));
+                                });
+                            }
+                            // Open Microsoft Store (for Store installs) or the release download page (for direct installs).
+                            "open_update_url" => {
+                                let preferred = msg["url"].as_str().map(str::to_string);
+                                let page_c = page.clone();
+                                let is_store = crate::store::packaged();
+                                tokio::spawn(async move {
+                                    match tokio::task::spawn_blocking(move || crate::update::open_update_page(preferred.as_deref())).await {
+                                        Ok(Ok(url)) => {
+                                            let note = if is_store {
+                                                "Opened Microsoft Store for LS Code.".to_string()
+                                            } else {
+                                                format!("Opened {url}")
+                                            };
+                                            page_c.toast(note);
+                                        }
+                                        Ok(Err(e)) => page_c.send(json!({ "t": "toast", "text": format!("{e}"), "ms": 6000, "bad": true })),
+                                        Err(_) => {}
+                                    }
+                                });
+                            }
+                            // Run LS Code's signed in-place update from the UI and automatically hand over the daemon when idle.
+                            "install_update" => {
+                                let page_c = page.clone();
+                                let download_base = startup.remote.download_base.clone();
+                                let force_switch = msg["force"].as_bool().unwrap_or(false);
+                                let cur_sess = live.session.clone();
+                                tokio::spawn(async move {
+                                    if crate::store::packaged() {
+                                        let _ = tokio::task::spawn_blocking(crate::store::open_store).await;
+                                        page_c.send(json!({
+                                            "t": "update_install_result",
+                                            "ok": true,
+                                            "status": "store",
+                                            "message": crate::store::UPDATE_NOTE,
+                                        }));
+                                        return;
+                                    }
+                                    match crate::update::run(download_base.as_deref(), None).await {
+                                        Ok(crate::update::Outcome::Current) => {
+                                            let status = crate::daemon::inspect().await;
+                                            let source = serde_json::to_value(crate::update::install_source()).unwrap_or(Value::Null);
+                                            page_c.send(json!({
+                                                "t": "update_install_result",
+                                                "ok": true,
+                                                "status": "current",
+                                                "message": format!("You already have the newest LS Code ({VERSION})."),
+                                                "service": status,
+                                                "install_source": source,
+                                                "current_session": cur_sess,
+                                            }));
+                                        }
+                                        Ok(crate::update::Outcome::Updated { path }) => {
+                                            let version = crate::update::version_label(&path).trim().to_string();
+                                            let switched = match crate::daemon::restart(force_switch, Some(&path)).await {
+                                                Ok(crate::daemon::RestartOutcome::Switched { .. } | crate::daemon::RestartOutcome::Started { .. }) => true,
+                                                _ => false,
+                                            };
+                                            let status = crate::daemon::inspect().await;
+                                            let source = serde_json::to_value(crate::update::install_source()).unwrap_or(Value::Null);
+                                            let msg_text = if switched {
+                                                format!("LS Code {version} is installed and the background service switched automatically. Reopen LS Code Window to use the updated interface.")
+                                            } else if !status.blockers.is_empty() {
+                                                format!("LS Code {version} is installed. {} active item(s) are holding the background service — stop them below or reopen LS Code when ready.", status.blockers.len())
+                                            } else {
+                                                format!("LS Code {version} is installed. Reopen LS Code Window to use it.")
+                                            };
+                                            page_c.send(json!({
+                                                "t": "update_install_result",
+                                                "ok": true,
+                                                "status": "updated",
+                                                "version": version,
+                                                "switched": switched,
+                                                "message": msg_text,
+                                                "service": status,
+                                                "install_source": source,
+                                                "current_session": cur_sess,
+                                            }));
+                                        }
+                                        Err(e) => {
+                                            page_c.send(json!({
+                                                "t": "update_install_result",
+                                                "ok": false,
+                                                "status": "error",
+                                                "message": format!("{e}"),
+                                                "releases_url": crate::update::RELEASES_URL,
+                                            }));
+                                        }
+                                    }
+                                });
+                            }
                             // The user chose to restart a background service left from before an update.
-                            // Everything in it stops; what is on screen is saved and opened again.
+                            // Everything in it stops cleanly; what is on screen is saved and opened again.
                             "service_restart" => {
-                                if busy {
+                                let force = msg["force"].as_bool().unwrap_or(false);
+                                if busy && !force {
                                     // Not now, then: it is offered again with the next conversation.
                                     told_old_service = false;
-                                    page.toast("Stop the running task first, or wait for it to finish.");
+                                    page.toast("Stop the running task first, or click \"Stop all & switch now\".");
                                 } else {
+                                    if busy {
+                                        live.handle.cancel();
+                                    }
                                     resume_next = Some(saved.clone()).filter(|id| !id.is_empty() && crate::history::stamp(id).is_some());
-                                    let _ = crate::daemon::stop().await;
-                                    // It lets go of its port and its files before the new one is started.
-                                    tokio::time::sleep(Duration::from_millis(600)).await;
-                                    page.send(json!({ "t": "toast", "ms": 6000, "text": "The background service was restarted and is the updated one now." }));
-                                    continue 'session;
+                                    if crate::copy::replaced_by().is_some() {
+                                        let exe = crate::update::exe_path();
+                                        let _ = crate::daemon::restart(true, exe.as_deref()).await;
+                                        page.send(json!({ "t": "toast", "ms": 7000, "text": "The background service switched to the updated copy. Reopen LS Code Window to use the updated interface." }));
+                                        let status = crate::daemon::inspect().await;
+                                        page.send(json!({ "t": "service_status", "data": status, "current_session": live.session }));
+                                    } else {
+                                        let _ = crate::daemon::stop_and_wait(Duration::from_secs(8)).await;
+                                        told_old_service = false;
+                                        page.send(json!({ "t": "toast", "ms": 6000, "text": format!("The background service was restarted and is now LS Code {VERSION}.") }));
+                                        continue 'session;
+                                    }
                                 }
                             }
                             // The page was loaded afresh and has forgotten everything. A session in the background
@@ -1438,7 +1643,12 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     *last_sessions.lock().unwrap() = None;
                                     *last_crews.lock().unwrap() = None;
                                     let tp = team_payload(&startup);
-                                    page.send(json!({ "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "team": tp["team"], "teams": tp["teams"], "can_create_team": tp["can_create_team"], "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"], "models": desktop_models(&startup.models), "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged() }));
+                                    let boot_latest = crate::update::pick_latest(
+                                        startup.remote.latest_version.as_deref(),
+                                        crate::update::cached_latest_version().as_deref(),
+                                    );
+                                    let boot_source = serde_json::to_value(crate::update::install_source()).unwrap_or(Value::Null);
+                                    page.send(json!({ "t": "boot", "ready": true, "signedIn": startup.signed_in, "version": VERSION, "email": startup.remote.account.email, "plan": startup.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "team": tp["team"], "teams": tp["teams"], "can_create_team": tp["can_create_team"], "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"], "models": desktop_models(&startup.models), "settings": settings.session_part(), "cwd": cwd.display().to_string(), "proxy": crate::settings::proxy_address().is_some(), "replaying": false, "store": crate::store::packaged(), "latest_version": boot_latest, "install_source": boot_source }));
                                     if let Some(code) = restarted.take() {
                                         page.send(json!({ "t": "recovered", "code": code }));
                                     }

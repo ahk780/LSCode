@@ -203,6 +203,22 @@ pub fn managed() -> bool {
     !id.is_empty() && own_folder().and_then(|f| core::read(&f)).and_then(|s| s.active).is_some_and(|a| a.mark == id)
 }
 
+/// If a verified build is already staged as `lscode.next` in this install folder waiting for the
+/// next launch, returns its version string (e.g. `"0.58.1"`).
+pub fn staged_version() -> Option<String> {
+    let f = own_folder()?;
+    if !f.next().is_file() {
+        return None;
+    }
+    let st = core::read(&f)?;
+    let build = st.staged?;
+    if build.version.trim().is_empty() {
+        Some("new build".to_string())
+    } else {
+        Some(build.version)
+    }
+}
+
 /// Called once a window of this copy is up (its page is ready and a session opened): the install
 /// folder's record is told, so that the launcher keeps the new copy (see `install_core::watch`).
 pub fn confirm_running() {

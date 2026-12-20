@@ -244,7 +244,14 @@ enum Sub {
         target: Option<String>,
     },
     /// Install the newest version of LS Code.
-    Update,
+    Update {
+        /// Also stop any active tasks holding an older background service and switch to the new version immediately.
+        #[arg(long, alias = "restart")]
+        force: bool,
+        /// Open the Microsoft Store or release download page in your browser.
+        #[arg(long)]
+        open: bool,
+    },
     /// List the sessions that are running in the background.
     Sessions,
     /// Check a project's interface code against LS Code's design rules. Changes nothing.
@@ -293,8 +300,16 @@ enum Sub {
     /// The background service that keeps sessions running. Started automatically.
     #[command(hide = true)]
     Daemon {
-        /// "stop" ends the service and every session in it.
+        /// Action: status, restart, cancel, or stop (omit to run the service).
         action: Option<String>,
+        /// Target session or background task ID (or "all") for `cancel`.
+        target: Option<String>,
+        /// Stop active tasks/sessions so the service can restart or end immediately.
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON (for `status`).
+        #[arg(long)]
+        json: bool,
     },
     /// Crews: robots that keep working by themselves. Without an action: how they are doing.
     /// Actions: start, stop, ok (approve what waits for you), remove; each followed by the crew's name.
@@ -1439,7 +1454,7 @@ async fn run() -> Result<()> {
         Some(Sub::Channels { action }) => run_channels(action).await,
         Some(Sub::Marketplace { action }) => run_marketplace(action).await,
         Some(Sub::Mcp { action }) => run_mcp(action).await,
-        Some(Sub::Daemon { action }) => run_daemon(action).await,
+        Some(Sub::Daemon { action, target, force, json }) => run_daemon(action, target, force, json).await,
         Some(Sub::Crew { action, name }) => run_crew(action, name).await,
         Some(Sub::CrewBoard { crew, robot, json }) => {
             let raw = if json.trim() == "-" {
@@ -1475,7 +1490,7 @@ async fn run() -> Result<()> {
         Some(Sub::Hooks { action, json }) => run_hooks_cli(action.as_deref(), json),
         Some(Sub::Completions { shell }) => run_completions(&shell),
         Some(Sub::Attach { id }) => Box::pin(tui::run(Settings::for_new_session(), std::env::current_dir()?, Some(id), tui::Open::Fresh, None)).await,
-        Some(Sub::Update) => run_update().await,
+        Some(Sub::Update { force, open }) => run_update(force, open).await,
         Some(Sub::Acp { action }) => run_acp(action).await,
         Some(Sub::App) => {
             #[cfg(windows)]
@@ -3015,16 +3030,82 @@ fn run_mcp(action: McpAction) -> BoxFut {
 }
 
 #[inline(never)]
-fn run_daemon(action: Option<String>) -> BoxFut {
+fn run_daemon(action: Option<String>, target: Option<String>, force: bool, json: bool) -> BoxFut {
     Box::pin(async move {
-            match action.as_deref() {
-                None => daemon::serve().await,
-                Some("stop") => {
-                    println!("{}", if daemon::stop().await? { "The background service and its sessions are stopped." } else { "The background service is not running." });
-                    Ok(())
+        match action.as_deref() {
+            None => daemon::serve().await,
+            Some("status") => {
+                let status = daemon::inspect().await;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!("{}", daemon::format_status_text(&status));
                 }
-                Some(other) => bail!("Unknown action \"{other}\". Use: lscode daemon stop"),
+                Ok(())
             }
+            Some("stop") => {
+                let before = daemon::inspect().await;
+                let stopped = daemon::stop_and_wait(std::time::Duration::from_secs(8)).await?;
+                if !stopped {
+                    println!("The background service is not running.");
+                } else if before.blockers.is_empty() {
+                    println!("The background service and its sessions are stopped.");
+                } else {
+                    println!(
+                        "The background service is stopped ({} active item{} paused/cancelled).",
+                        before.blockers.len(),
+                        if before.blockers.len() == 1 { "" } else { "s" }
+                    );
+                }
+                Ok(())
+            }
+            Some("restart") => {
+                match daemon::restart(force, None).await? {
+                    daemon::RestartOutcome::Started { version } => {
+                        println!("Started the background service (LS Code {version}).");
+                    }
+                    daemon::RestartOutcome::Switched { from_version, to_version, stopped_blockers } => {
+                        if stopped_blockers > 0 {
+                            println!(
+                                "Switched background service from LS Code {from_version} to LS Code {to_version} ({stopped_blockers} active item{} stopped/paused).",
+                                if stopped_blockers == 1 { "" } else { "s" }
+                            );
+                        } else {
+                            println!("Switched background service from LS Code {from_version} to LS Code {to_version}.");
+                        }
+                    }
+                    daemon::RestartOutcome::Blocked { status } => {
+                        println!("{}", daemon::format_status_text(&status));
+                        println!("\nNothing was interrupted. Pass --force to stop those tasks and switch now:\n  lscode daemon restart --force");
+                    }
+                }
+                Ok(())
+            }
+            Some("cancel") => {
+                let Some(id) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    bail!("Give a session/task ID or \"all\". See active items with: lscode daemon status");
+                };
+                if id.eq_ignore_ascii_case("all") {
+                    let status = daemon::inspect().await;
+                    let stoppable: Vec<_> = status.blockers.iter().filter(|b| b.stoppable && !b.id.is_empty()).collect();
+                    if stoppable.is_empty() {
+                        println!("No stoppable sessions or background tasks are currently running.");
+                        return Ok(());
+                    }
+                    for b in stoppable {
+                        match daemon::stop_session(&b.id, force).await {
+                            Ok(msg) => println!("{msg}"),
+                            Err(e) => eprintln!("Could not stop {}: {e}", b.id),
+                        }
+                    }
+                    return Ok(());
+                }
+                let msg = daemon::stop_session(id, force).await?;
+                println!("{msg}");
+                Ok(())
+            }
+            Some(other) => bail!("Unknown action \"{other}\". Use: lscode daemon status | restart [--force] | cancel <id|all> | stop"),
+        }
     })
 }
 
@@ -3552,7 +3633,7 @@ fn run_hooks_cli(action: Option<&str>, as_json: bool) -> Result<()> {
 }
 
 fn run_completions(shell: &str) -> Result<()> {
-    let cmds = "app acp attach channels completions crew design-check doctor help hooks instructions isolate local login logout lsp marketplace mcp mcp-serve memory plugins prompt-size providers reference rules schedule search serve sessions skills sound stats subscriptions team tool update whoami workflows";
+    let cmds = "app acp attach bg channels completions crew daemon design-check doctor help hooks instructions install isolate local login logout lsp marketplace mcp mcp-serve memory plugins prompt-size providers reference rules schedule search serve sessions skills sound stats subscriptions team tool update whoami workflows";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => println!("_lscode_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _lscode_completions lscode"),
         "zsh" => println!("#compdef lscode\n_lscode() {{\n  local -a cmds\n  cmds=({cmds})\n  _describe 'command' cmds\n}}\ncompdef _lscode lscode"),
@@ -3571,26 +3652,82 @@ fn run_completions(shell: &str) -> Result<()> {
 }
 
 #[inline(never)]
-fn run_update() -> BoxFut {
+fn run_update(force: bool, open_page: bool) -> BoxFut {
     Box::pin(async move {
-            if store::packaged() {
-                println!("{}", store::UPDATE_NOTE);
-                return Ok(());
-            }
-            // The server may name a different download address; not being signed in is no obstacle.
-            let remote = match auth::load_token() {
-                Some(t) => Api::new(Some(t))?.config().await.ok(),
-                None => None,
-            };
-            println!("Checking for a newer LS Code (you have {})...", api::VERSION);
-            match update::run(remote.as_ref().and_then(|r| r.download_base.as_deref()), None).await? {
-                update::Outcome::Current => println!("You already have the newest version."),
-                update::Outcome::Updated { path } => {
-                    let version = update::version_label(&path);
-                    println!("Updated LS Code{version} at {}. Start lscode again to use it.", path.display());
+        if store::packaged() {
+            println!("{}", store::UPDATE_NOTE);
+            if open_page || std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                match store::open_store() {
+                    Ok(()) => println!("Opened Microsoft Store for LS Code ({}).", store::STORE_WEB_URL),
+                    Err(_) => println!("Open Microsoft Store at: {}", store::STORE_WEB_URL),
                 }
             }
-            Ok(())
+            return Ok(());
+        }
+        if open_page {
+            let url = update::open_update_page(None)?;
+            println!("Opened release page: {url}");
+            return Ok(());
+        }
+        // The server may name a different download address; not being signed in is no obstacle.
+        let remote = match auth::load_token() {
+            Some(t) => Api::new(Some(t))?.config().await.ok(),
+            None => None,
+        };
+        println!("Checking for a newer LS Code (you have {})...", api::VERSION);
+        match update::run(remote.as_ref().and_then(|r| r.download_base.as_deref()), None).await? {
+            update::Outcome::Current => {
+                println!("You already have the newest version ({}).", api::VERSION);
+                let status = daemon::inspect().await;
+                if status.running && status.stale {
+                    match daemon::restart(force, None).await {
+                        Ok(daemon::RestartOutcome::Switched { from_version, to_version, stopped_blockers }) => {
+                            println!(
+                                "Switched background service from LS Code {from_version} to LS Code {to_version}{}.",
+                                if stopped_blockers > 0 { format!(" ({stopped_blockers} active item(s) stopped/paused)") } else { String::new() }
+                            );
+                        }
+                        Ok(daemon::RestartOutcome::Blocked { status }) => {
+                            println!("\n{}", daemon::format_status_text(&status));
+                            println!("\nRun  lscode daemon restart --force  (or  lscode update --force  ) to stop those tasks and switch now.");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            update::Outcome::Updated { path } => {
+                let version = update::version_label(&path);
+                println!("Updated LS Code{version} at {}.", path.display());
+                let status = daemon::inspect().await;
+                if status.running {
+                    match daemon::restart(force, Some(&path)).await {
+                        Ok(daemon::RestartOutcome::Switched { from_version, to_version, stopped_blockers }) => {
+                            println!(
+                                "Background service automatically switched from LS Code {from_version} to LS Code {to_version}{}.",
+                                if stopped_blockers > 0 { format!(" ({stopped_blockers} active item(s) stopped/paused)") } else { String::new() }
+                            );
+                        }
+                        Ok(daemon::RestartOutcome::Started { version: v }) => {
+                            println!("Background service started (LS Code {v}).");
+                        }
+                        Ok(daemon::RestartOutcome::Blocked { status }) => {
+                            println!("\nThe older background service (LS Code {}) was kept running so active work is not interrupted:", status.daemon_version);
+                            for b in &status.blockers {
+                                let detail = if b.detail.is_empty() { String::new() } else { format!(" — {}", b.detail) };
+                                println!("  • {}{detail}", b.label);
+                            }
+                            println!("Run  lscode daemon restart --force  (or  lscode update --force  ) to stop those tasks and switch now.");
+                        }
+                        Err(e) => {
+                            println!("Start lscode again to use the new version (background service handover deferred: {e}).");
+                        }
+                    }
+                } else {
+                    println!("Start lscode again to use it.");
+                }
+            }
+        }
+        Ok(())
     })
 }
 

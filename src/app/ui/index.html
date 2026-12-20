@@ -58,6 +58,7 @@
       <input id="find" class="find" type="search" placeholder="Search conversations" aria-label="Search conversations" autocomplete="off">
       <nav id="sessions" class="sessions"></nav>
       <div class="side-foot">
+        <button id="update-btn" class="update-pill" type="button" hidden></button>
         <div class="foot-row" id="foot-row">
           <button id="open-settings" class="foot-btn" title="Settings (Ctrl+,)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.600 1.800h2.800l.400 1.700 1.200.700 1.700-.500 1.400 2.400-1.300 1.200v1.400l1.300 1.200-1.400 2.400-1.700-.500-1.200.700-.400 1.700H6.600l-.400-1.700-1.200-.700-1.700.500-1.400-2.400 1.300-1.200V7.300L1.900 6.100l1.400-2.400 1.700.500 1.200-.700z"/><circle cx="8" cy="8" r="2.100"/></svg><span>Settings</span></button>
         </div>
@@ -76,6 +77,7 @@
           <button id="ws-inspector-btn" class="icon-btn ws-btn" title="Workspace inspector: Changes, Files, Checkpoints (Ctrl+Shift+D)" aria-label="Workspace inspector" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M10 2.5v11"/></svg></button>
         </div>
         <div class="top-controls">
+          <button id="top-update-btn" class="top-update-pill" type="button" hidden></button>
           <button id="ws-find-btn" class="icon-btn ws-btn" title="Find in conversation (Ctrl+F)" aria-label="Find in conversation"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg></button>
           <button id="ws-palette-btn" class="icon-btn ws-btn" title="Command palette (Ctrl+K)" aria-label="Command palette"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5L6.5 8 3 11.5M8.5 11.5h4.5"/></svg></button>
           <div class="select" id="more"><button class="select-btn dots" aria-haspopup="menu" aria-label="More" title="More"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.6"/></svg></button><div class="menu wide" role="menu" hidden></div></div>
@@ -91,6 +93,14 @@
       </div>
 
       <div id="attention" class="attention" hidden role="alert"><i class="dot"></i><span id="attention-text"></span><button id="attention-close" aria-label="Dismiss">×</button></div>
+      <div id="service-banner" class="service-banner" hidden role="status">
+        <i class="sb-dot" aria-hidden="true"></i>
+        <span id="service-banner-text" class="sb-text"></span>
+        <div class="sb-actions">
+          <button id="service-banner-inspect" class="btn small primary" type="button">Inspect &amp; switch</button>
+          <button id="service-banner-close" class="icon-btn sb-close" type="button" aria-label="Dismiss">×</button>
+        </div>
+      </div>
 
       <div id="scroll" tabindex="-1">
         <div id="feed" aria-live="polite"></div>
