@@ -206,9 +206,14 @@ def main():
     if build.returncode:
         raise RuntimeError(build.stderr + build.stdout[-4000:])
     libs = {}
+    linked_paths = set()
     test = None
     for raw in build.stdout.splitlines():
         artifact = json.loads(raw)
+        if artifact.get("reason") == "build-script-executed":
+            for lp in artifact.get("linked_paths") or []:
+                linked_paths.add(lp)
+            continue
         if artifact.get("reason") != "compiler-artifact":
             continue
         name = artifact["target"]["name"]
@@ -231,7 +236,13 @@ def main():
         source = folder / "host.rs"
         source.write_text(host, encoding="utf-8")
         exe = folder / "host.exe"
-        command = ["rustc", "--edition", "2024", "-C", "debug-assertions=no", "-L", f"dependency={test.parent}", str(source), "-o", str(exe)]
+        dep_dirs = {str(test.parent)} | {str(Path(lib).parent) for lib in libs.values()}
+        command = ["rustc", "--edition", "2024", "-C", "debug-assertions=no"]
+        for d in sorted(dep_dirs):
+            command += ["-L", f"dependency={d}"]
+        for lp in sorted(linked_paths):
+            command += ["-L", lp]
+        command += [str(source), "-o", str(exe)]
         for name, lib in libs.items():
             command += ["--extern", f"{name}={lib}"]
         subprocess.run(command, check=True, cwd=folder)

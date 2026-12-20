@@ -374,10 +374,29 @@ async fn proposed(tree: &Tree, project: &Path, files: &[String]) -> Result<(Chan
             return Err(format!("The worker removed {file}. Only edits and new files are permitted."));
         }
     }
+    let normalize = |p: &Path| -> String {
+        let mut cur = p.to_path_buf();
+        let mut tail = Vec::new();
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else { break };
+            tail.push(name.to_os_string());
+            if !cur.pop() {
+                break;
+            }
+        }
+        let mut resolved = std::fs::canonicalize(&cur).unwrap_or(cur);
+        for part in tail.into_iter().rev() {
+            resolved.push(part);
+        }
+        let s = resolved.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    };
     let changes = tree.changes().await?;
     let mut changed = Vec::new();
     for path in tree.project_paths(&changes) {
-        let Some(file) = files.iter().find(|file| project.join(file) == path) else {
+        let want = normalize(&path);
+        let Some(file) = files.iter().find(|file| normalize(&project.join(file)) == want) else {
             return Err(format!("The patch includes an unassigned file: {}.", path.display()));
         };
         changed.push(file.clone());

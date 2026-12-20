@@ -381,7 +381,9 @@ pub(crate) fn without_cd_to_project(cwd: &Path, command: &str) -> Option<String>
             None => break,
         };
         // A folder the shell would work out for itself is not judged here.
-        if folder.is_empty() || folder.contains(['$', '`', '%', '*', '?', '(', ')', '~', '<', '>']) {
+        // Note: on Windows, 8.3 short paths like `C:\Users\RUNNER~1\...` legitimately contain `~`
+        // inside a path segment, whereas shell tilde-expansion only applies to a leading `~`.
+        if folder.is_empty() || folder.starts_with('~') || folder.contains(['$', '`', '%', '*', '?', '(', ')', '<', '>']) {
             break;
         }
         let tail = tail.trim_start();
@@ -397,8 +399,9 @@ pub(crate) fn without_cd_to_project(cwd: &Path, command: &str) -> Option<String>
 
 fn same_folder(a: &Path, b: &Path) -> bool {
     let plain = |p: &Path| {
-        let s = clean_lexical(p).to_string_lossy().replace('\\', "/");
-        let s = s.trim_end_matches('/').to_string();
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| clean_lexical(p));
+        let s = resolved.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/').to_string();
         if cfg!(windows) { s.to_lowercase() } else { s }
     };
     plain(a) == plain(b)
