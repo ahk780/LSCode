@@ -253,6 +253,19 @@ body {
   position: relative;
 }
 #account:hover { background: var(--row-hover); }
+/* Prevent the composer checklist's `.plan` card rules (margin-bottom: 8px, border, shadow)
+   from shifting or boxing the account plan/team/sign-in badge pill vertically off-center. */
+#account .plan {
+  margin: 0;
+  border: 0;
+  box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.25;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
 .acct-pop {
   position: fixed;
   bottom: 58px;
