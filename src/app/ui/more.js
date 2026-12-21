@@ -1256,6 +1256,7 @@ window.onMoreEvent = function (kind, v) {
 // ---------- Settings: what is saved on this computer ----------
 // Each part opens on a click and is fetched then, so opening Settings stays instant.
 const PARTS = [
+  ["voice", "Voice & Jarvis", "voice"],
   ["models", "Judge, subagents and limits", null],
   ["rules", "Permission rules", "rules"],
   ["team", "Team & workspaces", "team"],
@@ -1283,7 +1284,19 @@ window.moreSettings = function (body) {
     const inner = el("div", "part-body");
     d.appendChild(inner);
     d.open = S.open.has(key);
-    d.addEventListener("toggle", () => { if (d.open) { S.open.add(key); if (source) post({ t: "q", what: source }); else drawPart(key, inner); } else S.open.delete(key); });
+    d.addEventListener("toggle", () => {
+      if (d.open) {
+        S.open.add(key);
+        if (source) {
+          if (S.data[source] !== undefined) drawPart(key, inner);
+          post({ t: "q", what: source });
+        } else {
+          drawPart(key, inner);
+        }
+      } else {
+        S.open.delete(key);
+      }
+    });
     body.insertBefore(d, body.lastElementChild);
     if (d.open) { if (source && S.data[source] === undefined) post({ t: "q", what: source }); drawPart(key, inner); }
   }
@@ -1295,6 +1308,7 @@ window.onData = function (m) {
   if (m.what === "skill_detail" && S.dialog === "skill_detail") renderSkillDetailModal(m.data);
   if (m.what === "mcp_import_scan" && S.dialog === "mcp_import") renderMcpImportModal(m.data || []);
   if (m.what === "usage_stats" && window.onUsageStatsData) window.onUsageStatsData(m.data);
+  if (m.what === "voice" && window.onVoiceData) window.onVoiceData(m.data);
   if (m.what === "proxy" && S.boot) S.boot.proxy = !!(m.data && m.data.address);
   const part = document.querySelector(`.part[data-part="${m.what}"] .part-body`);
   if (part) drawPart(m.what, part);
@@ -1557,6 +1571,8 @@ let drawPart = function (key, box) {
     num("goal_max_rounds", "Goal rounds", "Times the judge may send the work back before LS Code asks you.", 1, 50, 8);
     num("subagent_max_steps", "Research steps", "Steps a research subagent may take on one question.", 10, 300, 40);
     num("compact_at", "Make room at (%)", "How full the model's limit may get before room is made.", 40, 95, 80);
+  } else if (key === "voice") {
+    if (typeof window.drawVoiceSection === "function") window.drawVoiceSection(box, d || {});
   } else if (key === "skills") {
     drawSkillsSection(box, d);
   } else if (key === "plugins") {

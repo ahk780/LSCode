@@ -96,7 +96,7 @@ pub const HELP: &str = "Send any text, photo, voice note, or file and it becomes
 /diff             show git status & diff summary (owner chat)\n\
 /sessions         list running desktop sessions (owner chat)\n\
 /use <number>     attach to a running session (owner chat)\n\
-/resume [number]  list or resume a saved conversation (owner chat)\n\
+/resume [name|num] list or resume a saved conversation by name or number (owner chat)\n\
 /rename <title>   rename this conversation\n\
 /undo             undo file edits from the last turn (owner chat)\n\
 /rewind [number]  undo edits back to an earlier checkpoint (owner chat)\n\
@@ -207,6 +207,11 @@ pub enum OutMsg {
         peer: String,
         text: String,
     },
+    /// Completed assistant turn reply (eligible for spoken TTS voice-note delivery on voice-enabled channels).
+    Answer {
+        peer: String,
+        text: String,
+    },
     Permission {
         peer: String,
         session_id: String,
@@ -244,6 +249,7 @@ impl OutMsg {
     pub fn peer(&self) -> &str {
         match self {
             OutMsg::Text { peer, .. }
+            | OutMsg::Answer { peer, .. }
             | OutMsg::Permission { peer, .. }
             | OutMsg::Question { peer, .. }
             | OutMsg::GoalReview { peer, .. }
@@ -270,6 +276,13 @@ struct PeerState {
     short_override: Option<bool>,
     /// Last on-disk history session ID for seamless auto-resume across restarts.
     history_session: Option<String>,
+    /// True while a session is replaying saved transcript events during `Command::Resume`.
+    /// Suppresses all historical `UserMessage` / `Error` / `ToolStarted` / `Text` replay spam!
+    replaying: bool,
+    /// When this bridge itself initiated `Command::Resume(id)`, holds `Some(id)` until `Event::State` confirms it.
+    /// If `Event::Cleared` arrives while `resuming_id` is `None`, another client (e.g. Desktop) switched tabs on
+    /// this shared session, so the bridge detaches instead of forwarding that other chat to WhatsApp/Telegram.
+    resuming_id: Option<String>,
     /// Live tool steps executed in the active turn `(summary, None=running | Some(ok))`.
     steps: Vec<(String, Option<bool>)>,
     turn_started: Instant,
@@ -296,6 +309,8 @@ impl PeerState {
             effort_override: None,
             short_override: None,
             history_session: None,
+            replaying: false,
+            resuming_id: None,
             steps: Vec::new(),
             turn_started: Instant::now(),
             last_progress: None,
@@ -452,6 +467,14 @@ impl PeerBridge {
     }
 
     fn switch_to(&mut self, peer: &str, session: Arc<Session>) {
+        self.switch_to_inner(peer, session, None);
+    }
+
+    fn switch_to_resuming(&mut self, peer: &str, session: Arc<Session>, saved_id: String) {
+        self.switch_to_inner(peer, session, Some(saved_id));
+    }
+
+    fn switch_to_inner(&mut self, peer: &str, session: Arc<Session>, resuming_id: Option<String>) {
         let handle = self.watch(peer, &session);
         let st = self.peers.entry(peer.to_string()).or_insert_with(PeerState::new);
         if let Some(old) = st.forwarder.take() {
@@ -459,7 +482,10 @@ impl PeerBridge {
         }
         st.forwarder = Some(handle);
         st.busy = session.shared.lock().unwrap().busy;
+        st.replaying = resuming_id.is_some();
+        st.resuming_id = resuming_id;
         st.answer.clear();
+        st.steps.clear();
         st.pending_perm = None;
         st.pending_question = None;
         st.last_active = Instant::now();
@@ -707,15 +733,40 @@ impl PeerBridge {
                     out.push(OutMsg::Text { peer: peer_s, text: lines.join("\n") });
                     return out;
                 }
-                let chosen = rest
+                let chosen: Option<crate::history::SavedInfo> = rest
                     .parse::<usize>()
                     .ok()
-                    .and_then(|n| n.checked_sub(1).and_then(|i| saved.get(i)))
-                    .or_else(|| saved.iter().find(|s| s.id == rest || s.id.starts_with(&rest)));
+                    .and_then(|n| n.checked_sub(1).and_then(|i| saved.get(i).cloned()))
+                    .or_else(|| saved.iter().find(|s| s.id == rest || s.id.starts_with(&rest)).cloned())
+                    .or_else(|| match crate::history::resolve_conversation(&[], &rest, None, true) {
+                        crate::history::ResolveOutcome::Matched(c) => c
+                            .saved_id
+                            .as_deref()
+                            .and_then(|sid| saved.iter().find(|s| s.id == sid).cloned()),
+                        crate::history::ResolveOutcome::Ambiguous { candidates, .. } => {
+                            let mut lines = vec![format!("Multiple conversations match \"{rest}\":")];
+                            for (i, c) in candidates.iter().take(5).enumerate() {
+                                lines.push(format!(
+                                    "{}. {} ({})\n   {}",
+                                    i + 1,
+                                    crate::tools::clip(&c.title, 60),
+                                    crate::history::ago(c.updated),
+                                    c.cwd
+                                ));
+                            }
+                            lines.push("\nSend /resume <exact title or id> to pick one.".to_string());
+                            out.push(OutMsg::Text { peer: peer_s.clone(), text: lines.join("\n") });
+                            None
+                        }
+                        crate::history::ResolveOutcome::NotFound { .. } => None,
+                    });
+                if !out.is_empty() {
+                    return out;
+                }
                 let Some(item) = chosen else {
                     out.push(OutMsg::Text {
                         peer: peer_s,
-                        text: "Send /resume to see conversation numbers, then /resume <number>.".to_string(),
+                        text: format!("No conversation matched \"{rest}\". Send /resume to see your saved conversations, or /resume <name or number>."),
                     });
                     return out;
                 };
@@ -756,8 +807,9 @@ impl PeerBridge {
                 self.persist_peer(peer);
                 match crate::daemon::new_session(sessions, target_folder, settings).await {
                     Ok(s) => {
-                        s.handle.send(Command::Resume(item.id.clone()));
-                        self.switch_to(peer, s);
+                        let sid = item.id.clone();
+                        self.switch_to_resuming(peer, s.clone(), sid.clone());
+                        s.handle.send(Command::Resume(sid));
                         let title = if item.title.is_empty() { "(untitled)" } else { item.title.as_str() };
                         out.push(OutMsg::Text {
                             peer: peer_s,
@@ -1531,9 +1583,11 @@ impl PeerBridge {
             match crate::daemon::new_session(sessions, folder, settings).await {
                 Ok(s) => {
                     if let Some(ref sid) = resume_sid {
+                        self.switch_to_resuming(peer, s.clone(), sid.clone());
                         s.handle.send(Command::Resume(sid.clone()));
+                    } else {
+                        self.switch_to(peer, s);
                     }
-                    self.switch_to(peer, s);
                 }
                 Err(e) => {
                     out.push(OutMsg::Text { peer: peer_s, text: format!("Could not start a session: {e}") });
@@ -1578,31 +1632,65 @@ impl PeerBridge {
         let peer_s = peer.to_string();
         let mut persist_sid = false;
         match ev {
+            Event::Cleared => {
+                if st.resuming_id.is_some() {
+                    // Our own `/resume` or restart auto-resume is replaying saved transcript events — suppress them!
+                    st.replaying = true;
+                    st.answer.clear();
+                    st.steps.clear();
+                    st.pending_perm = None;
+                    st.pending_question = None;
+                } else {
+                    // Another client (e.g. LS Code Desktop) cleared or switched this shared session to a
+                    // different conversation. Detach cleanly so Desktop browsing NEVER spams or hijacks
+                    // this WhatsApp/Telegram chat's saved conversation!
+                    if let Some(old) = st.forwarder.take() {
+                        old.abort();
+                    }
+                    st.session = None;
+                    st.busy = false;
+                    st.replaying = false;
+                    st.answer.clear();
+                    st.steps.clear();
+                    st.pending_perm = None;
+                    st.pending_question = None;
+                }
+                return out;
+            }
             Event::State(s) => {
-                if !s.session.is_empty() && st.history_session.as_deref() != Some(s.session.as_str()) {
-                    st.history_session = Some(s.session);
-                    persist_sid = true;
+                if let Some(ref want) = st.resuming_id {
+                    if s.session == *want {
+                        st.resuming_id = None;
+                        st.replaying = false;
+                    }
+                } else {
+                    st.replaying = false;
+                    if !s.session.is_empty() && st.history_session.as_deref() != Some(s.session.as_str()) {
+                        st.history_session = Some(s.session);
+                        persist_sid = true;
+                    }
                 }
             }
             Event::TurnStarted => {
+                st.replaying = false;
+                st.resuming_id = None;
                 st.busy = true;
                 st.answer.clear();
                 st.steps.clear();
                 st.turn_started = Instant::now();
                 st.last_progress = None;
             }
+            // While replaying historical transcript events during `/resume` or auto-resume, never emit to the channel!
+            _ if st.replaying => {}
             Event::UserMessage(t) => {
+                // Consume our own tracked prompt without ever echoing `(from your computer)` or internal
+                // `[Voice note transcript]` wrappers back into WhatsApp/Telegram!
                 if let Some(pos) = st.mine.iter().position(|m| m == &t) {
                     st.mine.remove(pos);
-                } else {
-                    out.push(OutMsg::Text {
-                        peer: peer_s,
-                        text: format!("(from your computer) {}", crate::tools::clip(&t, 300)),
-                    });
                 }
             }
-            Event::Text(t) => st.answer.push_str(&t),
-            Event::ToolStarted { summary, .. } => {
+            Event::Text(t) if st.busy => st.answer.push_str(&t),
+            Event::ToolStarted { summary, .. } if st.busy => {
                 st.answer.clear();
                 st.steps.push((summary, None));
                 if st.steps.len() > 24 {
@@ -1617,7 +1705,7 @@ impl PeerBridge {
                     out.push(OutMsg::Progress { peer: peer_s, text: st.format_progress() });
                 }
             }
-            Event::ToolFinished { ok, .. } => {
+            Event::ToolFinished { ok, .. } if st.busy => {
                 if let Some(last) = st.steps.iter_mut().rev().find(|(_, done)| done.is_none()) {
                     last.1 = Some(ok);
                 }
@@ -1666,7 +1754,7 @@ impl PeerBridge {
                     criteria,
                 });
             }
-            Event::Judge { approved, round, text, from_report } => {
+            Event::Judge { approved, round, text, from_report } if st.busy => {
                 let head = if approved {
                     format!("Judge, round {round}: approved.")
                 } else if from_report {
@@ -1680,12 +1768,29 @@ impl PeerBridge {
                 });
             }
             Event::Notice(t) if st.busy => {
-                out.push(OutMsg::Text { peer: peer_s, text: crate::tools::clip(&t, 800) });
+                // Skip desktop/CLI startup banners (MCP connection counts, promo banners, daemon notices)
+                // so WhatsApp/Telegram chats stay clean and conversational.
+                let trim = t.trim();
+                let is_startup_banner = trim.starts_with("MCP servers connected:")
+                    || trim.starts_with("MCP server \"")
+                    || trim.starts_with("Skills loaded:")
+                    || trim.starts_with("Resumed the session from ")
+                    || trim.starts_with("The background service is still ")
+                    || trim.contains("is free in LS Code right now");
+                if !trim.is_empty() && !is_startup_banner {
+                    out.push(OutMsg::Text { peer: peer_s, text: crate::tools::clip(trim, 800) });
+                }
             }
-            Event::Error(e) => {
-                out.push(OutMsg::Text { peer: peer_s, text: format!("Problem: {}", crate::tools::clip(&e, 800)) });
+            Event::Error(e) if st.busy => {
+                let trim = e.trim();
+                // Suppress background MCP startup/connectivity warnings so WhatsApp chats stay clean.
+                let is_mcp_noise = trim.starts_with("MCP server \"")
+                    || trim.contains("is not available: could not reach the server");
+                if !trim.is_empty() && !is_mcp_noise {
+                    out.push(OutMsg::Text { peer: peer_s, text: format!("Problem: {}", crate::tools::clip(trim, 800)) });
+                }
             }
-            Event::TurnFinished(end) => {
+            Event::TurnFinished(end) if st.busy => {
                 st.busy = false;
                 st.pending_perm = None;
                 st.pending_question = None;
@@ -1713,7 +1818,7 @@ impl PeerBridge {
                     None
                 };
                 if let (Some(next_prompt), Some(session)) = (next_queued, st.session.clone()) {
-                    out.push(OutMsg::Text { peer: peer_s.clone(), text });
+                    out.push(OutMsg::Answer { peer: peer_s.clone(), text });
                     st.busy = true;
                     st.answer.clear();
                     st.turn_started = Instant::now();
@@ -1731,7 +1836,7 @@ impl PeerBridge {
                     });
                 } else {
                     out.push(OutMsg::Typing { peer: peer_s.clone(), on: false });
-                    out.push(OutMsg::Text { peer: peer_s, text });
+                    out.push(OutMsg::Answer { peer: peer_s, text });
                 }
             }
             _ => {}
@@ -1747,7 +1852,7 @@ impl PeerBridge {
 /// without native buttons (WhatsApp, Matrix, Mattermost, Signal).
 pub fn format_text_prompt(msg: &OutMsg) -> Option<String> {
     match msg {
-        OutMsg::Text { text, .. } => Some(text.clone()),
+        OutMsg::Text { text, .. } | OutMsg::Answer { text, .. } => Some(text.clone()),
         OutMsg::Permission { title, summary, detail, allow_always, .. } => {
             let det = if detail.is_empty() { String::new() } else { format!("\n\n{detail}") };
             let reply_hint = if *allow_always {
@@ -1973,5 +2078,77 @@ mod tests {
         assert!(parts[0].contains("```rust") && parts[0].trim_end().ends_with("```"));
         assert!(parts[1].starts_with("```rust\n"));
         assert!(parts.last().unwrap().contains("After code."));
+    }
+
+    #[test]
+    fn resume_replay_and_desktop_switch_never_spam_channel() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let (handle, _cmd_rx) = crate::agent::EngineHandle::detached();
+        let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let meta = Arc::new(Mutex::new(crate::daemon::AttachedStartup {
+            signed_in: false,
+            remote: crate::api::RemoteConfig::default(),
+            models: Vec::new(),
+            offline_note: None,
+        }));
+        let sess = crate::daemon::register_session_for_test(&sessions, std::env::temp_dir(), false, handle, ev_rx, meta);
+        let sid = sess.id.clone();
+
+        let mut bridge = PeerBridge::for_channel("whatsapp");
+        bridge.switch_to_resuming("923000", sess.clone(), "s_wa_chat".into());
+        bridge.peers.get_mut("923000").unwrap().history_session = Some("s_wa_chat".into());
+
+        // 1. Initial boot State (empty session) must NOT end replay early!
+        let mut boot_st = crate::agent::State {
+            session: String::new(),
+            title: String::new(),
+            model: "claude".into(),
+            effort: None,
+            mode: PermissionMode::Ask,
+            budget_usd: None,
+            goal: None,
+            repeat: None,
+            jobs: Vec::new(),
+            timers: Vec::new(),
+            settings: None,
+            settings_rev: 0,
+            cwd: String::new(),
+        };
+        assert!(bridge.handle_event("923000", &sid, Event::State(boot_st.clone())).is_empty());
+        assert!(bridge.peers["923000"].replaying);
+
+        // 2. Resume emits Cleared + historical UserMessage / Error / Judge / Text -> MUST produce ZERO outbound messages!
+        assert!(bridge.handle_event("923000", &sid, Event::Cleared).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::UserMessage("Check again and update".into())).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::UserMessage("[Voice note transcript]: old voice".into())).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::Error("MCP server \"github\" is not available".into())).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::Text("Old historical answer".into())).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::Judge { approved: true, round: 1, text: "ok".into(), from_report: false }).is_empty());
+
+        // 3. Final State(session = "s_wa_chat") completes replay cleanly.
+        boot_st.session = "s_wa_chat".into();
+        assert!(bridge.handle_event("923000", &sid, Event::State(boot_st.clone())).is_empty());
+        assert!(!bridge.peers["923000"].replaying);
+
+        // 4. Non-busy MCP error or unrequested desktop UserMessage NEVER spams WhatsApp!
+        assert!(bridge.handle_event("923000", &sid, Event::UserMessage("typed on desktop".into())).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::Error("MCP server \"github\" is not available: could not reach the server.".into())).is_empty());
+
+        // 5. Real live turn works cleanly and suppresses MCP noise during turn too.
+        assert!(bridge.handle_event("923000", &sid, Event::TurnStarted).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::Error("MCP server \"context7\" is not available: could not reach the server.".into())).is_empty());
+        assert!(bridge.handle_event("923000", &sid, Event::Text("Clean fresh reply!".into())).is_empty());
+        let done = bridge.handle_event("923000", &sid, Event::TurnFinished(TurnEnd::Done));
+        assert!(done.iter().any(|m| matches!(m, OutMsg::Answer { text, .. } if text == "Clean fresh reply!")));
+
+        // 6. External Event::Cleared (Desktop switched conversation on this session) detaches cleanly
+        // without hijacking WhatsApp's `history_session` or leaking that other conversation!
+        assert!(bridge.handle_event("923000", &sid, Event::Cleared).is_empty());
+        assert!(bridge.peers["923000"].session.is_none());
+        assert_eq!(bridge.peers["923000"].history_session.as_deref(), Some("s_wa_chat"));
+        // Subsequent events from that detached session are completely ignored!
+        assert!(bridge.handle_event("923000", &sid, Event::UserMessage("Desktop switched chat!".into())).is_empty());
     }
 }

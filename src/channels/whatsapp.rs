@@ -29,9 +29,9 @@ use crate::proc::Quiet;
 use crate::settings::{Settings, home_dir};
 
 const WA_CHUNK: usize = 3500;
-const BRIDGE_VER: &str = "// lscode-wa-bridge v5";
+const BRIDGE_VER: &str = "// lscode-wa-bridge v8";
 
-const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v5
+const BRIDGE_MJS: &str = r#"// lscode-wa-bridge v8
 import makeWASocketPkg, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -64,7 +64,50 @@ function emit(obj) {
 }
 
 const authDir = process.argv[2] || './auth';
+const pidFile = process.argv[3] || path.join(path.dirname(authDir), 'bridge.pid');
+const daemonPid = Number(process.argv[4] || 0);
 const sentIds = new Set();
+
+function claimBridgeLease() {
+  try {
+    fs.mkdirSync(path.dirname(pidFile), { recursive: true });
+    const tmp = `${pidFile}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, daemon_pid: daemonPid, started_at: Date.now() }));
+    fs.renameSync(tmp, pidFile);
+  } catch {
+    try {
+      fs.writeFileSync(pidFile, JSON.stringify({ pid: process.pid, daemon_pid: daemonPid, started_at: Date.now() }));
+    } catch {}
+  }
+}
+
+function ownsBridgeLease() {
+  try {
+    const raw = fs.readFileSync(pidFile, 'utf8');
+    const obj = JSON.parse(raw);
+    return !obj?.pid || Number(obj.pid) === process.pid;
+  } catch {
+    return true;
+  }
+}
+
+function releaseBridgeLease() {
+  try {
+    if (ownsBridgeLease()) fs.unlinkSync(pidFile);
+  } catch {}
+}
+
+claimBridgeLease();
+const leaseWatch = setInterval(() => {
+  if (!stopped && !ownsBridgeLease()) {
+    stopped = true;
+    clearTimeout(reconnectTimer);
+    cleanupSocket();
+    clearInterval(leaseWatch);
+    process.exit(0);
+  }
+}, 1500);
+leaseWatch.unref?.();
 const recentSentBodies = new Map(); // `${jid}|${text}` -> timestamp ms
 const recentMediaMsgs = new Map(); // msgId -> { msg, ts }
 const progressKeys = new Map(); // targetJid -> WAMessageKey
@@ -299,6 +342,11 @@ function cleanupSocket() {
 
 async function connect() {
   if (stopped) return;
+  if (!ownsBridgeLease()) {
+    stopped = true;
+    cleanupSocket();
+    process.exit(0);
+  }
   clearTimeout(reconnectTimer);
   cleanupSocket();
   try {
@@ -319,14 +367,21 @@ async function connect() {
       markOnlineOnConnect: false,
       syncFullHistory: false,
       generateHighQualityLinkPreview: false,
+      qrTimeout: 45_000,
     };
     if (cachedVersion) opts.version = cachedVersion;
 
     sock = makeWASocket(opts);
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+      if (stopped || !ownsBridgeLease()) return;
+      try {
+        await saveCreds();
+      } catch {}
+    });
 
     sock.ev.on('connection.update', async (update) => {
+      if (stopped || !ownsBridgeLease()) return;
       const { connection, lastDisconnect, qr } = update;
       if (qr) {
         socketReadyForPair = true;
@@ -358,13 +413,25 @@ async function connect() {
         const reason = lastDisconnect?.error?.message || `status ${statusCode}`;
         const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
         const replaced = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+        const restartReq = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const qrEnded = !isRegistered && (statusCode === 408 || /qr refs attempts ended/i.test(reason));
         if (statusCode === 405) cachedVersion = null;
-        emit({ type: 'disconnected', status: statusCode, logged_out: loggedOut, replaced, reason });
+        emit({
+          type: 'disconnected',
+          status: statusCode,
+          logged_out: loggedOut,
+          replaced,
+          restart_required: restartReq,
+          qr_ended: qrEnded,
+          was_registered: isRegistered,
+          reason,
+        });
         if (loggedOut || replaced) {
           stopped = true;
+          releaseBridgeLease();
           process.exit(0);
         } else if (!stopped) {
-          const delay = statusCode === DisconnectReason.restartRequired || statusCode === 515 ? 800 : 3500;
+          const delay = restartReq ? 700 : qrEnded ? 1200 : 3500;
           reconnectTimer = setTimeout(connect, delay);
         }
       }
@@ -498,8 +565,8 @@ rl.on('line', async (line) => {
         payload = { image: buf, mimetype: mime, caption: caption || undefined };
       } else if (kind === 'video') {
         payload = { video: buf, mimetype: mime, caption: caption || undefined };
-      } else if (kind === 'audio') {
-        payload = { audio: buf, mimetype: mime };
+      } else if (kind === 'audio' || kind === 'voice') {
+        payload = { audio: buf, mimetype: mime, ptt: Boolean(cmd.ptt || kind === 'voice') };
       } else {
         payload = { document: buf, mimetype: mime, fileName, caption: caption || undefined };
       }
@@ -570,7 +637,8 @@ rl.on('line', async (line) => {
   } else if (cmd.op === 'typing') {
     if (sock && cmd.jid) {
       try {
-        await sock.sendPresenceUpdate(cmd.on ? 'composing' : 'paused', normalizeTargetJid(cmd.jid));
+        const mode = cmd.mode || (cmd.on ? 'composing' : 'paused');
+        await sock.sendPresenceUpdate(mode, normalizeTargetJid(cmd.jid));
       } catch {}
     }
   } else if (cmd.op === 'read') {
@@ -602,10 +670,12 @@ rl.on('line', async (line) => {
     try {
       if (sock) await sock.logout();
     } catch {}
+    releaseBridgeLease();
     process.exit(0);
   } else if (cmd.op === 'stop') {
     stopped = true;
     cleanupSocket();
+    releaseBridgeLease();
     process.exit(0);
   }
 });
@@ -613,6 +683,7 @@ rl.on('line', async (line) => {
 rl.on('close', () => {
   stopped = true;
   cleanupSocket();
+  releaseBridgeLease();
   process.exit(0);
 });
 
@@ -628,8 +699,160 @@ pub fn wa_auth_dir() -> PathBuf {
     wa_dir().join("auth")
 }
 
+pub fn wa_bridge_pid_path() -> PathBuf {
+    wa_dir().join("bridge.pid")
+}
+
+/// True only when `~/.lscode/whatsapp/auth/creds.json` represents a registered/linked WhatsApp device
+/// (not an unregistered temporary keypair created mid-QR-handshake).
 pub fn has_saved_auth() -> bool {
-    wa_auth_dir().join("creds.json").is_file()
+    let Ok(raw) = std::fs::read_to_string(wa_auth_dir().join("creds.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    v.get("registered").and_then(Value::as_bool) == Some(true)
+        || v.pointer("/me/id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+}
+
+#[cfg(windows)]
+fn kill_node_pid(pid: u32) {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    // SAFETY: Standard Win32 process handle lifecycle with bounded UTF-16 buffer.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let is_node = if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+            let path = OsString::from_wide(&buf[..len as usize]).to_string_lossy().to_ascii_lowercase();
+            path.ends_with("\\node.exe") || path.ends_with("/node.exe") || path == "node.exe"
+        } else {
+            false
+        };
+        if is_node {
+            let _ = TerminateProcess(h, 0);
+            let _ = WaitForSingleObject(h, 1500);
+        }
+        let _ = CloseHandle(h);
+    }
+}
+
+#[cfg(not(windows))]
+fn kill_node_pid(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    // Best-effort check via `ps -p <pid> -o comm=` so PID reuse never kills an unrelated process.
+    let ok_node = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("node"));
+    if ok_node {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn read_bridge_pid_record() -> Option<(u32, u32)> {
+    let raw = std::fs::read_to_string(wa_bridge_pid_path()).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let pid = v.get("pid").and_then(Value::as_u64)? as u32;
+    let dpid = v.get("daemon_pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    Some((pid, dpid))
+}
+
+fn write_bridge_pid_record(node_pid: u32, daemon_pid: u32) {
+    let path = wa_bridge_pid_path();
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let body = json!({
+        "pid": node_pid,
+        "daemon_pid": daemon_pid,
+        "started_at": crate::history::now(),
+    })
+    .to_string();
+    let _ = std::fs::write(path, body);
+}
+
+/// Terminates any orphaned `node` bridge process recorded in `~/.lscode/whatsapp/bridge.pid`
+/// so a fresh link or reconnect never collides with a leftover bridge (`440 connectionReplaced`).
+pub fn kill_stale_bridge_processes() {
+    if let Some((node_pid, _)) = read_bridge_pid_record() {
+        kill_node_pid(node_pid);
+        let _ = std::fs::remove_file(wa_bridge_pid_path());
+    }
+}
+
+/// Terminates the recorded WhatsApp bridge process ONLY if it belongs to `owner_daemon_pid`
+/// (safe to call during a superseded daemon's shutdown without touching the new daemon's bridge).
+pub fn kill_bridge_for_daemon(owner_daemon_pid: u32) {
+    if let Some((node_pid, dpid)) = read_bridge_pid_record() {
+        if dpid == owner_daemon_pid {
+            kill_node_pid(node_pid);
+            let _ = std::fs::remove_file(wa_bridge_pid_path());
+        }
+    }
+}
+
+/// Reliably clears `~/.lscode/whatsapp/auth/` on Windows & Unix (retrying briefly and renaming aside
+/// if an AV scanner or closing handle temporarily holds a file), ensuring stale creds never survive.
+pub fn wipe_auth_dir_reliably() -> Result<(), String> {
+    let dir = wa_dir();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("auth.trash.") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let auth = wa_auth_dir();
+    if !auth.exists() {
+        return Ok(());
+    }
+    for attempt in 0..6 {
+        if std::fs::remove_dir_all(&auth).is_ok() || !auth.exists() {
+            return Ok(());
+        }
+        if attempt < 5 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    // Fallback: move locked directory aside so the new QR session starts in a 100% clean auth dir.
+    let trash = dir.join(format!("auth.trash.{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    if std::fs::rename(&auth, &trash).is_ok() {
+        let _ = std::fs::remove_dir_all(&trash);
+        return Ok(());
+    }
+    Err("Could not clear previous WhatsApp session folder (another process is holding it). Close any extra LS Code instances and try again.".to_string())
 }
 
 /// Cached `(node_path, version_string)` so periodic UI polls never spawn `node -v` every 1.5s.
@@ -871,7 +1094,12 @@ impl WaLive {
     }
 
     pub fn typing(&self, jid: &str, on: bool) {
-        let _ = self.cmd_tx.send(json!({ "op": "typing", "jid": jid, "on": on }));
+        let _ = self.cmd_tx.send(json!({ "op": "typing", "jid": jid, "on": on, "mode": if on { "composing" } else { "paused" } }));
+    }
+
+    /// Shows WhatsApp's native `"recording audio…"` presence indicator while synthesizing a voice note.
+    pub fn recording(&self, jid: &str, on: bool) {
+        let _ = self.cmd_tx.send(json!({ "op": "typing", "jid": jid, "on": on, "mode": if on { "recording" } else { "paused" } }));
     }
 
     pub fn progress_upsert(&self, jid: &str, text: &str) {
@@ -964,6 +1192,52 @@ impl WaLive {
             Err(_) => {
                 self.pending_sends.lock().await.remove(&req_id);
                 Err("Timed out waiting for WhatsApp file upload confirmation.".to_string())
+            }
+        }
+    }
+
+    /// Sends an audio clip as an authentic WhatsApp Push-To-Talk (PTT) voice note with waveform UI
+    /// (or regular playable audio when OGG Opus transcoding isn't available).
+    pub async fn send_voice(&self, jid_or_phone: &str, path: &Path, mime: &str, ptt: bool) -> Result<(), String> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| format!("Voice note not found: {}", path.display()))?;
+        if meta.len() == 0 || meta.len() as usize > MAX_MEDIA_BYTES {
+            return Err("Voice note size is out of bounds.".to_string());
+        }
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("voice.ogg")
+            .to_string();
+        let req_id = uuid::Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending_sends.lock().await.insert(req_id.clone(), tx);
+        if self
+            .cmd_tx
+            .send(json!({
+                "op": "send_file",
+                "req_id": req_id,
+                "jid": jid_or_phone,
+                "path": path.display().to_string(),
+                "caption": "",
+                "mime": mime,
+                "filename": filename,
+                "kind": if ptt { "voice" } else { "audio" },
+                "ptt": ptt,
+            }))
+            .is_err()
+        {
+            self.pending_sends.lock().await.remove(&req_id);
+            return Err("WhatsApp is not connected.".to_string());
+        }
+        match tokio::time::timeout(Duration::from_secs(40), rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("WhatsApp disconnected while sending voice note.".to_string()),
+            Err(_) => {
+                self.pending_sends.lock().await.remove(&req_id);
+                Err("Timed out waiting for WhatsApp voice note confirmation.".to_string())
             }
         }
     }
@@ -1192,7 +1466,7 @@ pub async fn cloud_send_file(phone_id: &str, target: &str, path: &Path, caption:
 
 /// Wipes saved WhatsApp Web auth and disables WhatsApp.
 pub fn wipe_and_disable() -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(wa_auth_dir());
+    let _ = wipe_auth_dir_reliably();
     delete_secret("whatsapp:cloud_token");
     let mut cfg = Config::load();
     if let Some(wa) = cfg.whatsapp.as_mut() {
@@ -1210,13 +1484,20 @@ pub async fn run(
     live_slot: Arc<Mutex<Option<WaLive>>>,
     wake: Arc<tokio::sync::Notify>,
 ) {
+    let mut prelink_401_retries = 0u8;
     loop {
+        // Never fight another active daemon over WhatsApp auth or `channels-runtime.json`.
+        if !crate::daemon::owns_lock() {
+            *live_slot.lock().await = None;
+            return;
+        }
         let cfg = Config::load();
         let wa = cfg.whatsapp.clone();
         let should_run = wa
             .as_ref()
             .is_some_and(|w| w.enabled && w.mode == WhatsAppMode::Qr);
         if !should_run {
+            prelink_401_retries = 0;
             if let Some(w) = wa.as_ref().filter(|w| w.enabled && w.mode == WhatsAppMode::CloudApi) {
                 set_runtime("whatsapp", ChannelRuntime {
                     state: "connected".to_string(),
@@ -1253,12 +1534,22 @@ pub async fn run(
             }
         };
 
-        run_bridge_process(&sessions, &node, &bridge, &live_slot, &wake).await;
+        let retry_fresh = run_bridge_process(&sessions, &node, &bridge, &live_slot, &wake, prelink_401_retries < 1).await;
 
         *live_slot.lock().await = None;
+        if !crate::daemon::owns_lock() {
+            return;
+        }
+        if retry_fresh {
+            prelink_401_retries = prelink_401_retries.saturating_add(1);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            continue;
+        }
+        prelink_401_retries = 0;
+        // Re-check immediately if `wa_start_link` or `wa_disconnect` changed config while exiting.
         tokio::select! {
             _ = wake.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
 }
@@ -1269,13 +1560,24 @@ async fn run_bridge_process(
     bridge: &Path,
     live_slot: &Arc<Mutex<Option<WaLive>>>,
     wake: &Arc<tokio::sync::Notify>,
-) {
+    allow_prelink_401_retry: bool,
+) -> bool {
+    if !crate::daemon::owns_lock() {
+        return false;
+    }
+    // Ensure no orphaned bridge from a previous/crashed daemon still holds the session.
+    kill_stale_bridge_processes();
+
     let auth = wa_auth_dir();
     let _ = std::fs::create_dir_all(&auth);
+    let pid_file = wa_bridge_pid_path();
+    let my_daemon_pid = std::process::id();
 
     let mut child = match tokio::process::Command::new(node)
         .arg(bridge)
         .arg(&auth)
+        .arg(&pid_file)
+        .arg(my_daemon_pid.to_string())
         .current_dir(wa_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1287,12 +1589,15 @@ async fn run_bridge_process(
         Ok(c) => c,
         Err(e) => {
             set_runtime("whatsapp", ChannelRuntime::error(format!("Could not start Node.js bridge: {e}")));
-            return;
+            return false;
         }
     };
+    if let Some(cid) = child.id() {
+        write_bridge_pid_record(cid, my_daemon_pid);
+    }
 
-    let Some(mut stdin) = child.stdin.take() else { return };
-    let Some(stdout) = child.stdout.take() else { return };
+    let Some(mut stdin) = child.stdin.take() else { return false };
+    let Some(stdout) = child.stdout.take() else { return false };
     let stderr = child.stderr.take();
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Value>();
@@ -1399,10 +1704,15 @@ async fn run_bridge_process(
     let mut tick = tokio::time::interval(Duration::from_secs(4));
     let mut tick_count = 0u32;
     let mut unexpected_exit = false;
+    let mut retry_fresh_qr = false;
 
     loop {
         tokio::select! {
             _ = wake.notified() => {
+                if !crate::daemon::owns_lock() {
+                    live.stop();
+                    break;
+                }
                 let cfg = Config::load();
                 let still_on = cfg.whatsapp.as_ref().is_some_and(|w| w.enabled && w.mode == WhatsAppMode::Qr);
                 if !still_on {
@@ -1412,6 +1722,10 @@ async fn run_bridge_process(
             }
             _ = tick.tick() => {
                 tick_count = tick_count.wrapping_add(1);
+                if !crate::daemon::owns_lock() {
+                    live.stop();
+                    break;
+                }
                 let cfg = Config::load();
                 let Some(wa) = cfg.whatsapp.filter(|w| w.enabled && w.mode == WhatsAppMode::Qr) else {
                     live.stop();
@@ -1431,6 +1745,10 @@ async fn run_bridge_process(
                     unexpected_exit = true;
                     break;
                 };
+                if !crate::daemon::owns_lock() {
+                    live.stop();
+                    break;
+                }
                 let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "boot" | "connecting" => {
@@ -1443,17 +1761,28 @@ async fn run_bridge_process(
                     }
                     "qr" => {
                         if let Some(code) = ev.get("code").and_then(Value::as_str) {
-                            let svg = crate::qr::encode(code).ok().map(|m| m.to_svg(4));
-                            update_runtime("whatsapp", |rt| {
-                                rt.qr_svg = svg;
-                                rt.qr_raw = Some(code.to_string());
-                                rt.qr_expires_at = crate::history::now() + 60;
-                                // Preserve pair_code_ready state if the user is actively entering an 8-digit pairing code.
-                                if rt.state != "pair_code_ready" {
-                                    rt.state = "qr_ready".to_string();
-                                    rt.detail = "Open WhatsApp on your phone → Linked Devices → Link a Device and scan this QR code.".to_string();
+                            match crate::qr::encode(code) {
+                                Ok(mat) => {
+                                    let svg = mat.to_svg(4);
+                                    update_runtime("whatsapp", |rt| {
+                                        rt.qr_svg = Some(svg);
+                                        rt.qr_raw = Some(code.to_string());
+                                        rt.qr_expires_at = crate::history::now() + 45;
+                                        // Preserve pair_code_ready state if the user is actively entering an 8-digit pairing code.
+                                        if rt.state != "pair_code_ready" {
+                                            rt.state = "qr_ready".to_string();
+                                            rt.detail = "Open WhatsApp on your phone → Linked Devices → Link a Device and scan this QR code.".to_string();
+                                        }
+                                    });
                                 }
-                            });
+                                Err(e) => {
+                                    update_runtime("whatsapp", |rt| {
+                                        rt.state = "error".to_string();
+                                        rt.qr_svg = None;
+                                        rt.detail = format!("Could not render WhatsApp QR code ({e}). Use Phone Pairing Code tab instead.");
+                                    });
+                                }
+                            }
                         }
                     }
                     "pair_code" => {
@@ -1522,10 +1851,27 @@ async fn run_bridge_process(
                     "disconnected" => {
                         let logged_out = ev.get("logged_out").and_then(Value::as_bool).unwrap_or(false);
                         let replaced = ev.get("replaced").and_then(Value::as_bool).unwrap_or(false);
+                        let restart_req = ev.get("restart_required").and_then(Value::as_bool).unwrap_or(false);
+                        let qr_ended = ev.get("qr_ended").and_then(Value::as_bool).unwrap_or(false);
+                        let was_registered = ev.get("was_registered").and_then(Value::as_bool).unwrap_or(false);
                         let reason = ev.get("reason").and_then(Value::as_str).unwrap_or("disconnected");
                         if logged_out {
-                            let _ = std::fs::remove_dir_all(wa_auth_dir());
+                            // If a fresh QR session hits 401 before ever registering (stale creds),
+                            // wipe auth cleanly and auto-retry once instead of vanishing the QR!
                             let mut cfg = Config::load();
+                            let had_linked_phone = cfg.whatsapp.as_ref().is_some_and(|w| w.linked_phone.is_some());
+                            if !was_registered && !had_linked_phone && allow_prelink_401_retry {
+                                let _ = wipe_auth_dir_reliably();
+                                update_runtime("whatsapp", |rt| {
+                                    rt.state = "starting".to_string();
+                                    rt.qr_svg = None;
+                                    rt.qr_raw = None;
+                                    rt.detail = "Resetting stale WhatsApp handshake and generating fresh QR…".to_string();
+                                });
+                                retry_fresh_qr = true;
+                                break;
+                            }
+                            let _ = wipe_auth_dir_reliably();
                             if let Some(wa) = cfg.whatsapp.as_mut() {
                                 wa.enabled = false;
                                 wa.linked_phone = None;
@@ -1546,9 +1892,25 @@ async fn run_bridge_process(
                             }
                             set_runtime("whatsapp", ChannelRuntime::error("WhatsApp session was opened in another LS Code instance. Click Reconnect to take over here."));
                             break;
+                        } else if restart_req {
+                            update_runtime("whatsapp", |rt| {
+                                rt.state = "connecting".to_string();
+                                rt.qr_svg = None;
+                                rt.qr_raw = None;
+                                rt.detail = "QR scanned! Finishing WhatsApp connection…".to_string();
+                            });
+                        } else if qr_ended {
+                            update_runtime("whatsapp", |rt| {
+                                rt.state = "connecting".to_string();
+                                rt.qr_svg = None;
+                                rt.qr_raw = None;
+                                rt.detail = "Refreshing WhatsApp QR code…".to_string();
+                            });
                         } else {
                             update_runtime("whatsapp", |rt| {
                                 rt.state = "connecting".to_string();
+                                rt.qr_svg = None;
+                                rt.qr_raw = None;
                                 rt.detail = format!("Reconnecting to WhatsApp ({reason})...");
                             });
                         }
@@ -1633,7 +1995,14 @@ async fn run_bridge_process(
                                         match live.download_media(&msg_id, &filename, &mime, &kind).await {
                                             Ok(att) => {
                                                 if att.kind == "audio" {
-                                                    transcript = media::transcribe_audio(&att.path).await;
+                                                    media::mark_peer_sent_voice("whatsapp", &chat_jid);
+                                                    let (tr, err) = media::transcribe_audio_detailed(&att.path).await;
+                                                    if tr.is_none() {
+                                                        if let Some(why) = err {
+                                                            record_log("whatsapp", "in", &sender_phone, &sender_name, &format!("Voice transcription failed: {why}"), false);
+                                                        }
+                                                    }
+                                                    transcript = tr;
                                                 }
                                                 attachments.push(att);
                                             }
@@ -1659,6 +2028,9 @@ async fn run_bridge_process(
                                     Some((ref who, ref quoted)) => media::prepend_quoted_reply(&base_prompt, who.as_deref(), quoted),
                                     None => base_prompt,
                                 };
+                                if media::prompt_explicitly_requests_voice(&final_prompt) {
+                                    media::mark_peer_sent_voice("whatsapp", &chat_jid);
+                                }
                                 record_log("whatsapp", "in", &sender_phone, &sender_name, &final_prompt, true);
                                 let is_owner = is_dm_owner("whatsapp", &wa.policy, is_group, is_self, &sender_phone);
                                 let outs = bridge_state
@@ -1705,15 +2077,91 @@ async fn run_bridge_process(
     if let Some(st) = stderr_task {
         st.abort();
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let exit_status = match tokio::time::timeout(Duration::from_millis(800), child.wait()).await {
+        Ok(Ok(st)) => Some(st),
+        _ => {
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
+    };
+    kill_bridge_for_daemon(my_daemon_pid);
 
-    if unexpected_exit {
+    let still_enabled = Config::load()
+        .whatsapp
+        .is_some_and(|w| w.enabled && w.mode == WhatsAppMode::Qr);
+    let crashed = unexpected_exit
+        && still_enabled
+        && exit_status.is_none_or(|st| !st.success());
+    if crashed && crate::daemon::owns_lock() {
         let err_snip = stderr_tail.lock().unwrap().trim().to_string();
         if !err_snip.is_empty() {
             set_runtime("whatsapp", ChannelRuntime::error(format!("WhatsApp bridge stopped: {}", crate::tools::clip(&err_snip, 260))));
         }
     }
+    retry_fresh_qr
+}
+
+fn wa_allowed_media_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(wa) = Config::load().whatsapp {
+        let f = wa.policy.folder.trim();
+        if !f.is_empty() {
+            roots.push(PathBuf::from(f));
+        }
+    }
+    roots.push(home_dir().join("uploads"));
+    roots.push(home_dir().join("sessions"));
+    roots.push(std::env::temp_dir());
+    roots
+}
+
+async fn send_wa_text_bubbles(live: &WaLive, peer: &str, bubbles: &[String]) {
+    for (idx, bubble) in bubbles.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+        let formatted = markdown_to_whatsapp(bubble);
+        let ok = live.send_text(peer, &formatted).await.is_ok();
+        record_log("whatsapp", "out", peer, peer, bubble, ok);
+    }
+}
+
+async fn send_wa_voice_reply(live: &WaLive, typing_enabled: bool, peer: &str, spoken_text: &str) -> bool {
+    if typing_enabled {
+        live.recording(peer, true);
+    }
+    let result = crate::voice::tts::synthesize_voice_note_file(spoken_text, None).await;
+    let sent_ok = match result {
+        Ok((vpath, audio)) => {
+            let ok = match live.send_voice(peer, &vpath, &audio.mime_type, audio.is_opus_ogg).await {
+                Ok(()) => {
+                    record_log(
+                        "whatsapp",
+                        "out",
+                        peer,
+                        peer,
+                        &format!("[Voice note ({}, {}s)]", audio.voice_name, audio.duration_seconds),
+                        true,
+                    );
+                    true
+                }
+                Err(e) => {
+                    record_log("whatsapp", "out", peer, peer, &format!("Voice note send failed: {e}"), false);
+                    false
+                }
+            };
+            let _ = tokio::fs::remove_file(&vpath).await;
+            ok
+        }
+        Err(e) => {
+            record_log("whatsapp", "out", peer, peer, &format!("Voice note synthesis failed: {e}"), false);
+            false
+        }
+    };
+    if typing_enabled {
+        live.recording(peer, false);
+    }
+    sent_ok
 }
 
 async fn dispatch_wa_outs(live: &WaLive, typing_enabled: bool, outs: Vec<OutMsg>) {
@@ -1729,6 +2177,58 @@ async fn dispatch_wa_outs(live: &WaLive, typing_enabled: bool, outs: Vec<OutMsg>
             }
             OutMsg::Progress { peer, text } => {
                 live.progress_upsert(peer, text);
+            }
+            OutMsg::Answer { peer, text } => {
+                live.progress_clear(peer);
+                let allowed_roots = wa_allowed_media_roots();
+                let media_files = media::extract_reply_media_files(text, &allowed_roots);
+                let cleaned = media::strip_sent_media_links(text, &media_files);
+                let bubbles = media::split_reply_bubbles(&cleaned);
+                let want_voice = media::consume_voice_reply_trigger("whatsapp", peer);
+
+                if !media_files.is_empty() {
+                    // Rich multimodal reply: deliver images/videos/PDFs + optional voice note & text!
+                    let single_short_caption = !want_voice
+                        && media_files.len() == 1
+                        && bubbles.len() == 1
+                        && bubbles[0].chars().count() <= 900;
+                    if single_short_caption {
+                        let cap = markdown_to_whatsapp(&bubbles[0]);
+                        let f = &media_files[0];
+                        let ok = live.send_file(peer, f, &cap).await.is_ok();
+                        let fname = f.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                        record_log("whatsapp", "out", peer, peer, &format!("[file: {fname}] {}", bubbles[0]), ok);
+                        if !ok {
+                            send_wa_text_bubbles(live, peer, &bubbles).await;
+                        }
+                    } else {
+                        for (idx, f) in media_files.iter().enumerate() {
+                            if idx > 0 {
+                                tokio::time::sleep(Duration::from_millis(220)).await;
+                            }
+                            let ok = live.send_file(peer, f, "").await.is_ok();
+                            let fname = f.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                            record_log("whatsapp", "out", peer, peer, &format!("[file: {fname}]"), ok);
+                        }
+                        if want_voice && !cleaned.trim().is_empty() {
+                            let voice_ok = send_wa_voice_reply(live, typing_enabled, peer, &cleaned).await;
+                            if !voice_ok || media::answer_needs_text_companion(&cleaned) {
+                                send_wa_text_bubbles(live, peer, &bubbles).await;
+                            }
+                        } else if !bubbles.is_empty() {
+                            send_wa_text_bubbles(live, peer, &bubbles).await;
+                        }
+                    }
+                } else if want_voice {
+                    // Voice-first reply: show "recording audio…", deliver native PTT voice note,
+                    // and include text companion when code/URLs/long text are present (or on fallback).
+                    let voice_ok = send_wa_voice_reply(live, typing_enabled, peer, &cleaned).await;
+                    if !voice_ok || media::answer_needs_text_companion(&cleaned) {
+                        send_wa_text_bubbles(live, peer, &bubbles).await;
+                    }
+                } else {
+                    send_wa_text_bubbles(live, peer, &bubbles).await;
+                }
             }
             _ => {
                 let peer = msg.peer().to_string();
@@ -1767,5 +2267,163 @@ mod tests {
         assert_eq!(parse_node_semver("v20.11.1-rc1"), (20, 11, 1));
         assert!(parse_node_semver("v22.2.0") > parse_node_semver("v20.19.0"));
         assert!(parse_node_semver("v20.19.0") > parse_node_semver("v18.20.4"));
+    }
+
+    #[test]
+    fn has_saved_auth_distinguishes_registered_from_in_progress_handshake() {
+        let home = std::env::temp_dir().join(format!("lscode-wa-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("whatsapp").join("auth")).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+
+        assert!(!has_saved_auth());
+        std::fs::write(home.join("whatsapp").join("auth").join("creds.json"), r#"{"registered":false}"#).unwrap();
+        assert!(!has_saved_auth(), "unregistered QR handshake creds must not count as saved auth");
+        std::fs::write(
+            home.join("whatsapp").join("auth").join("creds.json"),
+            r#"{"registered":true,"me":{"id":"447411201803:1@s.whatsapp.net"}}"#,
+        )
+        .unwrap();
+        assert!(has_saved_auth());
+
+        wipe_auth_dir_reliably().unwrap();
+        assert!(!has_saved_auth());
+        assert!(!wa_auth_dir().exists());
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    #[ignore = "live WhatsApp Web handshake test using isolated temp auth & bridge.pid"]
+    fn live_wa_bridge_v7_qr_stability_and_lease_handoff() {
+        let Some((node, _)) = detect_node_once() else {
+            panic!("Node.js not detected");
+        };
+        let real_wa = dirs::home_dir().expect("home dir").join(".lscode").join("whatsapp");
+        assert!(
+            real_wa.join("node_modules").join("@whiskeysockets").join("baileys").is_dir(),
+            "baileys not installed in {}",
+            real_wa.display()
+        );
+        let tmp = std::env::temp_dir().join(format!("lscode-wa-live-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let auth1 = tmp.join("auth1");
+        let auth2 = tmp.join("auth2");
+        let pid_file = tmp.join("bridge.pid");
+        let bridge_file = real_wa.join("bridge.test.mjs");
+        std::fs::create_dir_all(&auth1).unwrap();
+        std::fs::create_dir_all(&auth2).unwrap();
+        std::fs::write(&bridge_file, BRIDGE_MJS).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async {
+                // 1. Spawn bridge #1 and verify it produces a valid scannable QR code cleanly.
+                let mut c1 = tokio::process::Command::new(&node)
+                    .arg(&bridge_file)
+                    .arg(&auth1)
+                    .arg(&pid_file)
+                    .arg(std::process::id().to_string())
+                    .current_dir(&real_wa)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .quiet()
+                    .kill_on_drop(true)
+                    .spawn()
+                    .expect("spawn bridge 1");
+                let mut r1 = BufReader::new(c1.stdout.take().unwrap()).lines();
+                let mut qr1 = None;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(10), r1.next_line()).await {
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            eprintln!("bridge1 event: {}", v["type"]);
+                            if v["type"] == "qr" {
+                                qr1 = v["code"].as_str().map(str::to_string);
+                                break;
+                            }
+                            assert_ne!(v["type"], "disconnected", "unexpected disconnect before QR: {v}");
+                        }
+                    }
+                }
+                let qr_code = qr1.expect("bridge 1 should emit a live QR code");
+                let svg = crate::qr::encode(&qr_code).expect("QR should encode cleanly").to_svg(4);
+                assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"));
+                eprintln!("bridge1 QR OK: len={}, svg_len={}", qr_code.len(), svg.len());
+
+                // 2. Confirm stability for 4 seconds (no unexpected disconnect or disappearance).
+                let stable_until = tokio::time::Instant::now() + Duration::from_secs(4);
+                while tokio::time::Instant::now() < stable_until {
+                    let rem = stable_until.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(rem, r1.next_line()).await {
+                        Ok(Ok(Some(line))) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                                eprintln!("bridge1 during hold: {}", v["type"]);
+                                assert_ne!(v["type"], "disconnected", "QR must not disconnect during hold: {v}");
+                            }
+                        }
+                        Ok(Ok(None)) => panic!("bridge 1 exited prematurely while holding QR"),
+                        _ => break,
+                    }
+                }
+
+                // 3. Spawn bridge #2 claiming the SAME bridge.pid lease -> bridge #1 must self-exit cleanly!
+                let mut c2 = tokio::process::Command::new(&node)
+                    .arg(&bridge_file)
+                    .arg(&auth2)
+                    .arg(&pid_file)
+                    .arg(std::process::id().to_string())
+                    .current_dir(&real_wa)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .quiet()
+                    .kill_on_drop(true)
+                    .spawn()
+                    .expect("spawn bridge 2");
+                let mut stdin2 = c2.stdin.take().unwrap();
+                let mut r2 = BufReader::new(c2.stdout.take().unwrap()).lines();
+
+                let st1 = tokio::time::timeout(Duration::from_secs(5), c1.wait())
+                    .await
+                    .expect("bridge 1 should self-exit when bridge 2 takes bridge.pid lease")
+                    .expect("wait bridge 1");
+                eprintln!("bridge1 self-exited cleanly after lease handoff: {st1}");
+                assert!(st1.success());
+
+                // 4. Verify bridge #2 gets its own QR, then cleanly stops via {"op":"stop"}.
+                let mut qr2 = None;
+                let deadline2 = tokio::time::Instant::now() + Duration::from_secs(15);
+                while tokio::time::Instant::now() < deadline2 {
+                    if let Ok(Ok(Some(line))) = tokio::time::timeout(Duration::from_secs(10), r2.next_line()).await {
+                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            eprintln!("bridge2 event: {}", v["type"]);
+                            if v["type"] == "qr" {
+                                qr2 = v["code"].as_str().map(str::to_string);
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert!(qr2.is_some(), "bridge 2 should emit a fresh QR code");
+                stdin2.write_all(b"{\"op\":\"stop\"}\n").await.unwrap();
+                let _ = stdin2.flush().await;
+                let st2 = tokio::time::timeout(Duration::from_secs(5), c2.wait())
+                    .await
+                    .expect("bridge 2 should exit cleanly on stop")
+                    .expect("wait bridge 2");
+                assert!(st2.success());
+                assert!(!pid_file.exists(), "bridge.pid should be cleaned up on stop");
+                eprintln!("bridge2 stopped cleanly & released bridge.pid!");
+            });
+        }));
+
+        let _ = std::fs::remove_file(&bridge_file);
+        let _ = std::fs::remove_dir_all(&tmp);
+        if let Err(e) = res {
+            std::panic::resume_unwind(e);
+        }
     }
 }

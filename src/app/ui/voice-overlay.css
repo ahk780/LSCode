@@ -1,0 +1,195 @@
+/* Pure frameless floating 3D LS-Line Robot overlay.
+   Zero box/panel around the icon by default; hover reveals only a minimal floating mic mute & dismiss icon;
+   optional live captions appear only when explicitly enabled in Settings -> Voice & Jarvis. */
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent !important;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.stage {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 2px;
+  pointer-events: none;
+  transition: transform 0.34s cubic-bezier(0.22, 1.24, 0.36, 1), opacity 0.22s ease;
+  transform: translateY(0) scale(1);
+  opacity: 1;
+}
+
+.stage.hidden {
+  transform: translateY(-28px) scale(0.76);
+  opacity: 0;
+}
+
+.robot-zone {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: auto;
+}
+
+.robot-wrap {
+  position: relative;
+  width: 176px;
+  height: 124px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  touch-action: none;
+}
+
+.robot-wrap.dragging {
+  cursor: grabbing;
+}
+
+#ls-robot-3d {
+  width: 176px;
+  height: 124px;
+  display: block;
+}
+
+/* Hover-only minimal floating micro-controls tucked right underneath the robot base! */
+.hover-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: -18px;
+  opacity: 0;
+  transform: translateY(-3px) scale(0.92);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.robot-zone:hover .hover-bar,
+.robot-zone:focus-within .hover-bar,
+.stage.force-controls .hover-bar {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.robot-wrap.dragging + .hover-bar {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.float-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(12, 16, 24, 0.68);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: rgba(244, 248, 255, 0.94);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.34);
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+
+.float-btn:hover {
+  background: rgba(24, 32, 46, 0.88);
+  border-color: rgba(255, 255, 255, 0.45);
+  color: #ffffff;
+  transform: scale(1.08);
+}
+
+.float-btn:focus-visible {
+  outline: 2px solid #fbbf24;
+  outline-offset: 2px;
+}
+
+.float-btn svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.float-btn .ic-mic-off { display: none; }
+.float-btn.muted {
+  background: rgba(185, 28, 28, 0.78);
+  border-color: rgba(252, 165, 165, 0.58);
+  color: #fee2e2;
+}
+.float-btn.muted .ic-mic { display: none; }
+.float-btn.muted .ic-mic-off { display: block; }
+
+.float-btn.close {
+  width: 22px;
+  height: 22px;
+  opacity: 0.82;
+}
+.float-btn.close:hover {
+  opacity: 1;
+  background: rgba(185, 28, 28, 0.72);
+  border-color: rgba(252, 165, 165, 0.55);
+  color: #fee2e2;
+}
+
+/* Optional live captions — completely hidden unless user enables "Show live captions" in Settings */
+.captions {
+  margin-top: 6px;
+  max-width: 332px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(10, 14, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: rgba(244, 248, 255, 0.96);
+  text-align: center;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36);
+  pointer-events: auto;
+}
+
+.cap-line {
+  font-size: 12px;
+  line-height: 1.38;
+  max-height: 36px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+
+.cap-tool {
+  margin-top: 3px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #c4b5fd;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage,
+  .hover-bar,
+  .float-btn {
+    transition: none;
+    animation: none;
+  }
+}

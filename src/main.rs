@@ -64,6 +64,7 @@ mod textenc;
 mod tools;
 mod tui;
 mod update;
+mod voice;
 mod wake;
 mod workflows;
 mod worktree;
@@ -254,6 +255,16 @@ enum Sub {
     },
     /// List the sessions that are running in the background.
     Sessions,
+    /// Manage LS Code Voice ("Hey LS" Jarvis assistant, male/female voices, API key, and testing).
+    Voice {
+        /// status | voices | test | set-voice | set-model | set-wake | set-key | remove-key
+        action: Option<String>,
+        /// Value for set-voice, set-model, set-wake, set-key, or gender filter for voices (female|male).
+        value: Option<String>,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check a project's interface code against LS Code's design rules. Changes nothing.
     DesignCheck {
         /// A file or folder. Without one: the current folder.
@@ -1452,6 +1463,7 @@ async fn run() -> Result<()> {
         Some(Sub::Local { action }) => run_local(action).await,
         Some(Sub::Subscriptions { action }) => run_subscriptions(action).await,
         Some(Sub::Channels { action }) => run_channels(action).await,
+        Some(Sub::Voice { action, value, json }) => Box::pin(run_voice(action, value, json)).await,
         Some(Sub::Marketplace { action }) => run_marketplace(action).await,
         Some(Sub::Mcp { action }) => run_mcp(action).await,
         Some(Sub::Daemon { action, target, force, json }) => run_daemon(action, target, force, json).await,
@@ -4580,6 +4592,103 @@ async fn headless(s: Startup, mut settings: Settings, cwd: std::path::PathBuf, t
     line!(serde_json::json!({ "type": "error", "text": gone }));
     got.errors.push(gone.to_string());
     finish!("failed")
+}
+
+async fn run_voice(action: Option<String>, value: Option<String>, as_json: bool) -> Result<()> {
+    let op = action.unwrap_or_else(|| "status".to_string()).trim().to_ascii_lowercase();
+    match op.as_str() {
+        "status" => {
+            let status = voice::ui_status_payload().await;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                let cfg = &status["config"];
+                println!("LS Code Voice (Jarvis / \"{}\")", cfg["wake_phrase"].as_str().unwrap_or("Hey LS"));
+                println!("  Ready:        {}", if status["ready"].as_bool().unwrap_or(false) { "yes" } else { "no (add Gemini key or sign in to LessStrict)" });
+                println!("  Voice:        {} ({})", cfg["voice_name"].as_str().unwrap_or("Aoede"), voice::resolve_voice(cfg["voice_name"].as_str().unwrap_or("Aoede")).gender);
+                println!("  Live model:   {}", cfg["model"].as_str().unwrap_or("gemini-4-live"));
+                println!("  TTS model:    {}", cfg["tts_model"].as_str().unwrap_or("gemini-3.8-flash-tts"));
+                println!("  Wake word:    {} ({})", if cfg["wake_word_enabled"].as_bool().unwrap_or(false) { "on" } else { "off" }, cfg["wake_phrase"].as_str().unwrap_or("Hey LS"));
+                println!("  Hotkey:       {}", cfg["hotkey"].as_str().unwrap_or("Ctrl+Shift+Space"));
+                println!("  Auto-hide:    {}s silence", cfg["idle_hide_secs"].as_u64().unwrap_or(15));
+                println!("  Personal key: {}", if status["has_byok_key"].as_bool().unwrap_or(false) { status["byok_key_preview"].as_str().unwrap_or("saved") } else { "not set" });
+                if let Some(q) = status.get("lessstrict").filter(|v| !v.is_null()) {
+                    println!(
+                        "  LessStrict:   {:.1} / {} min used this month (overage ${:.2}/min)",
+                        q["usedMinutes"].as_f64().unwrap_or(0.0),
+                        q["includedMinutes"].as_u64().unwrap_or(0),
+                        q["overageRateUsdPerMin"].as_f64().unwrap_or(0.08)
+                    );
+                }
+            }
+            Ok(())
+        }
+        "voices" => {
+            let filter = value.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
+            let list: Vec<&voice::VoiceOption> = voice::VOICES
+                .iter()
+                .filter(|v| filter.is_empty() || filter == "all" || v.gender.eq_ignore_ascii_case(&filter))
+                .collect();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                for v in list {
+                    let star = if v.recommended { " ★" } else { "" };
+                    println!("{:<14} {:<6} {:<12} {}{}", v.name, v.gender, v.style, v.description, star);
+                }
+            }
+            Ok(())
+        }
+        "test" => {
+            let res = voice::test_voice_connection(value.as_deref()).await.map_err(|e| anyhow!(e))?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{}", res["message"].as_str().unwrap_or("OK"));
+            }
+            Ok(())
+        }
+        "set-voice" => {
+            let raw = value.ok_or_else(|| anyhow!("Pass a voice name or gender, e.g. `lscode voice set-voice Charon` or `Aoede`."))?;
+            let opt = voice::resolve_voice(&raw);
+            voice::VoiceConfig::apply_patch(&serde_json::json!({ "voice_name": opt.id })).map_err(|e| anyhow!(e))?;
+            println!("Voice set to {} ({}, {}).", opt.name, opt.gender, opt.style);
+            Ok(())
+        }
+        "set-model" => {
+            let raw = value.ok_or_else(|| anyhow!("Pass a Live model id, e.g. `lscode voice set-model gemini-4-live`."))?;
+            voice::VoiceConfig::apply_patch(&serde_json::json!({ "model": raw })).map_err(|e| anyhow!(e))?;
+            println!("Live voice model set to {raw}.");
+            Ok(())
+        }
+        "set-wake" => {
+            let raw = value.ok_or_else(|| anyhow!("Pass `on`, `off`, or a custom wake phrase (e.g. `lscode voice set-wake \"Hey LS\"`)."))?;
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower == "on" {
+                voice::VoiceConfig::apply_patch(&serde_json::json!({ "wake_word_enabled": true })).map_err(|e| anyhow!(e))?;
+                println!("Offline wake-word listener enabled.");
+            } else if lower == "off" {
+                voice::VoiceConfig::apply_patch(&serde_json::json!({ "wake_word_enabled": false })).map_err(|e| anyhow!(e))?;
+                println!("Offline wake-word listener disabled.");
+            } else {
+                voice::VoiceConfig::apply_patch(&serde_json::json!({ "wake_word_enabled": true, "wake_phrase": raw })).map_err(|e| anyhow!(e))?;
+                println!("Wake phrase set to \"{raw}\" and enabled.");
+            }
+            Ok(())
+        }
+        "set-key" => {
+            let key = value.ok_or_else(|| anyhow!("Pass your Gemini API key: `lscode voice set-key AIza...`"))?;
+            voice::save_gemini_key(&key).map_err(|e| anyhow!(e))?;
+            println!("Saved personal Gemini Voice API key securely ({}).", voice::mask_key(&key));
+            Ok(())
+        }
+        "remove-key" => {
+            voice::delete_gemini_key().map_err(|e| anyhow!(e))?;
+            println!("Removed personal Gemini Voice API key.");
+            Ok(())
+        }
+        other => bail!("Unknown `lscode voice` action '{other}'. Use: status | voices | test | set-voice | set-model | set-wake | set-key | remove-key"),
+    }
 }
 
 #[cfg(test)]

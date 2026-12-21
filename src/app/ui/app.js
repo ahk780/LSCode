@@ -2509,6 +2509,9 @@ window.ls = {
       case "toast": toast(m.text, m.ms || 3200, m.bad); break;
       case "service_old": serviceOld(); break;
       case "update_info": if (window.onUpdateInfo) window.onUpdateInfo(m); break;
+      case "voice_state": if (window.onVoiceState) window.onVoiceState(m); break;
+      case "voice_test_result": if (window.onVoiceTestResult) window.onVoiceTestResult(m); break;
+      case "voice_preview_audio": if (window.onVoicePreviewAudio) window.onVoicePreviewAudio(m); break;
       case "service_status": if (window.onServiceStatus) window.onServiceStatus(m); break;
       case "update_install_result": if (window.onUpdateInstallResult) window.onUpdateInstallResult(m); break;
       case "recovered": recovered(); break;

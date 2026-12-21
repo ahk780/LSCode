@@ -48,6 +48,7 @@
     tickTimer: null,
     busyTimer: null,
     lastSig: "",
+    lastWaPhase: "",
     drafts: {}, // { [formKey]: { [field]: value } }
     pendingFormKey: "",
     busyAct: "",
@@ -116,6 +117,10 @@
       syncBusyButtons();
     }
     post({ t: "do", what, ...(extra || {}) });
+    if (what === "wa_start_link" || what === "wa_request_pair_code") {
+      setTimeout(ask, 700);
+      setTimeout(ask, 1800);
+    }
   }
 
   function syncBusyButtons() {
@@ -161,7 +166,7 @@
       if (wr.qr_svg && exp > 0) {
         timerWrap.hidden = false;
         const left = Math.max(0, exp - nowSec);
-        const pct = Math.max(0, Math.min(100, Math.round((left / 20) * 100)));
+        const pct = Math.max(0, Math.min(100, Math.round((left / 45) * 100)));
         timerTxt.textContent = left > 0 ? `QR refreshes in ${left}s` : "Refreshing QR code…";
         barFill.style.width = `${pct}%`;
         barFill.classList.toggle("low", left <= 6);
@@ -468,13 +473,24 @@
       return;
     }
 
-    // Never wipe a focused input or an unsaved form draft during background polling.
+    // Never wipe a focused input or an unsaved form draft during background polling —
+    // EXCEPT when WhatsApp transitions between major phases (e.g. linking <-> connected),
+    // which must swap the hero view immediately.
+    const waObj = Ch.data?.whatsapp || {};
+    const waRt = waObj.runtime || {};
+    const waPhase = !!(waObj.enabled && (waRt.state === "connected" || waObj.mode === "cloud_api"))
+      ? "connected"
+      : !!(waObj.enabled && waObj.linked_phone && !waRt.qr_svg && waRt.state !== "qr_ready" && waRt.state !== "pair_code_ready" && (waRt.state === "connecting" || waRt.state === "starting"))
+        ? "reconnecting"
+        : "linking";
+    const phaseChanged = Ch.lastWaPhase !== "" && waPhase !== Ch.lastWaPhase;
     const active = document.activeElement;
     const editingInPage = active && page.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
-    if (!force && (editingInPage || hasDirtyDraft())) {
+    if (!force && !phaseChanged && (editingInPage || hasDirtyDraft())) {
       patchLiveNodes();
       return;
     }
+    Ch.lastWaPhase = waPhase;
 
     const prevStage = page.querySelector(".ch-stage");
     const keepScroll = prevStage ? prevStage.scrollTop : 0;
@@ -972,7 +988,9 @@
     const wa = Ch.data.whatsapp || {};
     const rt = wa.runtime || { state: "off", detail: "" };
     const connected = !!(wa.enabled && (rt.state === "connected" || wa.mode === "cloud_api"));
-    const reconnecting = !connected && !!(wa.enabled && (wa.linked_phone || wa.has_auth) && (rt.state === "connecting" || rt.state === "starting"));
+    // Only show the Reconnecting bar for an already-linked phone number when no QR/pairing code is active;
+    // never hide the QR studio during a fresh link or QR refresh.
+    const reconnecting = !connected && !!(wa.enabled && wa.linked_phone && !rt.qr_svg && rt.state !== "qr_ready" && rt.state !== "pair_code_ready" && (rt.state === "connecting" || rt.state === "starting"));
 
     const rightBtns = [];
     if (connected) {
@@ -2180,9 +2198,9 @@
     const dmSel = el("select", "ch-sel");
     dmSel.id = dmId;
     for (const [v, t] of [
-      ["self_only", "Self-chat & allowlist only"],
+      ["self_only", "Self-chat only (Message Yourself)"],
+      ["allowlist", "Self-chat & allowed senders only"],
       ["pairing", "Pairing approval (unknowns get code)"],
-      ["allowlist", "Allowed senders only (silent drop)"],
       ["open", "Open (anyone can message)"],
     ]) {
       const o = document.createElement("option");
@@ -2232,6 +2250,24 @@
     card.append(el("h3", "ch-subhead", "Allowed inbound senders"));
     const sList = el("div", "ch-list");
     const senders = policy.allowed_senders || [];
+    if ((policy.dm_policy || "pairing") === "self_only" && senders.length > 0) {
+      const warn = el("div", "ch-item");
+      warn.style.borderColor = "color-mix(in srgb, var(--warn, #e5a93c) 55%, var(--border))";
+      warn.style.background = "color-mix(in srgb, var(--warn, #e5a93c) 9%, transparent)";
+      const wInfo = el("div", "ch-item-info");
+      wInfo.append(
+        el(
+          "div",
+          "ch-item-note",
+          "Direct messages is set to Self-chat only, so the allowed senders below are currently ignored. Switch Direct messages to \"Self-chat & allowed senders only\" so they can message your AI."
+        )
+      );
+      const wBtn = el("button", "btn small", "Enable allowed senders");
+      wBtn.type = "button";
+      wBtn.addEventListener("click", () => doAct("channel_save_policy", { channel, dm_policy: "allowlist" }));
+      warn.append(wInfo, wBtn);
+      card.append(warn);
+    }
     if (!senders.length) {
       sList.append(el("div", "ch-empty", "No additional allowed senders yet."));
     } else {

@@ -736,7 +736,7 @@ async fn dispatch_slack_outs(
                     }
                 }
             }
-            OutMsg::Text { peer, text } => {
+            OutMsg::Text { peer, text } | OutMsg::Answer { peer, text } => {
                 clear_slack_progress(http, bot_token, progress_msgs, &peer).await;
                 for part in chunks(&text, SLACK_CHUNK) {
                     let ok = post_slack(http, bot_token, &peer, &part, None).await.is_some();

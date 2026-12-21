@@ -608,6 +608,21 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, stop:
         return write_json(&mut stream, 401, &json!({ "error": "Unauthorized. Pass Authorization: Bearer <token>." })).await;
     }
 
+    // Full-duplex Voice Gateway WebSocket (`GET /v1/voice/live?voice=Aoede&model=gemini-4-live`)
+    // Lets custom mobile/web apps and WhatsApp Calling / LiveKit bridges stream raw 16kHz PCM audio
+    // in and receive 24kHz PCM voice audio + live transcripts + LS Code Jarvis tool execution out.
+    if req.method == "GET" && req.path == "/v1/voice/live" {
+        if let Some(ws_key) = req.headers.get("sec-websocket-key").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return handle_voice_live_ws(stream, &ws_key, &req.query, stop).await;
+        }
+        return write_json(
+            &mut stream,
+            426,
+            &json!({ "error": "WebSocket upgrade required. Connect via ws://.../v1/voice/live with Authorization: Bearer <token>." }),
+        )
+        .await;
+    }
+
     // Live SSE event stream for a session (honors `Last-Event-ID` header or `?after=<seq>` for gapless replay).
     if req.method == "GET" && req.path.starts_with("/v1/sessions/") && req.path.ends_with("/events") {
         let mid = &req.path["/v1/sessions/".len()..req.path.len() - "/events".len()];
@@ -738,6 +753,129 @@ async fn wait_for_turn(s: &Arc<crate::daemon::Session>, id: &str, body: &Value, 
         out["next"] = json!(format!("Answer with POST /v1/sessions/{id}/permissions, then POST /v1/sessions/{id}/wait."));
     }
     (200, out)
+}
+
+/// Upgrades an authenticated `GET /v1/voice/live` request to a full-duplex RFC 6455 WebSocket
+/// connected directly to LS Code's Gemini Live Jarvis bridge so custom apps, mobile clients, and
+/// WhatsApp Calling / LiveKit gateways can stream 16 kHz PCM audio in and receive 24 kHz PCM + tool events out.
+async fn handle_voice_live_ws(
+    mut stream: TcpStream,
+    ws_key: &str,
+    query: &HashMap<String, String>,
+    stop: CancellationToken,
+) -> std::io::Result<()> {
+    use base64::Engine as _;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let mut accept_in = String::with_capacity(ws_key.len() + 36);
+    accept_in.push_str(ws_key);
+    accept_in.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, accept_in.as_bytes());
+    let accept = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
+
+    let upgrade = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(upgrade.as_bytes()).await?;
+    stream.flush().await?;
+
+    let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+    let (mut ws_write, mut ws_read) = ws.split();
+
+    let cfg = crate::voice::VoiceConfig::load();
+    let override_model = query.get("model").cloned().filter(|s| !s.trim().is_empty());
+    let override_voice = query.get("voice").cloned().filter(|s| !s.trim().is_empty());
+    let initial_prompt = query.get("prompt").cloned().filter(|s| !s.trim().is_empty());
+
+    let (in_tx, in_rx) = mpsc::channel::<crate::voice::gemini_live::LiveIn>(96);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<crate::voice::gemini_live::LiveOut>();
+    let live_cancel = stop.child_token();
+    let bridge_cancel = live_cancel.clone();
+
+    tokio::spawn(crate::voice::gemini_live::run_live_bridge(
+        cfg,
+        override_model,
+        override_voice,
+        initial_prompt,
+        in_rx,
+        out_tx,
+        bridge_cancel,
+    ));
+
+    loop {
+        tokio::select! {
+            _ = live_cancel.cancelled() => break,
+            Some(ev) = out_rx.recv() => {
+                use crate::voice::gemini_live::LiveOut;
+                let send_res = match ev {
+                    LiveOut::AudioPcm24k(pcm) => ws_write.send(WsMsg::Binary(pcm.into())).await,
+                    LiveOut::Ready { model, voice, provider } => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "ready", "model": model, "voice": voice, "provider": provider }).to_string().into())).await
+                    }
+                    LiveOut::State(state) => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "state", "state": state }).to_string().into())).await
+                    }
+                    LiveOut::TranscriptIn(text) => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "transcript_in", "text": text }).to_string().into())).await
+                    }
+                    LiveOut::TranscriptOut(text) => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "transcript_out", "text": text }).to_string().into())).await
+                    }
+                    LiveOut::Interrupted => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "interrupted" }).to_string().into())).await
+                    }
+                    LiveOut::ToolStart { name, label } => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "tool_start", "name": name, "label": label }).to_string().into())).await
+                    }
+                    LiveOut::ToolDone { name, ok, summary } => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "tool_done", "name": name, "ok": ok, "summary": summary }).to_string().into())).await
+                    }
+                    LiveOut::Error(message) => {
+                        ws_write.send(WsMsg::Text(json!({ "type": "error", "message": message }).to_string().into())).await
+                    }
+                    LiveOut::Ended { reason, elapsed_secs } => {
+                        let _ = ws_write.send(WsMsg::Text(json!({ "type": "ended", "reason": reason, "elapsed_secs": elapsed_secs }).to_string().into())).await;
+                        break;
+                    }
+                    LiveOut::SideEffect(_) => Ok(()),
+                };
+                if send_res.is_err() {
+                    break;
+                }
+            }
+            maybe_in = ws_read.next() => {
+                match maybe_in {
+                    None | Some(Err(_)) | Some(Ok(WsMsg::Close(_))) => break,
+                    Some(Ok(WsMsg::Binary(pcm))) => {
+                        let _ = in_tx.try_send(crate::voice::gemini_live::LiveIn::AudioPcm16k(pcm.to_vec()));
+                    }
+                    Some(Ok(WsMsg::Text(txt))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            match v["type"].as_str() {
+                                Some("text") => {
+                                    if let Some(t) = v["text"].as_str() {
+                                        let _ = in_tx.send(crate::voice::gemini_live::LiveIn::TextTurn(t.to_string())).await;
+                                    }
+                                }
+                                Some("stop") => {
+                                    let _ = in_tx.send(crate::voice::gemini_live::LiveIn::Stop).await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    live_cancel.cancel();
+    let _ = ws_write.send(WsMsg::Close(None)).await;
+    Ok(())
 }
 
 fn health_payload(state: &ServerState) -> Value {
@@ -1661,6 +1799,149 @@ async fn route_api(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             }
         }
 
+        // ---- Voice & Jarvis Gateway API (Custom Apps, Mobile, WhatsApp Bridges) ----
+        ("GET", "/v1/voice/status") => {
+            let payload = crate::voice::ui_status_payload().await;
+            (200, payload)
+        }
+        ("GET", "/v1/voice/voices") => {
+            let gender = req.query.get("gender").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+            let voices: Vec<&crate::voice::VoiceOption> = crate::voice::VOICES
+                .iter()
+                .filter(|v| gender.is_empty() || gender == "all" || v.gender.eq_ignore_ascii_case(&gender))
+                .collect();
+            (200, json!({
+                "voices": voices,
+                "live_models": crate::voice::LIVE_MODELS,
+                "tts_models": crate::voice::TTS_MODELS,
+            }))
+        }
+        ("PATCH", "/v1/voice/config") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            match crate::voice::VoiceConfig::apply_patch(&body) {
+                Ok(cfg) => (200, json!({ "ok": true, "config": cfg })),
+                Err(e) => (400, json!({ "error": e })),
+            }
+        }
+        ("POST", "/v1/voice/tts") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let text = body.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                return (400, json!({ "error": "Field `text` is required." }));
+            }
+            let voice = body.get("voice").and_then(Value::as_str);
+            let prefer_ogg = body.get("prefer_ogg").and_then(Value::as_bool).unwrap_or(false);
+            match crate::voice::tts::synthesize_speech(text, voice, prefer_ogg).await {
+                Ok(audio) => {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&audio.bytes);
+                    (200, json!({
+                        "audio_base64": b64,
+                        "mime_type": audio.mime_type,
+                        "extension": audio.extension,
+                        "voice": audio.voice_name,
+                        "model": audio.model,
+                        "duration_seconds": audio.duration_seconds,
+                        "bytes": audio.bytes.len(),
+                    }))
+                }
+                Err(e) => (502, json!({ "error": e })),
+            }
+        }
+        ("POST", "/v1/voice/transcribe") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let b64 = body
+                .get("audio_base64")
+                .or_else(|| body.get("audioBase64"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if b64.is_empty() {
+                return (400, json!({ "error": "Field `audio_base64` is required." }));
+            }
+            let mime = body
+                .get("mime_type")
+                .or_else(|| body.get("mimeType"))
+                .and_then(Value::as_str)
+                .unwrap_or("audio/ogg");
+            let lang = body.get("language").and_then(Value::as_str);
+            use base64::Engine as _;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                return (400, json!({ "error": "Invalid base64 audio payload." }));
+            };
+            match crate::voice::tts::transcribe_audio_gemini(&bytes, mime, lang).await {
+                Some(transcript) => (200, json!({ "transcript": transcript })),
+                None => (502, json!({ "error": "Could not transcribe audio. Configure a Gemini key or sign in to LessStrict Voice." })),
+            }
+        }
+        ("POST", "/v1/voice/audio-turn") => {
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err((c, m)) => return (c, json!({ "error": m })),
+            };
+            let mut prompt = body.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if prompt.is_empty() {
+                if let Some(b64) = body.get("audio_base64").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    use base64::Engine as _;
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                        return (400, json!({ "error": "Invalid base64 audio payload." }));
+                    };
+                    let mime = body.get("mime_type").and_then(Value::as_str).unwrap_or("audio/ogg");
+                    let lang = body.get("language").and_then(Value::as_str);
+                    prompt = match crate::voice::tts::transcribe_audio_gemini(&bytes, mime, lang).await {
+                        Some(t) => t,
+                        None => return (502, json!({ "error": "Failed to transcribe input audio." })),
+                    };
+                }
+            }
+            if prompt.is_empty() {
+                return (400, json!({ "error": "Provide either `audio_base64` or `text`." }));
+            }
+            let session_id = body.get("session_id").and_then(Value::as_str);
+            let sess = if let Some(id) = session_id {
+                state.sessions.lock().unwrap().get(id).cloned()
+            } else {
+                let cwd = effective_cwd(state, &req.query, Some(&body));
+                let mut s = Settings::load();
+                if let Some(m) = body.get("model").and_then(Value::as_str).filter(|x| !x.trim().is_empty()) {
+                    s.model_main = Some(m.trim().to_string());
+                }
+                crate::daemon::new_session(&state.sessions, cwd, s).await.ok()
+            };
+            let Some(sess) = sess else {
+                return (404, json!({ "error": "Could not resolve or create target session." }));
+            };
+            let (_, turn) = wait_for_turn(&sess, &sess.id, &body, Some(&prompt)).await;
+            let reply_text = turn.get("answer").and_then(Value::as_str).unwrap_or("").to_string();
+            let speak = body.get("reply_audio").and_then(Value::as_bool).unwrap_or(true);
+            let voice = body.get("voice").and_then(Value::as_str);
+            let prefer_ogg = body.get("prefer_ogg").and_then(Value::as_bool).unwrap_or(false);
+            let mut resp = json!({
+                "session_id": sess.id,
+                "transcript": prompt,
+                "reply_text": reply_text,
+                "turn": turn,
+            });
+            if speak && !reply_text.is_empty() {
+                if let Ok(audio) = crate::voice::tts::synthesize_speech(&reply_text, voice, prefer_ogg).await {
+                    use base64::Engine as _;
+                    resp["reply_audio_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(&audio.bytes));
+                    resp["reply_audio_mime"] = json!(audio.mime_type);
+                    resp["voice"] = json!(audio.voice_name);
+                    resp["duration_seconds"] = json!(audio.duration_seconds);
+                }
+            }
+            (200, resp)
+        }
+
         // ---- JSON-RPC 2.0 (Single & Batch Array) ----
         ("POST", "/v1/rpc") => {
             let body = match parse_json_body(&req.body) {
@@ -1911,6 +2192,13 @@ pub fn openapi_spec() -> Value {
         ("/v1/sessions/{id}/wait", json!({ "post": op("Wait for the turn that is under way to finish, or to need input (after answering a question, or after a message sent without `wait`)", false, p_id(), Some(("WaitRequest", false)), "200", "The turn's result, `needs_input` with the open question, or `idle`", ref_s("SendMessageResult")) })),
         ("/v1/sessions/{id}/cancel", json!({ "post": op("Cancel the active turn", false, p_id(), None, "200", "Cancellation requested", ref_s("OkResponse")) })),
         ("/v1/models", json!({ "get": op("List available local, BYOK, and subscription models", false, vec![], None, "200", "Available models", ref_s("ModelsResponse")) })),
+        ("/v1/voice/status", json!({ "get": op("Inspect LS Code Voice readiness, LessStrict quota, active config, and voice catalog", false, vec![], None, "200", "Voice status", ref_s("JsonObject")) })),
+        ("/v1/voice/voices", json!({ "get": op("List all 30 supported male & female Gemini voices and Live/TTS models", false, vec![p_query("gender", "Filter by gender: all, female, male", "string")], None, "200", "Voices list", ref_s("JsonObject")) })),
+        ("/v1/voice/config", json!({ "patch": op("Update LS Code Voice config (voice, model, wake word, language, WhatsApp voice replies)", false, vec![], Some(("JsonObject", true)), "200", "Updated voice config", ref_s("JsonObject")) })),
+        ("/v1/voice/tts", json!({ "post": op("Synthesize natural speech in any supported male or female voice", false, vec![], Some(("JsonObject", true)), "200", "Base64 audio payload", ref_s("JsonObject")) })),
+        ("/v1/voice/transcribe", json!({ "post": op("Transcribe Urdu or multilingual audio using Gemini Audio", false, vec![], Some(("JsonObject", true)), "200", "Transcript result", ref_s("JsonObject")) })),
+        ("/v1/voice/audio-turn", json!({ "post": op("Send an audio or text voice turn to an LS Code session and receive text + synthesized voice reply", false, vec![], Some(("JsonObject", true)), "200", "Voice turn result", ref_s("JsonObject")) })),
+        ("/v1/voice/live", json!({ "get": op("Full-duplex WebSocket Voice Gateway (upgrades to 101: 16kHz PCM audio in, 24kHz PCM voice + Jarvis tool calls out)", false, vec![p_query("voice", "Voice name (e.g. Aoede, Charon)", "string"), p_query("model", "Gemini Live model id", "string")], None, "200", "WebSocket upgrade stream", ref_s("JsonObject")) })),
         ("/v1/config", json!({
             "get": op("Read LS Code settings", false, vec![], None, "200", "Current settings", ref_s("JsonObject")),
             "patch": op("Update LS Code settings", false, vec![], Some(("JsonObject", true)), "200", "Updated settings", ref_s("JsonObject"))
@@ -3086,6 +3374,79 @@ mod tests {
                 }
             }
         }
+
+        stop.cancel();
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn voice_gateway_endpoints_and_gender_filter() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let root = std::env::temp_dir().join(format!("lscode-voice-srv-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (addr, srv, stop, _tok) = start_server(
+            ServeConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                cwd: root.clone(),
+                token: Some("voice-tok-12345678".to_string()),
+                no_auth: false,
+                print_json: false,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        // 1. List all 30 voices
+        let r_all: Value = client
+            .get(format!("http://{addr}/v1/voice/voices"))
+            .bearer_auth("voice-tok-12345678")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_all["voices"].as_array().unwrap().len(), 30);
+
+        // 2. Filter male and female voices
+        let r_male: Value = client
+            .get(format!("http://{addr}/v1/voice/voices?gender=male"))
+            .bearer_auth("voice-tok-12345678")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let males = r_male["voices"].as_array().unwrap();
+        assert!(males.len() >= 12);
+        assert!(males.iter().all(|v| v["gender"] == "male"));
+
+        let r_female: Value = client
+            .get(format!("http://{addr}/v1/voice/voices?gender=female"))
+            .bearer_auth("voice-tok-12345678")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let females = r_female["voices"].as_array().unwrap();
+        assert!(females.len() >= 12);
+        assert!(females.iter().all(|v| v["gender"] == "female"));
+
+        // 3. Plain HTTP to /v1/voice/live without WS upgrade returns 426
+        let r_ws = client
+            .get(format!("http://{addr}/v1/voice/live"))
+            .bearer_auth("voice-tok-12345678")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ws.status().as_u16(), 426);
 
         stop.cancel();
         let _ = srv.await;

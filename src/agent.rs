@@ -7121,16 +7121,20 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             });
             defs.push(ToolDef {
                 name: "channel_send".into(),
-                description: "Send a message (and optional image, audio, PDF, or file attachment up to 15 MB on supported channels: WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, Microsoft Teams, Google Chat, IRC, Zulip) through one of the user's connected messaging channels or an AI-enabled Webhook. Only recipients listed in the user's Allowed Outbound Contacts are accepted; unlisted recipients are blocked by the firewall.".into(),
+                description: "Send rich messages through the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, Microsoft Teams, Google Chat, IRC, Zulip, or Webhooks). Supports ANY combination in one or multiple calls: single text, multiple sequential chat bubbles (`messages`), single or multiple images/videos/PDFs/files (`file` / `files`, up to 15 MB each), image + text caption, spoken native PTT voice notes (`voice_text` in any language including Urdu & English), or image + voice note together. Only recipients listed in Allowed Outbound Contacts are accepted.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "channel": { "type": "string", "enum": ["whatsapp", "telegram", "discord", "slack", "matrix", "mattermost", "signal", "teams", "gchat", "irc", "zulip", "webhook"], "description": "Which connected channel to send through." },
                         "target": { "type": "string", "description": "Contact label, phone number, user/channel ID, \"self\", or webhook name from channel_contacts." },
-                        "message": { "type": "string", "description": "The message text (or caption when attaching a file)." },
-                        "file": { "type": "string", "description": "Optional local file path to attach (screenshot/image, PDF, code file, audio, etc.; up to 15 MB). Supported on WhatsApp and Telegram." }
+                        "message": { "type": "string", "description": "Optional text message (or caption on the first attached image/video/file)." },
+                        "messages": { "type": "array", "items": { "type": "string" }, "description": "Optional array of multiple sequential text bubbles to send in order." },
+                        "file": { "type": "string", "description": "Optional single local file path to attach (image, screenshot, video, PDF, audio, document; up to 15 MB)." },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Optional array of local file paths (multiple images, PDFs, videos, or documents; up to 15 MB each)." },
+                        "voice_text": { "type": "string", "description": "Optional natural text to synthesize and send as a spoken native PTT voice note (Urdu, English, multilingual). Combine with `file`/`files` for image + voice note, or `message`/`messages` for text + voice note." },
+                        "voice_name": { "type": "string", "description": "Optional Gemini voice name override (e.g. Aoede, Sulafat, Puck, Charon, Kore, Fenrir)." }
                     },
-                    "required": ["channel", "target", "message"]
+                    "required": ["channel", "target"]
                 }),
             });
         }
@@ -7253,6 +7257,52 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     }
                 }),
             });
+            if !self.settings.one_shot {
+                defs.push(ToolDef {
+                    name: "session_control".into(),
+                    description: "List, find, inspect, message, open, or stop OTHER LS Code conversations (both currently open live sessions AND saved/closed conversations on disk). Understands fuzzy/partial names, renamed titles (e.g. 'Server Updates'), spoken/STT spelling variations, project folders, and topics discussed inside conversations, and AUTOMATICALLY RESUMES closed conversations when sending a message. Use this whenever the user asks to send a message to another conversation by name/topic, check another session's status, list conversations, or open a new session in another folder.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "find", "status", "send", "open", "stop"],
+                                "description": "list = live + recent/named saved conversations; find = smart fuzzy + content search; status = inspect live progress or saved excerpt; send = find (and auto-resume if closed) and send a prompt into that conversation; open = start a brand-new session in a folder; stop = cancel running work in another live session."
+                            },
+                            "conversation": {
+                                "type": "string",
+                                "description": "Conversation name, renamed title, partial/spoken wording, folder, topic, or session ID (for find, status, send, stop)."
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "Instruction or follow-up message to send into the target conversation (required for send, optional for open)."
+                            },
+                            "goal_mode": {
+                                "type": "boolean",
+                                "description": "Run `prompt` in Goal mode with independent judge verification (default false)."
+                            },
+                            "folder": {
+                                "type": "string",
+                                "description": "Project folder name or absolute path (required for open, e.g. 'lessstrict.com', 'Lscode')."
+                            },
+                            "model": {
+                                "type": "string",
+                                "description": "Optional model id or short name (for open)."
+                            },
+                            "permission_mode": {
+                                "type": "string",
+                                "enum": ["ask", "auto-edit", "full", "plan"],
+                                "description": "Optional permission mode for a newly opened session."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Max items to return for list/find (default 10)."
+                            }
+                        },
+                        "required": ["action"]
+                    }),
+                });
+            }
         }
         defs.push(ToolDef {
             name: "lsp".into(),
@@ -9147,7 +9197,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output });
             return out;
         }
-        if who.is_none() && (call.name == "skill" || call.name == "skill_manage" || call.name == "lsp" || call.name == "session_search" || call.name == "design_check" || call.name == "remember" || call.name == "deploy_site" || call.name == "view_image" || call.name == "ask_user" || call.name == "todo" || call.name == "timer" || call.name == "schedule" || call.name == "board" || call.name == "crew" || call.name == "db_query" || call.name == "server_exec" || call.name == "browser" || call.name == "channel_contacts" || call.name == "channel_send" || call.name.starts_with("mcp__") || call.name.starts_with("plugin__")) {
+        if who.is_none() && (call.name == "skill" || call.name == "skill_manage" || call.name == "lsp" || call.name == "session_search" || call.name == "session_control" || call.name == "design_check" || call.name == "remember" || call.name == "deploy_site" || call.name == "view_image" || call.name == "ask_user" || call.name == "todo" || call.name == "timer" || call.name == "schedule" || call.name == "board" || call.name == "crew" || call.name == "db_query" || call.name == "server_exec" || call.name == "browser" || call.name == "channel_contacts" || call.name == "channel_send" || call.name.starts_with("mcp__") || call.name.starts_with("plugin__")) {
             let mut ext_out = self.run_extension(call, &args, cancel).await;
             if self.plugins.active_count() > 0 {
                 if let Some(note) = self.plugins.run_after_tool(&self.cwd, &call.name, &args, ext_out.ok, &ext_out.content, cancel).await {
@@ -10002,6 +10052,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if call.name == "channel_send" {
             return self.run_channel_send(call, args, cancel).await;
         }
+        if call.name == "session_control" {
+            return self.run_session_control(call, args, cancel).await;
+        }
         if call.name.starts_with("plugin__") {
             if !self.plugins.has_tool(&call.name) {
                 return finish(self, call.name.clone(), Access::Read, ToolOutput::err(format!("There is no active plugin tool called {}.", call.name)));
@@ -10739,7 +10792,42 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let channel = args.get("channel").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
         let target = args.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
         let message = args.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
-        let file_arg = args.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let messages: Vec<String> = args
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .take(10)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let voice_text = args
+            .get("voice_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let voice_name = args
+            .get("voice_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut raw_files: Vec<String> = Vec::new();
+        if let Some(single) = args.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            raw_files.push(single.to_string());
+        }
+        if let Some(arr) = args.get("files").and_then(Value::as_array) {
+            for item in arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if !raw_files.iter().any(|existing| existing == item) && raw_files.len() < 10 {
+                    raw_files.push(item.to_string());
+                }
+            }
+        }
         let summary = format!("Send {channel} message to {target}");
         let refuse = |me: &Self, shown: &str, out: ToolOutput| {
             me.emit(Event::ToolStarted { id: call.id.clone(), summary: summary.clone(), detail: None, access: Access::Channel });
@@ -10749,8 +10837,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if self.mode == PermissionMode::Plan {
             return refuse(self, "Not allowed in plan mode.", ToolOutput::err("Not done: plan mode is on, so outbound messages cannot be sent."));
         }
-        let mut resolved_file: Option<(PathBuf, u64)> = None;
-        if let Some(raw_f) = file_arg {
+        let mut resolved_files: Vec<(PathBuf, u64)> = Vec::new();
+        for raw_f in &raw_files {
             let p = tools::resolve(&self.cwd, raw_f);
             let Ok(meta) = std::fs::metadata(&p) else {
                 return refuse(self, "File not found.", ToolOutput::err(format!("Attachment file not found: {}", p.display())));
@@ -10759,23 +10847,24 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return refuse(self, "Not a file.", ToolOutput::err(format!("Attachment path is not a regular file: {}", p.display())));
             }
             if meta.len() == 0 {
-                return refuse(self, "File is empty.", ToolOutput::err("Attachment file is empty."));
+                return refuse(self, "File is empty.", ToolOutput::err(format!("Attachment file is empty: {}", p.display())));
             }
             if meta.len() as usize > crate::channels::media::MAX_MEDIA_BYTES {
                 return refuse(
                     self,
                     "File too large.",
                     ToolOutput::err(format!(
-                        "Attachment is too large ({}, max {}).",
+                        "Attachment {} is too large ({}, max {}).",
+                        p.display(),
                         crate::channels::media::format_size(meta.len()),
                         crate::channels::media::format_size(crate::channels::media::MAX_MEDIA_BYTES as u64)
                     )),
                 );
             }
-            resolved_file = Some((p, meta.len()));
+            resolved_files.push((p, meta.len()));
         }
-        if message.is_empty() && resolved_file.is_none() {
-            return refuse(self, "Message is empty.", ToolOutput::err("Message text or file attachment is required."));
+        if message.is_empty() && messages.is_empty() && resolved_files.is_empty() && voice_text.is_none() {
+            return refuse(self, "Message is empty.", ToolOutput::err("Provide message, messages, file/files, or voice_text."));
         }
         let (norm_channel, mut resolved_target, mut label, policy_ask) = match crate::channels::check_outbound(&channel, &target) {
             crate::channels::OutboundDecision::AllowAuto { channel: ch, resolved_target, label } => (ch, resolved_target, label, false),
@@ -10785,22 +10874,55 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return refuse(self, &shown, ToolOutput::err(why));
             }
         };
-        // Sending any local file off the computer ALWAYS asks for explicit confirmation so prompt
-        // injection can never silently exfiltrate local files even to an `auto` contact!
-        let needs_ask = policy_ask || resolved_file.is_some();
+        // Security: sending sensitive files (keys, .env, credentials) or files outside workspace/uploads/temp
+        // ALWAYS requires explicit confirmation. In Full permission mode for an `auto` contact, safe deliverable
+        // files inside the active project workspace / LS Code uploads / temp can send smoothly without friction.
+        let safe_roots: Vec<PathBuf> = [
+            Some(self.cwd.clone()),
+            Some(crate::settings::home_dir().join("uploads")),
+            Some(crate::settings::home_dir().join("sessions")),
+            Some(std::env::temp_dir()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+        let all_files_safe_in_workspace = resolved_files.iter().all(|(p, _)| {
+            !crate::channels::media::is_sensitive_outbound_file(p)
+                && std::fs::canonicalize(p)
+                    .ok()
+                    .is_some_and(|c| safe_roots.iter().any(|root| c.starts_with(root)))
+        });
+        let file_needs_ask = !resolved_files.is_empty()
+            && !(self.mode == PermissionMode::Full && !policy_ask && all_files_safe_in_workspace);
+        let needs_ask = policy_ask || file_needs_ask;
         if needs_ask {
             let id = self.next_permission_id;
             self.next_permission_id += 1;
-            let file_note = resolved_file
+            let file_note = if resolved_files.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = resolved_files
+                    .iter()
+                    .map(|(p, sz)| format!("{} ({})", p.display(), crate::channels::media::format_size(*sz)))
+                    .collect();
+                format!("\nAttachments: {}", list.join(", "))
+            };
+            let voice_note = voice_text
                 .as_ref()
-                .map(|(p, sz)| format!("\nAttachment: {} ({})", p.display(), crate::channels::media::format_size(*sz)))
+                .map(|vt| format!("\nVoice note: {}", tools::clip(vt, 200)))
                 .unwrap_or_default();
-            let detail = format!("Channel: {norm_channel}\nTo: {label}{file_note}\n\n{message}");
+            let text_preview = if !message.is_empty() {
+                message.clone()
+            } else {
+                messages.join("\n---\n")
+            };
+            let detail = format!("Channel: {norm_channel}\nTo: {label}{file_note}{voice_note}\n\n{text_preview}");
             self.emit(Event::PermissionNeeded {
                 id,
                 summary: format!(
                     "Send {norm_channel} {} to {label}",
-                    if resolved_file.is_some() { "file" } else { "message" }
+                    if !resolved_files.is_empty() { "file(s)" } else if voice_text.is_some() { "voice note" } else { "message" }
                 ),
                 detail: Some(detail),
                 access: Access::Channel,
@@ -10824,17 +10946,34 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             }
         }
-        let tool_summary = if let Some((ref p, _)) = resolved_file {
-            format!("Send {norm_channel} file {} to {label}", p.file_name().and_then(|s| s.to_str()).unwrap_or("file"))
+        let file_paths: Vec<PathBuf> = resolved_files.iter().map(|(p, _)| p.clone()).collect();
+        let tool_summary = if file_paths.len() == 1 && voice_text.is_some() {
+            format!("Send {norm_channel} file + voice note to {label}")
+        } else if file_paths.len() == 1 {
+            format!("Send {norm_channel} file {} to {label}", file_paths[0].file_name().and_then(|s| s.to_str()).unwrap_or("file"))
+        } else if file_paths.len() > 1 {
+            format!("Send {} {norm_channel} files to {label}", file_paths.len())
+        } else if voice_text.is_some() {
+            format!("Send {norm_channel} voice note to {label}")
         } else {
             format!("Send {norm_channel} message to {label}")
         };
-        self.emit(Event::ToolStarted { id: call.id.clone(), summary: tool_summary, detail: Some(tools::clip(&message, 300)), access: Access::Channel });
-        let out = match crate::channels::send_from_tool(
+        let preview_detail = if !message.is_empty() {
+            message.clone()
+        } else if let Some(ref vt) = voice_text {
+            format!("[Voice] {vt}")
+        } else {
+            messages.join(" · ")
+        };
+        self.emit(Event::ToolStarted { id: call.id.clone(), summary: tool_summary, detail: Some(tools::clip(&preview_detail, 300)), access: Access::Channel });
+        let out = match crate::channels::send_from_tool_rich(
             &norm_channel,
             &resolved_target,
             &message,
-            resolved_file.as_ref().map(|(p, _)| p.as_path()),
+            &messages,
+            &file_paths,
+            voice_text.as_deref(),
+            voice_name.as_deref(),
         )
         .await
         {
@@ -10843,6 +10982,491 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         };
         self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: if out.ok { format!("Sent to {label}") } else { out.content.clone() } });
         out
+    }
+
+    async fn run_session_control(&mut self, call: &ToolCall, args: &Value, cancel: &CancellationToken) -> ToolOutput {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        let conversation = args
+            .get("conversation")
+            .or_else(|| args.get("session_id"))
+            .or_else(|| args.get("session"))
+            .or_else(|| args.get("name"))
+            .or_else(|| args.get("query"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 30);
+        let exclude_self = self.session.clone();
+
+        let format_cands = |arr: &[Value]| -> String {
+            arr.iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let title = c["title"].as_str().unwrap_or("(untitled)");
+                    let id = c["id"].as_str().or_else(|| c["saved_id"].as_str()).unwrap_or("");
+                    let state = if c["is_live"].as_bool().unwrap_or(false) {
+                        format!("LIVE · {}", c["status"].as_str().unwrap_or("idle"))
+                    } else {
+                        format!("saved · {}", c["updated_ago"].as_str().unwrap_or(""))
+                    };
+                    let named_tag = if c["named"].as_bool().unwrap_or(false) { " [named]" } else { "" };
+                    let cwd = c["cwd"].as_str().unwrap_or("");
+                    let snip = c["snippet"].as_str().filter(|s| !s.is_empty()).map(|s| format!("\n     > {}", tools::clip(s, 140))).unwrap_or_default();
+                    format!("{}. \"{title}\"{named_tag} ({state}, id: {id})\n   folder: {cwd}{snip}", i + 1)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let finish = |me: &Self, summary: String, access: Access, out: ToolOutput| {
+            let shown = tools::clip_middle(&out.content, 2_000);
+            me.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: None, access });
+            me.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: shown });
+            out
+        };
+
+        match action.as_str() {
+            "list" => {
+                let summary = "List LS Code conversations".to_string();
+                let res = crate::daemon::voice_rpc(
+                    "list_sessions",
+                    json!({ "include_recent_saved": true, "saved_limit": limit, "exclude_saved_id": exclude_self }),
+                    false,
+                )
+                .await;
+                let out = match res {
+                    Ok(v) => {
+                        let mut lines = Vec::new();
+                        if let Some(live) = v["live_sessions"].as_array() {
+                            if !live.is_empty() {
+                                lines.push(format!("Live open conversations ({}):", live.len()));
+                                for s in live {
+                                    lines.push(format!(
+                                        "- \"{}\" [LIVE · {}, model: {}, id: {}] ({})",
+                                        s["title"].as_str().unwrap_or("New conversation"),
+                                        s["status"].as_str().unwrap_or("idle"),
+                                        s["model"].as_str().unwrap_or(""),
+                                        s["id"].as_str().unwrap_or(""),
+                                        s["cwd"].as_str().unwrap_or(""),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(saved) = v["recent_saved"].as_array() {
+                            if !saved.is_empty() {
+                                if !lines.is_empty() {
+                                    lines.push(String::new());
+                                }
+                                lines.push(format!("Saved conversations ({}, auto-resumed when messaged):", saved.len()));
+                                for s in saved {
+                                    let named_tag = if s["named"].as_bool().unwrap_or(false) { " [named]" } else { "" };
+                                    lines.push(format!(
+                                        "- \"{}\"{named_tag} [saved · {}, id: {}] ({})",
+                                        s["title"].as_str().unwrap_or("(untitled)"),
+                                        s["updated_ago"].as_str().unwrap_or(""),
+                                        s["saved_id"].as_str().unwrap_or(""),
+                                        s["cwd"].as_str().unwrap_or(""),
+                                    ));
+                                }
+                            }
+                        }
+                        if lines.is_empty() {
+                            ToolOutput::ok("No other live or saved conversations found.".to_string())
+                        } else {
+                            ToolOutput::ok(lines.join("\n"))
+                        }
+                    }
+                    Err(_) => {
+                        // Standalone fallback without daemon: read local saved conversations directly.
+                        let ex = exclude_self.clone();
+                        let lim = limit as usize;
+                        let cands = tokio::task::spawn_blocking(move || {
+                            crate::history::find_conversations(&[], "", lim, Some(&ex), false)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if cands.is_empty() {
+                            ToolOutput::ok("No saved conversations found.".to_string())
+                        } else {
+                            let lines: Vec<String> = cands
+                                .iter()
+                                .map(|c| {
+                                    let named_tag = if c.named { " [named]" } else { "" };
+                                    format!(
+                                        "- \"{}\"{named_tag} [saved · {}, id: {}] ({})",
+                                        c.title,
+                                        crate::history::ago(c.updated),
+                                        c.saved_id.as_deref().unwrap_or(""),
+                                        c.cwd
+                                    )
+                                })
+                                .collect();
+                            ToolOutput::ok(format!("Saved conversations:\n{}", lines.join("\n")))
+                        }
+                    }
+                };
+                return finish(self, summary, Access::Read, out);
+            }
+            "find" => {
+                if conversation.is_empty() {
+                    return finish(self, "Find conversation".to_string(), Access::Read, ToolOutput::err("Pass `conversation` with a name, partial title, folder, or topic to search for."));
+                }
+                let summary = format!("Find conversation: {}", tools::clip(&conversation, 50));
+                let res = crate::daemon::voice_rpc(
+                    "find_conversation",
+                    json!({ "query": conversation, "limit": limit, "exclude_saved_id": exclude_self }),
+                    false,
+                )
+                .await;
+                let out = match res {
+                    Ok(v) => {
+                        let status = v["status"].as_str().unwrap_or("not_found");
+                        match status {
+                            "matched" => {
+                                let best = &v["best_match"];
+                                let mut s = format!(
+                                    "Best match ({}):\n{}\n",
+                                    best["match_reason"].as_str().unwrap_or("match"),
+                                    format_cands(std::slice::from_ref(best))
+                                );
+                                if let Some(arr) = v["matches"].as_array() {
+                                    if arr.len() > 1 {
+                                        s.push_str(&format!("\nOther matches:\n{}", format_cands(&arr[1..])));
+                                    }
+                                }
+                                ToolOutput::ok(s)
+                            }
+                            "ambiguous" => {
+                                let arr = v["candidates"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                                ToolOutput::ok(format!("Multiple conversations match \"{}\":\n{}\n\nAsk the user which one they mean or pass the exact id.", conversation, format_cands(arr)))
+                            }
+                            _ => {
+                                let arr = v["suggestions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                                if arr.is_empty() {
+                                    ToolOutput::ok(format!("No conversations matched \"{conversation}\"."))
+                                } else {
+                                    ToolOutput::ok(format!("No conversation closely matched \"{}\". Available conversations:\n{}", conversation, format_cands(arr)))
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let q = conversation.clone();
+                        let ex = exclude_self.clone();
+                        let lim = limit as usize;
+                        let hits = tokio::task::spawn_blocking(move || {
+                            crate::history::find_conversations(&[], &q, lim, Some(&ex), true)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if hits.is_empty() {
+                            ToolOutput::ok(format!("No saved conversations matched \"{conversation}\"."))
+                        } else {
+                            let lines: Vec<String> = hits
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    format!(
+                                        "{}. \"{}\" (saved · {}, id: {}, match: {})\n   folder: {}",
+                                        i + 1,
+                                        c.title,
+                                        crate::history::ago(c.updated),
+                                        c.saved_id.as_deref().unwrap_or(""),
+                                        c.match_reason,
+                                        c.cwd
+                                    )
+                                })
+                                .collect();
+                            ToolOutput::ok(format!("Matching conversations for \"{conversation}\":\n{}", lines.join("\n")))
+                        }
+                    }
+                };
+                return finish(self, summary, Access::Read, out);
+            }
+            "status" => {
+                let summary = if conversation.is_empty() {
+                    "Check active conversation status".to_string()
+                } else {
+                    format!("Check conversation: {}", tools::clip(&conversation, 50))
+                };
+                let res = crate::daemon::voice_rpc(
+                    "get_session_status",
+                    json!({ "conversation": conversation, "exclude_saved_id": exclude_self }),
+                    false,
+                )
+                .await;
+                let out = match res {
+                    Ok(v) => ToolOutput::ok(serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())),
+                    Err(e) => ToolOutput::err(format!("Could not inspect conversation status: {e}")),
+                };
+                return finish(self, summary, Access::Read, out);
+            }
+            "send" => {
+                let prompt = args.get("prompt").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+                let goal_mode = args.get("goal_mode").and_then(Value::as_bool).unwrap_or(false);
+                let summary = if conversation.is_empty() {
+                    "Send message to conversation".to_string()
+                } else {
+                    format!("Send message to \"{}\"", tools::clip(&conversation, 50))
+                };
+                if prompt.is_empty() {
+                    return finish(self, summary, Access::Mcp, ToolOutput::err("`prompt` is required for session_control action \"send\"."));
+                }
+                if self.mode == PermissionMode::Plan || self.reviewing {
+                    return finish(self, summary, Access::Mcp, ToolOutput::err("Not done: plan or review mode is on, so messages cannot be sent to other conversations."));
+                }
+                let rule_target = format!("send:{conversation}");
+                let rule = self.rules.evaluate("session_control", &rule_target);
+                if let Some(m) = rule.as_ref().filter(|m| m.effect == crate::rules::Effect::Deny) {
+                    self.last_tool_rejected = true;
+                    return finish(self, summary, Access::Mcp, ToolOutput::err(format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary)));
+                }
+
+                // Pre-resolve the conversation so Ambiguous / NotFound fail cleanly BEFORE any permission gate,
+                // and so the permission card shows the EXACT resolved title & folder!
+                let resolved_id: String;
+                let resolved_title: String;
+                let resolved_cwd: String;
+                let resolved_live: bool;
+                if !conversation.is_empty() {
+                    match crate::daemon::voice_rpc(
+                        "find_conversation",
+                        json!({ "query": conversation, "limit": 6, "exclude_saved_id": exclude_self }),
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(v) => match v["status"].as_str().unwrap_or("not_found") {
+                            "matched" => {
+                                let b = &v["best_match"];
+                                resolved_id = b["live_id"]
+                                    .as_str()
+                                    .or_else(|| b["saved_id"].as_str())
+                                    .unwrap_or(&conversation)
+                                    .to_string();
+                                resolved_title = b["title"].as_str().unwrap_or(&conversation).to_string();
+                                resolved_cwd = b["cwd"].as_str().unwrap_or("").to_string();
+                                resolved_live = b["is_live"].as_bool().unwrap_or(false);
+                            }
+                            "ambiguous" => {
+                                let arr = v["candidates"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                                return finish(
+                                    self,
+                                    summary,
+                                    Access::Read,
+                                    ToolOutput::err(format!(
+                                        "Multiple conversations match \"{}\". Ask the user which one to message:\n{}",
+                                        conversation,
+                                        format_cands(arr)
+                                    )),
+                                );
+                            }
+                            _ => {
+                                let arr = v["suggestions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                                let sug = if arr.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\n\nAvailable conversations:\n{}", format_cands(arr))
+                                };
+                                return finish(
+                                    self,
+                                    summary,
+                                    Access::Read,
+                                    ToolOutput::err(format!("Could not find a conversation matching \"{}\".{sug}", conversation)),
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            return finish(self, summary, Access::Mcp, ToolOutput::err(format!("Could not reach LS Code service: {e}")));
+                        }
+                    }
+                } else {
+                    resolved_id = String::new();
+                    resolved_title = "active live conversation".to_string();
+                    resolved_cwd = String::new();
+                    resolved_live = true;
+                }
+
+                let rule_asks = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Ask);
+                let rule_allows = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow);
+                let allow_key = "session_control\u{0}send".to_string();
+                let asks = rule_asks || (!rule_allows && self.mode != PermissionMode::Full && !self.allowed_mcp.contains(&allow_key));
+                let perm_summary = format!("Send message to conversation \"{}\"", tools::clip(&resolved_title, 56));
+                if asks {
+                    let id = self.next_permission_id;
+                    self.next_permission_id += 1;
+                    let state_note = if resolved_live { "currently open" } else { "saved — will auto-resume" };
+                    let mut detail = format!("Conversation: {resolved_title} ({state_note})");
+                    if !resolved_cwd.is_empty() {
+                        detail.push_str(&format!("\nFolder: {resolved_cwd}"));
+                    }
+                    if goal_mode {
+                        detail.push_str("\nMode: Goal");
+                    }
+                    detail.push_str(&format!("\n\nMessage:\n{}", tools::clip(&prompt, 800)));
+                    self.emit(Event::PermissionNeeded {
+                        id,
+                        summary: perm_summary.clone(),
+                        detail: Some(detail),
+                        access: Access::Mcp,
+                        call: Some(call.id.clone()).filter(|c| !c.is_empty()),
+                        guarded: false,
+                    });
+                    match self.wait_gate(id, cancel).await {
+                        Decision::Deny => {
+                            self.last_tool_rejected = true;
+                            return finish(self, perm_summary, Access::Mcp, ToolOutput::err("The user did not allow sending a message to that conversation."));
+                        }
+                        Decision::Always if !rule_asks => {
+                            self.allowed_mcp.insert(allow_key);
+                        }
+                        Decision::Always | Decision::Once => {}
+                    }
+                }
+
+                self.emit(Event::ToolStarted { id: call.id.clone(), summary: perm_summary, detail: Some(tools::clip(&prompt, 300)), access: Access::Mcp });
+                let payload = json!({
+                    "conversation": resolved_id,
+                    "prompt": prompt,
+                    "goal_mode": goal_mode,
+                    "exclude_saved_id": exclude_self,
+                });
+                let out = match crate::daemon::voice_rpc("send_to_session", payload, true).await {
+                    Ok(v) if v["ok"].as_bool().unwrap_or(false) => {
+                        let title = v["title"].as_str().unwrap_or(&resolved_title);
+                        let sid = v["session_id"].as_str().unwrap_or("");
+                        let cwd = v["cwd"].as_str().unwrap_or(&resolved_cwd);
+                        let resumed = v["resumed"].as_bool().unwrap_or(false);
+                        let verb = if resumed { "Resumed saved conversation" } else { "Sent message to live conversation" };
+                        ToolOutput::ok(format!("{verb} \"{title}\" (session: {sid}, folder: {cwd}). Your instruction is now running there."))
+                    }
+                    Ok(v) => ToolOutput::err(v["error"].as_str().unwrap_or("Could not send message to that conversation.").to_string()),
+                    Err(e) => ToolOutput::err(format!("Could not send message to conversation: {e}")),
+                };
+                self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: tools::clip(&out.content, 300) });
+                return out;
+            }
+            "open" => {
+                let folder = args.get("folder").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let summary = format!("Open new conversation in {}", if folder.is_empty() { "workspace" } else { &folder });
+                if folder.is_empty() {
+                    return finish(self, summary, Access::Mcp, ToolOutput::err("`folder` is required for session_control action \"open\"."));
+                }
+                if self.mode == PermissionMode::Plan || self.reviewing {
+                    return finish(self, summary, Access::Mcp, ToolOutput::err("Not done: plan or review mode is on, so new sessions cannot be started."));
+                }
+                let rule = self.rules.evaluate("session_control", &format!("open:{folder}"));
+                if let Some(m) = rule.as_ref().filter(|m| m.effect == crate::rules::Effect::Deny) {
+                    self.last_tool_rejected = true;
+                    return finish(self, summary, Access::Mcp, ToolOutput::err(format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary)));
+                }
+                let rule_asks = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Ask);
+                let rule_allows = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow);
+                let allow_key = "session_control\u{0}open".to_string();
+                if rule_asks || (!rule_allows && self.mode != PermissionMode::Full && !self.allowed_mcp.contains(&allow_key)) {
+                    let id = self.next_permission_id;
+                    self.next_permission_id += 1;
+                    let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
+                    let detail = if prompt.is_empty() {
+                        format!("Folder: {folder}")
+                    } else {
+                        format!("Folder: {folder}\n\nInitial message:\n{}", tools::clip(prompt, 600))
+                    };
+                    self.emit(Event::PermissionNeeded {
+                        id,
+                        summary: summary.clone(),
+                        detail: Some(detail),
+                        access: Access::Mcp,
+                        call: Some(call.id.clone()).filter(|c| !c.is_empty()),
+                        guarded: false,
+                    });
+                    match self.wait_gate(id, cancel).await {
+                        Decision::Deny => {
+                            self.last_tool_rejected = true;
+                            return finish(self, summary, Access::Mcp, ToolOutput::err("The user did not allow opening a new conversation."));
+                        }
+                        Decision::Always if !rule_asks => {
+                            self.allowed_mcp.insert(allow_key);
+                        }
+                        Decision::Always | Decision::Once => {}
+                    }
+                }
+                self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: None, access: Access::Mcp });
+                let out = match crate::daemon::voice_rpc("open_new_session", args.clone(), true).await {
+                    Ok(v) if v["ok"].as_bool().unwrap_or(false) => ToolOutput::ok(format!(
+                        "Opened new conversation {} in {}{}.",
+                        v["session_id"].as_str().unwrap_or(""),
+                        v["cwd"].as_str().unwrap_or(&folder),
+                        if v["started_prompt"].as_bool().unwrap_or(false) { " and started your task" } else { "" }
+                    )),
+                    Ok(v) => ToolOutput::err(v["error"].as_str().unwrap_or("Could not open new session.").to_string()),
+                    Err(e) => ToolOutput::err(e),
+                };
+                self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: tools::clip(&out.content, 300) });
+                return out;
+            }
+            "stop" => {
+                let summary = if conversation.is_empty() {
+                    "Stop active conversation".to_string()
+                } else {
+                    format!("Stop conversation \"{}\"", tools::clip(&conversation, 50))
+                };
+                if self.mode == PermissionMode::Plan || self.reviewing {
+                    return finish(self, summary, Access::Mcp, ToolOutput::err("Not done: plan or review mode is on."));
+                }
+                let rule = self.rules.evaluate("session_control", &format!("stop:{conversation}"));
+                if let Some(m) = rule.as_ref().filter(|m| m.effect == crate::rules::Effect::Deny) {
+                    self.last_tool_rejected = true;
+                    return finish(self, summary, Access::Mcp, ToolOutput::err(format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary)));
+                }
+                let rule_asks = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Ask);
+                let rule_allows = rule.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow);
+                let allow_key = "session_control\u{0}stop".to_string();
+                if rule_asks || (!rule_allows && self.mode != PermissionMode::Full && !self.allowed_mcp.contains(&allow_key)) {
+                    let id = self.next_permission_id;
+                    self.next_permission_id += 1;
+                    self.emit(Event::PermissionNeeded {
+                        id,
+                        summary: summary.clone(),
+                        detail: None,
+                        access: Access::Mcp,
+                        call: Some(call.id.clone()).filter(|c| !c.is_empty()),
+                        guarded: false,
+                    });
+                    match self.wait_gate(id, cancel).await {
+                        Decision::Deny => {
+                            self.last_tool_rejected = true;
+                            return finish(self, summary, Access::Mcp, ToolOutput::err("The user did not allow stopping that conversation."));
+                        }
+                        Decision::Always if !rule_asks => {
+                            self.allowed_mcp.insert(allow_key);
+                        }
+                        Decision::Always | Decision::Once => {}
+                    }
+                }
+                self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail: None, access: Access::Mcp });
+                let out = match crate::daemon::voice_rpc(
+                    "stop_session",
+                    json!({ "conversation": conversation, "exclude_saved_id": exclude_self }),
+                    false,
+                )
+                .await
+                {
+                    Ok(v) if v["ok"].as_bool().unwrap_or(false) => ToolOutput::ok(v["message"].as_str().unwrap_or("Stop signal sent.").to_string()),
+                    Ok(v) => ToolOutput::err(v["error"].as_str().unwrap_or("Could not stop conversation.").to_string()),
+                    Err(e) => ToolOutput::err(e),
+                };
+                self.emit(Event::ToolFinished { id: call.id.clone(), ok: out.ok, output: tools::clip(&out.content, 300) });
+                return out;
+            }
+            other => finish(
+                self,
+                "Conversation control".to_string(),
+                Access::Read,
+                ToolOutput::err(format!("Unknown session_control action \"{other}\". Use list, find, status, send, open, or stop.")),
+            ),
+        }
     }
 
     async fn run_on_server(&mut self, call: &ToolCall, args: &Value, cancel: &CancellationToken) -> ToolOutput {

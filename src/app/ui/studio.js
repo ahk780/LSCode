@@ -2231,13 +2231,14 @@
   // 7. SETTINGS SEARCH & GROUPED NAVIGATION
   // ========================================================================
   const SET_GROUPS = [
-    ["Workspace", ["Work", "rules", "team", "Browser", "Sounds"]],
+    ["Workspace", ["Work", "voice", "rules", "team", "Browser", "Sounds"]],
     ["AI & Models", ["models", "subscriptions", "providers", "local", "skills", "custom", "memory"]],
     ["Integrations", ["plugins", "mcp", "servers", "dbs", "schedules", "workflows", "hooks"]],
     ["System", ["remote", "proxy", "About"]],
   ];
   const SET_KEYWORDS = {
     Work: "temperature guard safety mode permission budget secrets plain simple technical appearance theme",
+    voice: "voice jarvis hey ls robot 3d microphone mic wake word sensitivity male female voices gemini live tts audio urdu captions drag hotkey shortcut whatsapp telegram checking filler",
     rules: "permission rules allow ask deny glob block env guardrail policy security safety",
     team: "team workspace share invite limit budget spend cap members shared api key owner admin switch",
     Browser: "chrome edge playwright extensions pointer visual hold sensitive payment password",
@@ -2375,6 +2376,7 @@
       for (const k of keys) {
         const b = byKey.get(k);
         if (!b) continue;
+        byKey.delete(k);
         b.dataset.ssearch = `${gName} ${b.textContent || ""} ${k} ${SET_KEYWORDS[k] || ""}`.toLowerCase();
         groupBtns.push(b);
       }
@@ -2382,8 +2384,12 @@
       nav.appendChild(el("div", "set-group-h", gName));
       for (const b of groupBtns) nav.appendChild(b);
     }
+    for (const [k, b] of byKey.entries()) {
+      b.dataset.ssearch = `${b.textContent || ""} ${k} ${SET_KEYWORDS[k] || ""}`.toLowerCase();
+      rest.push(b);
+    }
     for (const b of rest) {
-      b.dataset.ssearch = (b.textContent || "").toLowerCase();
+      if (!b.dataset.ssearch) b.dataset.ssearch = (b.textContent || "").toLowerCase();
       nav.appendChild(b);
     }
     nav.dataset.groupedSig = nav.dataset.pagesSig || "1";

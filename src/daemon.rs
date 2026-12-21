@@ -58,6 +58,8 @@ pub enum Hello {
     Channel { action: String, payload: serde_json::Value },
     /// Background tasks (`lscode bg`): list, start, pause, resume, stop. See `bgtask`.
     Background { action: String, payload: serde_json::Value },
+    /// Jarvis Voice Assistant RPC (inspect/steer/open/stop/approve live sessions & Crews).
+    Voice { action: String, payload: serde_json::Value },
     /// Detailed status of the running service and anything holding handover (sessions, jobs, timers, clients).
     Status,
     /// Cancel active work in a specific session (and optionally end/close the session).
@@ -255,6 +257,8 @@ pub enum ToClient {
     Channel { ok: bool, data: serde_json::Value, error: Option<String> },
     /// The answer to [`Hello::Background`].
     Background { ok: bool, data: serde_json::Value, error: Option<String> },
+    /// The answer to [`Hello::Voice`].
+    Voice { ok: bool, data: serde_json::Value, error: Option<String> },
     /// The answer to [`Hello::Status`].
     Status(ServiceDetails),
     Error(String),
@@ -391,6 +395,13 @@ fn readiness(sessions: &[Held], clients: &[(String, bool)], mine: &str, at_work:
 /// Whether a background service is up. Scheduled tasks are run by it and by nothing else.
 pub fn is_up() -> bool {
     read_lock().is_some()
+}
+
+/// True when `daemon.json` currently belongs to this daemon process.
+/// Used by channel supervisors and background runners so a superseded daemon immediately stops
+/// mutating shared runtime files or competing for external connections (e.g. WhatsApp / Telegram).
+pub fn owns_lock() -> bool {
+    read_lock().is_some_and(|l| l.pid == std::process::id())
 }
 
 fn read_lock() -> Option<Lock> {
@@ -727,6 +738,18 @@ pub async fn new_session_with(sessions: &Sessions, cwd: PathBuf, settings: Setti
     Ok(register_session(sessions, cwd, robot, handle, events, startup_meta))
 }
 
+#[cfg(test)]
+pub(crate) fn register_session_for_test(
+    sessions: &Sessions,
+    cwd: PathBuf,
+    robot: bool,
+    handle: EngineHandle,
+    events: mpsc::UnboundedReceiver<Event>,
+    startup_meta: Arc<Mutex<AttachedStartup>>,
+) -> Arc<Session> {
+    register_session(sessions, cwd, robot, handle, events, startup_meta)
+}
+
 fn register_session(
     sessions: &Sessions,
     cwd: PathBuf,
@@ -758,6 +781,8 @@ fn register_session(
                 Event::PermissionOver { id } if sh.pending == Some(*id) => sh.pending = None,
                 Event::PermissionNeeded { id, .. } | Event::GoalReview { id, .. } | Event::Question { id, .. } => sh.pending = Some(*id),
                 Event::UserMessage(t) if sh.title.is_empty() => sh.title = t.lines().next().unwrap_or("").chars().take(80).collect(),
+                // Keep live session title in sync after `/rename`, `/resume` of a named chat, or `/fork`.
+                Event::State(st) if !st.title.trim().is_empty() => sh.title = st.title.clone(),
                 // A new conversation (/clear) or another one (/resume): what was shown before is not
                 // part of it, and neither is its name.
                 Event::Cleared => {
@@ -893,6 +918,14 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
             let reply = match crate::bgtask::act(&sessions, &action, payload, own).await {
                 Ok(data) => ToClient::Background { ok: true, data, error: None },
                 Err(e) => ToClient::Background { ok: false, data: serde_json::Value::Null, error: Some(e) },
+            };
+            let _ = send(&mut write, &reply).await;
+            return;
+        }
+        Hello::Voice { action, payload } => {
+            let reply = match crate::voice::tools::handle_daemon_rpc(&sessions, &action, payload).await {
+                Ok(data) => ToClient::Voice { ok: true, data, error: None },
+                Err(e) => ToClient::Voice { ok: false, data: serde_json::Value::Null, error: Some(e) },
             };
             let _ = send(&mut write, &reply).await;
             return;
@@ -1222,8 +1255,54 @@ pub async fn serve() -> Result<()> {
         let (sessions, clients) = (sessions.clone(), clients.clone());
         tokio::spawn(async move {
             let mut empty_since: Option<Instant> = Some(Instant::now());
+            let mut channels_surrendered = false;
+            let mut ticks = 0u32;
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                ticks = ticks.wrapping_add(1);
+
+                // Always check whether another live daemon has taken over `daemon.json`, even while
+                // idle sessions are still cached in memory (IDLE_SESSION is 24h). A superseded daemon
+                // MUST immediately surrender channels (WhatsApp/Telegram/etc.) and stop starting new
+                // background turns so two daemons never collide with `440 connectionReplaced` or
+                // overwrite `channels-runtime.json`.
+                let superseded = tokio::task::spawn_blocking(|| {
+                    read_lock().is_some_and(|l| l.pid != std::process::id() && is_daemon_pid_alive(l.pid))
+                })
+                .await
+                .unwrap_or(false);
+
+                if superseded {
+                    if !channels_surrendered {
+                        channels_surrendered = true;
+                        shut_gate(true);
+                        crate::channels::shutdown_all().await;
+                    }
+                    let active_work = {
+                        let map = sessions.lock().unwrap();
+                        map.values().any(|s| {
+                            let sh = s.shared.lock().unwrap();
+                            sh.busy
+                                || sh.pending.is_some()
+                                || sh.subs.iter().any(|t| !t.is_closed())
+                                || matches!(&sh.current.state, Some(Event::State(st)) if st.repeat.is_some() || !st.timers.is_empty() || !st.jobs.is_empty())
+                        })
+                    } || !clients.lock().unwrap().is_empty()
+                        || GATE.lock().unwrap().at_work > 0;
+                    if !active_work {
+                        for s in sessions.lock().unwrap().values() {
+                            s.handle.cancel();
+                        }
+                        crate::local::stop_managed_server();
+                        std::process::exit(0);
+                    }
+                    continue;
+                }
+
+                // Every 30s (6 ticks): prune stale sessions & check idle daemon exit.
+                if ticks % 6 != 0 {
+                    continue;
+                }
                 sessions.lock().unwrap().retain(|_, s| {
                     let sh = s.shared.lock().unwrap();
                     let unattended = sh.subs.iter().all(|t| t.is_closed());
@@ -1764,6 +1843,31 @@ async fn query_blockers(lock: &Lock, service: &Answer) -> (Vec<BlockerItem>, usi
     }
 }
 
+struct StartGuard(PathBuf);
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn try_acquire_start_guard() -> Option<StartGuard> {
+    let path = home_dir().join("daemon.start.lock");
+    let _ = std::fs::create_dir_all(home_dir());
+    // Clear abandoned lock older than 15 seconds.
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(15)) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()
+        .map(|_| StartGuard(path))
+}
+
 /// Makes sure a service of this copy of the program is running and returns how to reach it, with a
 /// note for the user when it could not be. A service that is an earlier copy is replaced, unless it
 /// is in the middle of something (or `keep` says a session inside it is about to be opened): then
@@ -1786,11 +1890,30 @@ async fn ensure(keep: bool) -> Result<(Lock, Option<Kept>)> {
         }
         let _ = ask(&lock, Hello::Stop).await;
         // Give it a moment to let go of its port and files.
-        for _ in 0..25 {
+        for _ in 0..35 {
             tokio::time::sleep(Duration::from_millis(150)).await;
             if running().await.is_none() {
                 break;
             }
+        }
+    }
+    // Serialize cold daemon spawns across concurrent clients (app + channels + voice + CLI)
+    // so two daemons never spawn simultaneously and overwrite each other's lock file.
+    let _guard = match try_acquire_start_guard() {
+        Some(g) => Some(g),
+        None => {
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Some((lock, _)) = running().await {
+                    return Ok((lock, None));
+                }
+            }
+            try_acquire_start_guard()
+        }
+    };
+    if let Some((lock, service)) = running().await {
+        if !is_stale(&service, crate::copy::id(), crate::copy::replaced_by().is_some()) {
+            return Ok((lock, None));
         }
     }
     let _ = std::fs::remove_file(lock_path());
@@ -1892,6 +2015,32 @@ pub async fn background_rpc(action: &str, payload: serde_json::Value, start_if_n
         ToClient::Background { ok: false, error, .. } => Err(error.unwrap_or_else(|| "The background task action failed.".to_string())),
         ToClient::Error(e) => Err(e),
         _ => Err("Unexpected answer from the background service (it may be an older copy; close LS Code and open it again).".to_string()),
+    }
+}
+
+/// Executes a Jarvis Voice tool RPC directly against the running background service.
+pub async fn voice_rpc(action: &str, payload: serde_json::Value, start_if_needed: bool) -> Result<serde_json::Value, String> {
+    let lock = if start_if_needed {
+        ensure(false).await.map_err(|e| format!("Could not start the LS Code background service: {e}"))?.0
+    } else {
+        match running().await {
+            Some((l, _)) => l,
+            None => return Err("The LS Code background service is not running.".to_string()),
+        }
+    };
+    let (mut lines, _write) = dial(&lock, Hello::Voice { action: action.to_string(), payload })
+        .await
+        .map_err(|e| format!("Could not talk to the background service: {e}"))?;
+    let line = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+        .await
+        .map_err(|_| "Timed out waiting for the background service.".to_string())?
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "The background service closed the connection. Restart LS Code to enable Voice tools.".to_string())?;
+    match serde_json::from_str::<ToClient>(&line).map_err(|e| e.to_string())? {
+        ToClient::Voice { ok: true, data, .. } => Ok(data),
+        ToClient::Voice { ok: false, error, .. } => Err(error.unwrap_or_else(|| "The voice action failed.".to_string())),
+        ToClient::Error(e) => Err(e),
+        _ => Err("Unexpected response from background service (it may be an older copy; restart LS Code).".to_string()),
     }
 }
 

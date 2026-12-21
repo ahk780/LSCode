@@ -865,7 +865,7 @@ async fn dispatch_discord_outs(
                     }
                 }
             }
-            OutMsg::Text { peer, text } => {
+            OutMsg::Text { peer, text } | OutMsg::Answer { peer, text } => {
                 clear_discord_progress(http, token, progress_msgs, &peer).await;
                 for part in chunks(&text, DISCORD_CHUNK) {
                     let ok = rest_post(http, token, &format!("/channels/{peer}/messages"), json!({ "content": part })).await.is_ok();

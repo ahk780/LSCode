@@ -74,9 +74,10 @@ window.afterLoad = () => { syncEmpty(); foldAllUsers(); };
 // ---------- Settings: sections, and a list to move between them ----------
 S.settingsPage = "Work";
 // The sections in the order a person looks for them, under the short names the list shows.
-const PAGE_ORDER = ["Work", "rules", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "plugins", "custom", "mcp", "memory", "servers", "dbs", "schedules", "workflows", "hooks", "remote", "proxy", "About"];
-const PAGE_NAMES = { Work: "General", rules: "Permission rules", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", plugins: "Plugins", custom: "Commands & agents", mcp: "MCP servers", schedules: "Scheduled tasks", workflows: "Workflows", remote: "Remote control" };
+const PAGE_ORDER = ["Work", "voice", "rules", "models", "team", "subscriptions", "providers", "local", "Browser", "Sounds", "skills", "plugins", "custom", "mcp", "memory", "servers", "dbs", "schedules", "workflows", "hooks", "remote", "proxy", "About"];
+const PAGE_NAMES = { Work: "General", voice: "Voice & Jarvis", rules: "Permission rules", models: "Models and limits", team: "Team & workspaces", subscriptions: "Subscriptions", providers: "Your own models", local: "Local models", plugins: "Plugins", custom: "Commands & agents", mcp: "MCP servers", schedules: "Scheduled tasks", workflows: "Workflows", remote: "Remote control" };
 const PAGE_ICONS = {
+  voice: '<path d="M8 2.2a2.2 2.2 0 0 1 2.2 2.2v3.2a2.2 2.2 0 1 1-4.4 0V4.4A2.2 2.2 0 0 1 8 2.2z"/><path d="M4.2 7.6a3.8 3.8 0 0 0 7.6 0M8 11.4v2.4M5.8 13.8h4.4"/>',
   Browser: '<rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M1.5 6h13"/>',
   Sounds: '<path d="M3 6.5v3h2.5L9 12.5v-9L5.5 6.5zM11.5 6a3 3 0 0 1 0 4"/>',
   Work: '<path d="M8 2l5 2.5v3.5c0 3-2.2 5-5 6-2.8-1-5-3-5-6V4.5z"/>',

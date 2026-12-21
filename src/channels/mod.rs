@@ -691,9 +691,9 @@ fn save_side_state(st: &SideState) {
 }
 
 fn flush_runtime(map: &HashMap<String, ChannelRuntime>) {
-    // Only the daemon process owns `channels-runtime.json` so Desktop UI / TUI / CLI
-    // can never clobber other channels' live status!
-    if HUB.lock().unwrap().is_none() {
+    // Only the active lock-owning daemon process may write `channels-runtime.json` so Desktop UI /
+    // TUI / CLI / superseded daemons can NEVER clobber live channel status or QR codes!
+    if HUB.lock().unwrap().is_none() || !crate::daemon::owns_lock() {
         return;
     }
     let _ = std::fs::create_dir_all(home_dir());
@@ -707,9 +707,17 @@ fn flush_runtime(map: &HashMap<String, ChannelRuntime>) {
     }
 }
 
-/// Removes `channels-runtime.json` when the daemon exits cleanly so dead daemons never leave stale status.
+/// Removes `channels-runtime.json` when this daemon exits cleanly — ONLY if it still belongs
+/// to this daemon PID so a superseded daemon exiting can never wipe the new daemon's state.
 pub fn clear_runtime_file() {
-    let _ = std::fs::remove_file(runtime_path());
+    let path = runtime_path();
+    let owned_by_me = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RuntimeFile>(&raw).ok())
+        .is_some_and(|f| f.daemon_pid == std::process::id());
+    if owned_by_me {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Loads live runtime status written by the daemon. If the daemon is no longer alive, returns an empty map
@@ -1502,6 +1510,11 @@ pub fn add_contact(channel: &str, list: &str, raw_id: &str, label: &str, note: &
                 .unwrap_or(false);
             policy.allowed_senders.retain(|c| !ids_match(channel, &c.id, &id));
             policy.allowed_senders.push(AllowedContact { id, label, note, owner: was_owner });
+            // Adding an explicit inbound sender while in strict SelfOnly mode would silently drop
+            // every message from them; upgrade to Allowlist (which keeps self-chat + allowed senders).
+            if policy.dm_policy == DmPolicy::SelfOnly {
+                policy.dm_policy = DmPolicy::Allowlist;
+            }
         }
         "groups" => {
             policy.allowed_groups.retain(|c| !ids_match(channel, &c.id, &id));
@@ -1586,6 +1599,8 @@ pub fn deny_pair(pair_id: &str) -> Result<bool, String> {
 
 struct ChannelHub {
     wa_live: Arc<AsyncMutex<Option<whatsapp::WaLive>>>,
+    /// Dedicated WhatsApp notify using `notify_one()` (stored permit so wakeups are never dropped).
+    wa_wake: Arc<TokioNotify>,
     wake: Arc<TokioNotify>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -1604,11 +1619,21 @@ pub async fn shutdown_all() {
         if let Some(live) = h.wa_live.lock().await.as_ref() {
             live.stop();
         }
+        h.wa_wake.notify_one();
         let handles: Vec<_> = std::mem::take(&mut *h.tasks.lock().unwrap());
         for t in handles {
             t.abort();
         }
+        // Wait briefly for WhatsApp child process to exit cleanly before another daemon starts.
+        for _ in 0..8 {
+            if h.wa_live.lock().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
+    // Only kill the bridge recorded by OUR daemon PID (never kill a newer daemon's bridge!).
+    whatsapp::kill_bridge_for_daemon(std::process::id());
     clear_runtime_file();
 }
 
@@ -1616,13 +1641,14 @@ pub async fn shutdown_all() {
 pub async fn run_all(sessions: Sessions) {
     let h = Arc::new(ChannelHub {
         wa_live: Arc::new(AsyncMutex::new(None)),
+        wa_wake: Arc::new(TokioNotify::new()),
         wake: Arc::new(TokioNotify::new()),
         tasks: Mutex::new(Vec::new()),
     });
     *HUB.lock().unwrap() = Some(h.clone());
 
     let spawned = vec![
-        tokio::spawn(whatsapp::run(sessions.clone(), h.wa_live.clone(), h.wake.clone())),
+        tokio::spawn(whatsapp::run(sessions.clone(), h.wa_live.clone(), h.wa_wake.clone())),
         tokio::spawn(telegram::run(sessions.clone(), h.wake.clone())),
         tokio::spawn(discord::run(sessions.clone(), h.wake.clone())),
         tokio::spawn(slack::run(sessions.clone(), h.wake.clone())),
@@ -1644,6 +1670,7 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
         "status" => Ok(json!(load_runtime_map())),
         "reload" => {
             if let Some(h) = h {
+                h.wa_wake.notify_one();
                 h.wake.notify_waiters();
             }
             Ok(json!({ "reloaded": true }))
@@ -1657,7 +1684,8 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                 .unwrap_or_else(home_dir);
             let fresh = payload.get("fresh").and_then(Value::as_bool).unwrap_or(false);
             if fresh {
-                // Temporarily disable, stop old Node child, wait until live_slot clears, THEN remove auth!
+                // Temporarily disable, stop any running bridge (ours AND any orphaned bridge.mjs),
+                // reliably wipe auth, THEN re-enable and wake WhatsApp immediately!
                 if let Some(h) = &h {
                     let mut cfg = Config::load();
                     if let Some(wa) = cfg.whatsapp.as_mut() {
@@ -1669,24 +1697,38 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                     if let Some(live) = h.wa_live.lock().await.as_ref() {
                         live.stop();
                     }
-                    h.wake.notify_waiters();
-                    for _ in 0..30 {
+                    h.wa_wake.notify_one();
+                    for _ in 0..40 {
                         if h.wa_live.lock().await.is_none() {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
-                let _ = std::fs::remove_dir_all(whatsapp::wa_auth_dir());
+                whatsapp::kill_stale_bridge_processes();
+                whatsapp::wipe_auth_dir_reliably()?;
                 set_runtime("whatsapp", ChannelRuntime {
                     state: "starting".to_string(),
                     detail: "Starting fresh WhatsApp QR session…".to_string(),
                     ..Default::default()
                 });
+            } else {
+                // Reconnect saved session: ensure no orphaned bridge holds the session before starting.
+                if let Some(h) = &h {
+                    if h.wa_live.lock().await.is_none() {
+                        whatsapp::kill_stale_bridge_processes();
+                    }
+                }
+                update_runtime("whatsapp", |rt| {
+                    if rt.state == "off" || rt.state == "error" {
+                        rt.state = "starting".to_string();
+                        rt.detail = "Connecting to WhatsApp…".to_string();
+                    }
+                });
             }
             wa_enable_qr(&folder)?;
             if let Some(h) = h {
-                h.wake.notify_waiters();
+                h.wa_wake.notify_one();
             }
             Ok(json!({ "started": true }))
         }
@@ -1700,23 +1742,25 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                 .unwrap_or_else(home_dir);
             // If old unconnected auth exists, wipe it cleanly first so requestPairingCode succeeds.
             let already_linked = Config::load().whatsapp.as_ref().is_some_and(|w| w.linked_phone.is_some());
-            if !already_linked && whatsapp::has_saved_auth() {
+            if !already_linked && (whatsapp::has_saved_auth() || whatsapp::wa_auth_dir().join("creds.json").is_file()) {
                 if let Some(h) = &h {
                     if let Some(live) = h.wa_live.lock().await.as_ref() {
                         live.stop();
                     }
-                    for _ in 0..20 {
+                    h.wa_wake.notify_one();
+                    for _ in 0..30 {
                         if h.wa_live.lock().await.is_none() {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
-                let _ = std::fs::remove_dir_all(whatsapp::wa_auth_dir());
+                whatsapp::kill_stale_bridge_processes();
+                let _ = whatsapp::wipe_auth_dir_reliably();
             }
             wa_enable_qr(&folder)?;
             let h = h.ok_or_else(|| "Background service is not ready.".to_string())?;
-            h.wake.notify_waiters();
+            h.wa_wake.notify_one();
             for _ in 0..50 {
                 if let Some(live) = h.wa_live.lock().await.clone() {
                     live.request_pair_code(phone)?;
@@ -1738,7 +1782,7 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
             if let Some(h) = &h {
                 if let Some(live) = h.wa_live.lock().await.clone() {
                     live.logout();
-                    for _ in 0..20 {
+                    for _ in 0..30 {
                         if h.wa_live.lock().await.is_none() {
                             break;
                         }
@@ -1746,10 +1790,11 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                     }
                 }
             }
+            whatsapp::kill_stale_bridge_processes();
             whatsapp::wipe_and_disable()?;
             set_runtime("whatsapp", ChannelRuntime::off());
             if let Some(h) = h {
-                h.wake.notify_waiters();
+                h.wa_wake.notify_one();
             }
             Ok(json!({ "disconnected": true }))
         }
@@ -1786,16 +1831,57 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
             let channel = if raw_ch == "notify" { "webhook".to_string() } else { raw_ch };
             let target = payload.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let message = payload.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            let file_opt = payload
+            let mut messages: Vec<String> = payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut files: Vec<PathBuf> = payload
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(single_file) = payload
                 .get("file")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
+                .map(PathBuf::from)
+            {
+                if !files.contains(&single_file) {
+                    files.insert(0, single_file);
+                }
+            }
+            let voice_text = payload
+                .get("voice_text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let voice_name = payload
+                .get("voice_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let bypass_check = payload.get("bypass_policy").and_then(Value::as_bool).unwrap_or(false);
             let count_daily = payload.get("count_daily").and_then(Value::as_bool).unwrap_or(!bypass_check);
-            if message.is_empty() && file_opt.is_none() {
-                return Err("Message text or file attachment is required.".to_string());
+            if message.is_empty() && messages.is_empty() && files.is_empty() && voice_text.is_none() {
+                return Err("Message text, file attachment, or voice_text is required.".to_string());
             }
             let resolved_target = if bypass_check {
                 target
@@ -1808,60 +1894,200 @@ pub async fn handle_rpc(action: &str, payload: Value) -> Result<Value, String> {
                     OutboundDecision::Denied(reason) => return Err(reason),
                 }
             };
-            if let Some(ref fpath) = file_opt {
-                deliver_file_raw(&channel, &resolved_target, fpath, &message).await?;
-            } else {
-                deliver_raw(&channel, &resolved_target, &message).await?;
+            // Attach `message` as caption on the first file when there are files and no separate `messages` array;
+            // otherwise prepend `message` to `messages` so every piece arrives cleanly in natural order.
+            let mut first_file_caption = String::new();
+            if !message.is_empty() {
+                if !files.is_empty() && messages.is_empty() && message.chars().count() <= 900 {
+                    first_file_caption = message.clone();
+                } else {
+                    messages.insert(0, message.clone());
+                }
+            }
+            let mut items_sent = 0usize;
+            for (idx, m) in messages.iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                deliver_raw(&channel, &resolved_target, m).await?;
+                items_sent += 1;
+            }
+            for (idx, fpath) in files.iter().enumerate() {
+                if items_sent > 0 {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
+                let cap = if idx == 0 { first_file_caption.as_str() } else { "" };
+                deliver_file_raw(&channel, &resolved_target, fpath, cap).await?;
+                items_sent += 1;
+            }
+            if let Some(ref vtext) = voice_text {
+                if items_sent > 0 {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                }
+                deliver_voice_raw(&channel, &resolved_target, vtext, voice_name.as_deref()).await?;
+                items_sent += 1;
             }
             if count_daily {
                 bump_daily_outbound(&channel);
             }
-            Ok(json!({ "sent": true, "channel": channel, "target": resolved_target, "file": file_opt.map(|p| p.display().to_string()) }))
+            Ok(json!({
+                "sent": true,
+                "items_sent": items_sent,
+                "channel": channel,
+                "target": resolved_target,
+                "files": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "voice": voice_text.is_some(),
+            }))
         }
         other => Err(format!("Unknown channel action \"{other}\".")),
     }
 }
 
-/// Sends an already-authorized outbound message (and optional local file attachment) from an agent tool call.
-/// Uses the in-process daemon hub when running inside the daemon, or routes through daemon RPC / direct REST otherwise.
-pub async fn send_from_tool(
+/// Sends an already-authorized multimodal payload (text/multiple messages, images/files, and/or
+/// spoken PTT voice note) from an agent tool call.
+pub async fn send_from_tool_rich(
     channel: &str,
     resolved_target: &str,
     message: &str,
-    file: Option<&Path>,
+    messages: &[String],
+    files: &[PathBuf],
+    voice_text: Option<&str>,
+    voice_name: Option<&str>,
 ) -> Result<String, String> {
     let ch = if channel.eq_ignore_ascii_case("notify") { "webhook" } else { channel };
     let payload = json!({
         "channel": ch,
         "target": resolved_target,
         "message": message,
-        "file": file.map(|p| p.display().to_string()),
+        "messages": messages,
+        "files": files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "voice_text": voice_text,
+        "voice_name": voice_name,
         "bypass_policy": true,
         "count_daily": true,
     });
-    let suffix = file
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(|n| format!(" with attachment \"{n}\""))
-        .unwrap_or_default();
+    let mut parts_desc: Vec<String> = Vec::new();
+    let msg_count = messages.len() + usize::from(!message.trim().is_empty() && (files.is_empty() || !messages.is_empty()));
+    if msg_count > 1 {
+        parts_desc.push(format!("{msg_count} messages"));
+    } else if !message.trim().is_empty() || !messages.is_empty() {
+        parts_desc.push("text".to_string());
+    }
+    if files.len() == 1 {
+        let name = files[0].file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        parts_desc.push(format!("attachment \"{name}\""));
+    } else if files.len() > 1 {
+        parts_desc.push(format!("{} attachments", files.len()));
+    }
+    if voice_text.is_some() {
+        parts_desc.push("voice note".to_string());
+    }
+    let summary = if parts_desc.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts_desc.join(" + "))
+    };
     if hub().is_some() {
         handle_rpc("send_outbound", payload).await?;
-        return Ok(format!("Sent via {ch} to {resolved_target}{suffix}."));
+        return Ok(format!("Sent via {ch} to {resolved_target}{summary}."));
     }
     if crate::daemon::is_running_sync() {
         crate::daemon::channel_rpc("send_outbound", payload, false).await?;
-        return Ok(format!("Sent via {ch} to {resolved_target}{suffix}."));
+        return Ok(format!("Sent via {ch} to {resolved_target}{summary}."));
     }
     if ch == "whatsapp" && Config::load().whatsapp.is_some_and(|w| w.mode == WhatsAppMode::Qr) {
         return Err("WhatsApp QR mode requires LS Code's background service to be running.".to_string());
     }
-    if let Some(fpath) = file {
-        deliver_file_raw(ch, resolved_target, fpath, message).await?;
-    } else {
-        deliver_raw(ch, resolved_target, message).await?;
+    let mut msgs = messages.to_vec();
+    let mut first_cap = String::new();
+    if !message.trim().is_empty() {
+        if !files.is_empty() && msgs.is_empty() && message.chars().count() <= 900 {
+            first_cap = message.trim().to_string();
+        } else {
+            msgs.insert(0, message.trim().to_string());
+        }
+    }
+    for m in &msgs {
+        deliver_raw(ch, resolved_target, m).await?;
+    }
+    for (idx, fpath) in files.iter().enumerate() {
+        let cap = if idx == 0 { first_cap.as_str() } else { "" };
+        deliver_file_raw(ch, resolved_target, fpath, cap).await?;
+    }
+    if let Some(vt) = voice_text {
+        deliver_voice_raw(ch, resolved_target, vt, voice_name).await?;
     }
     bump_daily_outbound(ch);
-    Ok(format!("Sent via {ch} to {resolved_target}{suffix}."))
+    Ok(format!("Sent via {ch} to {resolved_target}{summary}."))
+}
+
+/// Synthesizes a natural spoken TTS voice note and delivers it as a native PTT voice note
+/// over WhatsApp or Telegram (or as an audio attachment on other file-capable channels).
+pub async fn deliver_voice_raw(
+    channel: &str,
+    target: &str,
+    text: &str,
+    voice_override: Option<&str>,
+) -> Result<(), String> {
+    let spoken = text.trim();
+    if spoken.is_empty() {
+        return Err("Voice note text cannot be empty.".to_string());
+    }
+    if channel == "whatsapp" {
+        if let Some(h) = hub() {
+            if let Some(live) = h.wa_live.lock().await.clone() {
+                live.recording(target, true);
+            }
+        }
+    }
+    let synthesized = crate::voice::tts::synthesize_voice_note_file(spoken, voice_override).await;
+    let res = match synthesized {
+        Ok((vpath, audio)) => {
+            let send_res = match channel {
+                "whatsapp" => {
+                    let cfg = Config::load();
+                    let wa = cfg.whatsapp.ok_or_else(|| "WhatsApp is not configured.".to_string())?;
+                    match wa.mode {
+                        WhatsAppMode::Qr => {
+                            let h = hub().ok_or_else(|| "WhatsApp requires LS Code's background service.".to_string())?;
+                            let live = h
+                                .wa_live
+                                .lock()
+                                .await
+                                .clone()
+                                .ok_or_else(|| "WhatsApp is not currently connected. Open Channels → WhatsApp.".to_string())?;
+                            let r = live.send_voice(target, &vpath, &audio.mime_type, audio.is_opus_ogg).await;
+                            live.recording(target, false);
+                            r
+                        }
+                        WhatsAppMode::CloudApi => whatsapp::cloud_send_file(&wa.cloud_phone_id, target, &vpath, "").await,
+                    }
+                }
+                "telegram" => telegram::send_voice_to(target, &vpath, &audio.mime_type, audio.is_opus_ogg).await,
+                other => deliver_file_raw(other, target, &vpath, "").await,
+            };
+            let note = format!("[Voice note ({}, {}s)]", audio.voice_name, audio.duration_seconds);
+            record_log(channel, "out", target, target, &note, send_res.is_ok());
+            let _ = tokio::fs::remove_file(&vpath).await;
+            if send_res.is_ok() {
+                // Prevent the end-of-turn handler from double-sending a second voice note to this peer!
+                media::clear_voice_reply_trigger(channel, target);
+            }
+            send_res
+        }
+        Err(e) => {
+            if channel == "whatsapp" {
+                if let Some(h) = hub() {
+                    if let Some(live) = h.wa_live.lock().await.clone() {
+                        live.recording(target, false);
+                    }
+                }
+            }
+            record_log(channel, "out", target, target, &format!("Voice note synthesis failed: {e}"), false);
+            Err(e)
+        }
+    };
+    res
 }
 
 /// Delivers a local file attachment (image, PDF, code file, audio, video) over a connected channel.
@@ -2823,5 +3049,40 @@ mod tests {
         p.dm_policy = DmPolicy::Open;
         assert!(!is_dm_owner("discord", &p, false, false, "u1"));
         assert!(is_dm_owner("whatsapp", &p, false, true, "u1"));
+    }
+
+    #[test]
+    fn adding_inbound_sender_upgrades_self_only_to_allowlist() {
+        let home = std::env::temp_dir().join(format!("lscode-ch-add-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+
+        let mut cfg = Config::default();
+        let mut wa = WhatsAppConfig::default_with_folder(&home);
+        wa.enabled = true;
+        wa.policy.dm_policy = DmPolicy::SelfOnly;
+        cfg.whatsapp = Some(wa);
+        cfg.save().unwrap();
+
+        add_contact("whatsapp", "inbound", "+923000576666", "Hurera", "", "ask").unwrap();
+        let updated = Config::load().whatsapp.unwrap();
+        assert_eq!(updated.policy.dm_policy, DmPolicy::Allowlist);
+        // Both self-chat and newly added sender are now allowed, while unlisted senders stay blocked.
+        assert_eq!(
+            check_inbound("whatsapp", &updated.policy, false, true, false, "447411201803", "Me", None, "447411201803", "hi", true, false),
+            InboundDecision::Allow { stripped_text: "hi".to_string() }
+        );
+        assert_eq!(
+            check_inbound("whatsapp", &updated.policy, false, false, false, "923000576666", "Hurera", None, "923000576666", "[Voice note]", true, false),
+            InboundDecision::Allow { stripped_text: "[Voice note]".to_string() }
+        );
+        assert!(matches!(
+            check_inbound("whatsapp", &updated.policy, false, false, false, "15559998888", "Stranger", None, "15559998888", "hi", true, false),
+            InboundDecision::Drop("Sender not in allowlist")
+        ));
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

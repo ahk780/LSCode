@@ -275,12 +275,14 @@ pub fn compose_prompt_with_attachments(
             "audio" => {
                 if transcript.is_none() {
                     parts.push(format!(
-                        "[Voice note / audio attached ({}, {}): \"{p}\". Note: no speech-to-text key or local whisper binary was found to auto-transcribe it; inspect or transcribe it if needed, or ask the user to connect OpenAI/Groq or send text.]",
+                        "[Voice note / audio attached ({}, {}): \"{p}\". Note: automatic voice transcription was unavailable; check Settings → Voice (LessStrict Voice or Gemini API key) or Groq/OpenAI/local whisper, or ask the user to send text.]",
                         att.filename,
                         format_size(att.size)
                     ));
                 } else {
-                    parts.push(format!("[Voice note audio saved at: \"{p}\"]"));
+                    parts.push(format!(
+                        "[Voice note audio saved at: \"{p}\". Reply naturally in the user's language — your answer will be delivered as a spoken voice note. Keep spoken replies conversational and clear (avoid unneeded Markdown formatting unless sharing code/links). If you want to also send images, videos, PDFs, multiple messages, or extra voice notes, you can include local file paths or call `channel_send`.]"
+                    ));
                 }
             }
             "video" => {
@@ -393,8 +395,11 @@ fn has_local_whisper() -> bool {
 }
 
 /// Fast, poll-safe report of which voice-note transcription backend is currently available.
-/// Returns `(backend_id, human_label)` where `backend_id` is `"groq"`, `"openai"`, `"whisper"`, or `"none"`.
+/// Returns `(backend_id, human_label)` where `backend_id` is `"gemini"`, `"groq"`, `"openai"`, `"whisper"`, or `"none"`.
 pub fn stt_backend_status() -> (&'static str, &'static str) {
+    if crate::voice::tts::gemini_voice_available() {
+        return ("gemini", "Gemini Audio (Urdu + Multilingual)");
+    }
     if crate::providers::has_configured_preset("groq")
         || std::env::var("GROQ_API_KEY").ok().is_some_and(|s| !s.trim().is_empty())
     {
@@ -412,11 +417,14 @@ pub fn stt_backend_status() -> (&'static str, &'static str) {
 }
 
 /// Best-effort automatic transcription for inbound voice notes & audio clips.
-/// Returns `None` silently if no STT backend is configured or transcription fails.
-pub async fn transcribe_audio(path: &Path) -> Option<String> {
-    let bytes = tokio::fs::read(path).await.ok()?;
+/// Returns `(Some(transcript), None)` on success, or `(None, Some(reason))` if every STT backend failed.
+pub async fn transcribe_audio_detailed(path: &Path) -> (Option<String>, Option<String>) {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(b) => b,
+        Err(e) => return (None, Some(format!("Could not read audio file: {e}"))),
+    };
     if bytes.is_empty() || bytes.len() > MAX_MEDIA_BYTES {
-        return None;
+        return (None, Some("Audio file is empty or exceeds size limit.".to_string()));
     }
     let filename = path
         .file_name()
@@ -425,7 +433,13 @@ pub async fn transcribe_audio(path: &Path) -> Option<String> {
         .to_string();
     let mime = guess_mime(path);
 
-    // 1. Prefer Groq Whisper (ultra-fast whisper-large-v3-turbo) if Groq provider key or GROQ_API_KEY is present.
+    // 0. Prefer Gemini Audio (best Urdu, Roman Urdu, Hinglish & mixed technical accuracy) via BYOK or LessStrict Voice.
+    let last_err = match crate::voice::tts::transcribe_audio_gemini_result(&bytes, mime, None).await {
+        Ok(text) => return (Some(text), None),
+        Err(e) => Some(format!("Gemini Audio: {e}")),
+    };
+
+    // 1. Next try Groq Whisper (ultra-fast whisper-large-v3-turbo) if Groq provider key or GROQ_API_KEY is present.
     let groq_key = tokio::task::spawn_blocking(|| {
         crate::providers::saved_key_for_preset("groq")
             .or_else(|| std::env::var("GROQ_API_KEY").ok().filter(|s| !s.trim().is_empty()))
@@ -444,7 +458,7 @@ pub async fn transcribe_audio(path: &Path) -> Option<String> {
         )
         .await
         {
-            return Some(text);
+            return (Some(text), None);
         }
     }
 
@@ -467,12 +481,325 @@ pub async fn transcribe_audio(path: &Path) -> Option<String> {
         )
         .await
         {
-            return Some(text);
+            return (Some(text), None);
         }
     }
 
     // 3. Fallback: local `whisper` CLI on PATH (offline STT).
-    local_whisper_transcribe(path).await
+    if let Some(text) = local_whisper_transcribe(path).await {
+        return (Some(text), None);
+    }
+
+    (None, last_err.or_else(|| Some("No speech-to-text backend succeeded.".to_string())))
+}
+
+/// Best-effort automatic transcription for inbound voice notes & audio clips.
+/// Returns `None` if no STT backend is configured or transcription fails.
+pub async fn transcribe_audio(path: &Path) -> Option<String> {
+    transcribe_audio_detailed(path).await.0
+}
+
+// ---------- Per-Peer Voice Note Reply Tracker (WhatsApp & Telegram) ----------
+
+static PEER_VOICE_MARKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Records that `peer` on `channel` just sent an inbound voice note so the matching reply
+/// can be delivered back as a spoken voice note when `channel_voice_replies == "match_voice"`.
+pub fn mark_peer_sent_voice(channel: &str, peer: &str) {
+    let key = format!("{channel}:{}", peer.trim());
+    let mut map = PEER_VOICE_MARKS.lock().unwrap();
+    map.insert(key, std::time::Instant::now());
+    if map.len() > 200 {
+        let cutoff = Duration::from_secs(30 * 60);
+        map.retain(|_, ts| ts.elapsed() < cutoff);
+    }
+}
+
+/// Clears a pending voice-reply mark for `(channel, peer)` (used when the AI already sent an
+/// explicit spoken voice note via `channel_send` during this turn to prevent duplicate voice notes).
+pub fn clear_voice_reply_trigger(channel: &str, peer: &str) {
+    let key = format!("{channel}:{}", peer.trim());
+    let mut map = PEER_VOICE_MARKS.lock().unwrap();
+    map.remove(&key);
+    // Also remove bare-digit or `@s.whatsapp.net` normalized forms so phone vs JID always matches.
+    let bare = peer.trim().split('@').next().unwrap_or("").trim();
+    if !bare.is_empty() {
+        map.remove(&format!("{channel}:{bare}"));
+        map.remove(&format!("{channel}:{bare}@s.whatsapp.net"));
+    }
+}
+
+/// Returns `true` when the user's typed message explicitly asks for a voice-note reply
+/// (English or Urdu/Roman-Urdu), even if they sent text instead of audio.
+pub fn prompt_explicitly_requests_voice(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let triggers = [
+        "reply in voice",
+        "respond in voice",
+        "answer in voice",
+        "send a voice note",
+        "send me a voice note",
+        "send voice note",
+        "voice reply",
+        "audio reply",
+        "with a voice note",
+        "in a voice note",
+        "voice mein batao",
+        "voice me batao",
+        "voice note bhejo",
+        "awaz mein",
+        "awaz me",
+        "آواز میں",
+        "وائس نوٹ",
+        "وائس میں",
+    ];
+    triggers.iter().any(|t| lower.contains(t))
+}
+
+/// Returns `true` when an answer sent as a spoken voice note should ALSO include a readable text
+/// companion (e.g., it contains code blocks, clickable URLs, or exceeds 1200 characters).
+/// Pure conversational replies return `false` so WhatsApp/Telegram feel like a natural voice chat!
+pub fn answer_needs_text_companion(text: &str) -> bool {
+    let t = text.trim();
+    if t.contains("```") || t.contains("http://") || t.contains("https://") {
+        return true;
+    }
+    t.chars().count() > 1200
+}
+
+/// Splits an AI reply into multiple sequential chat messages when separated by `---msg---` or `<<<NEXT>>>`.
+pub fn split_reply_bubbles(text: &str) -> Vec<String> {
+    let mut bubbles: Vec<String> = Vec::new();
+    let mut cur = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---msg---" || trimmed == "<<<NEXT>>>" {
+            let chunk = cur.join("\n").trim().to_string();
+            if !chunk.is_empty() {
+                bubbles.push(chunk);
+            }
+            cur.clear();
+        } else {
+            cur.push(line);
+        }
+    }
+    let last = cur.join("\n").trim().to_string();
+    if !last.is_empty() {
+        bubbles.push(last);
+    }
+    if bubbles.is_empty() && !text.trim().is_empty() {
+        bubbles.push(text.trim().to_string());
+    }
+    bubbles
+}
+
+fn is_deliverable_media_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "mp4" | "mov" | "webm" | "pdf" | "mp3" | "ogg" | "wav" | "m4a"
+    )
+}
+
+/// Returns true if a file looks like a secret/credential file that must NEVER be auto-sent off-machine.
+pub fn is_sensitive_outbound_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.starts_with(".env")
+        || name.contains("secret")
+        || name.contains("credential")
+        || name.contains("private_key")
+        || name.contains("privatekey")
+        || name.contains("id_rsa")
+        || name.contains("id_ed25519")
+        || matches!(ext.as_str(), "pem" | "key" | "p12" | "pfx" | "kdbx" | "keystore")
+}
+
+fn decode_file_uri(raw: &str) -> String {
+    let s = raw.trim();
+    let stripped = s
+        .strip_prefix("file:///")
+        .or_else(|| s.strip_prefix("file://"))
+        .unwrap_or(s);
+    // Percent-decode spaces & common characters safely.
+    let mut bytes = Vec::with_capacity(stripped.len());
+    let b = stripped.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    bytes.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(b[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes).to_string();
+    // On Unix keep leading `/`; on Windows `E:/...` is already rooted.
+    #[cfg(not(windows))]
+    if s.starts_with("file:///") && !decoded.starts_with('/') {
+        return format!("/{decoded}");
+    }
+    decoded
+}
+
+/// Safely extracts existing local media files (images, videos, PDFs, audio) mentioned in an AI reply
+/// (via `[name](file:///...)`, `[name](path)`, or backticks/quotes) so WhatsApp & Telegram automatically
+/// send them as native rich media attachments instead of raw local paths!
+///
+/// Only accepts files inside `allowed_roots`, <= `MAX_MEDIA_BYTES`, non-sensitive, and never echoes
+/// back inbound `channels-media/` attachments received from the user.
+pub fn extract_reply_media_files(answer: &str, allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    if canon_roots.is_empty() {
+        return Vec::new();
+    }
+    let inbound_dir = std::fs::canonicalize(media_dir()).ok();
+    let mut candidates: Vec<String> = Vec::new();
+
+    // 1. Markdown links: `[label](target)`
+    let mut rest = answer;
+    while let Some(idx) = rest.find("](") {
+        let after = &rest[idx + 2..];
+        if let Some(end) = after.find(')') {
+            let target = after[..end].trim();
+            if !target.is_empty() && !target.starts_with("http://") && !target.starts_with("https://") {
+                candidates.push(decode_file_uri(target));
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+
+    // 2. Quoted or backticked paths (`E:\foo\bar.png`, "/tmp/img.png", "file:///E:/a.pdf")
+    for delim in ['`', '"'] {
+        let mut iter = answer.split(delim);
+        let _ = iter.next();
+        while let Some(seg) = iter.next() {
+            let s = seg.trim();
+            if !s.is_empty()
+                && s.len() < 400
+                && !s.contains('\n')
+                && !s.starts_with("http://")
+                && !s.starts_with("https://")
+                && (s.contains('/') || s.contains('\\'))
+            {
+                candidates.push(decode_file_uri(s));
+            }
+            let _ = iter.next();
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in candidates {
+        let trimmed = raw.trim().trim_matches(|c| matches!(c, '\'' | '"' | '<' | '>'));
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        let resolved = if p.is_absolute() {
+            p
+        } else if let Some(first_root) = allowed_roots.first() {
+            first_root.join(&p)
+        } else {
+            continue;
+        };
+        if !is_deliverable_media_ext(&resolved) || is_sensitive_outbound_file(&resolved) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&resolved) else { continue };
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_MEDIA_BYTES {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&resolved) else { continue };
+        // Never echo back inbound user attachments saved under `~/.lscode/channels-media/`.
+        if inbound_dir.as_ref().is_some_and(|idir| canon.starts_with(idir)) {
+            continue;
+        }
+        if !canon_roots.iter().any(|root| canon.starts_with(root)) {
+            continue;
+        }
+        if seen.insert(canon.clone()) {
+            out.push(canon);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Replaces raw `file:///...` links in reply text with clean filenames once those files are delivered
+/// as native WhatsApp/Telegram attachments.
+pub fn strip_sent_media_links(text: &str, sent_paths: &[PathBuf]) -> String {
+    if sent_paths.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_b) = rest.find('[') {
+        out.push_str(&rest[..open_b]);
+        let after_b = &rest[open_b + 1..];
+        if let Some(close_b) = after_b.find("](") {
+            let label = &after_b[..close_b];
+            let after_p = &after_b[close_b + 2..];
+            if let Some(close_p) = after_p.find(')') {
+                let target = after_p[..close_p].trim();
+                let decoded = PathBuf::from(decode_file_uri(target));
+                let matched = std::fs::canonicalize(&decoded)
+                    .ok()
+                    .is_some_and(|c| sent_paths.contains(&c));
+                if matched {
+                    out.push_str(label.trim());
+                    rest = &after_p[close_p + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        rest = after_b;
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Returns `true` when the outbound channel reply for `(channel, peer)` should also be sent as a
+/// spoken Gemini TTS voice note (honoring `VoiceConfig.channel_voice_replies`: `"off" | "match_voice" | "always"`).
+pub fn consume_voice_reply_trigger(channel: &str, peer: &str) -> bool {
+    let cfg = crate::voice::VoiceConfig::load();
+    if !cfg.enabled || !crate::voice::tts::gemini_voice_available() {
+        return false;
+    }
+    match cfg.channel_voice_replies.as_str() {
+        "off" => false,
+        "always" => true,
+        _ => {
+            let key = format!("{channel}:{}", peer.trim());
+            let mut map = PEER_VOICE_MARKS.lock().unwrap();
+            map.remove(&key).is_some_and(|ts| ts.elapsed() < Duration::from_secs(30 * 60))
+        }
+    }
 }
 
 async fn whisper_api_transcribe(
@@ -776,5 +1103,55 @@ mod tests {
         // Slash commands MUST stay untouched so PeerBridge routes them as commands.
         assert_eq!(prepend_quoted_reply("/stop", Some("LS Code"), "Running task..."), "/stop");
         assert_eq!(prepend_quoted_reply("Hello", Some("Bob"), "   "), "Hello");
+    }
+
+    #[test]
+    fn multimodal_reply_helpers_split_bubbles_detect_voice_requests_and_extract_safe_media() {
+        assert_eq!(
+            split_reply_bubbles("First update\n---msg---\nSecond update\n<<<NEXT>>>\nThird"),
+            vec!["First update", "Second update", "Third"]
+        );
+        assert!(prompt_explicitly_requests_voice("Please reply in voice about the build"));
+        assert!(prompt_explicitly_requests_voice("مجھے آواز میں بتاؤ"));
+        assert!(!prompt_explicitly_requests_voice("Fix the CSS button alignment"));
+
+        assert!(!answer_needs_text_companion("جی بالکل، میں آپ کے لیے کوڈنگ، ڈیزائن اور ڈیپلائمنٹ سب کر سکتا ہوں۔"));
+        assert!(answer_needs_text_companion("Here is the code:\n```rs\nfn main() {}\n```"));
+        assert!(answer_needs_text_companion("Visit https://lessstrict.com for details."));
+
+        let tmp = std::env::temp_dir().join(format!("lscode-media-extract-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("lscode-media-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let img = tmp.join("poster.png");
+        let pdf = tmp.join("deck.pdf");
+        let env_secret = tmp.join(".env");
+        let external_img = outside.join("secret.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n1234").unwrap();
+        std::fs::write(&pdf, b"%PDF-1.7 test").unwrap();
+        std::fs::write(&env_secret, b"SECRET=1").unwrap();
+        std::fs::write(&external_img, b"\x89PNG\r\n\x1a\n5678").unwrap();
+
+        let img_url = img.display().to_string().replace('\\', "/");
+        let answer = format!(
+            "Here is [poster.png](file:///{img_url}) and `{}` plus `{}` and `{}`",
+            pdf.display(),
+            env_secret.display(),
+            external_img.display()
+        );
+        let found = extract_reply_media_files(&answer, &[tmp.clone()]);
+        assert_eq!(found.len(), 2, "should extract only allowed workspace media files, got {found:?}");
+        let cleaned = strip_sent_media_links(&answer, &found);
+        assert!(cleaned.contains("poster.png") && !cleaned.contains("file:///"), "{cleaned}");
+
+        assert!(is_sensitive_outbound_file(Path::new("/proj/.env.local")));
+        assert!(is_sensitive_outbound_file(Path::new("/proj/id_rsa")));
+        assert!(!is_sensitive_outbound_file(Path::new("/proj/banner.png")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

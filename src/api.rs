@@ -431,6 +431,9 @@ pub struct RemoteConfig {
     pub limits: Limits,
     #[serde(default)]
     pub features: Features,
+    /// LessStrict managed Voice quota & defaults (present when signed in and Voice is configured on LessStrict).
+    #[serde(default)]
+    pub voice: Option<serde_json::Value>,
     #[serde(default)]
     pub latest_version: Option<String>,
     /// Models that are free in LS Code for this account right now.
@@ -513,6 +516,8 @@ impl Default for Limits {
 pub struct Features {
     #[serde(default)]
     pub web_search: bool,
+    #[serde(default)]
+    pub voice: bool,
     #[serde(default)]
     pub web_fetch: bool,
     /// The site has remote control set up.

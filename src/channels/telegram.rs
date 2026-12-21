@@ -2,7 +2,7 @@
 //! inline keyboard buttons for permissions/questions, and outbound AI messages).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -148,6 +148,36 @@ impl Tg {
         Ok(())
     }
 
+    /// Sends an audio reply as a native Telegram voice-note bubble (`sendVoice` for OGG Opus, `sendAudio` fallback).
+    pub async fn send_voice(&self, chat: &str, path: &Path, mime: &str, is_ogg: bool) -> Result<(), String> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("Could not read voice file {}: {e}", path.display()))?;
+        if bytes.is_empty() || bytes.len() > MAX_MEDIA_BYTES {
+            return Err("Voice note size is out of bounds.".to_string());
+        }
+        let (method, field) = if is_ogg { ("sendVoice", "voice") } else { ("sendAudio", "audio") };
+        let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("voice.ogg");
+        let mut mp = MultipartBody::new();
+        mp.add_text("chat_id", chat);
+        mp.add_file(field, filename, mime, &bytes);
+        let (content_type, body) = mp.finish();
+        let res = self
+            .http
+            .post(format!("{}/{method}", self.base))
+            .header("Content-Type", content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| "could not reach Telegram".to_string())?;
+        let status = res.status().as_u16();
+        let v: Value = res.json().await.map_err(|_| format!("Telegram returned HTTP {status}"))?;
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(v.get("description").and_then(Value::as_str).unwrap_or("Telegram voice send failed").to_string());
+        }
+        Ok(())
+    }
+
     async fn download_file(&self, file_id: &str, orig_name: &str, mime: &str, kind: &str) -> Result<InboundAttachment, String> {
         let info = self.call("getFile", json!({ "file_id": file_id })).await?;
         let fsize = info.get("file_size").and_then(Value::as_u64).unwrap_or(0);
@@ -288,6 +318,17 @@ pub async fn send_file_to(chat_id: &str, path: &Path, caption: &str) -> Result<(
     );
     record_log("telegram", "out", chat_id, chat_id, &label, res.is_ok());
     res
+}
+
+pub async fn send_voice_to(chat_id: &str, path: &Path, mime: &str, is_ogg: bool) -> Result<(), String> {
+    let token = tokio::task::spawn_blocking(|| load_secret("telegram"))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "Telegram is not connected.".to_string())?;
+    let tg = Tg::new(&token)?;
+    let _ = tg.call("sendChatAction", json!({ "chat_id": chat_id, "action": "record_voice" })).await;
+    tg.send_voice(chat_id, path, mime, is_ogg).await
 }
 
 pub async fn run(sessions: Sessions, wake: Arc<tokio::sync::Notify>) {
@@ -734,7 +775,14 @@ async fn on_update(
                 match tg.download_file(&mref.file_id, &mref.filename, &mref.mime, mref.kind).await {
                     Ok(att) => {
                         if att.kind == "audio" {
-                            transcript = media::transcribe_audio(&att.path).await;
+                            media::mark_peer_sent_voice("telegram", &peer);
+                            let (tr, err) = media::transcribe_audio_detailed(&att.path).await;
+                            if tr.is_none() {
+                                if let Some(why) = err {
+                                    record_log("telegram", "in", &sender_s, &sender_name, &format!("Voice transcription failed: {why}"), false);
+                                }
+                            }
+                            transcript = tr;
                         }
                         attachments.push(att);
                     }
@@ -756,6 +804,9 @@ async fn on_update(
                 Some((ref who, ref quoted)) => media::prepend_quoted_reply(&base_prompt, who.as_deref(), quoted),
                 None => base_prompt,
             };
+            if media::prompt_explicitly_requests_voice(&final_prompt) {
+                media::mark_peer_sent_voice("telegram", &peer);
+            }
             record_log("telegram", "in", &sender_s, &sender_name, &final_prompt, true);
             let is_owner = is_dm_owner("telegram", &t.policy, is_group, is_primary, &sender_s);
             let outs = bridge
@@ -794,6 +845,37 @@ async fn clear_tg_progress(tg: &Tg, progress_msgs: &mut HashMap<String, i64>, pe
     }
 }
 
+async fn send_tg_voice_reply(tg: &Tg, peer: &str, spoken: &str) -> bool {
+    let _ = tg.call("sendChatAction", json!({ "chat_id": peer, "action": "record_voice" })).await;
+    match crate::voice::tts::synthesize_voice_note_file(spoken, None).await {
+        Ok((vpath, audio)) => {
+            let ok = match tg.send_voice(peer, &vpath, &audio.mime_type, audio.is_opus_ogg).await {
+                Ok(()) => {
+                    record_log(
+                        "telegram",
+                        "out",
+                        peer,
+                        peer,
+                        &format!("[Voice note ({}, {}s)]", audio.voice_name, audio.duration_seconds),
+                        true,
+                    );
+                    true
+                }
+                Err(e) => {
+                    record_log("telegram", "out", peer, peer, &format!("Voice note send failed: {e}"), false);
+                    false
+                }
+            };
+            let _ = tokio::fs::remove_file(&vpath).await;
+            ok
+        }
+        Err(e) => {
+            record_log("telegram", "out", peer, peer, &format!("Voice note synthesis failed: {e}"), false);
+            false
+        }
+    }
+}
+
 async fn dispatch_tg_outs(tg: &Tg, progress_msgs: &mut HashMap<String, i64>, outs: Vec<OutMsg>) {
     for msg in outs {
         match msg {
@@ -827,6 +909,74 @@ async fn dispatch_tg_outs(tg: &Tg, progress_msgs: &mut HashMap<String, i64>, out
                 clear_tg_progress(tg, progress_msgs, &peer).await;
                 let ok = tg.say_str(&peer, &text).await.is_ok();
                 record_log("telegram", "out", &peer, &peer, &text, ok);
+            }
+            OutMsg::Answer { peer, text } => {
+                clear_tg_progress(tg, progress_msgs, &peer).await;
+                let mut allowed_roots = Vec::new();
+                if let Some(t) = Config::load().telegram {
+                    let f = if !t.policy.folder.trim().is_empty() { t.policy.folder } else { t.folder };
+                    if !f.trim().is_empty() {
+                        allowed_roots.push(PathBuf::from(f.trim()));
+                    }
+                }
+                allowed_roots.push(crate::settings::home_dir().join("uploads"));
+                allowed_roots.push(crate::settings::home_dir().join("sessions"));
+                allowed_roots.push(std::env::temp_dir());
+
+                let media_files = media::extract_reply_media_files(&text, &allowed_roots);
+                let cleaned = media::strip_sent_media_links(&text, &media_files);
+                let bubbles = media::split_reply_bubbles(&cleaned);
+                let want_voice = media::consume_voice_reply_trigger("telegram", &peer);
+
+                if !media_files.is_empty() {
+                    let single_short_caption = !want_voice
+                        && media_files.len() == 1
+                        && bubbles.len() == 1
+                        && bubbles[0].chars().count() <= 900;
+                    if single_short_caption {
+                        let f = &media_files[0];
+                        let ok = tg.send_file(&peer, f, &bubbles[0]).await.is_ok();
+                        let fname = f.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                        record_log("telegram", "out", &peer, &peer, &format!("[file: {fname}] {}", bubbles[0]), ok);
+                        if !ok {
+                            let ok2 = tg.say_str(&peer, &bubbles[0]).await.is_ok();
+                            record_log("telegram", "out", &peer, &peer, &bubbles[0], ok2);
+                        }
+                    } else {
+                        for f in &media_files {
+                            let ok = tg.send_file(&peer, f, "").await.is_ok();
+                            let fname = f.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                            record_log("telegram", "out", &peer, &peer, &format!("[file: {fname}]"), ok);
+                        }
+                        if want_voice && !cleaned.trim().is_empty() {
+                            let v_ok = send_tg_voice_reply(tg, &peer, &cleaned).await;
+                            if !v_ok || media::answer_needs_text_companion(&cleaned) {
+                                for b in &bubbles {
+                                    let ok = tg.say_str(&peer, b).await.is_ok();
+                                    record_log("telegram", "out", &peer, &peer, b, ok);
+                                }
+                            }
+                        } else {
+                            for b in &bubbles {
+                                let ok = tg.say_str(&peer, b).await.is_ok();
+                                record_log("telegram", "out", &peer, &peer, b, ok);
+                            }
+                        }
+                    }
+                } else if want_voice {
+                    let v_ok = send_tg_voice_reply(tg, &peer, &cleaned).await;
+                    if !v_ok || media::answer_needs_text_companion(&cleaned) {
+                        for b in &bubbles {
+                            let ok = tg.say_str(&peer, b).await.is_ok();
+                            record_log("telegram", "out", &peer, &peer, b, ok);
+                        }
+                    }
+                } else {
+                    for b in &bubbles {
+                        let ok = tg.say_str(&peer, b).await.is_ok();
+                        record_log("telegram", "out", &peer, &peer, b, ok);
+                    }
+                }
             }
             OutMsg::Permission { peer, session_id, perm_id, title, summary, detail, allow_always } => {
                 clear_tg_progress(tg, progress_msgs, &peer).await;

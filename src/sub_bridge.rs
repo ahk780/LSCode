@@ -493,7 +493,7 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
 
     if inp.full_harness {
         out.push_str("\n## Tool Execution (Full LS Code Harness)\n");
-        out.push_str("All built-in CLI tools are disabled on purpose: use the `lscode` MCP server tools (`mcp__lscode__*`) for ALL operations — files (`read_file`, `write_file`, `edit_file`, `multi_edit`, `apply_patch`), shell & background jobs (`shell`, `shell_output`, `shell_stop`), search & navigation (`grep`, `glob`, `list_dir`, `repo_map`, `lsp`, `session_search`, `read_evidence`), subagents & parallel workers (`task`, `delegate`), timers & schedules (`timer`, `schedule`), images (`view_image`), saved servers & databases (`server_exec`, `db_query`), browser, channels, memory, skills, MCP servers, and plugins. LS Code enforces permissions (Plan, Ask with live approval prompts, Auto-edit, Full access), checkpoints, diffs, and hooks automatically.\n");
+        out.push_str("All built-in CLI tools are disabled on purpose: use the `lscode` MCP server tools (`mcp__lscode__*`) for ALL operations — files (`read_file`, `write_file`, `edit_file`, `multi_edit`, `apply_patch`), shell & background jobs (`shell`, `shell_output`, `shell_stop`), search & navigation (`grep`, `glob`, `list_dir`, `repo_map`, `lsp`, `session_search`, `session_control`, `read_evidence`), subagents & parallel workers (`task`, `delegate`), timers & schedules (`timer`, `schedule`), images (`view_image`), saved servers & databases (`server_exec`, `db_query`), browser, channels, memory, skills, MCP servers, and plugins. Use `session_control` to list, fuzzy-find, inspect, auto-resume, or send messages to OTHER LS Code conversations by name, title, folder, or topic. LS Code enforces permissions (Plan, Ask with live approval prompts, Auto-edit, Full access), checkpoints, diffs, and hooks automatically.\n");
     } else if inp.native_mcp {
         out.push_str("\n## LS Code Live Tools (MCP Server `lscode`)\n");
         out.push_str("The `lscode` MCP server is connected live to this LS Code session. Call its MCP tools directly for ANY LS Code feature (saved servers, saved databases, LS Code browser, messaging channels, 3-tier memory, past session search, skills, repo_map, LSP, schedules, workflows, crews, LS Code MCP servers, and runtime plugins).\n");
@@ -518,6 +518,7 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
         out.push_str("  - Saved SSH server: `lscode tool server_exec --arg server=<nickname> --arg command=\"uptime\"`\n");
         out.push_str("  - Saved database:   `lscode tool db_query --arg database=<nickname> --arg sql=\"SELECT 1\"`\n");
         out.push_str("  - Past sessions:    `lscode tool session_search --arg query=\"auth\"`\n");
+        out.push_str("  - Other chats:      `lscode tool session_control --arg action=send --arg conversation=\"Server Updates\" --arg prompt=\"...\"`\n");
         out.push_str("  - Persistent memory:`lscode tool remember --arg action=add --arg scope=project --arg fact=\"...\"`\n");
     }
 

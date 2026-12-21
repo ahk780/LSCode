@@ -12,6 +12,7 @@
 
 mod local_media;
 mod manage;
+mod voice_overlay;
 mod workspace;
 
 use std::borrow::Cow;
@@ -61,6 +62,11 @@ const COLLABORATION: &str = include_str!("ui/collaboration.js");
 const COLLABORATION_STYLE: &str = include_str!("ui/collaboration.css");
 const MEDIA: &str = include_str!("ui/media.js");
 const MEDIA_STYLE: &str = include_str!("ui/media.css");
+const VOICE: &str = include_str!("ui/voice.js");
+const VOICE_STYLE: &str = include_str!("ui/voice.css");
+const VOICE_OVERLAY_HTML: &str = include_str!("ui/voice-overlay.html");
+const VOICE_OVERLAY_STYLE: &str = include_str!("ui/voice-overlay.css");
+const VOICE_OVERLAY_JS: &str = include_str!("ui/voice-overlay.js");
 
 /// What the bridge asks the window to do.
 enum Ui {
@@ -76,6 +82,17 @@ enum Ui {
     Dictate,
     /// The page has painted its first GPU frame and the window can be uncloaked cleanly with zero blank flash.
     Reveal,
+    /// Transparent 3D LS-Line Robot overlay lifecycle, drag & messaging.
+    VoiceOverlayReady,
+    VoiceShow,
+    VoiceHide,
+    VoiceMsg(String),
+    VoiceFocusMain,
+    VoiceDragStart,
+    VoiceDragMove,
+    VoiceDragEnd,
+    VoiceResetPos,
+    VoiceSetCaptions(bool),
     /// The process that draws the page ended (the browser engine runs each page in a process of
     /// its own). `code` is what it ended with, as Windows numbers it.
     PageFailed { code: i32 },
@@ -185,6 +202,24 @@ impl Page {
     fn toast(&self, text: impl Into<String>) {
         self.send(json!({ "t": "toast", "text": text.into(), "ms": 5200 }));
     }
+    fn voice_show(&self) {
+        let _ = self.0.send_event(Ui::VoiceShow);
+    }
+    fn voice_hide(&self) {
+        let _ = self.0.send_event(Ui::VoiceHide);
+    }
+    fn voice_msg(&self, msg: Value) {
+        let _ = self.0.send_event(Ui::VoiceMsg(msg.to_string()));
+    }
+    fn voice_focus_main(&self) {
+        let _ = self.0.send_event(Ui::VoiceFocusMain);
+    }
+    fn voice_reset_pos(&self) {
+        let _ = self.0.send_event(Ui::VoiceResetPos);
+    }
+    fn voice_set_captions(&self, enabled: bool) {
+        let _ = self.0.send_event(Ui::VoiceSetCaptions(enabled));
+    }
 }
 
 /// The window's own picture: precision geometric L-frame + signal amber cursor on a carbon tile.
@@ -260,6 +295,11 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "collaboration.css" => (COLLABORATION_STYLE, "text/css; charset=utf-8"),
         "media.js" => (MEDIA, "text/javascript; charset=utf-8"),
         "media.css" => (MEDIA_STYLE, "text/css; charset=utf-8"),
+        "voice.js" => (VOICE, "text/javascript; charset=utf-8"),
+        "voice.css" => (VOICE_STYLE, "text/css; charset=utf-8"),
+        "voice-overlay.html" => (VOICE_OVERLAY_HTML, "text/html; charset=utf-8"),
+        "voice-overlay.css" => (VOICE_OVERLAY_STYLE, "text/css; charset=utf-8"),
+        "voice-overlay.js" => (VOICE_OVERLAY_JS, "text/javascript; charset=utf-8"),
         _ => return Response::builder().status(404).body(Cow::Borrowed(&b"not found"[..])).unwrap(),
     };
     Response::builder().status(200).header("Content-Type", kind).header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff").body(Cow::Borrowed(body.as_bytes())).unwrap()
@@ -669,6 +709,10 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     }
     let webview = builder.build(&window).map_err(|e| anyhow!("The window's page could not be shown ({e}). LS Code's window needs Microsoft Edge WebView2, which comes with Windows 10 and 11; installing it from Microsoft fixes this. The terminal works without it: run lscode."))?;
 
+    // Secondary frameless transparent always-on-top WebView2 overlay for the 3D LS-Line Robot.
+    // Starts completely hidden and only appears when called ("Hey LS" / hotkey / button / alert).
+    let mut voice_overlay = voice_overlay::VoiceOverlay::create(&event_loop, &mut context, event_loop.create_proxy());
+
     // Cloak the window in DWM before showing it so WebView2's GPU compositor runs unthrottled and
     // paints the first real frame completely out of sight, then uncloak cleanly in one frame.
     placement::set_cloak(hwnd, true);
@@ -757,6 +801,62 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 let h = windows_core::HSTRING::from(&json_text);
                 let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
             }
+            WinEvent::UserEvent(Ui::VoiceOverlayReady) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.mark_ready();
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceShow) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.show();
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceHide) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.hide();
+                }
+                let _ = to_bridge.send(json!({ "t": "voice_overlay_closed" }));
+                use wry::WebViewExtWindows;
+                let h = windows_core::HSTRING::from(r#"{"t":"voice_state","active":false}"#);
+                let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+            }
+            WinEvent::UserEvent(Ui::VoiceMsg(json_text)) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.post(json_text);
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceDragStart) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.begin_drag();
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceDragMove) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.move_drag();
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceDragEnd) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.end_drag();
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceResetPos) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.reset_position();
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceSetCaptions(enabled)) => {
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.set_captions(enabled);
+                }
+            }
+            WinEvent::UserEvent(Ui::VoiceFocusMain) => {
+                let hwnd = window.hwnd() as *mut std::ffi::c_void;
+                window.set_visible(true);
+                window.set_minimized(false);
+                placement::bring_to_front(hwnd);
+                window.set_focus();
+            }
             WinEvent::UserEvent(Ui::PageFailed { code }) => {
                 // Loading the page again starts a new process for it. The conversation lives in the
                 // background service and is shown again from there, so nothing is lost; the bridge is
@@ -801,7 +901,17 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                     look = Some(now);
                 }
             }
-            WinEvent::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+            WinEvent::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
+                if voice_overlay.as_ref().is_some_and(|ov| ov.window_id() == window_id) {
+                    if let Some(ov) = voice_overlay.as_mut() {
+                        ov.hide();
+                    }
+                    let _ = to_bridge.send(json!({ "t": "voice_overlay_closed" }));
+                    return;
+                }
+                if let Some(ov) = voice_overlay.as_mut() {
+                    ov.hide();
+                }
                 // The session is told the window is going, and given a moment to let go properly:
                 // a task that is running carries on in the background service.
                 if revealed {
@@ -813,7 +923,9 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 let _ = closed.recv_timeout(Duration::from_millis(1500));
                 *flow = ControlFlow::Exit;
             }
-            WinEvent::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::Moved(_), .. } => {
+            WinEvent::WindowEvent { window_id, event: WindowEvent::Resized(_) | WindowEvent::Moved(_), .. }
+                if window_id == window.id() =>
+            {
                 if revealed {
                     changed = Some(Instant::now());
                     *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(400));
@@ -1029,6 +1141,41 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
     }
     // Preserved across an in-app sign-in so the user's open conversation stays right where they left it.
     let mut resume_across_account: Option<String> = None;
+
+    // Start the local loopback Voice Gateway, offline "Hey LS" wake word controller, and global hotkey.
+    let wake_ctrl = crate::voice::wake::WakeController::new();
+    let hotkey_ctrl = crate::voice::wake::HotkeyController::new();
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<crate::voice::wake::WakeSignal>();
+    let (ov_tx, mut ov_rx) = mpsc::unbounded_channel::<crate::voice::gateway::OverlayEvent>();
+    let voice_gateway = crate::voice::gateway::LocalVoiceGateway::start(wake_ctrl.clone(), ov_tx).await.ok();
+    let mut voice_call_active = false;
+    {
+        let vcfg = crate::voice::VoiceConfig::load();
+        if let Some(gw) = &voice_gateway {
+            page.voice_msg(json!({
+                "t": "voice_init",
+                "ws_url": gw.ws_url,
+                "voice": vcfg.voice_name,
+                "model": vcfg.model,
+                "show_captions": vcfg.show_captions,
+            }));
+        }
+        if vcfg.enabled && vcfg.wake_word_enabled {
+            wake_ctrl.configure(true, &vcfg.wake_phrase, vcfg.wake_sensitivity, wake_tx.clone());
+        }
+        hotkey_ctrl.configure(vcfg.enabled, &vcfg.hotkey, wake_tx.clone());
+        let page_v = page.clone();
+        let wake_on = vcfg.enabled && vcfg.wake_word_enabled;
+        tokio::spawn(async move {
+            let payload = crate::voice::ui_status_payload().await;
+            page_v.send(json!({ "t": "data", "what": "voice", "data": payload }));
+            if wake_on {
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                let payload2 = crate::voice::ui_status_payload().await;
+                page_v.send(json!({ "t": "data", "what": "voice", "data": payload2 }));
+            }
+        });
+    }
     'account: loop {
         let mut startup = match preconnect.take() {
             Some(handle) => match handle.await {
@@ -1181,6 +1328,107 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
 
             loop {
                 tokio::select! {
+                    Some(sig) = wake_rx.recv() => {
+                        let vcfg = crate::voice::VoiceConfig::load();
+                        if !vcfg.enabled {
+                            continue;
+                        }
+                        match sig {
+                            crate::voice::wake::WakeSignal::Hotkey if voice_call_active => {
+                                voice_call_active = false;
+                                page.voice_msg(json!({ "t": "voice_stop" }));
+                                page.voice_hide();
+                                page.send(json!({ "t": "voice_state", "active": false }));
+                            }
+                            crate::voice::wake::WakeSignal::WakeWord { .. } if voice_call_active || !vcfg.wake_word_enabled => {}
+                            other => {
+                                let (reason, trig_label) = match other {
+                                    crate::voice::wake::WakeSignal::WakeWord { phrase, confidence } => (
+                                        "wake_word",
+                                        format!("Wake word: \"{phrase}\" ({confidence:.2})"),
+                                    ),
+                                    crate::voice::wake::WakeSignal::Hotkey => (
+                                        "hotkey",
+                                        format!("Global shortcut ({})", vcfg.hotkey),
+                                    ),
+                                };
+                                crate::voice::wake::record_trigger(trig_label);
+                                // Pause offline wake immediately before starting WebView2 audio so no second wake fires.
+                                wake_ctrl.set_paused(true);
+                                voice_call_active = true;
+                                if vcfg.overlay_enabled {
+                                    page.voice_show();
+                                }
+                                page.voice_msg(json!({
+                                    "t": "voice_start",
+                                    "reason": reason,
+                                    "voice": vcfg.voice_name,
+                                    "model": vcfg.model,
+                                    "show_captions": vcfg.show_captions,
+                                }));
+                                page.send(json!({ "t": "voice_state", "active": true }));
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let payload = crate::voice::ui_status_payload().await;
+                                    page_c.send(json!({ "t": "data", "what": "voice", "data": payload }));
+                                });
+                            }
+                        }
+                    }
+                    Some(oev) = ov_rx.recv() => {
+                        match oev {
+                            crate::voice::gateway::OverlayEvent::Show { .. } => {
+                                // Only honour gateway Show while an explicit call is already active;
+                                // prevents a stale in-flight WS start frame from resurrecting a closed overlay.
+                                if voice_call_active {
+                                    if crate::voice::VoiceConfig::load().overlay_enabled {
+                                        page.voice_show();
+                                    }
+                                    page.send(json!({ "t": "voice_state", "active": true }));
+                                }
+                            }
+                            crate::voice::gateway::OverlayEvent::Hide => {
+                                voice_call_active = false;
+                                page.voice_hide();
+                                page.send(json!({ "t": "voice_state", "active": false }));
+                            }
+                            crate::voice::gateway::OverlayEvent::FocusSession(id) => {
+                                page.voice_focus_main();
+                                if live.session.as_deref() != Some(id.as_str()) {
+                                    live.handle.leave(!busy && !timers && !jobs && !repeating);
+                                    attach = Some(id);
+                                    continue 'session;
+                                }
+                            }
+                            crate::voice::gateway::OverlayEvent::VoiceChanged(_) => {
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let payload = crate::voice::ui_status_payload().await;
+                                    page_c.send(json!({ "t": "data", "what": "voice", "data": payload }));
+                                });
+                            }
+                            crate::voice::gateway::OverlayEvent::ProactiveWake { prompt } => {
+                                let vcfg = crate::voice::VoiceConfig::load();
+                                if vcfg.enabled && vcfg.proactive_alerts && !voice_call_active {
+                                    crate::voice::wake::record_trigger("Watched session alert");
+                                    wake_ctrl.set_paused(true);
+                                    voice_call_active = true;
+                                    if vcfg.overlay_enabled {
+                                        page.voice_show();
+                                    }
+                                    page.voice_msg(json!({
+                                        "t": "voice_start",
+                                        "reason": "alert",
+                                        "voice": vcfg.voice_name,
+                                        "model": vcfg.model,
+                                        "show_captions": vcfg.show_captions,
+                                        "prompt": prompt,
+                                    }));
+                                    page.send(json!({ "t": "voice_state", "active": true }));
+                                }
+                            }
+                        }
+                    }
                     Some((remote_cfg, refresh_models)) = team_rx.recv() => {
                         startup.remote = remote_cfg;
                         let tp = team_payload(&startup);
@@ -1890,6 +2138,167 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     crate::sound::play(c);
                                 }
                             }
+                            "voice_start" => {
+                                let vcfg = crate::voice::VoiceConfig::load();
+                                let reason = msg["reason"].as_str().unwrap_or("button");
+                                crate::voice::wake::record_trigger(if reason == "settings" {
+                                    "Settings button"
+                                } else {
+                                    "Voice button"
+                                });
+                                wake_ctrl.set_paused(true);
+                                voice_call_active = true;
+                                if vcfg.overlay_enabled {
+                                    page.voice_show();
+                                }
+                                page.voice_msg(json!({
+                                    "t": "voice_start",
+                                    "reason": reason,
+                                    "voice": msg["voice"].as_str().unwrap_or(&vcfg.voice_name),
+                                    "model": msg["model"].as_str().unwrap_or(&vcfg.model),
+                                    "show_captions": vcfg.show_captions,
+                                    "prompt": msg["prompt"].as_str(),
+                                }));
+                                page.send(json!({ "t": "voice_state", "active": true }));
+                            }
+                            "voice_stop" => {
+                                voice_call_active = false;
+                                page.voice_msg(json!({ "t": "voice_stop" }));
+                                page.voice_hide();
+                                page.send(json!({ "t": "voice_state", "active": false }));
+                            }
+                            "voice_overlay_closed" => {
+                                voice_call_active = false;
+                                wake_ctrl.set_paused(false);
+                            }
+                            "voice_demo" => {
+                                let vcfg = crate::voice::VoiceConfig::load();
+                                crate::voice::wake::record_trigger("Preview 3D Robot");
+                                page.voice_show();
+                                page.voice_msg(json!({
+                                    "t": "voice_demo",
+                                    "voice": msg["voice"].as_str().unwrap_or(&vcfg.voice_name),
+                                    "state": msg["state"].as_str().unwrap_or("speaking"),
+                                    "show_captions": vcfg.show_captions,
+                                    "caption": msg["caption"].as_str(),
+                                    "tool": msg["tool"].as_str(),
+                                }));
+                            }
+                            "voice_reset_pos" => {
+                                page.voice_reset_pos();
+                                page.toast("3D robot position reset to top-center.");
+                            }
+                            "voice_set" => {
+                                if let Some(patch) = msg.get("patch") {
+                                    match crate::voice::VoiceConfig::apply_patch(patch) {
+                                        Ok(updated) => {
+                                            page.voice_set_captions(updated.show_captions);
+                                            page.voice_msg(json!({
+                                                "t": "voice_config",
+                                                "show_captions": updated.show_captions,
+                                                "voice": updated.voice_name,
+                                                "model": updated.model,
+                                            }));
+                                            let want_wake = updated.enabled && updated.wake_word_enabled;
+                                            wake_ctrl.configure(
+                                                want_wake,
+                                                &updated.wake_phrase,
+                                                updated.wake_sensitivity,
+                                                wake_tx.clone(),
+                                            );
+                                            hotkey_ctrl.configure(updated.enabled, &updated.hotkey, wake_tx.clone());
+                                            if !updated.enabled || !updated.overlay_enabled {
+                                                if voice_call_active {
+                                                    voice_call_active = false;
+                                                    page.voice_msg(json!({ "t": "voice_stop" }));
+                                                    page.send(json!({ "t": "voice_state", "active": false }));
+                                                }
+                                                page.voice_hide();
+                                            }
+                                            let page_c = page.clone();
+                                            tokio::spawn(async move {
+                                                let payload = crate::voice::ui_status_payload().await;
+                                                page_c.send(json!({ "t": "data", "what": "voice", "data": payload }));
+                                                if want_wake {
+                                                    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                                                    let payload2 = crate::voice::ui_status_payload().await;
+                                                    page_c.send(json!({ "t": "data", "what": "voice", "data": payload2 }));
+                                                }
+                                            });
+                                        }
+                                        Err(e) => page.toast(e),
+                                    }
+                                }
+                            }
+                            "voice_save_key" => {
+                                if let Some(k) = msg["key"].as_str() {
+                                    match crate::voice::save_gemini_key(k) {
+                                        Ok(()) => {
+                                            page.toast("Gemini Voice API key saved securely in Windows Credential Manager.");
+                                            let page_c = page.clone();
+                                            tokio::spawn(async move {
+                                                let payload = crate::voice::ui_status_payload().await;
+                                                page_c.send(json!({ "t": "data", "what": "voice", "data": payload }));
+                                            });
+                                        }
+                                        Err(e) => page.toast(e),
+                                    }
+                                }
+                            }
+                            "voice_delete_key" => {
+                                let _ = crate::voice::delete_gemini_key();
+                                page.toast("Removed personal Gemini Voice API key.");
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let payload = crate::voice::ui_status_payload().await;
+                                    page_c.send(json!({ "t": "data", "what": "voice", "data": payload }));
+                                });
+                            }
+                            "voice_test" => {
+                                let key = msg["key"].as_str().map(str::to_string);
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    match crate::voice::test_voice_connection(key.as_deref()).await {
+                                        Ok(res) => page_c.send(json!({
+                                            "t": "voice_test_result",
+                                            "ok": res["ok"].as_bool().unwrap_or(true),
+                                            "message": res["message"].as_str().unwrap_or("Connected!"),
+                                        })),
+                                        Err(e) => page_c.send(json!({
+                                            "t": "voice_test_result",
+                                            "ok": false,
+                                            "message": e,
+                                        })),
+                                    }
+                                });
+                            }
+                            "voice_preview_tts" => {
+                                let voice_name = msg["voice"].as_str().unwrap_or("Aoede").to_string();
+                                let page_c = page.clone();
+                                tokio::spawn(async move {
+                                    let opt = crate::voice::resolve_voice(&voice_name);
+                                    let sample = format!("Assalam o alaikum! Hi, I'm {}, your LS Code voice assistant. Ready whenever you call.", opt.name);
+                                    match crate::voice::tts::synthesize_speech(&sample, Some(opt.id), false).await {
+                                        Ok(audio) => {
+                                            use base64::Engine as _;
+                                            let b64 = base64::engine::general_purpose::STANDARD.encode(&audio.bytes);
+                                            page_c.send(json!({
+                                                "t": "voice_preview_audio",
+                                                "ok": true,
+                                                "voice": opt.id,
+                                                "mime_type": audio.mime_type,
+                                                "audio_base64": b64,
+                                            }));
+                                        }
+                                        Err(e) => page_c.send(json!({
+                                            "t": "voice_preview_audio",
+                                            "ok": false,
+                                            "voice": opt.id,
+                                            "error": e,
+                                        })),
+                                    }
+                                });
+                            }
                             "switch_page" => {
                                 let help = crate::browser::Browser::help_with_switch_page();
                                 page.send(json!({ "t": "toast", "ms": 9000, "text": if help.copied { format!("The address is copied{}. In Chrome, click the address bar, press Ctrl+V, then Enter. (Chrome does not let another program open this page for you.)", if help.started { ", and Chrome is starting" } else { "" }) } else { format!("In Chrome, type {} into the address bar.", crate::browser::SWITCH_PAGE) } }));
@@ -2273,6 +2682,13 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let page_c = page.clone();
                                 let handle_c = live.handle.clone();
                                 let crews_cache = (what == "crews").then(|| last_crews.clone());
+                                if what == "voice" {
+                                    tokio::spawn(async move {
+                                        let payload = crate::voice::ui_status_payload().await;
+                                        page_c.send(json!({ "t": "data", "what": "voice", "data": payload }));
+                                    });
+                                    continue;
+                                }
                                 if what == "mkt_search" {
                                     let tab = msg_c["tab"].as_str().unwrap_or("mcp").to_string();
                                     let query = msg_c["query"].as_str().unwrap_or("").to_string();
@@ -4611,6 +5027,28 @@ mod tests {
         ];
         for c in &blocked {
             assert!(!desktop_cmd_allowed(c), "Internal/privileged command must NOT be allowed via raw cmd IPC: {c:?}");
+        }
+    }
+
+    #[test]
+    fn every_settings_page_in_page_order_is_grouped_in_studio_nav() {
+        let look_re = regex::Regex::new(r#"const PAGE_ORDER = \[([^\]]+)\]"#).unwrap();
+        let cap = look_re.captures(LOOK).expect("PAGE_ORDER in look.js");
+        let str_re = regex::Regex::new(r#""([^"]+)""#).unwrap();
+        let keys: Vec<String> = str_re
+            .captures_iter(&cap[1])
+            .map(|m| m[1].to_string())
+            .collect();
+        assert!(keys.iter().any(|k| k == "voice"), "voice must be in look.js PAGE_ORDER");
+        let groups_start = STUDIO.find("const SET_GROUPS = [").expect("SET_GROUPS in studio.js");
+        let groups_end = STUDIO[groups_start..].find("];").expect("end of SET_GROUPS") + groups_start;
+        let groups_slice = &STUDIO[groups_start..groups_end];
+        for key in &keys {
+            let quoted = format!("\"{key}\"");
+            assert!(
+                groups_slice.contains(&quoted),
+                "Settings page `{key}` from look.js PAGE_ORDER is missing from studio.js SET_GROUPS!"
+            );
         }
     }
 }

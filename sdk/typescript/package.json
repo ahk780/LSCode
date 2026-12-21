@@ -1,6 +1,6 @@
 {
   "name": "@lessstrict/lscode-sdk",
-  "version": "0.58.2",
+  "version": "0.59.0",
   "description": "Zero-dependency TypeScript / JavaScript SDK & embeddable process runner for LS Code via HTTP, SSE, Webhooks, and JSON-RPC 2.0.",
   "type": "module",
   "main": "./index.mjs",

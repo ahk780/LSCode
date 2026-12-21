@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ws://127.0.0.1:* http://127.0.0.1:*; img-src 'self' data: blob:; media-src 'self' blob:;">
+<title></title>
+<link rel="stylesheet" href="voice-overlay.css">
+</head>
+<body>
+<div id="stage" class="stage hidden" data-state="idle">
+  <div id="robot-zone" class="robot-zone">
+    <div id="robot-wrap" class="robot-wrap" title="Drag to move anywhere · Click to mute/unmute · Esc to hide">
+      <canvas id="ls-robot-3d" width="352" height="248" aria-label="LS holographic 3D voice robot"></canvas>
+    </div>
+    <div id="hover-bar" class="hover-bar" role="toolbar" aria-label="Voice quick controls">
+      <button id="btn-mute" class="float-btn" type="button" title="Mute / unmute microphone" aria-label="Mute microphone">
+        <svg class="ic-mic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2a2.2 2.2 0 0 1 2.2 2.2v3.2a2.2 2.2 0 1 1-4.4 0V4.4A2.2 2.2 0 0 1 8 2.2z"/><path d="M4.2 7.6a3.8 3.8 0 0 0 7.6 0M8 11.4v2.4M5.8 13.8h4.4"/></svg>
+        <svg class="ic-mic-off" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 2.2l11.6 11.6"/><path d="M10.2 7.4V4.4a2.2 2.2 0 0 0-3.7-1.6M5.8 5.8v1.8a2.2 2.2 0 0 0 3.4 1.8"/><path d="M4.2 7.6a3.8 3.8 0 0 0 6.2 2.9M8 11.4v2.4M5.8 13.8h4.4"/></svg>
+      </button>
+      <button id="btn-close" class="float-btn close" type="button" title="Dismiss LS Voice (Esc)" aria-label="Dismiss voice">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
+      </button>
+    </div>
+  </div>
+  <div id="captions" class="captions" hidden>
+    <div id="cap-line" class="cap-line" hidden></div>
+    <div id="cap-tool" class="cap-tool" hidden></div>
+  </div>
+</div>
+<script src="voice-overlay.js"></script>
+</body>
+</html>

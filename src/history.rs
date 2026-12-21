@@ -1731,7 +1731,9 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
         total_len += e.doc_len as u64;
 
         let tfs: Vec<f64> = q.terms.iter().map(|t| entry_term_tf(e, t, q.role_filter.as_deref())).collect();
-        let matches_terms = q.terms.is_empty() || tfs.iter().any(|f| *f > 0.0);
+        let compact_q = compact_alnum(&q.raw);
+        let compact_title_hit = compact_q.len() >= 4 && compact_alnum(&e.title).contains(&compact_q);
+        let matches_terms = q.terms.is_empty() || tfs.iter().any(|f| *f > 0.0) || compact_title_hit;
         if !matches_terms {
             continue;
         }
@@ -1779,13 +1781,16 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
             if q.terms.len() > 1 && matched_terms.len() == q.terms.len() {
                 score *= 1.35;
             }
-            // Exact phrase boost
+            // Exact phrase boost (also catches spacing/casing variants like "less strict" vs "LessStrict").
             let title_low = e.title.to_lowercase();
-            let phrase_hit = q.phrases.iter().any(|ph| {
-                title_low.contains(ph) || e.snippets.iter().any(|s| s.text.to_lowercase().contains(ph))
-            });
+            let compact_q = compact_alnum(&q.raw);
+            let compact_title_hit = compact_q.len() >= 4 && compact_alnum(&e.title).contains(&compact_q);
+            let phrase_hit = compact_title_hit
+                || q.phrases.iter().any(|ph| {
+                    title_low.contains(ph) || e.snippets.iter().any(|s| s.text.to_lowercase().contains(ph))
+                });
             if phrase_hit {
-                score *= 1.45;
+                score = (score + if compact_title_hit { 6.0 } else { 0.0 }) * 1.45;
             }
             // Mild recency boost (up to +15% within 7 days)
             let age_days = now_ts.saturating_sub(e.updated) as f64 / 86_400.0;
@@ -2124,6 +2129,730 @@ impl UsageStats {
     }
 }
 
+// ---- Unified Smart Fuzzy + Semantic Conversation Resolver (Voice, Channels, Agent, Desktop) ----
+
+/// Live in-memory daemon session metadata fed into the unified conversation resolver so live and
+/// saved/closed conversations are searched, deduplicated, and ranked together.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveSessionEntry {
+    pub live_id: String,
+    pub saved_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub model: String,
+    pub status: String,
+    pub busy: bool,
+    pub waiting: bool,
+    pub idle_secs: u64,
+    pub last_tool: String,
+    pub last_text: String,
+    pub last_error: String,
+}
+
+/// A ranked candidate returned by [`find_conversations_in`] or [`resolve_conversation_in`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationCandidate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_id: Option<String>,
+    pub title: String,
+    pub named: bool,
+    pub pinned: bool,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    pub updated: u64,
+    pub tasks: usize,
+    pub is_live: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    pub score: f64,
+    pub match_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// Resolution result for targeting a specific conversation by natural-language name, folder, topic, or ID.
+#[derive(Debug, Clone)]
+pub enum ResolveOutcome {
+    /// High-confidence single match.
+    Matched(ConversationCandidate),
+    /// Multiple close candidates — caller should ask the user to clarify rather than guessing.
+    Ambiguous { query: String, candidates: Vec<ConversationCandidate> },
+    /// No conversation matched the query well enough — includes nearest recent/named suggestions.
+    NotFound { query: String, suggestions: Vec<ConversationCandidate> },
+}
+
+/// Lowercase alphanumeric compact key (`"LessStrict Server Updates"` -> `"lessstrictserverupdates"`).
+pub fn compact_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Bounded optimal string alignment (Damerau-Levenshtein) distance with early bailout above `max_dist`.
+/// Handles voice STT slips, missing/doubled letters, and transpositions (`lestrict` <-> `lessstrict`).
+fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let m = ac.len();
+    let n = bc.len();
+    if m.abs_diff(n) > max_dist {
+        return None;
+    }
+    if m == 0 {
+        return (n <= max_dist).then_some(n);
+    }
+    if n == 0 {
+        return (m <= max_dist).then_some(m);
+    }
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut cur = vec![0usize; n + 1];
+
+    for i in 1..=m {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=n {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let mut best = (prev1[j] + 1).min(cur[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            cur[j] = best;
+            if best < row_min {
+                row_min = best;
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut cur);
+    }
+    (prev1[n] <= max_dist).then_some(prev1[n])
+}
+
+/// Conversational wrapper words stripped when matching spoken/natural-language conversation requests
+/// (including common English & Roman-Urdu wrappers like `"the ... conversation"` or `"... wali chat"`).
+fn is_conv_filler(w: &str) -> bool {
+    matches!(
+        w,
+        "the" | "a" | "an" | "my" | "our" | "this" | "that" | "those" | "these"
+            | "chat" | "chats" | "conversation" | "conversations" | "convo" | "session" | "sessions"
+            | "thread" | "tab" | "window" | "called" | "named" | "titled" | "name" | "title"
+            | "about" | "for" | "of" | "in" | "on" | "to" | "into" | "with" | "from" | "at"
+            | "me" | "please" | "pls" | "open" | "send" | "message" | "tell" | "ask" | "check"
+            | "one" | "saved" | "old" | "closed" | "live" | "active" | "recent"
+            | "wali" | "wala" | "wale" | "mein" | "ko" | "ki" | "ka" | "ke" | "jis" | "us" | "woh" | "wo"
+    )
+}
+
+/// Splits text into lowercase words (preserving whole words + camelCase sub-parts) without dropping
+/// short meaningful words like `ai`, `db`, `ui`, `ls`, `v2`, `1`, `2`.
+fn split_conv_words(text: &str) -> Vec<String> {
+    let mut raw = Vec::new();
+    let mut buf = String::new();
+    let flush = |buf: &mut String, raw: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let whole = buf.to_lowercase();
+        if !whole.is_empty() {
+            raw.push(whole.clone());
+        }
+        let chars: Vec<char> = buf.chars().collect();
+        let mut start = 0usize;
+        let mut parts = Vec::new();
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let cur = chars[i];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+            let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
+                || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
+                || (prev.is_ascii_digit() && cur.is_ascii_alphabetic());
+            if boundary {
+                parts.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                start = i;
+            }
+        }
+        if start > 0 {
+            parts.push(chars[start..].iter().collect::<String>().to_lowercase());
+            for p in parts {
+                if !p.is_empty() && p != whole {
+                    raw.push(p);
+                }
+            }
+        }
+        buf.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            buf.push(ch);
+        } else {
+            flush(&mut buf, &mut raw);
+        }
+    }
+    flush(&mut buf, &mut raw);
+    raw
+}
+
+/// Extracts surface query words in order (without camelCase duplication) and strips conversational filler
+/// words while keeping the original words if everything would otherwise be stripped.
+fn extract_query_terms(query: &str) -> (Vec<String>, String) {
+    let mut words = Vec::new();
+    let mut buf = String::new();
+    for ch in query.chars() {
+        if ch.is_alphanumeric() {
+            buf.push(ch);
+        } else if !buf.is_empty() {
+            words.push(buf.to_lowercase());
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        words.push(buf.to_lowercase());
+    }
+    let filtered: Vec<String> = words.iter().filter(|w| !is_conv_filler(w)).cloned().collect();
+    let chosen = if filtered.is_empty() { words } else { filtered };
+    let compact = chosen.concat();
+    (chosen, compact)
+}
+
+/// Best match weight in `[0.0, 1.0]` for a single query token against a pool of target tokens.
+fn best_token_match_weight(q: &str, q_stem: &str, pool: &[(String, String)]) -> f64 {
+    let mut best = 0.0f64;
+    let q_chars = q.chars().count();
+    for (t, t_stem) in pool {
+        if q == t {
+            return 1.0;
+        }
+        if q_stem == t_stem && q_stem.chars().count() >= 2 {
+            best = best.max(0.95);
+            continue;
+        }
+        let t_chars = t.chars().count();
+        if q_chars >= 3 && t_chars >= 3 {
+            if t.starts_with(q) || q.starts_with(t) {
+                let ratio = (q_chars.min(t_chars) as f64) / (q_chars.max(t_chars) as f64);
+                if ratio >= 0.5 {
+                    best = best.max(0.76 + 0.14 * ratio);
+                    continue;
+                }
+            }
+            if t_stem.starts_with(q_stem) || q_stem.starts_with(t_stem) {
+                let sc_q = q_stem.chars().count();
+                let sc_t = t_stem.chars().count();
+                if sc_q >= 3 && sc_t >= 3 {
+                    let ratio = (sc_q.min(sc_t) as f64) / (sc_q.max(sc_t) as f64);
+                    if ratio >= 0.55 {
+                        best = best.max(0.74 + 0.14 * ratio);
+                        continue;
+                    }
+                }
+            }
+        }
+        let max_len = q_chars.max(t_chars);
+        let min_len = q_chars.min(t_chars);
+        let max_dist = if min_len >= 7 {
+            2
+        } else if min_len >= 4 {
+            1
+        } else {
+            0
+        };
+        if max_dist > 0 {
+            if let Some(d) = bounded_edit_distance(q, t, max_dist) {
+                let sim = 1.0 - (d as f64 / max_len.max(1) as f64);
+                if sim >= 0.65 {
+                    best = best.max(0.66 + 0.18 * sim);
+                }
+            } else if let Some(d) = bounded_edit_distance(q_stem, t_stem, max_dist) {
+                let sim = 1.0 - (d as f64 / q_stem.chars().count().max(t_stem.chars().count()).max(1) as f64);
+                if sim >= 0.65 {
+                    best = best.max(0.64 + 0.16 * sim);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn score_candidate_metadata(
+    raw_query: &str,
+    q_terms: &[String],
+    q_compact_raw: &str,
+    q_compact_stripped: &str,
+    cand: &ConversationCandidate,
+    now_ts: u64,
+) -> (f64, String) {
+    let raw_trim = raw_query.trim();
+    let rl = raw_trim.to_ascii_lowercase();
+
+    // 1. Exact ID or ID prefix match
+    if cand.live_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(raw_trim))
+        || cand.saved_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(raw_trim))
+    {
+        return (1000.0, "exact_id".to_string());
+    }
+    if rl.len() >= 4
+        && (cand.live_id.as_deref().is_some_and(|id| id.to_ascii_lowercase().starts_with(&rl))
+            || cand.saved_id.as_deref().is_some_and(|id| id.to_ascii_lowercase().starts_with(&rl)))
+    {
+        return (910.0, "id_prefix".to_string());
+    }
+
+    let named_bonus = if cand.named { 55.0 } else { 0.0 };
+    let pinned_bonus = if cand.pinned { 12.0 } else { 0.0 };
+    let live_bonus = if cand.is_live { 18.0 } else { 0.0 };
+    let age_days = now_ts.saturating_sub(cand.updated) as f64 / 86_400.0;
+    let recency_bonus = 15.0 / (1.0 + age_days / 5.0);
+
+    let title_compact = compact_alnum(&cand.title);
+    let title_low = cand.title.trim().to_lowercase();
+
+    // 2. Exact title / exact compact title match ("less strict server updates" == "LessStrict Server Updates")
+    if !title_compact.is_empty() {
+        if title_low == rl || (!q_compact_raw.is_empty() && title_compact == q_compact_raw) {
+            return (865.0 + named_bonus + pinned_bonus + live_bonus + recency_bonus, "exact_title".to_string());
+        }
+        if !q_compact_stripped.is_empty() && title_compact == q_compact_stripped {
+            return (850.0 + named_bonus + pinned_bonus + live_bonus + recency_bonus, "exact_title".to_string());
+        }
+    }
+
+    let mut best_score = 0.0f64;
+    let mut best_reason = String::new();
+
+    // 3. Compact phrase containment (handles singular/plural like "less strict server update" vs "LessStrict Server Updates")
+    if !title_compact.is_empty() && q_compact_stripped.len() >= 4 {
+        if title_compact.contains(q_compact_stripped) || q_compact_stripped.contains(&title_compact) {
+            let min_l = title_compact.len().min(q_compact_stripped.len()) as f64;
+            let max_l = title_compact.len().max(q_compact_stripped.len()) as f64;
+            let ratio = min_l / max_l.max(1.0);
+            let base = if ratio >= 0.90 { 825.0 } else { 660.0 + ratio * 130.0 };
+            let s = base + named_bonus + pinned_bonus + live_bonus + recency_bonus;
+            if s > best_score {
+                best_score = s;
+                best_reason = if ratio >= 0.90 { "exact_title".to_string() } else { "title_phrase".to_string() };
+            }
+        }
+    }
+
+    // 4. Token-level smart fuzzy + camelCase + adjacent compound matching across Title, Folder, Model
+    if !q_terms.is_empty() {
+        let title_words = split_conv_words(&cand.title);
+        let title_pool: Vec<(String, String)> = title_words
+            .iter()
+            .map(|w| (w.clone(), light_stem_word(w)))
+            .collect();
+        let leaf = Path::new(&cand.cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let folder_leaf_pool: Vec<(String, String)> = split_conv_words(leaf)
+            .into_iter()
+            .map(|w| {
+                let st = light_stem_word(&w);
+                (w, st)
+            })
+            .collect();
+        let folder_full_pool: Vec<(String, String)> = split_conv_words(&cand.cwd)
+            .into_iter()
+            .map(|w| {
+                let st = light_stem_word(&w);
+                (w, st)
+            })
+            .collect();
+        let model_pool: Vec<(String, String)> = split_conv_words(&cand.model)
+            .into_iter()
+            .map(|w| {
+                let st = light_stem_word(&w);
+                (w, st)
+            })
+            .collect();
+
+        // Check adjacent joined pairs in query (["less", "strict"] -> "lessstrict", ["ls", "strict"] -> "lsstrict").
+        let mut pair_title_boost = vec![0.0f64; q_terms.len()];
+        let mut pair_folder_boost = vec![0.0f64; q_terms.len()];
+        for i in 0..q_terms.len().saturating_sub(1) {
+            let joined = format!("{}{}", q_terms[i], q_terms[i + 1]);
+            let j_stem = light_stem_word(&joined);
+            let tw = best_token_match_weight(&joined, &j_stem, &title_pool);
+            if tw > 0.0 {
+                pair_title_boost[i] = pair_title_boost[i].max(tw);
+                pair_title_boost[i + 1] = pair_title_boost[i + 1].max(tw);
+            }
+            let fw = best_token_match_weight(&joined, &j_stem, &folder_leaf_pool);
+            if fw > 0.0 {
+                pair_folder_boost[i] = pair_folder_boost[i].max(fw);
+                pair_folder_boost[i + 1] = pair_folder_boost[i + 1].max(fw);
+            }
+        }
+
+        let mut title_sum = 0.0f64;
+        let mut title_hits = 0usize;
+        let mut combined_sum = 0.0f64;
+        let mut combined_hits = 0usize;
+        let mut folder_hits = 0usize;
+        let mut model_hits = 0usize;
+
+        for (i, qt) in q_terms.iter().enumerate() {
+            let q_stem = light_stem_word(qt);
+            let tw = best_token_match_weight(qt, &q_stem, &title_pool).max(pair_title_boost[i]);
+            if tw > 0.0 {
+                title_sum += tw;
+                title_hits += 1;
+            }
+            let flw = best_token_match_weight(qt, &q_stem, &folder_leaf_pool).max(pair_folder_boost[i]);
+            let fpw = if flw > 0.0 { flw } else { best_token_match_weight(qt, &q_stem, &folder_full_pool) * 0.65 };
+            let mw = best_token_match_weight(qt, &q_stem, &model_pool);
+
+            let best_field = tw.max(flw * 0.86).max(fpw * 0.72).max(mw * 0.78);
+            if best_field > 0.0 {
+                combined_sum += best_field;
+                combined_hits += 1;
+                if tw == 0.0 && flw > 0.0 {
+                    folder_hits += 1;
+                }
+                if tw == 0.0 && mw > 0.0 {
+                    model_hits += 1;
+                }
+            }
+        }
+
+        let q_len = q_terms.len() as f64;
+        let title_cov = title_sum / q_len;
+        let combined_cov = combined_sum / q_len;
+        let title_surface_words = cand.title.split_whitespace().count().max(1) as f64;
+        let precision = (title_hits as f64 / title_surface_words).min(1.0);
+
+        if title_hits > 0 && title_cov >= 0.45 {
+            let full_bonus = if title_hits == q_terms.len() { 65.0 } else { 0.0 };
+            let s = 310.0 + title_cov * 300.0 + precision * 75.0 + full_bonus + named_bonus + pinned_bonus + live_bonus + recency_bonus;
+            if s > best_score {
+                best_score = s;
+                best_reason = if title_hits == q_terms.len() && title_cov >= 0.90 {
+                    "title_tokens".to_string()
+                } else {
+                    "fuzzy_title".to_string()
+                };
+            }
+        }
+
+        if combined_hits > 0 && combined_cov >= 0.45 {
+            let full_bonus = if combined_hits == q_terms.len() { 45.0 } else { 0.0 };
+            let s = 260.0 + combined_cov * 290.0 + precision * 45.0 + full_bonus + named_bonus * 0.7 + pinned_bonus + live_bonus + recency_bonus;
+            if s > best_score {
+                best_score = s;
+                best_reason = if model_hits > 0 && title_hits == 0 {
+                    "model".to_string()
+                } else if folder_hits > 0 && title_hits == 0 {
+                    "folder".to_string()
+                } else {
+                    "title_and_folder".to_string()
+                };
+            }
+        }
+    }
+
+    // 5. Whole-title compact edit-distance fallback for typos on concise names
+    if best_score < 520.0 && !title_compact.is_empty() && q_compact_stripped.len() >= 5 {
+        let max_d = if q_compact_stripped.len() >= 10 { 2 } else { 1 };
+        if let Some(d) = bounded_edit_distance(q_compact_stripped, &title_compact, max_d) {
+            let sim = 1.0 - (d as f64 / title_compact.len().max(q_compact_stripped.len()) as f64);
+            let s = 680.0 + sim * 140.0 + named_bonus + pinned_bonus + live_bonus + recency_bonus;
+            if s > best_score {
+                best_score = s;
+                best_reason = "fuzzy_title".to_string();
+            }
+        }
+    }
+
+    (best_score, best_reason)
+}
+
+/// Builds a unified, deduplicated list of all live daemon sessions + saved conversations in `sessions_root`.
+pub fn collect_conversations_in(
+    sessions_root: &Path,
+    live: &[LiveSessionEntry],
+    exclude_saved_id: Option<&str>,
+) -> Vec<ConversationCandidate> {
+    let saved_all: Vec<SavedInfo> = list_all_in(sessions_root)
+        .into_iter()
+        .filter(|s| !is_scheduled(&s.id))
+        .collect();
+    let mut saved_by_id: HashMap<String, SavedInfo> = saved_all
+        .iter()
+        .cloned()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    let now_ts = now();
+    let mut out = Vec::with_capacity(live.len() + saved_all.len());
+    let mut seen_saved: HashSet<String> = HashSet::new();
+
+    for l in live {
+        if let Some(ex) = exclude_saved_id.filter(|s| !s.is_empty()) {
+            if l.saved_id == ex || l.live_id == ex {
+                continue;
+            }
+        }
+        let saved_meta = (!l.saved_id.is_empty()).then(|| saved_by_id.remove(&l.saved_id)).flatten();
+        if !l.saved_id.is_empty() {
+            seen_saved.insert(l.saved_id.clone());
+        }
+        let title = if !l.title.trim().is_empty() {
+            l.title.clone()
+        } else if let Some(ref sm) = saved_meta {
+            sm.title.clone()
+        } else {
+            "New conversation".to_string()
+        };
+        let snippet = if !l.last_text.is_empty() {
+            Some(l.last_text.clone())
+        } else if !l.last_tool.is_empty() {
+            Some(format!("Last tool: {}", l.last_tool))
+        } else {
+            None
+        };
+        out.push(ConversationCandidate {
+            live_id: Some(l.live_id.clone()),
+            saved_id: (!l.saved_id.is_empty()).then(|| l.saved_id.clone()),
+            title,
+            named: saved_meta.as_ref().is_some_and(|m| m.named),
+            pinned: saved_meta.as_ref().is_some_and(|m| m.pinned),
+            cwd: l.cwd.clone(),
+            model: l.model.clone(),
+            updated: now_ts.saturating_sub(l.idle_secs),
+            tasks: saved_meta.as_ref().map(|m| m.tasks).unwrap_or(0),
+            is_live: true,
+            status: if l.status.is_empty() { "idle".to_string() } else { l.status.clone() },
+            idle_secs: Some(l.idle_secs),
+            score: 0.0,
+            match_reason: String::new(),
+            snippet,
+        });
+    }
+
+    for s in saved_all {
+        if seen_saved.contains(&s.id) {
+            continue;
+        }
+        if let Some(ex) = exclude_saved_id.filter(|e| !e.is_empty()) {
+            if s.id == ex {
+                continue;
+            }
+        }
+        out.push(ConversationCandidate {
+            live_id: None,
+            saved_id: Some(s.id),
+            title: s.title,
+            named: s.named,
+            pinned: s.pinned,
+            cwd: s.cwd,
+            model: String::new(),
+            updated: s.updated,
+            tasks: s.tasks,
+            is_live: false,
+            status: "saved".to_string(),
+            idle_secs: None,
+            score: 0.0,
+            match_reason: String::new(),
+            snippet: None,
+        });
+    }
+    out
+}
+
+/// Finds and ranks conversations across live daemon sessions, saved metadata (`.index.idx`),
+/// and full-text BM25+ content (`.fts.idx`) for any natural-language name, title, folder, model, or topic.
+pub fn find_conversations_in(
+    sessions_root: &Path,
+    live: &[LiveSessionEntry],
+    query: &str,
+    limit: usize,
+    exclude_saved_id: Option<&str>,
+    use_fts: bool,
+) -> Vec<ConversationCandidate> {
+    let q_trim = query.trim();
+    let mut all = collect_conversations_in(sessions_root, live, exclude_saved_id);
+    if q_trim.is_empty() {
+        all.sort_by(|a, b| {
+            b.is_live
+                .cmp(&a.is_live)
+                .then_with(|| b.pinned.cmp(&a.pinned))
+                .then_with(|| b.named.cmp(&a.named))
+                .then_with(|| b.updated.cmp(&a.updated))
+        });
+        all.truncate(limit.max(1));
+        return all;
+    }
+
+    let (q_terms, q_compact_stripped) = extract_query_terms(q_trim);
+    let q_compact_raw = compact_alnum(q_trim);
+    let now_ts = now();
+
+    for c in &mut all {
+        let (sc, reason) = score_candidate_metadata(q_trim, &q_terms, &q_compact_raw, &q_compact_stripped, c, now_ts);
+        c.score = sc;
+        c.match_reason = reason;
+    }
+
+    let top_meta_score = all.iter().map(|c| c.score).fold(0.0f64, f64::max);
+
+    if use_fts && top_meta_score < 840.0 {
+        let fts_query = if q_terms.is_empty() { q_trim.to_string() } else { q_terms.join(" ") };
+        let parsed = parse_session_query(&fts_query, None, 12, None);
+        let hits = search_sessions_advanced(sessions_root, &parsed);
+        if !hits.is_empty() {
+            let max_fts = hits.iter().map(|h| h.score).fold(1.0f64, f64::max);
+            let mut by_saved: HashMap<String, usize> = HashMap::new();
+            for (idx, c) in all.iter().enumerate() {
+                if let Some(ref sid) = c.saved_id {
+                    by_saved.insert(sid.clone(), idx);
+                }
+            }
+            for h in hits {
+                if let Some(&idx) = by_saved.get(&h.id) {
+                    let norm_fts = (h.score / max_fts).clamp(0.0, 1.0);
+                    let fts_score = 320.0 + norm_fts * 210.0 + if all[idx].named { 25.0 } else { 0.0 };
+                    if all[idx].score > 0.0 {
+                        all[idx].score += (norm_fts * 60.0).min(60.0);
+                    } else {
+                        all[idx].score = fts_score;
+                        all[idx].match_reason = "content_fts".to_string();
+                    }
+                    if all[idx].model.is_empty() && !h.model.is_empty() {
+                        all[idx].model = h.model;
+                    }
+                    if all[idx].snippet.is_none() {
+                        all[idx].snippet = h.snippets.into_iter().next();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut matched: Vec<ConversationCandidate> = all
+        .into_iter()
+        .filter(|c| c.score >= 220.0)
+        .map(|mut c| {
+            c.score = (c.score * 10.0).round() / 10.0;
+            c
+        })
+        .collect();
+
+    matched.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.is_live.cmp(&a.is_live))
+            .then_with(|| b.named.cmp(&a.named))
+            .then_with(|| b.updated.cmp(&a.updated))
+    });
+    matched.truncate(limit.max(1));
+    matched
+}
+
+/// Resolves a natural-language conversation target (name, partial title, spoken STT variant, folder,
+/// model, topic, or ID) into a single high-confidence match, an explicit ambiguity list, or NotFound
+/// with helpful suggestions. Never silently guesses an unrelated conversation!
+pub fn resolve_conversation_in(
+    sessions_root: &Path,
+    live: &[LiveSessionEntry],
+    query: &str,
+    exclude_saved_id: Option<&str>,
+    use_fts: bool,
+) -> ResolveOutcome {
+    let q_trim = query.trim();
+    let ranked = find_conversations_in(sessions_root, live, q_trim, 8, exclude_saved_id, use_fts);
+
+    let build_suggestions = || -> Vec<ConversationCandidate> {
+        let mut all = collect_conversations_in(sessions_root, live, exclude_saved_id);
+        all.sort_by(|a, b| {
+            b.is_live
+                .cmp(&a.is_live)
+                .then_with(|| b.named.cmp(&a.named))
+                .then_with(|| b.pinned.cmp(&a.pinned))
+                .then_with(|| b.updated.cmp(&a.updated))
+        });
+        all.truncate(8);
+        all
+    };
+
+    let Some(top) = ranked.first().cloned() else {
+        return ResolveOutcome::NotFound {
+            query: q_trim.to_string(),
+            suggestions: build_suggestions(),
+        };
+    };
+
+    if top.score < 360.0 {
+        let mut suggestions = ranked;
+        if suggestions.len() < 5 {
+            for s in build_suggestions() {
+                if !suggestions.iter().any(|x| x.saved_id == s.saved_id && x.live_id == s.live_id) {
+                    suggestions.push(s);
+                    if suggestions.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        return ResolveOutcome::NotFound {
+            query: q_trim.to_string(),
+            suggestions,
+        };
+    }
+
+    let is_exact = matches!(top.match_reason.as_str(), "exact_id" | "id_prefix" | "exact_title");
+    if let Some(second) = ranked.get(1) {
+        let gap = top.score - second.score;
+        let ratio = second.score / top.score.max(1.0);
+        let ambiguous = if is_exact {
+            second.match_reason == top.match_reason && gap < 20.0
+        } else {
+            second.score >= 360.0 && gap < 55.0 && ratio > 0.86
+        };
+        if ambiguous {
+            let close: Vec<ConversationCandidate> = ranked
+                .into_iter()
+                .filter(|c| c.score >= (top.score * 0.80).max(340.0))
+                .take(5)
+                .collect();
+            return ResolveOutcome::Ambiguous {
+                query: q_trim.to_string(),
+                candidates: close,
+            };
+        }
+    }
+
+    ResolveOutcome::Matched(top)
+}
+
+pub fn find_conversations(
+    live: &[LiveSessionEntry],
+    query: &str,
+    limit: usize,
+    exclude_saved_id: Option<&str>,
+    use_fts: bool,
+) -> Vec<ConversationCandidate> {
+    find_conversations_in(&dir(), live, query, limit, exclude_saved_id, use_fts)
+}
+
+pub fn resolve_conversation(
+    live: &[LiveSessionEntry],
+    query: &str,
+    exclude_saved_id: Option<&str>,
+    use_fts: bool,
+) -> ResolveOutcome {
+    resolve_conversation_in(&dir(), live, query, exclude_saved_id, use_fts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2414,6 +3143,160 @@ mod tests {
         // 4. Match-anchored excerpt centers around query term.
         let excerpt = read_session_excerpt_around_in(&root, "s_auth_01", Some("mutex"), 4000).unwrap();
         assert!(excerpt.contains("mutex guard"), "{excerpt}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn smart_conversation_resolver_handles_fuzzy_stt_urdu_ambiguity_and_fts() {
+        let root = std::env::temp_dir().join(format!("lscode-resolver-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make = |id: &str, title: &str, named: bool, cwd: &str, user_msg: &str, asst_msg: &str, updated: u64| Saved {
+            id: id.into(),
+            cwd: cwd.into(),
+            title: title.into(),
+            named,
+            updated,
+            model: "claude-opus-5-5".into(),
+            messages: vec![
+                Msg::User { content: user_msg.into() },
+                Msg::Assistant { content: asst_msg.into(), reasoning_details: Vec::new(), tool_calls: Vec::new() },
+            ],
+            transcript: vec![Event::UserMessage(user_msg.into())],
+            totals: Totals::default(),
+            goal: None,
+            collab_checkpoint: None,
+            settings: None,
+            summary: None,
+            ledger: crate::compact::Ledger::default(),
+            timers: crate::wake::Timers::default(),
+            external_sessions: HashMap::new(),
+            parent_session: None,
+        };
+
+        save_in(
+            &root,
+            &make(
+                "s_ls_srv",
+                "LessStrict Server Updates",
+                true,
+                "E:\\Programming\\lessstrict.com",
+                "Deploy the latest Next.js build and restart pm2 on MainOss",
+                "Updated lessstrict.com server and verified nginx health check.",
+                1_900_000_300,
+            ),
+        )
+        .unwrap();
+        save_in(
+            &root,
+            &make(
+                "s_bf_srv",
+                "BitFollow Server Updates",
+                true,
+                "E:\\Programming\\bitfollow.ai",
+                "Update BitFollow worker and restart docker containers",
+                "BitFollow containers restarted cleanly.",
+                1_900_000_200,
+            ),
+        )
+        .unwrap();
+        save_in(
+            &root,
+            &make(
+                "s_dn_srv",
+                "Dnox Server Updates",
+                true,
+                "E:\\Programming\\dnox.io",
+                "Check vision.dnox.io reverse proxy TLS certificate",
+                "Renewed TLS cert and reloaded caddy for vision.dnox.io.",
+                1_900_000_100,
+            ),
+        )
+        .unwrap();
+
+        // 1. Exact case-insensitive & spacing variants ("less strict server updates" -> "LessStrict Server Updates")
+        for q in [
+            "LessStrict server updates",
+            "less strict server updates",
+            "less strict server update",
+            "the LessStrict server updates conversation",
+            "LessStrict server updates wali chat",
+            "server update for less strict",
+            "lestrict server updates",
+            "LS strict server updates",
+        ] {
+            match resolve_conversation_in(&root, &[], q, None, true) {
+                ResolveOutcome::Matched(c) => {
+                    assert_eq!(c.saved_id.as_deref(), Some("s_ls_srv"), "query `{q}` matched wrong convo: {:?}", c);
+                }
+                other => panic!("expected Matched for query `{q}`, got {:?}", other),
+            }
+        }
+
+        // 2. Typo / split-word match for BitFollow & Dnox
+        match resolve_conversation_in(&root, &[], "bit follow server", None, true) {
+            ResolveOutcome::Matched(c) => assert_eq!(c.saved_id.as_deref(), Some("s_bf_srv")),
+            other => panic!("expected BitFollow match, got {:?}", other),
+        }
+        match resolve_conversation_in(&root, &[], "dinox server updates", None, true) {
+            ResolveOutcome::Matched(c) => assert_eq!(c.saved_id.as_deref(), Some("s_dn_srv")),
+            other => panic!("expected Dnox match, got {:?}", other),
+        }
+
+        // 3. Genuine ambiguity ("server updates") MUST return Ambiguous with all 3 — never blindly guess!
+        match resolve_conversation_in(&root, &[], "server updates", None, true) {
+            ResolveOutcome::Ambiguous { candidates, .. } => {
+                assert!(candidates.len() >= 3, "expected 3 ambiguous server update chats, got {:?}", candidates);
+            }
+            other => panic!("expected Ambiguous for `server updates`, got {:?}", other),
+        }
+
+        // 4. Unrelated query MUST return NotFound with suggestions — never silently pick a random chat!
+        match resolve_conversation_in(&root, &[], "quantum banana spaceship", None, true) {
+            ResolveOutcome::NotFound { suggestions, .. } => {
+                assert!(!suggestions.is_empty(), "NotFound should include helpful suggestions");
+            }
+            other => panic!("expected NotFound, got {:?}", other),
+        }
+
+        // 5. Deep FTS content fallback finds conversation by topic discussed inside even when not in title!
+        match resolve_conversation_in(&root, &[], "caddy TLS certificate vision", None, true) {
+            ResolveOutcome::Matched(c) => {
+                assert_eq!(c.saved_id.as_deref(), Some("s_dn_srv"));
+                assert_eq!(c.match_reason, "content_fts");
+                assert!(c.snippet.is_some());
+            }
+            other => panic!("expected FTS content match for Dnox, got {:?}", other),
+        }
+
+        // 6. Live + Saved deduplication and self-exclusion (`exclude_saved_id`)
+        let live = vec![LiveSessionEntry {
+            live_id: "live1234".into(),
+            saved_id: "s_ls_srv".into(),
+            title: "LessStrict Server Updates".into(),
+            cwd: "E:\\Programming\\lessstrict.com".into(),
+            model: "claude-opus-5-5".into(),
+            status: "working".into(),
+            busy: true,
+            waiting: false,
+            idle_secs: 2,
+            last_tool: "server_exec".into(),
+            last_text: String::new(),
+            last_error: String::new(),
+        }];
+        let all = collect_conversations_in(&root, &live, None);
+        assert_eq!(all.len(), 3, "live session sharing saved_id must deduplicate with saved record");
+        let ls_cand = all.iter().find(|c| c.saved_id.as_deref() == Some("s_ls_srv")).unwrap();
+        assert!(ls_cand.is_live && ls_cand.named && ls_cand.live_id.as_deref() == Some("live1234"));
+
+        let excluded = collect_conversations_in(&root, &live, Some("s_ls_srv"));
+        assert_eq!(excluded.len(), 2, "exclude_saved_id must omit the caller's own session");
+
+        // 7. Spacing-insensitive title search also works in `search_sessions_advanced` (`session_search`)
+        let sq = parse_session_query("less strict server updates", None, 5, None);
+        let sh = search_sessions_advanced(&root, &sq);
+        assert_eq!(sh.first().map(|h| h.id.as_str()), Some("s_ls_srv"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
