@@ -40,6 +40,9 @@ fn model(id: &str, name: &str, tools: bool) -> ModelInfo {
         team_name: String::new(),
         team_provider: String::new(),
         team_provider_id: String::new(),
+        max_images: None,
+        max_image_bytes: None,
+        max_single_image_bytes: None,
     }
 }
 

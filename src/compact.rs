@@ -438,6 +438,292 @@ pub fn clear_old_output(msgs: &mut [Msg], keep_recent: u64) -> Cleared {
     out
 }
 
+/// Fallback gateway image limits when no provider/model metadata is available.
+/// Prefer `ImageBudget::for_model(model_id, model_info)` so each provider and model gets its
+/// researched capacity instead of a one-size-fits-all constant.
+pub const DEFAULT_MAX_ACTIVE_IMAGES: usize = 12;
+pub const DEFAULT_MAX_ACTIVE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const DEFAULT_MAX_SINGLE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Research-backed per-provider and per-model image payload budget.
+///
+/// - `max_images`: active images kept in conversation history at once.
+/// - `max_total_bytes`: combined base64 data-URL byte length (~1.33x raw image bytes, matching
+///   the JSON request body).
+/// - `max_single_raw_bytes`: maximum raw file size on disk accepted for one image.
+///
+/// Always overridden by explicit server-advertised limits on `ModelInfo` (`max_images`,
+/// `max_image_bytes`, `max_single_image_bytes`) when present, and intersected with any tighter
+/// per-model ceiling learned adaptively from runtime `model_rejected` / `413` responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageBudget {
+    pub max_images: usize,
+    pub max_total_bytes: usize,
+    pub max_single_raw_bytes: u64,
+    pub profile: &'static str,
+}
+
+impl Default for ImageBudget {
+    fn default() -> Self {
+        Self {
+            max_images: DEFAULT_MAX_ACTIVE_IMAGES,
+            max_total_bytes: DEFAULT_MAX_ACTIVE_IMAGE_BYTES,
+            max_single_raw_bytes: DEFAULT_MAX_SINGLE_IMAGE_BYTES,
+            profile: "gateway",
+        }
+    }
+}
+
+impl ImageBudget {
+    /// Returns the researched vision payload budget for `model_id` (and optional `ModelInfo`).
+    pub fn for_model(model_id: &str, info: Option<&crate::api::ModelInfo>) -> Self {
+        const MB: usize = 1024 * 1024;
+        const MB_U64: u64 = 1024 * 1024;
+        const GATEWAY_MAX_IMAGES: usize = 16;
+        const GATEWAY_MAX_BYTES: usize = 20 * MB;
+        const GATEWAY_MAX_SINGLE: u64 = 10 * MB_U64;
+
+        let id_lc = model_id.trim().to_ascii_lowercase();
+        let provider_lc = info.map(|m| m.provider.trim().to_ascii_lowercase()).unwrap_or_default();
+        let team_provider_lc = info.map(|m| m.team_provider.trim().to_ascii_lowercase()).unwrap_or_default();
+        let sub_lc = info.map(|m| m.subscription.trim().to_ascii_lowercase()).unwrap_or_default();
+        let ctx = info.map(|m| m.context_length).unwrap_or(0);
+        let is_local = info.is_some_and(|m| m.local) || id_lc.starts_with("local:");
+
+        // Direct provider profiles based on official vision API count & inline payload caps
+        // (with headroom reserved for conversation text, tool schemas, and JSON framing):
+        // - Groq: max 5 images, strict 4 MB total base64 payload
+        // - Fireworks: up to 120 images, strict <10 MB total base64 payload
+        // - Together: max 10 images, 10 MB per image
+        // - Anthropic: up to 100 images (>20 clamps resolution to 2000px), 32-128 MB direct, 5 MB/image
+        // - OpenAI: ~50 images practical, 50 MB request body, 20 MB/image
+        // - Google Gemini: high count, strict 20 MB inline JSON request body
+        // - DeepSeek: high count, 48-64 MiB inline payload, 32 MiB/image
+        // - xAI Grok: context-bounded count, 25 MiB/image
+        // - Mistral: Pixtral-12B max 8 images, newer models higher, 10-20 MB/image
+        let direct_budget = |hint: &str, slug: &str| -> Option<Self> {
+            if hint.contains("groq") {
+                Some(Self { max_images: 5, max_total_bytes: 3_600_000, max_single_raw_bytes: 2_600_000, profile: "Groq" })
+            } else if hint.contains("fireworks") {
+                Some(Self { max_images: 16, max_total_bytes: 8_500_000, max_single_raw_bytes: 6 * MB_U64, profile: "Fireworks" })
+            } else if hint.contains("together") {
+                Some(Self { max_images: 10, max_total_bytes: 18 * MB, max_single_raw_bytes: 10 * MB_U64, profile: "Together" })
+            } else if hint.contains("anthropic") || hint.contains("claude") {
+                Some(Self { max_images: 20, max_total_bytes: 28 * MB, max_single_raw_bytes: 5 * MB_U64, profile: "Anthropic" })
+            } else if hint.contains("openai") || hint.contains("codex") || hint.contains("copilot") {
+                Some(Self { max_images: 24, max_total_bytes: 36 * MB, max_single_raw_bytes: 15 * MB_U64, profile: "OpenAI" })
+            } else if hint.contains("google") || hint.contains("gemini") || hint.contains("agy") || hint.contains("antigravity") {
+                Some(Self { max_images: 20, max_total_bytes: 16 * MB, max_single_raw_bytes: 12 * MB_U64, profile: "Google Gemini" })
+            } else if hint.contains("deepseek") {
+                Some(Self { max_images: 20, max_total_bytes: 32 * MB, max_single_raw_bytes: 15 * MB_U64, profile: "DeepSeek" })
+            } else if hint.contains("xai") || hint.contains("grok") {
+                Some(Self { max_images: 16, max_total_bytes: 24 * MB, max_single_raw_bytes: 15 * MB_U64, profile: "xAI" })
+            } else if hint.contains("mistral") || slug.contains("pixtral") {
+                let max_images = if slug.contains("pixtral-12b") { 8 } else { 12 };
+                Some(Self { max_images, max_total_bytes: 18 * MB, max_single_raw_bytes: 10 * MB_U64, profile: "Mistral" })
+            } else {
+                None
+            }
+        };
+
+        let clamp_to_gateway = |mut b: Self, profile: &'static str| -> Self {
+            b.max_images = b.max_images.min(GATEWAY_MAX_IMAGES);
+            b.max_total_bytes = b.max_total_bytes.min(GATEWAY_MAX_BYTES);
+            b.max_single_raw_bytes = b.max_single_raw_bytes.min(GATEWAY_MAX_SINGLE);
+            b.profile = profile;
+            b
+        };
+
+        let mut budget = if is_local {
+            if ctx >= 64_000 {
+                Self { max_images: 6, max_total_bytes: 12 * MB, max_single_raw_bytes: 5 * MB_U64, profile: "local" }
+            } else {
+                Self { max_images: 4, max_total_bytes: 8 * MB, max_single_raw_bytes: 5 * MB_U64, profile: "local" }
+            }
+        } else if let Some(rest) = id_lc.strip_prefix("team:") {
+            let upstream = rest.split_once('/').map(|(_, m)| m).unwrap_or(rest);
+            let base = direct_budget(&team_provider_lc, upstream)
+                .or_else(|| direct_budget(upstream, upstream))
+                .unwrap_or_default();
+            clamp_to_gateway(base, "team gateway")
+        } else if let Some(rest) = id_lc.strip_prefix("openrouter:") {
+            let base = direct_budget(rest, rest).unwrap_or(Self {
+                max_images: 12,
+                max_total_bytes: 18 * MB,
+                max_single_raw_bytes: 10 * MB_U64,
+                profile: "OpenRouter",
+            });
+            let mut b = clamp_to_gateway(base, "OpenRouter");
+            b.max_total_bytes = b.max_total_bytes.min(18 * MB);
+            b
+        } else if let Some((prefix, rest)) = id_lc.split_once(':') {
+            direct_budget(prefix, rest)
+                .or_else(|| direct_budget(&provider_lc, rest))
+                .or_else(|| direct_budget(&sub_lc, rest))
+                .or_else(|| direct_budget(rest, rest))
+                .unwrap_or_default()
+        } else {
+            // Unprefixed LessStrict cloud slug routed through LessStrict's gateway:
+            // honor tighter model-family constraints (Gemini 20 MB inline, Claude 5 MB/img, Groq,
+            // Fireworks, Together, Pixtral-12B) while staying inside safe proxy body limits.
+            if id_lc.contains("groq") {
+                Self { max_images: 5, max_total_bytes: 3_600_000, max_single_raw_bytes: 2_600_000, profile: "Groq (routed)" }
+            } else if id_lc.contains("fireworks") {
+                Self { max_images: 12, max_total_bytes: 8_500_000, max_single_raw_bytes: 6 * MB_U64, profile: "Fireworks (routed)" }
+            } else if id_lc.contains("together") {
+                Self { max_images: 10, max_total_bytes: 18 * MB, max_single_raw_bytes: 10 * MB_U64, profile: "Together (routed)" }
+            } else if id_lc.contains("pixtral-12b") {
+                Self { max_images: 8, max_total_bytes: 16 * MB, max_single_raw_bytes: 10 * MB_U64, profile: "Mistral (routed)" }
+            } else if id_lc.contains("gemini") || id_lc.contains("neon") {
+                Self { max_images: 16, max_total_bytes: 16 * MB, max_single_raw_bytes: 10 * MB_U64, profile: "Gemini (routed)" }
+            } else if id_lc.contains("claude") || id_lc.contains("opus") || id_lc.contains("sonnet") || id_lc.contains("haiku") {
+                Self { max_images: 16, max_total_bytes: 20 * MB, max_single_raw_bytes: 5 * MB_U64, profile: "Claude (routed)" }
+            } else if !provider_lc.is_empty() {
+                direct_budget(&provider_lc, &id_lc).map(|b| clamp_to_gateway(b, "gateway")).unwrap_or_default()
+            } else {
+                Self::default()
+            }
+        };
+
+        // Small context windows (< 32k) cannot spare tens of thousands of vision tokens.
+        if ctx > 0 && ctx < 32_000 {
+            budget.max_images = budget.max_images.min(4);
+            budget.max_total_bytes = budget.max_total_bytes.min(8 * MB);
+        }
+
+        // Explicit server-advertised overrides on ModelInfo always win when provided.
+        let mut explicit_single = false;
+        if let Some(m) = info {
+            if let Some(n) = m.max_images.filter(|&n| n > 0) {
+                budget.max_images = n;
+                budget.profile = "model-advertised";
+            }
+            if let Some(b) = m.max_image_bytes.filter(|&b| b > 0) {
+                budget.max_total_bytes = b;
+                budget.profile = "model-advertised";
+            }
+            if let Some(s) = m.max_single_image_bytes.filter(|&s| s > 0) {
+                budget.max_single_raw_bytes = s;
+                budget.profile = "model-advertised";
+                explicit_single = true;
+            }
+        }
+
+        // Base64 expands raw bytes by ~4/3; ensure one accepted raw image fits inside total budget.
+        if !explicit_single {
+            let max_raw_from_total = ((budget.max_total_bytes as u64).saturating_mul(3) / 4).max(256 * 1024);
+            budget.max_single_raw_bytes = budget.max_single_raw_bytes.min(max_raw_from_total);
+        }
+        budget
+    }
+}
+
+/// What `trim_old_images` removed to keep the active request within vision & payload size limits.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimmedImages {
+    pub images_dropped: usize,
+    pub bytes_freed: usize,
+    pub freed_tokens: u64,
+}
+
+/// Counts total active `Msg::Images` entries and their combined base64 payload bytes.
+pub fn image_payload_stats(msgs: &[Msg]) -> (usize, usize) {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for m in msgs {
+        if let Msg::Images { images, .. } = m {
+            count += images.len();
+            bytes += images.iter().map(String::len).sum::<usize>();
+        }
+    }
+    (count, bytes)
+}
+
+/// Drops older raw base64 images from `msgs` while preserving their filenames/captions and keeping
+/// the newest images up to `max_images` and `max_bytes`. Passing `0` strips every image cleanly
+/// (used for text-only summarizers and final fallback after a model rejects attached images).
+pub fn trim_old_images(msgs: &mut [Msg], max_images: usize, max_bytes: usize) -> TrimmedImages {
+    let mut out = TrimmedImages::default();
+    let mut kept_images = 0usize;
+    let mut kept_bytes = 0usize;
+    let mut exhausted = false;
+
+    for m in msgs.iter_mut().rev() {
+        let Msg::Images { content, images } = m else { continue };
+        let orig_count = images.len();
+        if orig_count == 0 {
+            continue;
+        }
+        let msg_bytes: usize = images.iter().map(String::len).sum();
+
+        if max_images == 0 || max_bytes == 0 {
+            let note = format!(
+                "{content}\n{CLEARED_MARK}: {orig_count} image{} omitted to fit model limits — call view_image again if needed.]",
+                if orig_count == 1 { "" } else { "s" }
+            );
+            *m = Msg::User { content: note };
+            out.images_dropped += orig_count;
+            out.bytes_freed += msg_bytes;
+            out.freed_tokens += 1000 * orig_count as u64;
+            continue;
+        }
+
+        if !exhausted && kept_images + orig_count <= max_images && kept_bytes + msg_bytes <= max_bytes {
+            kept_images += orig_count;
+            kept_bytes += msg_bytes;
+            continue;
+        }
+
+        // If this is the very newest image turn and it alone exceeds the cap, keep as many newest
+        // images from this batch as fit (always keeping at least the single newest image unless
+        // `max_images == 0`), so the model can still see what it just requested.
+        if kept_images == 0 {
+            let mut keep_rev: Vec<String> = Vec::new();
+            let mut batch_bytes = 0usize;
+            for img in images.iter().rev() {
+                let sz = img.len();
+                let fits = keep_rev.len() < max_images && batch_bytes + sz <= max_bytes;
+                if fits || keep_rev.is_empty() {
+                    batch_bytes += sz;
+                    keep_rev.push(img.clone());
+                }
+            }
+            keep_rev.reverse();
+            let dropped = orig_count.saturating_sub(keep_rev.len());
+            if dropped > 0 {
+                let freed = msg_bytes.saturating_sub(batch_bytes);
+                let note = format!(
+                    "{content}\n{CLEARED_MARK}: {dropped} earlier image{} in this batch omitted to stay within request size limits — call view_image on one image at a time if needed.]",
+                    if dropped == 1 { "" } else { "s" }
+                );
+                *content = note;
+                *images = keep_rev;
+                out.images_dropped += dropped;
+                out.bytes_freed += freed;
+                out.freed_tokens += 1000 * dropped as u64;
+            }
+            kept_images += images.len();
+            kept_bytes += batch_bytes;
+            exhausted = true;
+            continue;
+        }
+
+        // Older turn that pushes active images over count or byte limits: mark budget exhausted
+        // so we strictly preserve a contiguous newest window (never keeping stale turns out of order).
+        exhausted = true;
+        let note = format!(
+            "{content}\n{CLEARED_MARK}: {orig_count} earlier image{} omitted to stay within request size limits — call view_image again if you need to re-inspect.]",
+            if orig_count == 1 { "" } else { "s" }
+        );
+        *m = Msg::User { content: note };
+        out.images_dropped += orig_count;
+        out.bytes_freed += msg_bytes;
+        out.freed_tokens += 1000 * orig_count as u64;
+    }
+
+    out
+}
+
 /// Step 2. Where the part that is kept word for word begins: the newest `tail_tokens` of the
 /// conversation, starting on a message that can open a conversation (never in the middle of a tool
 /// call and its result). `msgs.len()` means nothing is kept apart.
@@ -925,5 +1211,144 @@ mod tests {
         assert!(matches!(&msgs[12], Msg::Tool { content, .. } if content.contains("page2_b_line")));
         // Idempotent on second run.
         assert_eq!(clear_old_output(&mut msgs, keep_recent), Cleared::default());
+    }
+
+    #[test]
+    fn trim_old_images_enforces_count_and_byte_budgets_and_keeps_newest_batch() {
+        let fake_img = |bytes: usize| format!("data:image/png;base64,{}", "A".repeat(bytes));
+        // Mirror the exact 12-image / ~35 MB multi-turn PDF audit session that hit provider limits.
+        let mut msgs = vec![
+            user("Read this recovered data"),
+            Msg::Images {
+                content: "(Here are the images you asked to look at: p1.png, p2.png.)".into(),
+                images: vec![fake_img(3_800_000), fake_img(3_900_000)],
+            },
+            Msg::Assistant { content: "Read CNIC".into(), tool_calls: Vec::new(), reasoning_details: Vec::new() },
+            Msg::Images {
+                content: "(Here are the images you asked to look at: p3.png, p4.png.)".into(),
+                images: vec![fake_img(2_100_000), fake_img(2_100_000)],
+            },
+            Msg::Assistant { content: "Read nikah p1".into(), tool_calls: Vec::new(), reasoning_details: Vec::new() },
+            Msg::Images {
+                content: "(Here are the images you asked to look at: s0.png, s1.png.)".into(),
+                images: vec![fake_img(3_100_000), fake_img(3_100_000)],
+            },
+            Msg::Assistant { content: "Zooming".into(), tool_calls: Vec::new(), reasoning_details: Vec::new() },
+            Msg::Images {
+                content: "(Here are the images you asked to look at: s2.png, s3.png.)".into(),
+                images: vec![fake_img(3_600_000), fake_img(3_600_000)],
+            },
+            Msg::Assistant { content: "Zooming p2".into(), tool_calls: Vec::new(), reasoning_details: Vec::new() },
+            Msg::Images {
+                content: "(Here are the images you asked to look at: p2_s0.png, p2_s1.png.)".into(),
+                images: vec![fake_img(2_500_000), fake_img(2_500_000)],
+            },
+        ];
+
+        let (before_cnt, before_bytes) = image_payload_stats(&msgs);
+        assert_eq!(before_cnt, 10);
+        assert!(before_bytes > 30_000_000);
+
+        let trimmed = trim_old_images(&mut msgs, 6, 10 * 1024 * 1024);
+        assert_eq!(trimmed.images_dropped, 8, "all 4 older turns (8 images) dropped to fit 10 MB cap");
+        assert!(trimmed.bytes_freed > 25_000_000);
+
+        let (after_cnt, after_bytes) = image_payload_stats(&msgs);
+        assert_eq!(after_cnt, 2, "newest turn's 2 images (5 MB) remain intact");
+        assert!(after_bytes <= 10 * 1024 * 1024);
+        assert!(matches!(&msgs[9], Msg::Images { images, .. } if images.len() == 2));
+        // Older turns preserve filenames and note they can be re-opened via view_image.
+        assert!(matches!(&msgs[1], Msg::User { content } if content.contains("p1.png, p2.png") && content.contains(CLEARED_MARK)));
+        assert!(matches!(&msgs[7], Msg::User { content } if content.contains("s2.png, s3.png") && content.contains(CLEARED_MARK)));
+
+        // Step-down recovery to 1 newest image (<= 4 MB) drops 1 from the newest batch cleanly.
+        let step1 = trim_old_images(&mut msgs, 1, 4 * 1024 * 1024);
+        assert_eq!(step1.images_dropped, 1);
+        assert_eq!(image_payload_stats(&msgs).0, 1);
+
+        // Full strip (0, 0) for summarizer / final fallback leaves zero raw images.
+        let stripped = trim_old_images(&mut msgs, 0, 0);
+        assert_eq!(stripped.images_dropped, 1);
+        assert_eq!(image_payload_stats(&msgs), (0, 0));
+    }
+
+    #[test]
+    fn image_budget_adapts_to_provider_model_context_and_server_overrides() {
+        let mk = |v: Value| -> crate::api::ModelInfo { serde_json::from_value(v).unwrap() };
+
+        // Direct Groq: strict 4 MB base64 cap & max 5 images (never 10 MB!).
+        let groq = ImageBudget::for_model("groq:meta-llama/llama-4-scout-17b-16e-instruct", None);
+        assert_eq!(groq.max_images, 5);
+        assert!(groq.max_total_bytes <= 3_800_000);
+        assert!(groq.max_single_raw_bytes <= 2_700_000);
+
+        // Direct Fireworks: strict <10 MB base64 cap.
+        let fw = ImageBudget::for_model("fireworks:accounts/fireworks/models/qwen2p5-vl", None);
+        assert!(fw.max_images >= 12);
+        assert!(fw.max_total_bytes < 10 * 1024 * 1024);
+
+        // Direct Anthropic: 20 images, 28 MB total, 5 MB per-image API cap.
+        let claude = ImageBudget::for_model("anthropic:claude-opus-5-5", None);
+        assert_eq!(claude.max_images, 20);
+        assert_eq!(claude.max_total_bytes, 28 * 1024 * 1024);
+        assert_eq!(claude.max_single_raw_bytes, 5 * 1024 * 1024);
+
+        // Direct OpenAI: generous 24 images / 36 MB / 15 MB per image.
+        let openai = ImageBudget::for_model("openai:gpt-5", None);
+        assert_eq!(openai.max_images, 24);
+        assert_eq!(openai.max_total_bytes, 36 * 1024 * 1024);
+        assert_eq!(openai.max_single_raw_bytes, 15 * 1024 * 1024);
+
+        // Direct Gemini: stays under Google's 20 MB inline JSON cap.
+        let gemini = ImageBudget::for_model("google:gemini-2.5-pro", None);
+        assert_eq!(gemini.max_images, 20);
+        assert_eq!(gemini.max_total_bytes, 16 * 1024 * 1024);
+
+        // Direct Mistral: Pixtral-12B caps at 8 images, newer Mistral allows 12.
+        assert_eq!(ImageBudget::for_model("mistral:pixtral-12b-2409", None).max_images, 8);
+        assert_eq!(ImageBudget::for_model("mistral:mistral-large-latest", None).max_images, 12);
+
+        // Routed LessStrict cloud slugs: DeepSeek Flash gets 12 images / 20 MB (fixes noisy 6-image trims
+        // on tiny crops AND prevents 35 MB failures); Gemini Neon respects 16 MB; Claude respects 5 MB/img.
+        let ds_routed = ImageBudget::for_model("deepseek-flash-latest", None);
+        assert_eq!(ds_routed.max_images, 12);
+        assert_eq!(ds_routed.max_total_bytes, 20 * 1024 * 1024);
+        let neon = ImageBudget::for_model("gemini-4-neon", None);
+        assert_eq!(neon.max_total_bytes, 16 * 1024 * 1024);
+        let claude_routed = ImageBudget::for_model("claude-sonnet-4-5", None);
+        assert_eq!(claude_routed.max_single_raw_bytes, 5 * 1024 * 1024);
+
+        // Local models scale by context length to protect local VRAM.
+        let local_small = ImageBudget::for_model("local:ollama/llava:7b", Some(&mk(json!({ "id": "local:ollama/llava:7b", "local": true, "context_length": 16384 }))));
+        let local_big = ImageBudget::for_model("local:ollama/qwen2.5vl:32b", Some(&mk(json!({ "id": "local:ollama/qwen2.5vl:32b", "local": true, "context_length": 131072 }))));
+        assert_eq!(local_small.max_images, 4);
+        assert_eq!(local_big.max_images, 6);
+
+        // OpenRouter & team-proxied models inherit tight upstream rules AND stay under gateway ceiling.
+        let or_claude = ImageBudget::for_model("openrouter:anthropic/claude-sonnet-4", None);
+        assert_eq!(or_claude.max_single_raw_bytes, 5 * 1024 * 1024);
+        assert!(or_claude.max_total_bytes <= 18 * 1024 * 1024);
+        let team_openai = ImageBudget::for_model("team:p1/gpt-5", Some(&mk(json!({ "id": "team:p1/gpt-5", "team_provider": "OpenAI" }))));
+        assert!(team_openai.max_total_bytes <= 20 * 1024 * 1024);
+
+        // Small-context cloud model (< 32k) automatically tightens image count.
+        let small_ctx = ImageBudget::for_model("openai:gpt-4-vision-preview", Some(&mk(json!({ "id": "openai:gpt-4-vision-preview", "context_length": 16384 }))));
+        assert_eq!(small_ctx.max_images, 4);
+
+        // Explicit server-advertised overrides on ModelInfo always take priority.
+        let custom = ImageBudget::for_model(
+            "deepseek-flash-latest",
+            Some(&mk(json!({
+                "id": "deepseek-flash-latest",
+                "context_length": 1000000,
+                "max_images": 40,
+                "max_image_bytes": 45000000,
+                "max_single_image_bytes": 18000000
+            }))),
+        );
+        assert_eq!(custom.max_images, 40);
+        assert_eq!(custom.max_total_bytes, 45_000_000);
+        assert_eq!(custom.max_single_raw_bytes, 18_000_000);
+        assert_eq!(custom.profile, "model-advertised");
     }
 }

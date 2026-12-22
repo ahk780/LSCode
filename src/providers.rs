@@ -456,6 +456,9 @@ fn as_info(p: &Provider, m: &OwnModel) -> ModelInfo {
         team_name: String::new(),
         team_provider: String::new(),
         team_provider_id: String::new(),
+        max_images: None,
+        max_image_bytes: None,
+        max_single_image_bytes: None,
     }
 }
 
@@ -1314,6 +1317,20 @@ fn provider_error(name: &str, status: u16, body: &str) -> ApiError {
     {
         return ApiError::Server { status: 400, code: "context_length_exceeded".to_string(), message: format!("{name}: the conversation no longer fits this model.") };
     }
+    if status == 413
+        || low.contains("payload too large")
+        || low.contains("request entity too large")
+        || low.contains("too many images")
+        || low.contains("maximum number of images")
+        || low.contains("image_count")
+        || low.contains("body size")
+    {
+        return ApiError::Server {
+            status: 413,
+            code: "payload_too_large".to_string(),
+            message: format!("{name}: the request payload or image count was too large. ({text})"),
+        };
+    }
     if status == 401 || status == 403 && (low.contains("key") || low.contains("auth") || low.contains("permission")) {
         return ApiError::Server { status: 401, code: "own_key_refused".to_string(), message: format!("{name} did not accept your key. Replace it under Settings > Your own models. ({text})") };
     }
@@ -1683,7 +1700,11 @@ impl OpenAiStream {
     fn feed(&mut self, v: &Value, events: &Events) {
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let message = err.get("message").and_then(Value::as_str).or_else(|| err.as_str()).unwrap_or("The model stopped with an error.").to_string();
-            let code = err.get("code").and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_i64().map(|n| n.to_string()))).unwrap_or_else(|| "model_error".to_string());
+            let code = err
+                .get("code")
+                .and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_i64().map(|n| n.to_string())))
+                .or_else(|| err.get("type").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "model_error".to_string());
             self.error = Some((code, message));
             return;
         }
@@ -1941,10 +1962,26 @@ async fn openai_chat(http: &reqwest::Client, route: &Route, model: &str, req: &C
     .await?;
     if let Some((code, message)) = stream.error.take() {
         let low = code.to_ascii_lowercase();
+        let msg_low = message.to_ascii_lowercase();
         let status = if low.contains("rate_limit") || low == "429" {
             429
         } else if low.contains("overload") || low == "529" || low == "503" {
             529
+        } else if low == "payload_too_large"
+            || low == "request_too_large"
+            || low == "413"
+            || msg_low.contains("too many images")
+            || msg_low.contains("payload too large")
+        {
+            413
+        } else if low == "context_length_exceeded"
+            || low == "model_rejected"
+            || low == "invalid_request_error"
+            || low == "content_filtered"
+            || low == "400"
+            || low == "422"
+        {
+            400
         } else {
             520
         };

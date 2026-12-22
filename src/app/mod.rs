@@ -963,7 +963,14 @@ async fn open_session(startup: &crate::Startup, settings: &Settings, cwd: &std::
         None => crate::daemon::Hello::New { cwd: cwd.to_path_buf(), settings: settings.clone() },
     };
     match crate::daemon::open(hello).await {
-        Ok(link) => Ok(Live { handle: link.handle, events: link.events, cwd: link.cwd, session: Some(link.session), replaying: true, moved: link.moved, kept: link.kept, collaboration: link.collaboration, collaboration_rounds: link.collaboration_rounds, collaboration_team: link.collaboration_team }),
+        Ok(link) => {
+            // If an older background service booted this session with stale auth state compared
+            // to the window's fresh login/logout, immediately refresh the session's auth & models.
+            if link.startup.as_ref().is_some_and(|s| s.signed_in != startup.signed_in) {
+                link.handle.send(Command::Refresh);
+            }
+            Ok(Live { handle: link.handle, events: link.events, cwd: link.cwd, session: Some(link.session), replaying: true, moved: link.moved, kept: link.kept, collaboration: link.collaboration, collaboration_rounds: link.collaboration_rounds, collaboration_team: link.collaboration_team })
+        }
         Err(e) if attaching => Err(e),
         // Without the background service a session still works, inside this window.
         Err(_) => {
@@ -1442,6 +1449,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                         signin_cancel = None;
                         match res {
                             Ok(()) => {
+                                crate::daemon::notify_auth_changed().await;
                                 resume_across_account = Some(saved.clone()).filter(|id| !id.is_empty() && crate::history::stamp(id).is_some());
                                 live.handle.leave(!busy && !timers && !jobs && !repeating);
                                 page.send(json!({ "t": "signin_done", "ok": true }));
@@ -4077,6 +4085,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 }
                                 live.handle.leave(true);
                                 let _ = crate::auth::sign_out().await;
+                                crate::daemon::notify_auth_changed().await;
                                 page.send(json!({ "t": "toast", "ms": 5000, "text": "Signed out of LessStrict. Continuing in local mode." }));
                                 continue 'account;
                             }
@@ -4101,8 +4110,10 @@ fn save_picture(data_url: &str) -> Result<PathBuf, String> {
         _ => return Err("Only png, jpg, gif and webp pictures can be attached.".to_string()),
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(body).map_err(|_| "That picture could not be read.".to_string())?;
-    if bytes.len() > 5 * 1024 * 1024 {
-        return Err("Pictures can be at most 5 MB.".to_string());
+    // Allow up to 20 MB on disk (the highest provider per-image cap); the engine enforces the
+    // active model's exact per-image limit when attaching it to a request.
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err("Pictures can be at most 20 MB.".to_string());
     }
     let dir = crate::settings::home_dir().join("uploads");
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;

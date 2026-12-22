@@ -68,6 +68,8 @@ pub enum Hello {
         #[serde(default)]
         end: bool,
     },
+    /// Sign-in or sign-out happened in another process: drop cached auth/startup and refresh live sessions.
+    AuthChanged,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -601,7 +603,11 @@ async fn daemon_connect() -> Result<crate::Startup> {
     {
         let guard = STARTUP_CACHE.lock().await;
         if let Some(c) = guard.as_ref() {
-            if c.token == token && c.at.elapsed() < Duration::from_secs(120) {
+            if c.token == token
+                && c.signed_in == token.is_some()
+                && (!c.signed_in || !c.models.is_empty())
+                && c.at.elapsed() < Duration::from_secs(120)
+            {
                 let mut models = c.models.clone();
                 crate::providers::extend(&mut models, c.remote.features.own_models);
                 crate::local::extend(&mut models, c.remote.local_models_allowed());
@@ -985,6 +991,16 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
             }
             return;
         }
+        Hello::AuthChanged => {
+            crate::auth::invalidate_token_cache();
+            *STARTUP_CACHE.lock().await = None;
+            let live: Vec<Arc<Session>> = sessions.lock().unwrap().values().cloned().collect();
+            for s in live {
+                s.handle.send(Command::Refresh);
+            }
+            let _ = send(&mut write, &ToClient::Done).await;
+            return;
+        }
         Hello::Stop => {
             // Stopped by the user: its background tasks are paused, not carried on by the next service.
             crate::bgtask::service_stopping();
@@ -1103,6 +1119,7 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
                             });
                         }
                         if matches!(c, Command::ReloadProviders | Command::Refresh) {
+                            crate::auth::invalidate_token_cache();
                             *STARTUP_CACHE.lock().await = None;
                         }
                         session.handle.send(if own == Some(false) && agent::starts_work(&c) { Command::Unproven(Box::new(c)) } else { c });
@@ -1963,6 +1980,13 @@ pub async fn up() -> Result<()> {
     ensure(false).await.map(|_| ())
 }
 
+/// Best-effort notification to any running background service that this device signed in or signed
+/// out, so it immediately drops cached auth/startup state and refreshes live sessions.
+pub async fn notify_auth_changed() {
+    let Some((lock, _)) = running().await else { return };
+    let _ = ask(&lock, Hello::AuthChanged).await;
+}
+
 /// Sends a channel control or outbound delivery command to the running background service.
 /// Starts the service automatically when `start_if_needed` is true.
 pub async fn channel_rpc(action: &str, payload: serde_json::Value, start_if_needed: bool) -> Result<serde_json::Value, String> {
@@ -2644,6 +2668,8 @@ mod tests {
         assert!(matches!(st.hello, Hello::Status));
         let cn: First = serde_json::from_str(r#"{"token":"t","version":"1","op":"cancel_session","id":"s1","end":true}"#).unwrap();
         assert!(matches!(cn.hello, Hello::CancelSession { id, end: true } if id == "s1"));
+        let ac: First = serde_json::from_str(r#"{"token":"t","version":"1","op":"auth_changed"}"#).unwrap();
+        assert!(matches!(ac.hello, Hello::AuthChanged));
     }
 
     #[test]

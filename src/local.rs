@@ -686,6 +686,9 @@ pub fn extend(models: &mut Vec<ModelInfo>, allowed: bool) {
             team_name: String::new(),
             team_provider: String::new(),
             team_provider_id: String::new(),
+            max_images: None,
+            max_image_bytes: None,
+            max_single_image_bytes: None,
         });
     }
 
@@ -4437,6 +4440,9 @@ mod tests {
             team_name: String::new(),
             team_provider: String::new(),
             team_provider_id: String::new(),
+            max_images: None,
+            max_image_bytes: None,
+            max_single_image_bytes: None,
         }];
 
         // Feature flag off (allowed = false): zero local models and route() returns None!

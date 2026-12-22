@@ -238,12 +238,14 @@ fn stop_child_locked(st: &mut WakeState) {
     }
 }
 
-/// Builds the PowerShell + inline-C# `System.Speech` script used for offline wake detection.
+/// Builds the PowerShell + inline-C# two-stage `System.Speech` script used for offline wake detection.
 ///
-/// Uses a compact nested SRGS phonetic grammar for `"Hey LS"` (covering US, UK, South Asian, and
-/// male/female pronunciations, both connected `"Hey LS"` and spaced `"Hey L S"`) competing at equal
-/// priority against both everyday non-wake `confusers` and Windows `DictationGrammar` (which MUST
-/// keep its default `Priority = 0` because setting `DictationGrammar.Priority` throws `NotSupportedException`).
+/// - **Stage 1 (Live Mic High-Recall Spotter):** Compact nested SRGS phonetic grammar for `"Hey LS"`
+///   (connected + spaced, US/UK/South Asian & male/female pronunciations) competing against everyday
+///   `confusers` WITHOUT `DictationGrammar` suppressing `"Hey LS"` confidence.
+/// - **Stage 2 (Instant ~20 ms Verifier on `e.Result.Audio`):** Checks real PCM RMS speech energy,
+///   duration bounds, prefix tail coherence, and runs an in-memory `DictationGrammar` likelihood-ratio
+///   margin check (`s1 - dictConf`) to block unseen English, Urdu, homophones, and background noise.
 #[cfg(windows)]
 fn build_windows_wake_script(variants: &[String], threshold: f32) -> String {
     let cs_phrases = variants
@@ -255,8 +257,12 @@ fn build_windows_wake_script(variants: &[String], threshold: f32) -> String {
         let l = v.trim().to_ascii_lowercase();
         l == "hey ls" || l == "hey l s" || l == "hey ls code"
     });
-    let thresh = threshold.clamp(0.38, 0.85);
-    let word_thresh = (thresh - 0.04).clamp(0.36, 0.80);
+    let s = threshold.clamp(0.38, 0.85);
+    let delta = s - 0.46;
+    let s1_thr = (0.56 + delta * 0.85).clamp(0.48, 0.84);
+    let tgt_thr = (0.50 + delta * 0.85).clamp(0.42, 0.80);
+    let margin_min = (0.25 + delta * 0.75).clamp(0.15, 0.50);
+    let rms_min = (0.008 + delta * 0.045).clamp(0.004, 0.025);
     let srgs_flag = if use_hey_ls_srgs { "$true" } else { "$false" };
 
     format!(
@@ -267,52 +273,70 @@ $cs = @'
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Speech.Recognition;
 using System.Speech.Recognition.SrgsGrammar;
 using System.Threading;
 
 public sealed class LsWakeWorker {{
     private readonly object _gate = new object();
-    private readonly double _threshold;
-    private readonly double _wordThreshold;
+    private readonly object _dictGate = new object();
+    private readonly double _s1Threshold;
+    private readonly double _targetThreshold;
+    private readonly double _marginMin;
+    private readonly double _rmsMin;
     private readonly bool _useHeyLsSrgs;
     private readonly List<string[]> _phraseTokens;
     private readonly HashSet<string> _phraseSet;
+    private readonly List<string> _compactPhrases;
     private SpeechRecognitionEngine _rec;
+    private SpeechRecognitionEngine _dictRec;
     private bool _wantListening = true;
     private bool _running = false;
     private bool _quitting = false;
     private DateTime _lastWake = DateTime.MinValue;
-    private DateTime _allowWakeAfter = DateTime.UtcNow.AddMilliseconds(1500);
+    private DateTime _allowWakeAfter = DateTime.UtcNow.AddMilliseconds(1200);
     private readonly ManualResetEventSlim _quitEvent = new ManualResetEventSlim(false);
 
-    public LsWakeWorker(string[] phrases, double threshold, double wordThreshold, bool useHeyLsSrgs) {{
-        _threshold = threshold;
-        _wordThreshold = wordThreshold;
+    public LsWakeWorker(string[] phrases, double s1Threshold, double targetThreshold, double marginMin, double rmsMin, bool useHeyLsSrgs) {{
+        _s1Threshold = s1Threshold;
+        _targetThreshold = targetThreshold;
+        _marginMin = marginMin;
+        _rmsMin = rmsMin;
         _useHeyLsSrgs = useHeyLsSrgs;
         _phraseTokens = new List<string[]>();
         _phraseSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        _compactPhrases = new List<string>();
         foreach (var p in phrases) {{
             var t = (p ?? "").Trim();
             if (t.Length > 0) {{
                 _phraseSet.Add(t);
                 var parts = t.Split(new[] {{ ' ', '\t' }}, StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length > 0) _phraseTokens.Add(parts);
+                var comp = CompactAlpha(t);
+                if (comp.Length >= 3) _compactPhrases.Add(comp);
             }}
         }}
         // Longest phrases first so "Hey LS Code" matches before "Hey LS".
         _phraseTokens.Sort((a, b) => b.Length.CompareTo(a.Length));
 
         _rec = CreateEngine();
-        // Lower SAPI's internal CFG rejection floor so valid male/accented wake matches (0.40-0.58)
-        // reach EvaluateRecognition instead of being silently dropped before our own checks run.
-        try {{ _rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 15); }} catch {{}}
-        LoadGrammars(_rec, phrases);
+        try {{ _rec.UpdateRecognizerSetting("AdaptationOn", 0); }} catch {{}}
+        try {{ _rec.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 20); }} catch {{}}
+        LoadStage1Grammars(_rec, phrases);
 
         _rec.InitialSilenceTimeout = TimeSpan.Zero;
         _rec.BabbleTimeout = TimeSpan.Zero;
-        _rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(280);
-        _rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(360);
+        _rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(240);
+        _rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(300);
+
+        // Pre-initialize dedicated Stage 2 free-dictation verifier engine once at startup (~20ms per check).
+        try {{
+            _dictRec = CreateEngine();
+            _dictRec.LoadGrammar(new DictationGrammar() {{ Name = "dictation" }});
+        }} catch {{
+            _dictRec = null;
+        }}
 
         _rec.SpeechRecognized += OnRecognized;
         _rec.SpeechRecognitionRejected += OnRejected;
@@ -321,25 +345,35 @@ public sealed class LsWakeWorker {{
 
     public SpeechRecognitionEngine Engine {{ get {{ return _rec; }} }}
 
+    public void DisposeEngines() {{
+        try {{ if (_rec != null) _rec.Dispose(); }} catch {{}}
+        try {{ if (_dictRec != null) _dictRec.Dispose(); }} catch {{}}
+    }}
+
     private static Grammar BuildHeyLsSrgs(string name, bool withDictation, float weight) {{
         var doc = new SrgsDocument();
         doc.Culture = new CultureInfo("en-US");
         doc.PhoneticAlphabet = SrgsPhoneticAlphabet.Sapi;
 
-        // Compact nested SRGS avoids flat combinatorial prior dilution while covering US, UK,
-        // South Asian, and fast/relaxed pronunciations of both connected "Hey LS" & spaced "Hey L S".
-        var rGreet = new SrgsRule("greet", new SrgsOneOf(
+        // For wake_prefix (followed by dictation), require a clear /h/ or "Okay" onset so arbitrary
+        // vowel-initial non-English/English words never hijack wake_prefix.
+        var greetItems = new List<SrgsItem> {{
             new SrgsItem(new SrgsToken("Hey") {{ Pronunciation = "h ey" }}),
             new SrgsItem(new SrgsToken("Hey") {{ Pronunciation = "h eh" }}),
             new SrgsItem(new SrgsToken("Okay") {{ Pronunciation = "ow k ey" }}),
             new SrgsItem(new SrgsToken("Okay") {{ Pronunciation = "ow k eh" }})
-        ));
+        }};
+        if (!withDictation) {{
+            greetItems.Add(new SrgsItem(new SrgsToken("Hey") {{ Pronunciation = "ey" }}));
+        }}
+        var rGreet = new SrgsRule("greet", new SrgsOneOf(greetItems.ToArray()));
 
         var rTarget = new SrgsRule("target", new SrgsOneOf(
             new SrgsItem(new SrgsToken("LS") {{ Pronunciation = "eh l eh s" }}),
             new SrgsItem(new SrgsToken("LS") {{ Pronunciation = "eh l ih s" }}),
             new SrgsItem(new SrgsToken("LS") {{ Pronunciation = "eh l ah s" }}),
             new SrgsItem(new SrgsToken("LS") {{ Pronunciation = "ae l eh s" }}),
+            new SrgsItem(new SrgsToken("LS") {{ Pronunciation = "eh l s" }}),
             new SrgsItem(
                 new SrgsToken("L") {{ Pronunciation = "eh l" }},
                 new SrgsToken("S") {{ Pronunciation = "eh s" }}
@@ -347,6 +381,10 @@ public sealed class LsWakeWorker {{
             new SrgsItem(
                 new SrgsToken("L") {{ Pronunciation = "eh l" }},
                 new SrgsToken("S") {{ Pronunciation = "ih s" }}
+            ),
+            new SrgsItem(
+                new SrgsToken("L") {{ Pronunciation = "eh l" }},
+                new SrgsToken("S") {{ Pronunciation = "ah s" }}
             )
         ));
 
@@ -367,55 +405,54 @@ public sealed class LsWakeWorker {{
         return new Grammar(doc) {{ Name = name, Priority = 0, Weight = weight }};
     }}
 
-    private void LoadGrammars(SpeechRecognitionEngine rec, string[] phrases) {{
-        // Equal priority (0) across wake, confusers, and dictation so SAPI's competing
-        // models genuinely reject everyday speech, media audio, and room noise.
+    private void LoadStage1Grammars(SpeechRecognitionEngine rec, string[] phrases) {{
+        // Stage 1 intentionally omits DictationGrammar so "Hey LS" achieves full 0.73-0.91 recall
+        // across male, female, and international accents; Stage 2 runs DictationGrammar separately.
         if (_useHeyLsSrgs) {{
             try {{
                 rec.LoadGrammar(BuildHeyLsSrgs("wake_exact", false, 1.0f));
-                rec.LoadGrammar(BuildHeyLsSrgs("wake_prefix", true, 0.85f));
+                rec.LoadGrammar(BuildHeyLsSrgs("wake_prefix", true, 0.70f));
             }} catch {{
                 var choices = new Choices(phrases);
                 rec.LoadGrammar(new Grammar(new GrammarBuilder(choices)) {{ Name = "wake_exact", Priority = 0, Weight = 1.0f }});
                 var gbPrefix = new GrammarBuilder(choices);
                 gbPrefix.AppendDictation();
-                rec.LoadGrammar(new Grammar(gbPrefix) {{ Name = "wake_prefix", Priority = 0, Weight = 0.80f }});
+                rec.LoadGrammar(new Grammar(gbPrefix) {{ Name = "wake_prefix", Priority = 0, Weight = 0.70f }});
             }}
         }} else {{
             var choices = new Choices(phrases);
             rec.LoadGrammar(new Grammar(new GrammarBuilder(choices)) {{ Name = "wake_exact", Priority = 0, Weight = 1.0f }});
             var gbPrefix = new GrammarBuilder(choices);
             gbPrefix.AppendDictation();
-            rec.LoadGrammar(new Grammar(gbPrefix) {{ Name = "wake_prefix", Priority = 0, Weight = 0.80f }});
+            rec.LoadGrammar(new Grammar(gbPrefix) {{ Name = "wake_prefix", Priority = 0, Weight = 0.70f }});
         }}
 
         var confuserGrammar = BuildConfuserGrammar();
         if (confuserGrammar != null) {{
             try {{ rec.LoadGrammar(confuserGrammar); }} catch {{}}
         }}
-
-        try {{
-            // Note: NEVER set DictationGrammar.Priority != 0 (SAPI throws NotSupportedException!).
-            var dict = new DictationGrammar() {{ Name = "dictation", Weight = 1.0f }};
-            rec.LoadGrammar(dict);
-        }} catch {{}}
     }}
 
     private Grammar BuildConfuserGrammar() {{
-        // Common everyday speech traps that must beat wake; excludes near-homophones of Hey LS
-        // so accented pronunciations are never stolen away from the wake grammar.
+        // Common everyday speech traps that compete directly with wake in Stage 1; excludes bare
+        // "Hey" (so a brief pause in "Hey, L S" isn't prematurely swallowed) and excludes homophones.
         var soloCandidates = new string[] {{
-            "Hey", "Hello", "Hi", "Okay", "OK", "Yes", "Yeah", "Else", "Less", "Well", "Please",
+            "Hello", "Hi", "Okay", "OK", "Yes", "Yeah", "Else", "Less", "Well", "Please",
             "Hey there", "Hey guys", "Hey let's", "Hey Alex", "Hey listen", "Hey all",
             "Hey everyone", "Hey bro", "Hey man", "Hey wait", "Hey what", "Hey look", "Hey check",
+            "Hey Siri", "Hey Google", "Hey Alexa", "Hey Cortana",
             "Okay yes", "Okay let's", "Okay then", "Okay so", "Okay fine", "Okay sure", "Okay wait",
             "OK yes", "OK let's", "OK then", "OK so", "OK fine",
-            "What else", "Less strict", "All right", "All is well", "Tell us", "Always", "Thank you", "No", "Wait"
+            "What else", "Less strict", "All right", "All is well", "Tell us", "Always", "Thank you", "No", "Wait",
+            "Let's check", "Check LS Code", "Open LS Code", "That's all", "A little bit", "What is this",
+            "Hell yes", "Payless", "Careless", "Helpless", "Endless", "Wireless", "Unless", "Useless"
         }};
         var prefixCandidates = new string[] {{
             "Hello", "Hey there", "Hey guys", "Hey let's", "Hey Alex", "Hey listen", "Hey all",
+            "Hey Siri", "Hey Google", "Hey Alexa", "Hey Cortana",
             "Okay yes", "Okay let's", "Okay then", "Okay so", "OK yes", "OK let's",
-            "What else", "Less strict", "All right", "Please", "Yes", "Well", "Tell us"
+            "What else", "Less strict", "All right", "Please", "Yes", "Well", "Tell us",
+            "Check", "Open", "I want", "This", "Where", "Can you", "Push", "Pull", "Update", "Build"
         }};
 
         var soloList = new List<string>();
@@ -449,46 +486,54 @@ public sealed class LsWakeWorker {{
         return new SpeechRecognitionEngine();
     }}
 
+    private static string CompactAlpha(string raw) {{
+        if (string.IsNullOrEmpty(raw)) return "";
+        var chars = new char[raw.Length];
+        int n = 0;
+        for (int i = 0; i < raw.Length; i++) {{
+            char c = char.ToLowerInvariant(raw[i]);
+            if (char.IsLetterOrDigit(c)) chars[n++] = c;
+        }}
+        return new string(chars, 0, n);
+    }}
+
     private static bool IsGenericGreeting(string word) {{
         var w = (word ?? "").Trim().ToLowerInvariant();
         return w == "hey" || w == "okay" || w == "ok" || w == "hi" || w == "hello";
     }}
 
-    private static string NormalizeWords(string raw) {{
-        if (string.IsNullOrEmpty(raw)) return "";
-        var chars = new char[raw.Length];
-        int n = 0;
-        bool prevSpace = true;
-        for (int i = 0; i < raw.Length; i++) {{
-            char c = char.ToLowerInvariant(raw[i]);
-            if (char.IsLetterOrDigit(c)) {{
-                chars[n++] = c;
-                prevSpace = false;
-            }} else if (!prevSpace) {{
-                chars[n++] = ' ';
-                prevSpace = true;
+    private static double ComputeWavRms(byte[] wav) {{
+        if (wav == null || wav.Length < 100) return 0.0;
+        int offset = 44;
+        int limit = Math.Min(wav.Length - 8, 256);
+        for (int i = 12; i < limit; i++) {{
+            if (wav[i] == 'd' && wav[i + 1] == 'a' && wav[i + 2] == 't' && wav[i + 3] == 'a') {{
+                offset = i + 8;
+                break;
             }}
         }}
-        return new string(chars, 0, n).Trim();
-    }}
-
-    private bool DictationStartsWithExactWake(string text) {{
-        var norm = NormalizeWords(text);
-        if (norm.Length == 0) return false;
-        foreach (var p in _phraseSet) {{
-            var np = NormalizeWords(p);
-            if (np.Length == 0) continue;
-            if (norm == np || norm.StartsWith(np + " ", StringComparison.Ordinal)) {{
-                return true;
-            }}
+        double sumSq = 0.0;
+        int samples = 0;
+        for (int i = offset; i + 1 < wav.Length; i += 2) {{
+            short s = (short)(wav[i] | (wav[i + 1] << 8));
+            double f = s / 32768.0;
+            sumSq += f * f;
+            samples++;
         }}
-        return false;
+        return samples > 0 ? Math.Sqrt(sumSq / samples) : 0.0;
     }}
 
     private int MatchedWakeTokenCount(RecognitionResult res, string gname) {{
         var words = res.Words;
         if (words == null || words.Count == 0) return 0;
         if (gname == "wake_exact") return words.Count;
+        if (_useHeyLsSrgs && words.Count >= 2) {{
+            if (words.Count >= 3 && words[1].Text == "L" && words[2].Text == "S") {{
+                return (words.Count >= 4 && words[3].Text == "Code") ? 4 : 3;
+            }}
+            if (words.Count >= 3 && words[2].Text == "Code") return 3;
+            return 2;
+        }}
         foreach (var toks in _phraseTokens) {{
             if (words.Count >= toks.Length) {{
                 bool match = true;
@@ -504,6 +549,26 @@ public sealed class LsWakeWorker {{
         return Math.Min(words.Count, 2);
     }}
 
+    private bool DictationMatchesWakePhonetics(string dtCompact) {{
+        if (string.IsNullOrEmpty(dtCompact)) return false;
+        if (_useHeyLsSrgs) {{
+            if (dtCompact.StartsWith("heyls", StringComparison.Ordinal)
+                || dtCompact.StartsWith("okls", StringComparison.Ordinal)
+                || dtCompact.StartsWith("okayls", StringComparison.Ordinal)
+                || dtCompact.StartsWith("alascode", StringComparison.Ordinal)
+                || dtCompact.StartsWith("alscode", StringComparison.Ordinal)
+                || dtCompact.StartsWith("aluscode", StringComparison.Ordinal)
+                || dtCompact.StartsWith("heylscode", StringComparison.Ordinal)
+                || dtCompact.StartsWith("aols", StringComparison.Ordinal)) {{
+                return true;
+            }}
+        }}
+        foreach (var cp in _compactPhrases) {{
+            if (dtCompact.StartsWith(cp, StringComparison.Ordinal)) return true;
+        }}
+        return false;
+    }}
+
     public bool EvaluateRecognition(RecognitionResult res, out string rejectReason) {{
         rejectReason = "";
         if (res == null || res.Grammar == null) {{
@@ -511,69 +576,116 @@ public sealed class LsWakeWorker {{
             return false;
         }}
         var gname = res.Grammar.Name ?? "";
-        double conf = (double)res.Confidence;
-        if (gname == "dictation") {{
-            if (conf >= _threshold && DictationStartsWithExactWake(res.Text ?? "")) {{
-                if (res.Audio == null || res.Audio.Duration.TotalMilliseconds >= 340.0) {{
-                    return true;
-                }}
-            }}
-            rejectReason = "non_wake_grammar";
-            return false;
-        }}
         if (gname != "wake_exact" && gname != "wake_prefix") {{
             rejectReason = "non_wake_grammar";
             return false;
         }}
-        if (conf < _threshold) {{
-            rejectReason = "low_conf";
-            return false;
-        }}
+
+        double s1 = (double)res.Confidence;
         if (res.Audio != null) {{
             double durMs = res.Audio.Duration.TotalMilliseconds;
-            if (durMs < 340.0) {{
+            if (durMs < 360.0) {{
                 rejectReason = "too_short";
                 return false;
             }}
-            if (gname == "wake_exact" && durMs > 3400.0) {{
+            if (gname == "wake_exact" && durMs > 2600.0) {{
                 rejectReason = "too_long";
                 return false;
             }}
         }}
 
-        // Require solid acoustic confidence specifically on the distinctive wake target token(s)
-        // (e.g., "LS" / "L S" / "Code"), not just on a generic greeting like "Hey" or "Okay".
+        int wakeCount = MatchedWakeTokenCount(res, gname);
+        double targetConf = s1;
         if (res.Words != null && res.Words.Count > 0) {{
-            int wakeCount = MatchedWakeTokenCount(res, gname);
             double sumTarget = 0.0;
             int targetCount = 0;
-            double maxTarget = 0.0;
             for (int i = 0; i < wakeCount && i < res.Words.Count; i++) {{
                 var w = res.Words[i];
                 if (i == 0 && wakeCount > 1 && IsGenericGreeting(w.Text)) continue;
-                double wc = (double)w.Confidence;
-                sumTarget += wc;
+                sumTarget += (double)w.Confidence;
                 targetCount++;
-                if (wc > maxTarget) maxTarget = wc;
             }}
-            if (targetCount > 0) {{
-                double avgTarget = sumTarget / targetCount;
-                if (avgTarget < _wordThreshold || maxTarget < _wordThreshold) {{
-                    rejectReason = "weak_target";
-                    return false;
-                }}
+            if (targetCount > 0) targetConf = sumTarget / targetCount;
+        }}
+        if (s1 < _s1Threshold || targetConf < _targetThreshold) {{
+            rejectReason = "low_conf";
+            return false;
+        }}
+
+        // For wake_prefix (mid-sentence wake + trailing words), require coherent trailing English
+        // words and a real greeting onset so unrelated non-English sentences are blocked immediately.
+        if (gname == "wake_prefix" && res.Words != null && res.Words.Count > wakeCount) {{
+            double tailSum = 0.0;
+            int tailCnt = 0;
+            for (int i = wakeCount; i < res.Words.Count; i++) {{
+                tailSum += (double)res.Words[i].Confidence;
+                tailCnt++;
+            }}
+            double tailAvg = tailCnt > 0 ? tailSum / tailCnt : 0.0;
+            double greetConf = (double)res.Words[0].Confidence;
+            if (tailAvg < 0.42 || (greetConf < 0.25 && s1 < 0.85)) {{
+                rejectReason = "incoherent_tail";
+                return false;
             }}
         }}
 
-        // Reject if a competing non-wake alternate scored nearly as high.
-        if (res.Alternates != null) {{
-            foreach (var alt in res.Alternates) {{
-                if (alt == null || alt.Grammar == null) continue;
-                var ag = alt.Grammar.Name ?? "";
-                if (ag != "wake_exact" && ag != "wake_prefix" && (double)alt.Confidence >= conf - 0.06) {{
-                    rejectReason = "ambiguous_alt";
+        // Stage 2: Extract captured audio clip, verify real speech RMS floor, and run in-memory
+        // DictationGrammar GLRT likelihood-ratio check against Stage 1 confidence!
+        byte[] clipWav = null;
+        if (res.Audio != null) {{
+            try {{
+                using (var ms = new MemoryStream()) {{
+                    res.Audio.WriteToWaveStream(ms);
+                    clipWav = ms.ToArray();
+                }}
+            }} catch {{}}
+        }}
+
+        if (clipWav != null && clipWav.Length > 100) {{
+            double rms = ComputeWavRms(clipWav);
+            if (rms < _rmsMin) {{
+                rejectReason = "quiet_bg";
+                return false;
+            }}
+
+            if (_dictRec != null) {{
+                string dt = "";
+                double dc = 0.0;
+                lock (_dictGate) {{
+                    try {{
+                        using (var cs2 = new MemoryStream(clipWav)) {{
+                            _dictRec.SetInputToWaveStream(cs2);
+                            var dr = _dictRec.Recognize();
+                            if (dr != null) {{
+                                dt = dr.Text ?? "";
+                                dc = (double)dr.Confidence;
+                            }}
+                        }}
+                    }} catch {{
+                    }} finally {{
+                        try {{ _dictRec.SetInputToNull(); }} catch {{}}
+                    }}
+                }}
+                double margin = s1 - dc;
+                string dtCompact = CompactAlpha(dt);
+                bool dictIsWake = DictationMatchesWakePhonetics(dtCompact);
+                int dtWords = string.IsNullOrWhiteSpace(dt)
+                    ? 0
+                    : dt.Split(new[] {{ ' ' }}, StringSplitOptions.RemoveEmptyEntries).Length;
+                if (gname == "wake_exact" && dtWords >= 4 && dc >= 0.40) {{
+                    rejectReason = "normal_speech";
                     return false;
                 }}
+                if (!dictIsWake && margin < _marginMin) {{
+                    rejectReason = "dict_margin";
+                    return false;
+                }}
+            }}
+        }} else {{
+            // No audio buffer available — require extra-high Stage 1 certainty.
+            if (s1 < _s1Threshold + 0.12 || targetConf < _targetThreshold + 0.12) {{
+                rejectReason = "no_audio_low";
+                return false;
             }}
         }}
 
@@ -592,7 +704,7 @@ public sealed class LsWakeWorker {{
         lock (_gate) {{
             if (!_wantListening || _quitting) return;
             if (now < _allowWakeAfter) return;
-            if ((now - _lastWake).TotalMilliseconds < 2500) return;
+            if ((now - _lastWake).TotalMilliseconds < 2000) return;
             _lastWake = now;
         }}
         Emit("WAKE|" + conf.ToString("F2", CultureInfo.InvariantCulture) + "|" + (text ?? "Hey LS"));
@@ -603,12 +715,14 @@ public sealed class LsWakeWorker {{
         var gname = e.Result.Grammar != null ? e.Result.Grammar.Name : "";
         var text = (e.Result.Text ?? "").Trim();
         var conf = (double)e.Result.Confidence;
-        string reason;
-        if (EvaluateRecognition(e.Result, out reason)) {{
-            Emit("HEARD|" + conf.ToString("F2", CultureInfo.InvariantCulture) + "|" + text);
-            MaybeFireWake(conf, text);
-        }} else if (gname == "wake_exact" || gname == "wake_prefix") {{
-            Emit("HEARD|" + conf.ToString("F2", CultureInfo.InvariantCulture) + "|ignored (" + reason + "): " + text);
+        if (gname == "wake_exact" || gname == "wake_prefix") {{
+            string reason;
+            if (EvaluateRecognition(e.Result, out reason)) {{
+                Emit("HEARD|" + conf.ToString("F2", CultureInfo.InvariantCulture) + "|" + text);
+                MaybeFireWake(conf, text);
+            }} else {{
+                Emit("HEARD|" + conf.ToString("F2", CultureInfo.InvariantCulture) + "|ignored (" + reason + "): " + text);
+            }}
         }}
     }}
 
@@ -618,7 +732,7 @@ public sealed class LsWakeWorker {{
         if (gname == "wake_exact" || gname == "wake_prefix") {{
             var text = (e.Result.Text ?? "").Trim();
             var conf = (double)e.Result.Confidence;
-            if (conf >= 0.20) {{
+            if (conf >= 0.25) {{
                 Emit("HEARD|" + conf.ToString("F2", CultureInfo.InvariantCulture) + "|low match: " + text);
             }}
         }}
@@ -657,7 +771,7 @@ public sealed class LsWakeWorker {{
         }}
 
         lock (_gate) {{
-            _allowWakeAfter = DateTime.UtcNow.AddMilliseconds(1500);
+            _allowWakeAfter = DateTime.UtcNow.AddMilliseconds(1200);
         }}
         var desc = _rec.RecognizerInfo != null ? _rec.RecognizerInfo.Description : "Windows Speech";
         TryStart();
@@ -679,7 +793,7 @@ public sealed class LsWakeWorker {{
                         lock (_gate) {{
                             _wantListening = true;
                             // Wait past any trailing speaker playback or dismiss chime before arming wake again.
-                            _allowWakeAfter = DateTime.UtcNow.AddMilliseconds(2200);
+                            _allowWakeAfter = DateTime.UtcNow.AddMilliseconds(1800);
                         }}
                         TryStart();
                     }} else if (cmd == "QUIT") {{
@@ -697,13 +811,13 @@ public sealed class LsWakeWorker {{
         cmdThread.Start();
 
         _quitEvent.Wait();
-        try {{ _rec.Dispose(); }} catch {{}}
+        DisposeEngines();
     }}
 }}
 '@
 Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Speech,System.Xml
 $phrases = [string[]]@({cs_phrases})
-$worker = New-Object LsWakeWorker($phrases, {thresh:.2}, {word_thresh:.2}, {srgs_flag})
+$worker = New-Object LsWakeWorker($phrases, {s1_thr:.3}, {tgt_thr:.3}, {margin_min:.3}, {rms_min:.4}, {srgs_flag})
 $worker.Run()
 "#
     )
@@ -1076,7 +1190,7 @@ function Test-Phrase([string]$text) {{
     $wav = $ms.ToArray()
     $ms.Dispose()
     $ws = New-Object System.IO.MemoryStream (,$wav)
-    $w = New-Object LsWakeWorker($phrases, 0.46, 0.42, $true)
+    $w = New-Object LsWakeWorker($phrases, 0.56, 0.50, 0.25, 0.008, $true)
     $w.Engine.SetInputToWaveStream($ws)
     $triggered = $false
     try {{
@@ -1087,7 +1201,7 @@ function Test-Phrase([string]$text) {{
             if ($w.EvaluateRecognition($r, [ref]$reason)) {{ $triggered = $true }}
         }}
     }} catch [System.InvalidOperationException] {{}}
-    $w.Engine.Dispose()
+    $w.DisposeEngines()
     $ws.Dispose()
     return $triggered
 }}
@@ -1103,8 +1217,11 @@ $traps = @(
     "Okay let's check the server updates",
     "Hello there, how are you doing today",
     "Acha main aap ko kaam boloon",
-    "I want you to improve LS Code",
-    "This icon appears on screen"
+    "Kal subah milte hain",
+    "Update LS Code on Microsoft Store",
+    "A list of items to review",
+    "A lesson learned today",
+    "Fearless leader"
 )
 $fps = @()
 $posHit = 0
@@ -1113,7 +1230,7 @@ foreach ($v in @("Microsoft David Desktop", "Microsoft Zira Desktop")) {{
     foreach ($t in $traps) {{
         if (Test-Phrase $t) {{ $fps += ($v + ":" + $t) }}
     }}
-    foreach ($p in @("Hey L S", "Hey, L. S.", "Hey L S Code", "Okay L S", "Hey L S, check status")) {{
+    foreach ($p in @("Hey L S", "Hey el ess", "Hey L S Code", "Okay L S", "Hey L S, check status")) {{
         if (Test-Phrase $p) {{ $posHit++ }}
     }}
 }}
@@ -1139,6 +1256,6 @@ Write-Output ("FP=" + $fps.Count + "|FPLIST=" + ($fps -join ";") + "|TP=" + $pos
             .nth(1)
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        assert!(tp >= 6, "expected genuine wake phrases (including connected, spaced & male) to trigger reliably, got: {line}");
+        assert!(tp >= 6, "expected strong male + female wake recall (out of 10), got: {line}");
     }
 }

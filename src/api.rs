@@ -263,6 +263,15 @@ pub struct ModelInfo {
     /// TeamProvider ID backing a `team:<providerId>/<modelId>` model.
     #[serde(default)]
     pub team_provider_id: String,
+    /// Optional server- or catalog-advertised maximum active images per request.
+    #[serde(default)]
+    pub max_images: Option<usize>,
+    /// Optional server- or catalog-advertised maximum combined base64 image bytes per request.
+    #[serde(default)]
+    pub max_image_bytes: Option<usize>,
+    /// Optional server- or catalog-advertised maximum raw file size (bytes) for a single image.
+    #[serde(default)]
+    pub max_single_image_bytes: Option<u64>,
 }
 
 /// True for a team-shared provider model proxied through LessStrict (`team:<providerId>/<upstreamModelId>`).
@@ -714,6 +723,17 @@ impl Api {
         self.token.is_some()
     }
 
+    /// Returns a clone of this API client with an updated bearer token, preserving the base URL
+    /// and warmed HTTP/2 + proxy pool.
+    pub fn with_token(&self, token: Option<String>) -> Self {
+        Self {
+            http: self.http.clone(),
+            base: self.base.clone(),
+            token,
+            proxy_sig: self.proxy_sig.clone(),
+        }
+    }
+
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let mut r = self.http.request(method, format!("{}{}", self.base, path)).header("x-lscode-version", VERSION);
         if let Some(t) = &self.token {
@@ -905,8 +925,26 @@ impl Api {
         if req.model.contains(':') && !is_team_model_id(req.model) {
             return Err(ApiError::Server { status: 400, code: "own_model_unavailable".to_string(), message: crate::providers::gone(req.model) });
         }
+        // If this client was created in guest mode (token == None) before the user signed in,
+        // pick up the saved LessStrict token transparently instead of sending an unauthenticated
+        // request that returns a raw `Missing API key` error.
+        let runtime_token = if self.token.is_none() {
+            crate::auth::load_token()
+        } else {
+            None
+        };
+        if self.token.is_none() && runtime_token.is_none() {
+            return Err(ApiError::Server {
+                status: 401,
+                code: "not_signed_in".to_string(),
+                message: "You are not signed in to LessStrict. Click Sign in (or run `lscode login`) to use cloud models, or pick a local, subscription, or BYOK model with /model.".to_string(),
+            });
+        }
         let body = build_body(&req);
         let mut r = self.request(reqwest::Method::POST, "/v1/chat/completions").header("x-ls-session", req.session).json(&body);
+        if let Some(tok) = runtime_token.as_deref() {
+            r = r.bearer_auth(tok);
+        }
         if let Some(task) = req.task {
             r = r.header("x-ls-task", task);
         }
@@ -948,12 +986,26 @@ impl Api {
             let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
             if let Some(err) = v.get("error") {
                 let message = err.get("message").and_then(Value::as_str).unwrap_or("The model stopped with an error.").to_string();
-                let code = err.get("code").and_then(Value::as_str).unwrap_or("model_error").to_string();
+                let code = err
+                    .get("code")
+                    .and_then(|c| c.as_str().map(str::to_string).or_else(|| c.as_i64().map(|n| n.to_string())))
+                    .or_else(|| err.get("type").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_else(|| "model_error".to_string());
                 let low = code.to_ascii_lowercase();
-                let status = if low.contains("rate_limit") || low == "429" {
+                let status = if low.contains("rate_limit") || low == "429" || low == "model_busy" {
                     429
                 } else if low.contains("overload") || low == "529" || low == "503" {
                     529
+                } else if low == "payload_too_large" || low == "request_too_large" || low == "413" {
+                    413
+                } else if low == "context_length_exceeded"
+                    || low == "content_filtered"
+                    || low == "model_rejected"
+                    || low == "invalid_request_error"
+                    || low == "400"
+                    || low == "422"
+                {
+                    400
                 } else {
                     520
                 };
@@ -1139,9 +1191,20 @@ fn server_error(status: u16, body: &str) -> ApiError {
         .map(str::to_string)
         .unwrap_or_else(|| match status {
             401 => "You are not signed in. Run: lscode login".to_string(),
+            413 => "The request was too large for the model server (HTTP 413).".to_string(),
             _ => format!("The server answered with an error ({status})."),
         });
-    let code = err.and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("").to_string();
+    let mut code = err
+        .and_then(|e| {
+            e.get("code")
+                .and_then(Value::as_str)
+                .or_else(|| e.get("type").and_then(Value::as_str))
+        })
+        .unwrap_or("")
+        .to_string();
+    if status == 413 && code.is_empty() {
+        code = "payload_too_large".to_string();
+    }
     ApiError::Server { status, code, message }
 }
 
@@ -1173,6 +1236,11 @@ mod body_tests {
         assert!(build_body(&req(None)).get("temperature").is_none());
         assert_eq!(build_body(&req(Some(0.7)))["temperature"], json!(0.7));
         assert_eq!(build_body(&req(Some(0.0)))["temperature"], json!(0.0));
+
+        // HTTP 413 maps cleanly to payload_too_large (non-retryable, triggers image/payload trim recovery).
+        let e413 = server_error(413, "");
+        assert_eq!((e413.status(), e413.code()), (413, "payload_too_large"));
+        assert!(!e413.retryable());
 
         // Quantized cache anchor steps back off an Assistant message onto the preceding Tool/User message.
         let mut msgs = Vec::new();

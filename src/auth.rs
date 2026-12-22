@@ -5,24 +5,69 @@
 //! to a file only the current user can read.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 
 use crate::api::{Api, ApiError, base_url, into_anyhow};
 use crate::settings::{ensure_home, home_dir};
 
+#[cfg(not(test))]
 const SERVICE: &str = "lscode";
+/// Safety TTL for a cached signed-in token so even an out-of-band OS Credential Manager edit
+/// (made outside LS Code) is picked up automatically, while normal signed-in hot paths avoid IPC.
+const TOKEN_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// Process-local cache for the OS keychain token (keyed by `(home_dir, account)`) so repeated
-/// daemon/session checks avoid blocking Credential Manager / Secret Service IPC round-trips.
-static TOKEN_CACHE: LazyLock<RwLock<Option<((PathBuf, String), Option<String>)>>> = LazyLock::new(|| RwLock::new(None));
+struct CachedToken {
+    home: PathBuf,
+    account: String,
+    rev: Option<String>,
+    fallback_mtime: Option<SystemTime>,
+    fetched_at: Instant,
+    token: String,
+}
 
-fn invalidate_token_cache() {
+/// Process-local cache for a *present* OS keychain token.
+///
+/// Keyed by `(home_dir, account, auth_rev, fallback_mtime)` with a short TTL, and **never**
+/// caches `None`: when a fresh machine launches the daemon before sign-in, the daemon must see
+/// the newly saved token the instant any other process (Desktop Window or CLI) finishes login.
+static TOKEN_CACHE: LazyLock<RwLock<Option<CachedToken>>> = LazyLock::new(|| RwLock::new(None));
+
+pub fn invalidate_token_cache() {
     if let Ok(mut w) = TOKEN_CACHE.write() {
         *w = None;
     }
+}
+
+fn auth_rev_path() -> PathBuf {
+    home_dir().join("auth.rev")
+}
+
+fn read_auth_rev() -> Option<String> {
+    std::fs::read_to_string(auth_rev_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn bump_auth_rev() {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let stamp = format!("{nanos}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    if ensure_home().is_ok() {
+        let path = auth_rev_path();
+        let tmp = path.with_extension(format!("rev.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &stamp).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, &stamp);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn fallback_mtime() -> Option<SystemTime> {
+    std::fs::metadata(fallback_path()).ok().and_then(|m| m.modified().ok())
 }
 
 /// Tokens for different servers (only possible in development builds) never mix.
@@ -36,6 +81,12 @@ fn fallback_path() -> PathBuf {
 }
 
 fn entry() -> Option<keyring::Entry> {
+    // Tests run against isolated `TEST_HOME` directories and must never read or mutate the host's real OS keychain.
+    #[cfg(test)]
+    {
+        return None;
+    }
+    #[cfg(not(test))]
     keyring::Entry::new(SERVICE, &account()).ok()
 }
 
@@ -45,11 +96,19 @@ pub fn load_token() -> Option<String> {
             return Some(t.trim().to_string());
         }
     }
-    let cache_key = (home_dir(), account());
+    let home = home_dir();
+    let acct = account();
+    let rev = read_auth_rev();
+    let fb_mtime = fallback_mtime();
     if let Ok(r) = TOKEN_CACHE.read() {
-        if let Some((k, v)) = r.as_ref() {
-            if *k == cache_key {
-                return v.clone();
+        if let Some(c) = r.as_ref() {
+            if c.home == home
+                && c.account == acct
+                && c.rev == rev
+                && c.fallback_mtime == fb_mtime
+                && c.fetched_at.elapsed() < TOKEN_CACHE_TTL
+            {
+                return Some(c.token.clone());
             }
         }
     }
@@ -57,14 +116,20 @@ pub fn load_token() -> Option<String> {
         Some(t)
     } else {
         std::fs::read_to_string(fallback_path()).ok().and_then(|text| {
-            let want = account();
             text.lines()
-                .find_map(|l| l.split_once('=').filter(|(k, _)| *k == want).map(|(_, v)| v.trim().to_string()))
+                .find_map(|l| l.split_once('=').filter(|(k, _)| *k == acct).map(|(_, v)| v.trim().to_string()))
                 .filter(|t| !t.is_empty())
         })
     };
     if let Ok(mut w) = TOKEN_CACHE.write() {
-        *w = Some((cache_key, found.clone()));
+        *w = found.as_ref().map(|token| CachedToken {
+            home,
+            account: acct,
+            rev,
+            fallback_mtime: fb_mtime,
+            fetched_at: Instant::now(),
+            token: token.clone(),
+        });
     }
     found
 }
@@ -75,6 +140,7 @@ pub fn save_token(token: &str) -> Result<&'static str> {
     if let Some(e) = entry() {
         if e.set_password(token).is_ok() && e.get_password().map(|t| t == token).unwrap_or(false) {
             let _ = remove_fallback();
+            bump_auth_rev();
             return Ok("your system keychain");
         }
     }
@@ -84,6 +150,7 @@ pub fn save_token(token: &str) -> Result<&'static str> {
     let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter(|l| !l.starts_with(&format!("{want}="))).map(str::to_string).collect();
     lines.push(format!("{want}={token}"));
     write_private(&path, &(lines.join("\n") + "\n"))?;
+    bump_auth_rev();
     Ok("a private file in ~/.lscode")
 }
 
@@ -92,7 +159,9 @@ pub fn clear_token() -> Result<()> {
     if let Some(e) = entry() {
         let _ = e.delete_credential();
     }
-    remove_fallback()
+    let res = remove_fallback();
+    bump_auth_rev();
+    res
 }
 
 fn remove_fallback() -> Result<()> {
@@ -150,6 +219,7 @@ pub async fn login() -> Result<()> {
             Err(e) => bail!("{e} (The code in an install command works once, for 15 minutes.)"),
         };
         let place = save_token(&done.token)?;
+        crate::daemon::notify_auth_changed().await;
         println!("Signed in as {}. This computer stays signed in until you remove it on your LS Code page or run `lscode logout`. The device token is stored in {place}.", done.email);
         return Ok(());
     }
@@ -177,6 +247,7 @@ pub async fn login() -> Result<()> {
                 "approved" => {
                     let token = p.token.ok_or_else(|| anyhow!("The server approved the sign-in but sent no token. Try again."))?;
                     let place = save_token(&token)?;
+                    crate::daemon::notify_auth_changed().await;
                     println!();
                     println!("Signed in as {}. The device token is stored in {place}.", p.email.unwrap_or_default());
                     return Ok(());
@@ -201,6 +272,7 @@ pub async fn sign_out() -> Result<bool> {
         None => true,
     };
     clear_token()?;
+    crate::daemon::notify_auth_changed().await;
     Ok(removed)
 }
 
@@ -211,4 +283,46 @@ pub async fn logout() -> Result<()> {
         println!("Signed out on this computer. The account could not be reached, so remove the device at {}/dashboard/lscode", base_url());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_token_never_caches_missing_and_tracks_cross_process_changes() {
+        let dir = std::env::temp_dir().join(format!("lscode-auth-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(dir.clone()));
+        invalidate_token_cache();
+
+        // 1. Daemon boots on a brand-new machine before login: load_token returns None.
+        assert_eq!(load_token(), None);
+
+        // 2. Another process (Desktop Window) writes credentials & bumps auth.rev WITHOUT
+        //    calling `invalidate_token_cache()` in this process.
+        std::fs::write(dir.join("credentials"), format!("{}=lsk_fresh_1\n", account())).unwrap();
+        std::fs::write(dir.join("auth.rev"), "rev-1").unwrap();
+        assert_eq!(load_token().as_deref(), Some("lsk_fresh_1"));
+
+        // 3. Another process switches accounts / updates token and bumps auth.rev.
+        std::fs::write(dir.join("credentials"), format!("{}=lsk_fresh_2\n", account())).unwrap();
+        std::fs::write(dir.join("auth.rev"), "rev-2").unwrap();
+        assert_eq!(load_token().as_deref(), Some("lsk_fresh_2"));
+
+        // 4. Another process signs out (deletes credentials + bumps auth.rev).
+        let _ = std::fs::remove_file(dir.join("credentials"));
+        std::fs::write(dir.join("auth.rev"), "rev-3").unwrap();
+        assert_eq!(load_token(), None);
+
+        // 5. Same-process save_token / clear_token round-trip works and writes auth.rev.
+        save_token("lsk_local_3").unwrap();
+        assert_eq!(load_token().as_deref(), Some("lsk_local_3"));
+        assert!(dir.join("auth.rev").is_file());
+        clear_token().unwrap();
+        assert_eq!(load_token(), None);
+
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

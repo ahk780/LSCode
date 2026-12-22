@@ -1301,6 +1301,9 @@ struct Engine {
     repeat_delay: Duration,
     /// Images the model asked to see during the current round of tool calls: (name, data address).
     pending_images: Vec<(String, String)>,
+    /// Per-model tighter image ceilings learned adaptively from runtime `model_rejected` / `413`
+    /// responses in this session so subsequent turns stay under proxy/provider limits automatically.
+    learned_image_budgets: HashMap<String, compact::ImageBudget>,
     /// Set by `run_tool` whenever a tool call was explicitly rejected (user Deny, permission rule Deny,
     /// Plan/Review refuse, or blocking pre-tool hook/plugin) so `run_loop` stops retrying rejected commands.
     last_tool_rejected: bool,
@@ -1534,6 +1537,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         repeat_due: None,
         repeat_delay: REPEAT_DELAY,
         pending_images: Vec::new(),
+        learned_image_budgets: HashMap::new(),
         last_tool_rejected: false,
         title: String::new(),
         named: false,
@@ -4023,6 +4027,7 @@ impl Engine {
         self.undone = None;
         self.queued.clear();
         self.reset_jit_and_read_cache();
+        self.learned_image_budgets.clear();
         self.cancel_bg_compact();
         self.clear_repeat_slot();
         self.allow_edits = false;
@@ -4205,11 +4210,14 @@ impl Engine {
     /// version) and on this computer (skills, memory, hooks) without restarting.
     async fn refresh(&mut self) {
         self.emit(Event::TurnStarted);
+        // Force a fresh token lookup so sign-in or sign-out from another process is always picked up.
+        crate::auth::invalidate_token_cache();
         // Guest / local mode: refresh subscriptions, local models, BYOK providers, skills, memory, and hooks
         // without requiring a LessStrict sign-in.
         let token = crate::auth::load_token();
         if token.is_none() {
             let _ = crate::subscriptions::detect_all().await;
+            self.api = self.api.with_token(None).for_proxy(self.settings.proxy_mode);
             self.remote = RemoteConfig::guest();
             self.models.clear();
             crate::providers::extend(&mut self.models, true);
@@ -4222,6 +4230,7 @@ impl Engine {
             }
             self.fix_effort();
             self.refresh_context_window();
+            self.learned_image_budgets.clear();
             self.refresh_prompt_env();
             self.skills = skills::discover(&self.cwd, &self.settings);
             self.agents = crate::custom::agents(&self.cwd);
@@ -4298,6 +4307,7 @@ impl Engine {
                 }
                 self.fix_effort();
                 self.refresh_context_window();
+                self.learned_image_budgets.clear();
                 // Things that live on this computer are reread as well.
                 self.refresh_prompt_env();
                 self.skills = skills::discover(&self.cwd, &self.settings); self.agents = crate::custom::agents(&self.cwd);
@@ -4330,10 +4340,110 @@ impl Engine {
         self.emit(Event::TurnFinished(TurnEnd::Done));
     }
 
+    /// True when `model` is routed through LessStrict cloud (or a team-shared LessStrict proxy)
+    /// and therefore requires a LessStrict device token.
+    fn needs_lessstrict_auth(model: &str) -> bool {
+        !model.is_empty() && (!model.contains(':') || crate::api::is_team_model_id(model))
+    }
+
+    /// Fast, zero-network hydration of LessStrict auth & cloud model catalog from disk when this
+    /// session booted in guest mode before sign-in completed in another process (e.g. Desktop Window).
+    fn hydrate_cloud_auth_from_cache(&mut self) -> bool {
+        let Some(tok) = crate::auth::load_token() else { return false };
+        let mut changed = false;
+        if !self.api.signed_in() {
+            self.api = self.api.with_token(Some(tok.clone())).for_proxy(self.settings.proxy_mode);
+            changed = true;
+        }
+        if let Some((remote, mut cloud)) = crate::cached_cloud_models(&tok) {
+            self.remote = remote;
+            crate::api::mark_free(&mut cloud, &self.remote);
+            crate::providers::extend(&mut cloud, self.remote.features.own_models);
+            crate::local::extend(&mut cloud, self.remote.local_models_allowed());
+            crate::subscriptions::extend(&mut cloud);
+            self.models = cloud;
+            let plan = self.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+            self.emit(Event::Refreshed {
+                models: self.models.clone(),
+                plan,
+                remote: self.remote.features.remote,
+                latest_version: self.remote.latest_version.clone(),
+                own: self.remote.features.own_models,
+                local: self.remote.local_models_allowed(),
+            });
+            changed = true;
+        }
+        changed
+    }
+
+    /// Ensures a session targeting a LessStrict cloud model has an up-to-date bearer token before
+    /// sending a chat request, transparently recovering from a pre-sign-in guest session or
+    /// returning a clear sign-in error if genuinely signed out.
+    async fn ensure_cloud_auth(&mut self, model: &str) -> Result<(), String> {
+        if !Self::needs_lessstrict_auth(model) || self.api.signed_in() {
+            return Ok(());
+        }
+        if self.hydrate_cloud_auth_from_cache() {
+            self.fix_effort();
+            self.refresh_context_window();
+            self.emit(Event::State(self.state()));
+            return Ok(());
+        }
+        let Some(tok) = crate::auth::load_token() else {
+            return Err("You are not signed in to LessStrict. Click Sign in (or run `lscode login`) to use cloud models, or choose a local, subscription, or BYOK model with /model.".to_string());
+        };
+        self.api = self.api.with_token(Some(tok)).for_proxy(self.settings.proxy_mode);
+        let (remote, models) = tokio::join!(self.api.config_fast(), self.api.models_fast());
+        if let Ok(rc) = remote {
+            self.remote = rc;
+            if let Ok(mut cloud) = models {
+                if !cloud.is_empty() {
+                    crate::api::mark_free(&mut cloud, &self.remote);
+                    crate::providers::extend(&mut cloud, self.remote.features.own_models);
+                    crate::local::extend(&mut cloud, self.remote.local_models_allowed());
+                    crate::subscriptions::extend(&mut cloud);
+                    self.models = cloud;
+                }
+            }
+            let plan = self.remote.account.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+            self.emit(Event::Refreshed {
+                models: self.models.clone(),
+                plan,
+                remote: self.remote.features.remote,
+                latest_version: self.remote.latest_version.clone(),
+                own: self.remote.features.own_models,
+                local: self.remote.local_models_allowed(),
+            });
+        }
+        self.fix_effort();
+        self.refresh_context_window();
+        self.emit(Event::State(self.state()));
+        Ok(())
+    }
+
     /// Whether the model doing the work can take pictures.
     fn sees_images(&self) -> bool {
         let id = self.task_model.as_ref().unwrap_or(&self.model);
         self.models.iter().find(|m| &m.id == id).map(|m| m.capabilities.vision).unwrap_or(false)
+    }
+
+    /// Resolves the active image payload budget for `model_id` by combining researched
+    /// provider/model limits, any server-advertised overrides on `ModelInfo`, and any tighter
+    /// ceiling learned adaptively from earlier `model_rejected` / `413` responses in this session.
+    fn image_budget_for(&self, model_id: &str) -> compact::ImageBudget {
+        let info = self.models.iter().find(|m| m.id == model_id);
+        let mut budget = compact::ImageBudget::for_model(model_id, info);
+        if let Some(learned) = self.learned_image_budgets.get(model_id) {
+            budget.max_images = budget.max_images.min(learned.max_images);
+            budget.max_total_bytes = budget.max_total_bytes.min(learned.max_total_bytes);
+            budget.max_single_raw_bytes = budget.max_single_raw_bytes.min(learned.max_single_raw_bytes);
+        }
+        budget
+    }
+
+    fn active_image_budget(&self) -> compact::ImageBudget {
+        let id = self.task_model.as_deref().unwrap_or(&self.model);
+        self.image_budget_for(id)
     }
 
     /// Turns what the user typed into a message, attaching the image files it names.
@@ -4346,9 +4456,10 @@ impl Engine {
             self.emit(Event::Notice(format!("{} cannot look at images, so the message went without the picture{}. Pick a model that can with /model (they are marked in the list) and send it again.", self.model, if paths.len() == 1 { "" } else { "s" })));
             return Msg::User { content: text };
         }
+        let max_single = self.active_image_budget().max_single_raw_bytes;
         let (mut images, mut names) = (Vec::new(), Vec::new());
         for p in &paths {
-            match crate::images::load(p) {
+            match crate::images::load_with_limit(p, max_single) {
                 Ok(data) => {
                     images.push(data);
                     names.push(tools::display_path(&self.cwd, p));
@@ -6606,13 +6717,17 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
             c @ Command::Collaborate(_) => self.queued.push_back(c),
             Command::SetModel(m) => {
-                // A model of the user's own that was added after this session read its list
-                // (from another window, or for a crew robot): the list is read again first, so
-                // the model's size and settings are known here.
-                if m.contains(':') && !self.models.iter().any(|x| x.id == m) {
-                    crate::providers::extend(&mut self.models, self.remote.features.own_models);
-                    crate::local::extend(&mut self.models, self.remote.local_models_allowed());
-                    crate::subscriptions::extend(&mut self.models);
+                // A model added after this session read its list (a BYOK/local/sub model, or a
+                // LessStrict cloud model after signing in): refresh the local catalog first so the
+                // model's context size and effort levels are known here.
+                if !self.models.iter().any(|x| x.id == m) {
+                    if Self::needs_lessstrict_auth(&m) {
+                        self.hydrate_cloud_auth_from_cache();
+                    } else if m.contains(':') {
+                        crate::providers::extend(&mut self.models, self.remote.features.own_models);
+                        crate::local::extend(&mut self.models, self.remote.local_models_allowed());
+                        crate::subscriptions::extend(&mut self.models);
+                    }
                 }
                 let prev = self.model.clone();
                 let prev_effort = self.effort.clone();
@@ -6630,6 +6745,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             }
             Command::SetEffort(e) => {
+                if self.model_info().is_none() && Self::needs_lessstrict_auth(&self.model) {
+                    self.hydrate_cloud_auth_from_cache();
+                }
                 let prev = self.effort.clone();
                 self.effort = e;
                 self.fix_effort();
@@ -6713,6 +6831,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.last_user_ask = None;
                 self.parent_session = None;
                 self.external_sessions.clear();
+                self.learned_image_budgets.clear();
                 self.clear_read_cache();
                 self.cancel_bg_compact();
                 self.ledger = compact::Ledger::default();
@@ -7823,7 +7942,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let mut count_floor = 0usize;
         // How often this task has recovered by itself from each kind of trouble. Each has a limit, so a
         // real fault ends the task with an explanation instead of looping for ever.
-        let (mut continued, mut emptied, mut refitted) = (0u32, 0u32, 0u32);
+        let (mut continued, mut emptied, mut refitted, mut image_refits) = (0u32, 0u32, 0u32, 0u32);
         // How often a whole reply went on thinking, and the lighter effort level the task is asked at
         // from then on (the outer None: as the session has it).
         let mut thought_out = 0u32;
@@ -7942,6 +8061,42 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 Some(m) => (m.clone(), None),
                 None => (self.model.clone(), lighter.clone().unwrap_or_else(|| self.turn_effort())),
             };
+            if let Err(msg) = self.ensure_cloud_auth(&model).await {
+                self.emit(Event::Error(msg));
+                return TurnEnd::Failed;
+            }
+
+            // Keep active base64 images within the active model's researched (and adaptively learned)
+            // count & byte budget BEFORE sending, so multi-page PDF/screenshot sessions stay within
+            // each provider's actual limits (e.g. Groq 5/3.6 MB vs Anthropic 20/28 MB vs OpenAI 24/36 MB).
+            let img_budget = self.image_budget_for(&model);
+            let (active_imgs, active_img_bytes) = compact::image_payload_stats(&self.messages);
+            if active_imgs > img_budget.max_images || active_img_bytes > img_budget.max_total_bytes {
+                let trimmed = compact::trim_old_images(
+                    &mut self.messages,
+                    img_budget.max_images,
+                    img_budget.max_total_bytes,
+                );
+                if trimmed.images_dropped > 0 {
+                    self.cancel_bg_compact();
+                    self.totals.context_tokens = self.totals.context_tokens.saturating_sub(trimmed.freed_tokens);
+                    self.totals.breakdown = Some(self.context_breakdown());
+                    self.emit(Event::Usage(self.totals.clone()));
+                    if trimmed.images_dropped >= 2 || trimmed.bytes_freed >= 1_048_576 {
+                        self.emit(Event::Notice(format!(
+                            "Trimmed {} earlier image{} ({:.1} MB) to stay within {}'s image budget (up to {} images / {:.0} MB) — the model can re-open any image with view_image if needed.",
+                            trimmed.images_dropped,
+                            if trimmed.images_dropped == 1 { "" } else { "s" },
+                            trimmed.bytes_freed as f64 / 1_048_576.0,
+                            model,
+                            img_budget.max_images,
+                            img_budget.max_total_bytes as f64 / 1_048_576.0,
+                        )));
+                    }
+                    self.save();
+                }
+            }
+
             if self.collab_active.is_some() && self.over_budget() {
                 return TurnEnd::BudgetReached;
             }
@@ -7949,7 +8104,75 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let completion = match self.request(&system, &model, &self.collab_messages(), &defs, effort.as_deref(), !hold_draft, true, cancel).await {
                 Ok(c) => c,
                 Err(ApiError::Cancelled) => return TurnEnd::Cancelled,
-                Err(e) if e.code() == "context_length_exceeded" && refitted < 2 => {
+                Err(e)
+                    if (e.code() == "model_rejected" || e.code() == "payload_too_large" || e.status() == 413)
+                        && compact::image_payload_stats(&self.messages).0 > 0
+                        && image_refits < 3 =>
+                {
+                    // If an upstream provider or proxy enforces a tighter real-world limit than the
+                    // baseline profile, smoothly halve active images/bytes and remember the learned
+                    // ceiling for this model for the rest of the session.
+                    image_refits += 1;
+                    let (cur_imgs, cur_bytes) = compact::image_payload_stats(&self.messages);
+                    let (cap_imgs, cap_bytes) = if image_refits < 3 && cur_imgs > 1 {
+                        ((cur_imgs / 2).max(1), (cur_bytes / 2).max(2 * 1024 * 1024))
+                    } else {
+                        (0usize, 0usize)
+                    };
+                    let trimmed = compact::trim_old_images(&mut self.messages, cap_imgs, cap_bytes);
+                    if trimmed.images_dropped > 0 {
+                        if cap_imgs >= 1 {
+                            let (kept_imgs, kept_bytes) = compact::image_payload_stats(&self.messages);
+                            let entry = self.learned_image_budgets.entry(model.clone()).or_insert(img_budget);
+                            entry.max_images = entry.max_images.min(cap_imgs.max(kept_imgs));
+                            entry.max_total_bytes = entry.max_total_bytes.min(cap_bytes.max(kept_bytes));
+                        }
+                        self.cancel_bg_compact();
+                        self.totals.context_tokens = self.totals.context_tokens.saturating_sub(trimmed.freed_tokens);
+                        self.totals.breakdown = Some(self.context_breakdown());
+                        self.emit(Event::Usage(self.totals.clone()));
+                        self.save();
+                        if cap_imgs == 0 {
+                            self.emit(Event::Notice(format!(
+                                "{} could not process the attached image{} ({:.1} MB). Retrying with image references only...",
+                                model,
+                                if trimmed.images_dropped == 1 { "" } else { "s" },
+                                trimmed.bytes_freed as f64 / 1_048_576.0,
+                            )));
+                        } else {
+                            self.emit(Event::Notice(format!(
+                                "{} rejected the request (likely image count or payload size). Trimmed {} earlier image{} ({:.1} MB, adapted limit to {} image{} / {:.1} MB) and retrying...",
+                                model,
+                                trimmed.images_dropped,
+                                if trimmed.images_dropped == 1 { "" } else { "s" },
+                                trimmed.bytes_freed as f64 / 1_048_576.0,
+                                cap_imgs,
+                                if cap_imgs == 1 { "" } else { "s" },
+                                cap_bytes as f64 / 1_048_576.0,
+                            )));
+                        }
+                        continue;
+                    }
+                    // If nothing was dropped (e.g. a single image exceeded cap_bytes), strip all images now.
+                    let stripped = compact::trim_old_images(&mut self.messages, 0, 0);
+                    if stripped.images_dropped > 0 {
+                        self.cancel_bg_compact();
+                        self.totals.context_tokens = self.totals.context_tokens.saturating_sub(stripped.freed_tokens);
+                        self.totals.breakdown = Some(self.context_breakdown());
+                        self.emit(Event::Usage(self.totals.clone()));
+                        self.save();
+                        self.emit(Event::Notice(format!(
+                            "{} could not process the attached image{} ({:.1} MB). Retrying with image references only...",
+                            model,
+                            if stripped.images_dropped == 1 { "" } else { "s" },
+                            stripped.bytes_freed as f64 / 1_048_576.0,
+                        )));
+                        continue;
+                    }
+                    self.emit(Event::Error(e.display_for(&model)));
+                    return TurnEnd::Failed;
+                }
+                Err(e) if (e.code() == "context_length_exceeded" || e.code() == "payload_too_large" || e.status() == 413) && refitted < 2 => {
                     // Too long for the model: summarize and go on, instead of stopping to ask.
                     refitted += 1;
                     self.emit(Event::Notice("The conversation no longer fits the model. Summarizing it and carrying on...".to_string()));
@@ -9873,7 +10096,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
             let path = tools::resolve(&self.cwd, raw);
             let shown = tools::display_path(&self.cwd, &path);
-            let out = match crate::images::load(&path) {
+            let max_single = self.active_image_budget().max_single_raw_bytes;
+            let out = match crate::images::load_with_limit(&path, max_single) {
                 Ok(data) => {
                     self.pending_images.push((shown.clone(), data));
                     ToolOutput { ok: true, content: format!("The image {shown} follows these tool results.") }
@@ -12712,6 +12936,9 @@ fn build_summary_request(old: &[Msg], previous: Option<&str>, focus: &str) -> Ve
             req.push(Msg::Tool { tool_call_id: c.id, name: c.name, content: "Not run.".to_string() });
         }
     }
+    // Never send raw base64 images to the summarizer model (keeps /compact fast, tiny, and
+    // compatible with text-only fast/summarizer models even on 35 MB vision sessions).
+    compact::trim_old_images(&mut req, 0, 0);
     req.push(Msg::User { content: compact::summary_request(previous.is_some(), focus) });
     req
 }
@@ -14369,6 +14596,245 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert!(!bodies[0].contains("Short replies (enabled by user)"), "must NOT inject short replies note when off");
         assert!(bodies[1].contains("Short replies (enabled by user)"), "must inject short replies note immediately when enabled");
+    }
+
+    #[tokio::test]
+    async fn adaptive_image_budget_learns_tighter_model_limit_and_remembers_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let img_counts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let img_counts_c = img_counts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counts = img_counts_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(Duration::from_millis(100), sock.read(&mut chunk)).await {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(h_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&buf[..h_end]);
+                                    let want = head
+                                        .lines()
+                                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                        .unwrap_or(0);
+                                    if buf.len() >= h_end + 4 + want {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let n_imgs = req.matches("\"type\":\"image_url\"").count();
+                    counts.lock().unwrap().push(n_imgs);
+                    let body = if n_imgs > 2 {
+                        "data: {\"error\":{\"type\":\"model_rejected\",\"message\":\"The model could not process this request.\"}}\n\n"
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Saw the images.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("lscode_img_learn_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for i in 1..=5 {
+            std::fs::write(tmp.join(format!("p{i}.png")), [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+        }
+        let mut vision_model: ModelInfo = serde_json::from_value(json!({
+            "id": "test-vision",
+            "name": "Test Vision",
+            "context_length": 128_000,
+            "capabilities": { "tools": true, "vision": true }
+        }))
+        .unwrap();
+        vision_model.capabilities.vision = true;
+        let mut remote = RemoteConfig::guest();
+        remote.models.main = Some("test-vision".into());
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(base, Some("tok".into())),
+            cwd: tmp.clone(),
+            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, ..Settings::default() },
+            remote,
+            models: vec![vision_model],
+        })
+        .unwrap();
+
+        // Turn 1: send 4 images. Baseline gateway budget allows 12, so 4 go out -> server rejects
+        // (> 2) -> LS Code adaptively halves to 2, learns cap=2 for "test-vision", and succeeds!
+        handle.send(Command::Submit("Check p1.png p2.png p3.png p4.png".into()));
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            if matches!(ev, Event::TurnFinished(TurnEnd::Done)) {
+                break;
+            }
+        }
+        // Turn 2: send 1 more image (older batch of 2 + new batch of 1 = 3 > learned cap 2).
+        // Proactive trim drops the older 2-image batch BEFORE sending -> 1 image sent, zero reject!
+        handle.send(Command::Submit("Now check p5.png".into()));
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            if matches!(ev, Event::TurnFinished(TurnEnd::Done)) {
+                break;
+            }
+        }
+        // Turn 3: send 1 more image (1 + 1 = 2 <= learned cap 2) -> BOTH images sent cleanly,
+        // proving the learned ceiling stayed at 2 (not 1 or 0) with zero rejections!
+        handle.send(Command::Submit("Also check p1.png".into()));
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            if matches!(ev, Event::TurnFinished(TurnEnd::Done)) {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let seen = img_counts.lock().unwrap().clone();
+        assert_eq!(seen, vec![4, 2, 1, 2], "expected 4 (rejected) -> 2 (learned & ok) -> 1 (proactively trimmed) -> 2 (fits learned cap 2), got {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn guest_session_recovers_auth_and_effort_after_cross_process_signin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_c = captured.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap = captured_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(Duration::from_millis(100), sock.read(&mut chunk)).await {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(h_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let head = String::from_utf8_lossy(&buf[..h_end]);
+                                    let want = head
+                                        .lines()
+                                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                                        .unwrap_or(0);
+                                    if buf.len() >= h_end + 4 + want {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    cap.lock().unwrap().push(req.clone());
+                    let has_bearer = req.to_ascii_lowercase().contains("authorization: bearer lsk_store_fresh");
+                    let (status, ctype, body) = if !has_bearer {
+                        (
+                            "401 Unauthorized",
+                            "application/json",
+                            "{\"error\":{\"message\":\"Missing API key. Send it as `Authorization: Bearer lsk_...`.\"}}",
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Signed in and working!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("lscode_signin_sync_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // `#[tokio::test]` runs on a single current-thread runtime, so thread-local TEST_HOME
+        // isolates both the test body and `spawn()`'s engine task without racing other parallel tests.
+        struct HomeGuard(std::path::PathBuf);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+                crate::auth::invalidate_token_cache();
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _home_guard = HomeGuard(tmp.clone());
+        crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(tmp.clone()));
+        crate::auth::invalidate_token_cache();
+
+        // 1. Daemon boots BEFORE sign-in on a brand-new machine: load_token() returns None and
+        //    session starts in guest mode (`api` has token=None, `models` is empty).
+        assert_eq!(crate::auth::load_token(), None);
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let (handle, mut events) = spawn(EngineConfig {
+            api: Api::new_with_base(base, None),
+            cwd: tmp.clone(),
+            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, ..Settings::default() },
+            remote: RemoteConfig::guest(),
+            models: Vec::new(),
+        })
+        .unwrap();
+
+        // 2. Desktop Window completes login in another process: writes credentials + auth.rev +
+        //    startup-cache.json with `gemini-4-neon` (effort_levels: [xhigh]).
+        crate::auth::save_token("lsk_store_fresh").unwrap();
+        let neon: ModelInfo = serde_json::from_value(json!({
+            "id": "gemini-4-neon",
+            "name": "Gemini 4 Neon",
+            "context_length": 1048576,
+            "capabilities": { "tools": true, "vision": true, "reasoning": true },
+            "effort_levels": [{ "id": "xhigh", "name": "Extra high" }],
+            "default_effort": "xhigh"
+        }))
+        .unwrap();
+        crate::write_startup_cache_for_test("lsk_store_fresh", &RemoteConfig::guest(), &[neon]);
+
+        // 3. User selects Gemini 4 Neon, picks Extra high effort, and sends "Hi".
+        handle.send(Command::SetModel("gemini-4-neon".into()));
+        handle.send(Command::SetEffort(Some("xhigh".into())));
+        handle.send(Command::Submit("Hi".into()));
+
+        let mut last_effort: Option<String> = None;
+        let mut reply = String::new();
+        let mut saw_error: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+                Ok(Some(Event::State(st))) => last_effort = st.effort,
+                Ok(Some(Event::Text(t))) => reply.push_str(&t),
+                Ok(Some(Event::Error(e))) => saw_error = Some(e),
+                Ok(Some(Event::TurnFinished(end))) => {
+                    assert_eq!(end, TurnEnd::Done, "expected TurnEnd::Done, err={saw_error:?}");
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        drop(_home_guard);
+
+        assert_eq!(saw_error, None, "must not fail with Missing API key");
+        assert_eq!(last_effort.as_deref(), Some("xhigh"), "effort must stay on xhigh and never snap back to Default");
+        assert!(reply.contains("Signed in and working!"), "expected model reply, got {reply:?}");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer lsk_store_fresh"));
+        assert!(reqs[0].contains("\"reasoning_effort\":\"xhigh\""), "expected reasoning_effort xhigh in body: {}", reqs[0]);
     }
 
     #[test]

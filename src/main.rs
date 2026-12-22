@@ -1253,13 +1253,29 @@ fn read_startup_cache(token: &str, max_age_secs: u64) -> Option<(RemoteConfig, V
     if disk.token_hash != token_fingerprint(token) {
         return None;
     }
+    if disk.models.is_empty() {
+        return None;
+    }
     if now_epoch_secs().saturating_sub(disk.cached_at) > max_age_secs {
         return None;
     }
     Some((disk.remote, disk.models))
 }
 
+/// Reads recent disk-cached LessStrict account config and cloud models for `token` (no network).
+pub fn cached_cloud_models(token: &str) -> Option<(RemoteConfig, Vec<ModelInfo>)> {
+    read_startup_cache(token, 3600)
+}
+
+#[cfg(test)]
+pub fn write_startup_cache_for_test(token: &str, remote: &RemoteConfig, cloud_models: &[ModelInfo]) {
+    write_startup_cache(token, remote, cloud_models);
+}
+
 fn write_startup_cache(token: &str, remote: &RemoteConfig, cloud_models: &[ModelInfo]) {
+    if cloud_models.is_empty() {
+        return;
+    }
     let path = startup_cache_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -1313,8 +1329,10 @@ pub async fn connect_fast() -> Result<Startup> {
         let api_bg = api.clone();
         tokio::spawn(async move {
             let (r, m) = tokio::join!(api_bg.config_fast(), api_bg.models_fast());
-            if let Ok(rc) = r {
-                write_startup_cache(&token, &rc, &m.unwrap_or_default());
+            if let (Ok(rc), Ok(cm)) = (r, m) {
+                if !cm.is_empty() {
+                    write_startup_cache(&token, &rc, &cm);
+                }
             }
         });
         return Ok(Startup { api, remote, models, signed_in: true, offline_note: None });
@@ -1368,7 +1386,13 @@ pub async fn connect_with_options(warm_subscriptions: bool) -> Result<Startup> {
     let (remote, models) = tokio::join!(api.config_fast(), api.models_fast());
     match remote {
         Ok(remote) => {
-            let cloud = models.unwrap_or_default();
+            let cloud = match models {
+                Ok(list) if !list.is_empty() => list,
+                _ => match api.models_fast().await {
+                    Ok(list) if !list.is_empty() => list,
+                    _ => read_startup_cache(&token, 86_400).map(|(_, m)| m).unwrap_or_default(),
+                },
+            };
             write_startup_cache(&token, &remote, &cloud);
             let mut models = cloud;
             api::mark_free(&mut models, &remote);
