@@ -92,6 +92,13 @@ fn mock_cli() {
             let got = if prompt.contains("all kinds") {
                 let read = together(vec![("web_search", json!({ "query": "together 1" })), ("web_search", json!({ "query": "together 2" })), ("web_search", json!({ "query": "together 3" })), ("read_file", json!({ "path": "missing.txt" }))]);
                 let helpers = together(vec![helper(1), helper(2), helper(3)]);
+                let overlap = std::thread::scope(|s| {
+                    let slow = s.spawn(|| call("web_search", json!({ "query": "hold" })));
+                    let report = call("task", json!({ "description": "during lookup", "prompt": "Overlap with the lookup." }));
+                    call("web_search", json!({ "query": "release" }));
+                    [slow.join().unwrap(), report]
+                });
+                let excluded = together(vec![("list_dir", json!({ "path": "." })), ("glob", json!({ "pattern": "*" }))]);
                 // Another program than Claude Code may not wait with a call that changes something.
                 let mixed = std::thread::scope(|s| {
                     let slow = s.spawn(|| call("web_search", json!({ "query": "slow" })));
@@ -103,7 +110,7 @@ fn mock_cli() {
                     let late = s.spawn(|| call("read_file", json!({ "path": "two.txt" })));
                     [slow, one, two, late].map(|t| t.join().unwrap())
                 });
-                json!({ "read": read, "helpers": helpers, "mixed": mixed })
+                json!({ "read": read, "helpers": helpers, "mixed": mixed, "overlap": overlap, "excluded": excluded })
             } else if prompt.contains("share the money") {
                 json!({ "helpers": together(vec![helper(1), helper(2), helper(3)]) })
             } else if prompt.contains("leave one at work") {

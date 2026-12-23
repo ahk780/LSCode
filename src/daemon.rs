@@ -1527,7 +1527,8 @@ pub fn build_blockers(
         accounted_clients = accounted_clients.saturating_add(s.attached);
         let bg = active_bg.iter().copied().find(|t| !t.live.is_empty() && t.live == s.id);
         let pending = s.repeating || !s.jobs.is_empty() || s.timers > 0;
-        let holds = bg.is_some() || s.busy || s.waiting || pending || s.attached > 0 || (s.robot && (s.busy || s.waiting));
+        // Robots block the handover on the same conditions as other sessions.
+        let holds = bg.is_some() || s.busy || s.waiting || pending || s.attached > 0;
         if !holds {
             continue;
         }
@@ -2737,6 +2738,12 @@ mod tests {
             busy: true,
             waiting: false,
         };
+        let mut idle_robot = SessionDetail { robot: true, ..idle.clone() };
+        assert!(build_blockers(std::slice::from_ref(&idle_robot), &[], 0, 0, 0).is_empty());
+        idle_robot.waiting = true;
+        let waiting = build_blockers(&[idle_robot], &[], 0, 0, 0);
+        assert_eq!(waiting.len(), 1);
+        assert!(waiting[0].robot && waiting[0].waiting);
         let blockers = build_blockers(&[idle, bg_sess, robot], &[bg_task], 1, 0, 0);
         assert_eq!(blockers.len(), 2, "idle unattached session is excluded; bg_task + robot are listed");
         assert_eq!(blockers[0].kind, "bg_task");

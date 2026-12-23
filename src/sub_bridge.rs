@@ -48,6 +48,8 @@ pub const ENV_LSCODE_BIN: &str = "LSCODE_BIN";
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
+/// The engine, stdio proxy and research sessions share the same limit on concurrent reads.
+pub(crate) const MAX_CONCURRENT_READS: usize = 12;
 
 /// Tool definition exposed over the live bridge to `lscode mcp-serve --bridge` and `lscode tool`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,7 +121,7 @@ pub struct BridgeHandle {
     pub url: String,
     pub token: String,
     pub tools: Vec<BridgeToolDef>,
-    pub calls_rx: mpsc::UnboundedReceiver<BridgeCall>,
+    pub calls_rx: mpsc::Receiver<BridgeCall>,
     stop: CancellationToken,
 }
 
@@ -169,6 +171,8 @@ const NATIVE_CLI_OVERLAP: &[&str] = &[
 ];
 
 fn is_read_only_tool(name: &str, mcp_ro: &HashSet<String>, plugin_ro: &HashSet<String>) -> bool {
+    // Prompts, todo updates and evidence requests (which can delete a record) must run in
+    // order, not in the client's read-only group.
     if matches!(
         name,
         "read_file"
@@ -180,14 +184,11 @@ fn is_read_only_tool(name: &str, mcp_ro: &HashSet<String>, plugin_ro: &HashSet<S
             | "web_fetch"
             | "lsp"
             | "session_search"
-            | "read_evidence"
             | "reference_read"
             | "skill"
             | "design_check"
             | "channel_contacts"
             | "view_image"
-            | "todo"
-            | "ask_user"
             // A research subagent is given only tools that read. Claude Code runs calls side by side
             // only when their tool says it reads, so without this its subagents worked one at a time.
             | "task"
@@ -248,7 +249,7 @@ pub async fn start_bridge(
     let addr = listener.local_addr()?;
     let url = format!("http://127.0.0.1:{}", addr.port());
     let token = generate_token();
-    let (calls_tx, calls_rx) = mpsc::unbounded_channel::<BridgeCall>();
+    let (calls_tx, calls_rx) = mpsc::channel::<BridgeCall>(MAX_CONCURRENT_READS);
     let stop = parent_cancel.child_token();
 
     let tools_json = Arc::new(
@@ -270,21 +271,29 @@ pub async fn start_bridge(
     let tok_arc = Arc::new(token.clone());
     let stop_srv = stop.clone();
     tokio::spawn(async move {
+        // One batch running and one waiting. Leave further connections in the socket backlog
+        // instead of spawning unlimited tasks with multi-megabyte request bodies.
+        let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = stop_srv.cancelled() => break,
-                accepted = listener.accept() => {
+                Some(_) = clients.join_next(), if !clients.is_empty() => {}
+                accepted = listener.accept(), if clients.len() < 2 * MAX_CONCURRENT_READS => {
                     let Ok((stream, _)) = accepted else { break };
                     let tok = Arc::clone(&tok_arc);
                     let tj = Arc::clone(&tools_json);
                     let tx = calls_tx.clone();
                     let cs = stop_srv.clone();
-                    tokio::spawn(async move {
+                    clients.spawn(async move {
                         let _ = handle_conn(stream, &tok, &tj, tx, cs).await;
                     });
                 }
             }
         }
+        drop(listener);
+        drop(calls_tx);
+        // Waiting calls get the ordinary cancellation response before their sockets close.
+        while clients.join_next().await.is_some() {}
     });
 
     Ok(BridgeHandle {
@@ -321,7 +330,7 @@ async fn handle_conn(
     mut stream: TcpStream,
     expected_token: &str,
     tools_json: &[u8],
-    calls_tx: mpsc::UnboundedSender<BridgeCall>,
+    calls_tx: mpsc::Sender<BridgeCall>,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
@@ -413,7 +422,12 @@ async fn handle_conn(
                 return Ok(());
             }
             let (reply_tx, reply_rx) = oneshot::channel();
-            if calls_tx.send(BridgeCall { name, arguments, reply: reply_tx }).is_err() {
+            let call = BridgeCall { name, arguments, reply: reply_tx };
+            let queued = tokio::select! {
+                _ = stop.cancelled() => false,
+                r = calls_tx.send(call) => r.is_ok(),
+            };
+            if !queued {
                 write_http(&mut stream, "503 Service Unavailable", br#"{"ok":false,"content":"LS Code turn ended."}"#).await;
                 return Ok(());
             }
@@ -856,6 +870,9 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_enforces_bearer_auth_serves_tools_and_dispatches_calls() {
+        for name in ["ask_user", "todo", "read_evidence", "delegate", "write_file"] {
+            assert!(!is_read_only_tool(name, &Default::default(), &Default::default()), "{name} must wait for earlier calls");
+        }
         let defs = vec![
             ToolDef {
                 name: "read_file".into(),

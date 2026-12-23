@@ -1613,7 +1613,7 @@ async fn run() -> Result<()> {
             };
             let abs = if raw.is_absolute() { raw } else { std::env::current_dir()?.join(raw) };
             let root = std::fs::canonicalize(&abs).map(tools::strip_verbatim).unwrap_or_else(|_| tools::resolve(&abs, "."));
-            mcp_serve::run_with_bridge(&root, bridge)
+            mcp_serve::run_with_bridge(&root, bridge).await
         }
         Some(Sub::Tool { name, json, json_file, args }) => {
             let code = sub_bridge::run_cli_tool(name.as_deref(), json.as_deref(), json_file.as_deref(), &args);

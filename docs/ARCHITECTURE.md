@@ -835,12 +835,24 @@ at a local server, and `LSCODE_HOME` to keep settings somewhere other than `~/.l
 
 `cargo test screen -- --nocapture` prints the screens the interface draws.
 
-`python dev/test-window-speed.py` checks that the window does no more work than it has to in a long
-conversation: how many elements a few more words go through, how often an answer is drawn, how many
-rows of the list are set moving. It counts work, not time, so it says the same on every computer. The
-rule behind it: no style rule may ask what the whole conversation holds (`#main:has(...)`), because
-the engine then works out the style of all of it again for every line added. Set a class from the
-script instead; a unit test refuses such a rule.
+`python dev/check-surface.py window-speed` runs the Chromium speed tests with the same fixtures as
+CI. It checks the work per update in long conversations, verifies that streamed text, tables and
+lists match a complete Markdown render, and checks that an unchanged sidebar keeps focus without
+rewriting rows. A visually identical row can refer to a different live session: update its click
+target even if no markup changes. Avoid selectors such as `#main:has(...)` that make the engine
+recalculate styles across the conversation for every line added.
+
+For an offline comparison of saved-history performance, build with `cargo build --release --locked`
+and run `python dev/bench-history.py <old-binary> <new-binary>`. With one binary it reports just
+that build. The test uses a private temporary home, generated sessions and pre-compaction archives,
+and the real MCP stdio server. It separates launch, the first unindexed query, and warm query
+medians. It compares replies, not just timings. Use the same build profile for both binaries and
+repeat in reverse order to check for cache effects. `--sessions` and `--samples` change the workload.
+
+Search refreshes are serialized per sessions folder. Every search checks both session and archive
+file stamps; the background refresh interval is **not** a freshness guarantee. An obsolete window
+query can skip ranking without interrupting a shared refresh. Rank the complete filtered corpus
+before extracting the requested page of snippets, using the session ID to break exact ties.
 
 ## Release
 

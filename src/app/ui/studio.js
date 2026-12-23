@@ -99,12 +99,9 @@
   const sessionsNav = $("sessions");
   if (sessionsNav && sessionsNav.parentNode) sessionsNav.parentNode.insertBefore(sideFilters, sessionsNav);
 
-  function dateBucket(ts, active) {
+  function dateBucket(ts, active, startToday) {
     if (active) return "Active";
-    if (!ts) return "Today";
-    const now = new Date();
-    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
-    if (ts >= startToday) return "Today";
+    if (!ts || ts >= startToday) return "Today";
     if (ts >= startToday - 86400) return "Yesterday";
     if (ts >= startToday - 7 * 86400) return "Previous 7 days";
     return "Older";
@@ -115,7 +112,7 @@
     if (!box) return;
     const find = ($("find")?.value || "").trim().toLowerCase();
     const hereKey = typeof keyOf === "function" && typeof nowCwd === "function" ? keyOf(nowCwd()) : "";
-    const byId = new Map((S.sessions || []).map((s) => [s.id, s]));
+    const startToday = new Date().setHours(0, 0, 0, 0) / 1000;
     const rows = [...box.querySelectorAll(":scope > .session.row:not(.going)")];
     let activeCount = 0;
     let visibleCount = 0;
@@ -124,7 +121,7 @@
     let lastGroup = "";
     for (const row of rows) {
       const k = row.dataset.key || "";
-      const s = byId.get(k);
+      const s = row.item?.saved;
       const isCur = k === "cur" || row.classList.contains("current");
       // projects.js marks active rows with `.live` and `.waiting` (not `.working`).
       const isActive = row.classList.contains("live") || row.classList.contains("waiting");
@@ -140,7 +137,7 @@
       if (hide) { sigParts.push(`${k}:0`); continue; }
       visibleCount++;
       const isPinned = !!(s && s.pinned);
-      const g = find ? "" : isPinned ? "Pinned" : dateBucket(s ? s.updated : Date.now() / 1000, isActive);
+      const g = find ? "" : isPinned ? "Pinned" : dateBucket(s?.updated, isActive, startToday);
       sigParts.push(`${k}:1:${isPinned ? "P" : ""}:${g}`);
       if (!find && g !== lastGroup) {
         lastGroup = g;

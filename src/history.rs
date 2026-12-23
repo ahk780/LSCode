@@ -42,6 +42,9 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// than this would hold more of them in memory at once than it is worth.
 fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     const THREADS: usize = 4;
+    if items.is_empty() {
+        return Vec::new();
+    }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS).min(items.len());
     if threads < 2 {
         return items.iter().map(f).collect();
@@ -69,6 +72,27 @@ fn file_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     let mtime = meta.modified().ok()?;
     let dur = mtime.duration_since(UNIX_EPOCH).unwrap_or_default();
     Some((dur.as_secs(), dur.subsec_nanos(), meta.len()))
+}
+
+/// On Windows the directory listing already includes these fields. As when opening a file,
+/// a link needs the target's stamp, not the stamp of the link itself.
+fn entry_stamp(entry: &std::fs::DirEntry) -> Option<FileStamp> {
+    let meta = entry.metadata().ok()?;
+    if meta.is_symlink() {
+        file_stamp(&std::fs::metadata(entry.path()).ok()?)
+    } else {
+        file_stamp(&meta)
+    }
+}
+
+/// A save can replace a file after the directory listing. Always cache the stamp of the file
+/// actually opened, never a new stamp on old data (or vice versa).
+fn read_stamped(path: &Path) -> Option<(FileStamp, Vec<u8>)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let stamp = file_stamp(&file.metadata().ok()?)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    Some((stamp, bytes))
 }
 
 fn index_path(d: &Path) -> PathBuf {
@@ -420,44 +444,37 @@ pub fn save_in(d: &Path, s: &Saved) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
+    // Another writer can replace `path` immediately after the rename. Only the closed temp
+    // file is guaranteed to contain our version of the conversation.
+    let saved_stamp = std::fs::metadata(&tmp).ok().and_then(|m| file_stamp(&m));
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("could not write {}: {e}", path.display())
     })?;
     // Keep the metadata cache + persistent index fresh immediately so other processes (like lscode app)
     // pick up the new mtime/size/title without re-parsing this multi-MB session JSON.
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if let Some(stamp) = file_stamp(&meta) {
-            let info = if s.messages.is_empty() {
-                None
-            } else {
-                Some(SavedInfo {
-                    tasks: s.transcript.iter().filter(|e| matches!(e, Event::UserMessage(_))).count(),
-                    id: s.id.clone(),
-                    cwd: s.cwd.clone(),
-                    title: s.title.clone(),
-                    named: s.named,
-                    updated: s.updated,
-                    parent_session: s.parent_session.clone(),
-                    pinned: false,
-                })
-            };
-            sync_index_from_disk(d);
-            if let Ok(mut cache) = META_CACHE.lock() {
-                cache.insert(path.clone(), (stamp, info));
-            }
-            persist_index(d);
-            // The search index of past conversations is brought up to date here at most once in
-            // two minutes per conversation. It used to be on every save: the whole word-for-word
-            // record of the conversation was read back and counted again, and the index of every
-            // conversation written out again, each time a turn was saved. A search checks each
-            // entry against its file and renews the stale ones itself, so nothing is lost by waiting.
-            if !is_scheduled(&s.id) && !s.messages.is_empty() && fts_update_is_due(&path) {
-                refresh_fts_soon(d);
-            }
+    if let Some(stamp) = saved_stamp {
+        let info = (!s.messages.is_empty()).then(|| SavedInfo {
+            tasks: s.transcript.iter().filter(|e| matches!(e, Event::UserMessage(_))).count(),
+            id: s.id.clone(),
+            cwd: s.cwd.clone(),
+            title: s.title.clone(),
+            named: s.named,
+            updated: s.updated,
+            parent_session: s.parent_session.clone(),
+            pinned: false,
+        });
+        sync_index_from_disk(d);
+        if let Ok(mut cache) = META_CACHE.lock() {
+            cache.insert(path.clone(), (stamp, info));
         }
+        persist_index(d);
     }
-    maybe_prune_in(d);
+    let pruned = maybe_prune_in(d);
+    // A search always revalidates the entries itself, even between background updates.
+    if pruned || (!is_scheduled(&s.id) && !s.messages.is_empty() && fts_update_is_due(&path)) {
+        refresh_fts_soon(d);
+    }
     Ok(())
 }
 
@@ -735,7 +752,13 @@ pub fn delete(id: &str) -> Result<bool, String> {
             let _ = set_pinned_in(&d, id, false);
         }
         persist_index(&d);
-        remove_fts_entry(&d, &path);
+        let index = search_index(&d);
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        index.sync_from_disk(&d);
+        index.skipped.remove(&path);
+        if index.entries.remove(&path).is_some() {
+            index.persist(&d);
+        }
     }
     res
 }
@@ -756,8 +779,11 @@ fn read_info(path: &Path) -> (Option<SavedInfo>, bool) {
             }
         }
     }
-    // Read whole and then gone through: much quicker for JSON than a piece at a time.
-    let Ok(bytes) = std::fs::read(path) else { return (None, false) };
+    read_header(path)
+}
+
+fn read_header(path: &Path) -> (Option<SavedInfo>, bool) {
+    let Some((stamp, bytes)) = read_stamped(path) else { return (None, false) };
     let info = serde_json::from_slice::<SavedHeader>(&bytes).ok().and_then(|s| {
         if !s.messages {
             return None;
@@ -779,37 +805,45 @@ pub fn list_all() -> Vec<SavedInfo> {
 pub fn list_all_in(d: &Path) -> Vec<SavedInfo> {
     sync_index_from_disk(d);
     let Ok(entries) = std::fs::read_dir(d) else { return Vec::new() };
-    let paths: Vec<PathBuf> = entries
+    let paths: Vec<_> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension().map(|x| x == "json").unwrap_or(false)
-                && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension()? != "json" || p.file_name()?.to_str().is_some_and(|n| n.starts_with('.')) {
+                return None;
+            }
+            Some((p, entry_stamp(&e)?))
         })
         .collect();
     let pinned_set = load_pinned_in(d);
-    let mut parsed_any = false;
     let mut out: Vec<SavedInfo> = Vec::with_capacity(paths.len());
-    for (info, parsed) in side_by_side(&paths, |p| read_info(p)) {
-        if parsed {
-            parsed_any = true;
+    let mut missing = Vec::new();
+    let mut dirty = false;
+    {
+        // The common case (no files changed) needs neither worker threads nor a lock per row.
+        let mut cache = META_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for (p, stamp) in &paths {
+            match cache.get(p) {
+                Some((seen, info)) if seen == stamp => out.extend(info.clone()),
+                _ => missing.push(p),
+            }
         }
-        if let Some(mut i) = info {
-            i.pinned = pinned_set.contains(&i.id);
-            out.push(i);
-        }
-    }
-    let mut pruned_cache = false;
-    if let Ok(mut cache) = META_CACHE.lock() {
         if cache.len() > paths.len().saturating_add(64) {
-            let live: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+            let live: HashSet<_> = paths.iter().map(|(p, _)| p).collect();
             let before = cache.len();
             cache.retain(|k, _| k.parent() != Some(d) || live.contains(k));
-            pruned_cache = cache.len() != before;
+            dirty = cache.len() != before;
         }
     }
-    if parsed_any || pruned_cache {
+    for (info, parsed) in side_by_side(&missing, |p| read_header(p)) {
+        dirty |= parsed;
+        out.extend(info);
+    }
+    if dirty {
         persist_index(d);
+    }
+    for i in &mut out {
+        i.pinned = pinned_set.contains(&i.id);
     }
     out.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     out
@@ -858,8 +892,9 @@ pub fn mend(messages: &mut Vec<Msg>) {
     });
 }
 
-/// Prunes at most once a minute, avoiding 300 stat syscalls on every mid-turn autosave.
-fn maybe_prune_in(d: &Path) {
+/// Prunes at most once a minute. Refresh the search index once for the whole save, not once
+/// per file removed.
+fn maybe_prune_in(d: &Path) -> bool {
     let should = LAST_PRUNE
         .lock()
         .map(|mut last| {
@@ -870,14 +905,12 @@ fn maybe_prune_in(d: &Path) {
             due
         })
         .unwrap_or(true);
-    if should {
-        prune_in(d);
-    }
+    should && prune_in(d)
 }
 
 /// Deletes the oldest unpinned session files beyond the limit (pinned sessions are always preserved).
-fn prune_in(d: &Path) {
-    let Ok(entries) = std::fs::read_dir(d) else { return };
+fn prune_in(d: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(d) else { return false };
     let pinned = load_pinned_in(d);
     let mut files: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
@@ -897,18 +930,22 @@ fn prune_in(d: &Path) {
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     if files.len() <= KEEP {
-        return;
+        return false;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut removed = false;
     for (_, path) in files.into_iter().skip(KEEP) {
+        if std::fs::remove_file(&path).is_err() {
+            continue;
+        }
         // A session's word-for-word record goes with it.
         remove_companions(&path);
-        let _ = std::fs::remove_file(&path);
         if let Ok(mut cache) = META_CACHE.lock() {
             cache.remove(&path);
         }
-        remove_fts_entry(d, &path);
+        removed = true;
     }
+    removed
 }
 
 /// A folder short enough for a list: the whole path when it fits in `room` characters, else its last two parts.
@@ -1030,9 +1067,24 @@ struct FtsDiskIndexRef<'a> {
 }
 
 const FTS_INDEX_VERSION: u32 = 2;
-/// Shared, not copied, with every search: an entry holds the count of every word of a conversation.
-static FTS_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<FtsEntry>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static FTS_STATE: LazyLock<Mutex<(Option<PathBuf>, Option<FileStamp>)>> = LazyLock::new(|| Mutex::new((None, None)));
+
+/// Only one refresh per folder, including when a foreground search meets a background save.
+/// Ranking uses a snapshot of Arcs and doesn't hold up the next refresh.
+#[derive(Default)]
+struct SearchIndex {
+    stamp: Option<FileStamp>,
+    dirty: bool,
+    entries: HashMap<PathBuf, Arc<FtsEntry>>,
+    // Scheduled runs and malformed files aren't part of the persistent search index. Remember
+    // checking them until the file changes. An I/O failure, on the other hand, must be retried.
+    skipped: HashMap<PathBuf, FileStamp>,
+}
+
+fn search_index(d: &Path) -> Arc<Mutex<SearchIndex>> {
+    static FOLDERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<SearchIndex>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut folders = FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    folders.entry(d.to_path_buf()).or_default().clone()
+}
 
 fn fts_index_path(d: &Path) -> PathBuf {
     d.join(".fts.idx")
@@ -1423,77 +1475,76 @@ fn build_fts_entry(
 }
 
 fn load_archived_messages(session_json: &Path) -> Vec<Msg> {
-    let arch = session_json.with_extension("history.jsonl");
+    read_archive(session_json).1
+}
+
+fn read_archive(session_json: &Path) -> (Option<FileStamp>, Vec<Msg>) {
     // The record may be 40 MB long; only its first lines are asked for.
-    let Ok(file) = std::fs::File::open(&arch) else {
-        return Vec::new();
+    let Ok(file) = std::fs::File::open(session_json.with_extension("history.jsonl")) else {
+        return (None, Vec::new());
     };
     use std::io::BufRead;
-    std::io::BufReader::with_capacity(64 * 1024, file)
-        .lines()
-        .take(400)
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str::<Msg>(&line).ok())
-        .collect()
-}
-
-fn sync_fts_from_disk(d: &Path) {
-    let idx = fts_index_path(d);
-    let disk_stamp = std::fs::metadata(&idx).ok().and_then(|m| file_stamp(&m));
-    let need_load = if let Ok(mut st) = FTS_STATE.lock() {
-        let dir_changed = st.0.as_deref() != Some(d);
-        let stamp_changed = disk_stamp.is_some() && st.1 != disk_stamp;
-        if !dir_changed && !stamp_changed {
-            false
-        } else {
-            *st = (Some(d.to_path_buf()), disk_stamp);
-            true
-        }
-    } else {
-        false
-    };
-    if !need_load {
-        return;
-    }
-    let loaded = std::fs::read(&idx)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<FtsDiskIndex>(&b).ok())
-        .filter(|i| i.version == FTS_INDEX_VERSION)
-        .map(|i| i.entries)
-        .unwrap_or_default();
-    if let Ok(mut cache) = FTS_CACHE.lock() {
-        cache.retain(|p, _| p.parent() != Some(d));
-        for (name, entry) in loaded {
-            cache.insert(d.join(name), Arc::new(entry));
+    let stamp = file.metadata().ok().and_then(|m| file_stamp(&m));
+    let mut messages = Vec::new();
+    for line in std::io::BufReader::with_capacity(64 * 1024, file).split(b'\n').take(400) {
+        // Don't mark a transient failure as a successful read of this version of the archive.
+        let Ok(line) = line else { return (None, messages) };
+        if let Ok(msg) = serde_json::from_slice(&line) {
+            messages.push(msg);
         }
     }
+    (stamp, messages)
 }
 
-fn persist_fts_index(d: &Path) {
-    let kept: Vec<(PathBuf, Arc<FtsEntry>)> = match FTS_CACHE.lock() {
-        Ok(cache) => cache.iter().filter(|(p, _)| p.parent() == Some(d)).map(|(p, e)| (p.clone(), Arc::clone(e))).collect(),
-        Err(_) => return,
-    };
-    let entries = kept.iter().filter_map(|(p, e)| Some((p.file_name()?.to_str()?, e.as_ref()))).collect();
-    let disk = FtsDiskIndexRef { version: FTS_INDEX_VERSION, entries };
-    let idx = fts_index_path(d);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = d.join(format!(".fts.{}.{}.tmp", std::process::id(), seq));
-    let Ok(bytes) = serde_json::to_vec(&disk) else { return };
-    if std::fs::write(&tmp, bytes).is_ok() {
+impl SearchIndex {
+    fn sync_from_disk(&mut self, d: &Path) {
+        let idx = fts_index_path(d);
+        let disk_stamp = std::fs::metadata(&idx).ok().and_then(|m| file_stamp(&m));
+        if disk_stamp == self.stamp {
+            return;
+        }
+        // If the cache was deleted or damaged, rebuild it from the revalidated entries.
+        self.dirty = true;
+        let Some((stamp, bytes)) = read_stamped(&idx) else { return };
+        let Ok(index) = serde_json::from_slice::<FtsDiskIndex>(&bytes) else { return };
+        if index.version != FTS_INDEX_VERSION {
+            return;
+        }
+        self.stamp = Some(stamp);
+        self.dirty = false;
+        self.entries = index.entries.into_iter().map(|(name, entry)| (d.join(name), Arc::new(entry))).collect();
+    }
+
+    fn persist(&mut self, d: &Path) {
+        use std::io::Write;
+        self.dirty = true; // A failed write should be retried, not treated as a fresh index.
+        let entries = self.entries.iter().filter_map(|(p, e)| Some((p.file_name()?.to_str()?, e.as_ref()))).collect();
+        let disk = FtsDiskIndexRef { version: FTS_INDEX_VERSION, entries };
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = d.join(format!(".fts.{}.{}.tmp", std::process::id(), seq));
+        // Stream to the temporary file rather than allocating another copy of the entire index.
+        let mut options = std::fs::File::options();
+        options.write(true).create_new(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        if std::fs::rename(&tmp, &idx).is_ok() {
-            if let Some(st) = std::fs::metadata(&idx).ok().and_then(|m| file_stamp(&m)) {
-                if let Ok(mut g) = FTS_STATE.lock() {
-                    *g = (Some(d.to_path_buf()), Some(st));
-                }
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let Ok(file) = options.open(&tmp) else { return };
+        let written = (|| -> std::io::Result<_> {
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, file);
+            serde_json::to_writer(&mut w, &disk).map_err(std::io::Error::other)?;
+            w.flush()?;
+            drop(w);
+            let stamp = file_stamp(&std::fs::metadata(&tmp)?);
+            std::fs::rename(&tmp, fts_index_path(d))?;
+            Ok(stamp)
+        })();
+        match written {
+            Ok(stamp) => {
+                self.stamp = stamp;
+                self.dirty = false;
             }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -1518,60 +1569,75 @@ fn fts_update_is_due(path: &Path) -> bool {
 /// through a long conversation takes a good part of a tenth of a second, and it is the session
 /// itself that saves, at the start of a turn: the user's message waited that long to be sent.
 fn refresh_fts_soon(d: &Path) {
-    let d = d.to_path_buf();
-    let _ = std::thread::Builder::new().name("search-index".into()).spawn(move || drop(load_or_refresh_fts_entries(&d)));
-}
-
-fn remove_fts_entry(d: &Path, path: &Path) {
-    let removed = FTS_CACHE.lock().ok().and_then(|mut c| c.remove(path)).is_some();
-    if removed {
-        persist_fts_index(d);
+    // One worker per folder. A save while it is reading requests one more pass, not another
+    // tree of workers reading the same conversations and racing to replace the same index.
+    static RUNNING: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(again) = running.get_mut(d) {
+        *again = true;
+        return;
+    }
+    let root = d.to_path_buf();
+    running.insert(root.clone(), false);
+    let start = std::thread::Builder::new().name("search-index".into()).spawn(move || loop {
+        drop(load_or_refresh_fts_entries(&root, || false));
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if running.get_mut(&root).is_some_and(std::mem::take) {
+            continue;
+        }
+        running.remove(&root);
+        break;
+    });
+    if start.is_err() {
+        running.remove(d); // A search still checks the files itself.
     }
 }
 
 /// Incrementally synchronizes `~/.lscode/sessions/.fts.idx` against files on disk, parsing only
 /// newly added or modified session files, and returns a snapshot of all indexed session entries.
-fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<Arc<FtsEntry>> {
-    sync_fts_from_disk(sessions_root);
+fn load_or_refresh_fts_entries(sessions_root: &Path, cancelled: impl Fn() -> bool) -> Vec<Arc<FtsEntry>> {
+    let index = search_index(sessions_root);
+    let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+    if cancelled() {
+        return Vec::new(); // A newer search arrived while we waited for another refresh.
+    }
+    index.sync_from_disk(sessions_root);
     let Ok(rd) = std::fs::read_dir(sessions_root) else {
         return Vec::new();
     };
-    let mut disk_files: HashMap<PathBuf, (FileStamp, Option<FileStamp>)> = HashMap::new();
+    // Both the session and its optional pre-compaction archive are in this listing. Do not
+    // open a path that usually doesn't exist for every conversation on every keystroke.
+    let mut disk_files = HashMap::new();
+    let mut archives = HashMap::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.starts_with('.') {
             continue;
         }
-        let Some(stamp) = entry.metadata().ok().and_then(|m| file_stamp(&m)) else { continue };
-        let arch_stamp = std::fs::metadata(p.with_extension("history.jsonl")).ok().and_then(|m| file_stamp(&m));
-        disk_files.insert(p, (stamp, arch_stamp));
+        if p.extension().is_some_and(|ext| ext == "json") {
+            if let Some(stamp) = entry_stamp(&entry) {
+                disk_files.insert(p, stamp);
+            }
+        } else if name.ends_with(".history.jsonl") && let Some(stamp) = entry_stamp(&entry) {
+            archives.insert(p.with_extension("").with_extension("json"), stamp);
+        }
     }
 
-    let mut to_index: Vec<(PathBuf, FileStamp, Option<FileStamp>)> = Vec::new();
-    let mut dirty = false;
-    if let Ok(mut cache) = FTS_CACHE.lock() {
-        let before = cache.len();
-        cache.retain(|p, _| p.parent() != Some(sessions_root) || disk_files.contains_key(p));
-        if cache.len() != before {
-            dirty = true;
-        }
-        for (p, (stamp, arch_stamp)) in &disk_files {
-            let (as0, as1, as2) = arch_stamp.unwrap_or((0, 0, 0));
-            let fresh = cache.get(p).is_some_and(|e| {
-                e.mtime_secs == stamp.0
-                    && e.mtime_nanos == stamp.1
-                    && e.len == stamp.2
-                    && e.arch_mtime_secs == as0
-                    && e.arch_mtime_nanos == as1
-                    && e.arch_len == as2
-            });
-            if !fresh {
-                to_index.push((p.clone(), *stamp, *arch_stamp));
-            }
+    // Drop stale matches *before* rebuilding: an invalid or unreadable replacement must not
+    // keep returning the contents of the old file.
+    let before = index.entries.len();
+    index.entries.retain(|p, e| {
+        disk_files.get(p) == Some(&(e.mtime_secs, e.mtime_nanos, e.len))
+            && archives.get(p).copied().unwrap_or_default() == (e.arch_mtime_secs, e.arch_mtime_nanos, e.arch_len)
+    });
+    index.dirty |= before != index.entries.len();
+    index.skipped.retain(|p, stamp| disk_files.get(p) == Some(stamp));
+    let mut to_index = Vec::new();
+    for p in disk_files.into_keys() {
+        if !index.entries.contains_key(&p) && !index.skipped.contains_key(&p) {
+            let has_archive = archives.contains_key(&p);
+            to_index.push((p, has_archive));
         }
     }
 
@@ -1593,16 +1659,15 @@ fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<Arc<FtsEntry>> {
         messages: Vec<Msg>,
     }
 
-    if !to_index.is_empty() {
-        let newly_built: Vec<(PathBuf, FtsEntry)> = side_by_side(&to_index, |(p, stamp, arch_stamp)| {
-            let doc = std::fs::read(p).ok().and_then(|raw| serde_json::from_slice::<IndexDoc>(&raw).ok())?;
-            if is_scheduled(&doc.id) {
-                return None;
-            }
-            let archived = if arch_stamp.is_some() { load_archived_messages(p) } else { Vec::new() };
-            let entry = build_fts_entry(
-                *stamp,
-                *arch_stamp,
+    let built = side_by_side(&to_index, |(p, has_archive)| {
+        let (stamp, raw) = read_stamped(p)?;
+        let doc = serde_json::from_slice::<IndexDoc>(&raw).ok().filter(|doc| !is_scheduled(&doc.id));
+        drop(raw);
+        let entry = doc.map(|doc| {
+            let (arch_stamp, archived) = if *has_archive { read_archive(p) } else { (None, Vec::new()) };
+            Arc::new(build_fts_entry(
+                stamp,
+                arch_stamp,
                 &doc.id,
                 &doc.cwd,
                 &doc.title,
@@ -1613,30 +1678,23 @@ fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<Arc<FtsEntry>> {
                 &doc.ledger.commands,
                 &doc.messages,
                 &archived,
-            );
-            Some((p.clone(), entry))
-        })
-        .into_iter()
-        .flatten()
-        .collect();
-        if !newly_built.is_empty() {
-            if let Ok(mut cache) = FTS_CACHE.lock() {
-                for (p, e) in newly_built {
-                    cache.insert(p, Arc::new(e));
-                }
-            }
-            dirty = true;
+            ))
+        });
+        Some((stamp, entry))
+    });
+    for ((p, _), result) in to_index.into_iter().zip(built) {
+        let Some((stamp, entry)) = result else { continue };
+        if let Some(entry) = entry {
+            index.entries.insert(p, entry);
+            index.dirty = true;
+        } else {
+            index.skipped.insert(p, stamp);
         }
     }
-    if dirty {
-        persist_fts_index(sessions_root);
+    if index.dirty {
+        index.persist(sessions_root);
     }
-
-    FTS_CACHE
-        .lock()
-        .ok()
-        .map(|c| c.iter().filter(|(p, _)| p.parent() == Some(sessions_root)).map(|(_, e)| Arc::clone(e)).collect())
-        .unwrap_or_default()
+    index.entries.values().cloned().collect()
 }
 
 fn entry_weighted_tf(entry: &FtsEntry, term: &str, role_filter: Option<&str>) -> f64 {
@@ -1698,75 +1756,61 @@ pub fn search_bm25_in(sessions_root: &Path, query: &str, cwd_filter: Option<&Pat
 }
 
 pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) -> Vec<SessionSearchHit> {
+    search_until_cancelled(sessions_root, q, || false)
+}
+
+/// The refresh is shared by all searches. Once started, finish it for the next query, but
+/// don't rescan the directory or keep scoring thousands of documents for an obsolete one.
+pub(crate) fn search_until_cancelled(sessions_root: &Path, q: &SessionSearchQuery, cancelled: impl Fn() -> bool) -> Vec<SessionSearchHit> {
     let has_filters = q.file_filter.is_some()
         || q.project_filter.is_some()
         || q.model_filter.is_some()
         || q.after_epoch.is_some()
         || q.before_epoch.is_some();
-    if q.terms.is_empty() && q.phrases.is_empty() && !has_filters {
+    if q.limit == 0 || (q.terms.is_empty() && q.phrases.is_empty() && !has_filters) {
         return Vec::new();
     }
-    let all_entries = load_or_refresh_fts_entries(sessions_root);
+    let all_entries = load_or_refresh_fts_entries(sessions_root, &cancelled);
     if all_entries.is_empty() {
         return Vec::new();
     }
 
     // Each candidate with the weight of every query term in it, worked out once per conversation.
-    let mut candidates: Vec<(&FtsEntry, Vec<f64>)> = Vec::new();
-    let mut df: HashMap<&str, usize> = HashMap::new();
+    let compact_q = compact_alnum(&q.raw);
+    let mut candidates = Vec::new();
+    let mut df = vec![0usize; q.terms.len()];
     let mut total_docs = 0usize;
     let mut total_len = 0u64;
 
     for e in &all_entries {
-        if let Some(after) = q.after_epoch {
-            if e.updated < after {
-                continue;
-            }
+        if cancelled() {
+            return Vec::new();
         }
-        if let Some(before) = q.before_epoch {
-            if e.updated > before {
-                continue;
-            }
-        }
-        if let Some(ref folder) = q.cwd_filter {
-            if !same_folder(&e.cwd, folder) {
-                continue;
-            }
-        }
-        if let Some(ref proj) = q.project_filter {
-            if !e.cwd.to_ascii_lowercase().contains(proj) {
-                continue;
-            }
-        }
-        if let Some(ref model_q) = q.model_filter {
-            if !e.model.to_ascii_lowercase().contains(model_q) {
-                continue;
-            }
-        }
-        if let Some(ref file_q) = q.file_filter {
-            if !e.files.iter().any(|f| f.to_ascii_lowercase().contains(file_q)) {
-                continue;
-            }
-        }
-        if q.exclude.iter().any(|ex| entry_has_any_term(e, ex)) {
+        if q.after_epoch.is_some_and(|after| e.updated < after)
+            || q.before_epoch.is_some_and(|before| e.updated > before)
+            || q.cwd_filter.as_ref().is_some_and(|folder| !same_folder(&e.cwd, folder))
+            || q.project_filter.as_ref().is_some_and(|proj| !e.cwd.to_ascii_lowercase().contains(proj))
+            || q.model_filter.as_ref().is_some_and(|model| !e.model.to_ascii_lowercase().contains(model))
+            || q.file_filter.as_ref().is_some_and(|file| !e.files.iter().any(|f| f.to_ascii_lowercase().contains(file)))
+            || q.exclude.iter().any(|ex| entry_has_any_term(e, ex))
+        {
             continue;
         }
         total_docs += 1;
         total_len += e.doc_len as u64;
 
         let tfs: Vec<f64> = q.terms.iter().map(|t| entry_term_tf(e, t, q.role_filter.as_deref())).collect();
-        let compact_q = compact_alnum(&q.raw);
         let compact_title_hit = compact_q.len() >= 4 && compact_alnum(&e.title).contains(&compact_q);
         let matches_terms = q.terms.is_empty() || tfs.iter().any(|f| *f > 0.0) || compact_title_hit;
         if !matches_terms {
             continue;
         }
-        for (t, f) in q.terms.iter().zip(&tfs) {
+        for (count, f) in df.iter_mut().zip(&tfs) {
             if *f > 0.0 {
-                *df.entry(t.as_str()).or_insert(0) += 1;
+                *count += 1;
             }
         }
-        candidates.push((e, tfs));
+        candidates.push((e.as_ref(), tfs, compact_title_hit));
     }
 
     if candidates.is_empty() {
@@ -1774,6 +1818,10 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
     }
 
     let n_docs = total_docs.max(candidates.len()) as f64;
+    let idfs: Vec<_> = df.into_iter().map(|count| {
+        let freq = count as f64;
+        ((n_docs - freq + 0.5) / (freq + 0.5) + 1.0).ln()
+    }).collect();
     let avg_dl = (total_len as f64 / n_docs).max(1.0);
     let k1 = 1.5;
     let b = 0.75;
@@ -1787,39 +1835,52 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
         .filter(|w| w.len() >= 2)
         .collect();
 
-    let mut scored: Vec<SessionSearchHit> = candidates
-        .into_iter()
-        .map(|(e, tfs)| {
-            let mut score = if q.terms.is_empty() { 1.0 } else { 0.0 };
-            let mut matched_terms = Vec::new();
-            for (term, &f) in q.terms.iter().zip(&tfs) {
-                if f <= 0.0 {
-                    continue;
-                }
-                matched_terms.push(term.clone());
-                let doc_freq = *df.get(term.as_str()).unwrap_or(&0) as f64;
-                let idf = ((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+    // Rank every candidate, but only copy strings and extract file matches and excerpts for
+    // those actually returned. A common word can occur in nearly every saved conversation.
+    type Ranked<'a> = (&'a FtsEntry, f64, Vec<f64>);
+    let mut ranked = Vec::with_capacity(candidates.len());
+    for (e, tfs, compact_title_hit) in candidates {
+        if cancelled() {
+            return Vec::new();
+        }
+        let mut score = if q.terms.is_empty() { 1.0 } else { 0.0 };
+        let mut matches = 0;
+        for (&idf, &f) in idfs.iter().zip(&tfs) {
+            if f > 0.0 {
+                matches += 1;
                 score += idf * (((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * (e.doc_len as f64 / avg_dl)))) + delta);
             }
-            // Multi-term coverage boost so sessions matching ALL query terms beat single-term spam.
-            if q.terms.len() > 1 && matched_terms.len() == q.terms.len() {
-                score *= 1.35;
-            }
-            // Exact phrase boost (also catches spacing/casing variants like "less strict" vs "LessStrict").
-            let title_low = e.title.to_lowercase();
-            let compact_q = compact_alnum(&q.raw);
-            let compact_title_hit = compact_q.len() >= 4 && compact_alnum(&e.title).contains(&compact_q);
-            let phrase_hit = compact_title_hit
-                || q.phrases.iter().any(|ph| {
-                    title_low.contains(ph) || e.snippets.iter().any(|s| s.text.to_lowercase().contains(ph))
-                });
-            if phrase_hit {
-                score = (score + if compact_title_hit { 6.0 } else { 0.0 }) * 1.45;
-            }
-            // Mild recency boost (up to +15% within 7 days)
-            let age_days = now_ts.saturating_sub(e.updated) as f64 / 86_400.0;
-            score *= 1.0 + 0.15 / (1.0 + age_days / 7.0);
+        }
+        // Multi-term coverage boost so sessions matching ALL query terms beat single-term spam.
+        if q.terms.len() > 1 && matches == q.terms.len() {
+            score *= 1.35;
+        }
+        // Exact phrase boost (also catches spacing/casing variants like "less strict" vs "LessStrict").
+        let contains_phrase = |s: &str| {
+            let lower = s.to_lowercase();
+            q.phrases.iter().any(|ph| lower.contains(ph))
+        };
+        if compact_title_hit || (!q.phrases.is_empty() && (contains_phrase(&e.title) || e.snippets.iter().any(|s| contains_phrase(&s.text)))) {
+            score = (score + if compact_title_hit { 6.0 } else { 0.0 }) * 1.45;
+        }
+        // Mild recency boost (up to +15% within 7 days)
+        let age_days = now_ts.saturating_sub(e.updated) as f64 / 86_400.0;
+        score *= 1.0 + 0.15 / (1.0 + age_days / 7.0);
+        ranked.push((e, (score * 1000.0).round() / 1000.0, tfs));
+    }
+    let order = |(a, sa, _): &Ranked<'_>, (b, sb, _): &Ranked<'_>| {
+        sb.total_cmp(sa).then_with(|| b.updated.cmp(&a.updated)).then_with(|| a.id.cmp(&b.id))
+    };
+    if ranked.len() > q.limit {
+        ranked.select_nth_unstable_by(q.limit, order);
+        ranked.truncate(q.limit);
+    }
+    ranked.sort_unstable_by(order);
 
+    ranked
+        .into_iter()
+        .map(|(e, score, tfs)| {
+            let matched_terms = q.terms.iter().zip(tfs).filter(|(_, tf)| *tf > 0.0).map(|(t, _)| t.clone()).collect();
             let matched_files: Vec<String> = e
                 .files
                 .iter()
@@ -1835,10 +1896,8 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
 
             let mut snippets = Vec::new();
             for sn in &e.snippets {
-                if let Some(ref rf) = q.role_filter {
-                    if !sn.role.eq_ignore_ascii_case(rf) {
-                        continue;
-                    }
+                if q.role_filter.as_ref().is_some_and(|rf| !sn.role.eq_ignore_ascii_case(rf)) {
+                    continue;
                 }
                 let hit = q
                     .phrases
@@ -1846,40 +1905,32 @@ pub fn search_sessions_advanced(sessions_root: &Path, q: &SessionSearchQuery) ->
                     .find_map(|ph| extract_snippet(&sn.text, ph))
                     .or_else(|| raw_words.iter().find_map(|w| extract_snippet(&sn.text, w)))
                     .or_else(|| q.terms.iter().find_map(|t| extract_snippet(&sn.text, t)));
-                if let Some(excerpt) = hit {
-                    if !snippets.contains(&excerpt) {
-                        snippets.push(excerpt);
-                        if snippets.len() >= 2 {
-                            break;
-                        }
+                if let Some(excerpt) = hit && !snippets.contains(&excerpt) {
+                    snippets.push(excerpt);
+                    if snippets.len() >= 2 {
+                        break;
                     }
                 }
             }
             if snippets.is_empty() && !matched_files.is_empty() {
                 snippets.push(format!("Files: {}", matched_files.join(", ")));
             }
-            if snippets.is_empty() {
-                if let Some(first) = e.snippets.first() {
-                    snippets.push(crate::tools::clip(&first.text, 180));
-                }
+            if snippets.is_empty() && let Some(first) = e.snippets.first() {
+                snippets.push(crate::tools::clip(&first.text, 180));
             }
             SessionSearchHit {
                 id: e.id.clone(),
                 title: e.title.clone(),
                 cwd: e.cwd.clone(),
                 updated: e.updated,
-                score: (score * 1000.0).round() / 1000.0,
+                score,
                 snippets,
                 model: e.model.clone(),
                 matched_files,
                 matched_terms,
             }
         })
-        .collect();
-
-    scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.updated.cmp(&a.updated)));
-    scored.truncate(q.limit);
-    scored
+        .collect()
 }
 
 /// Reads a compact, secret-redacted excerpt from a specific past session by ID (for `session_search` drill-down).
@@ -2085,21 +2136,42 @@ pub fn compute_stats_in(sessions_root: &Path, days: Option<u64>) -> UsageStats {
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(stamp) = entry.metadata().ok().and_then(|m| file_stamp(&m)) else { continue };
+        let Some(stamp) = entry_stamp(&entry) else { continue };
         // A file that was not written since then holds nothing from since then.
         if cutoff.is_none_or(|c| stamp.0 >= c) {
             files.push((p, stamp));
         }
     }
-    let rows = side_by_side(&files, |(p, stamp)| {
-        if let Some((_, row)) = USAGE_ROWS.lock().ok()?.get(p).filter(|(seen, _)| seen == stamp) {
-            return row.clone();
+    let mut rows = vec![None; files.len()];
+    let mut missing = Vec::new();
+    {
+        let mut cache = USAGE_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, (p, stamp)) in files.iter().enumerate() {
+            match cache.get(p) {
+                Some((seen, row)) if seen == stamp => rows[i] = row.clone(),
+                _ => missing.push((i, p)),
+            }
         }
-        let doc = std::fs::read(p).ok().and_then(|raw| serde_json::from_slice::<StatDoc>(&raw).ok()).filter(|d| !is_scheduled(&d.id));
+        if cutoff.is_none() && cache.len() > files.len() {
+            let live: HashSet<_> = files.iter().map(|(p, _)| p).collect();
+            cache.retain(|p, _| p.parent() != Some(sessions_root) || live.contains(p));
+        }
+    }
+    let parsed = side_by_side(&missing, |(_, p)| {
+        let (stamp, raw) = read_stamped(p)?;
+        let doc = serde_json::from_slice::<StatDoc>(&raw).ok().filter(|d| !is_scheduled(&d.id));
         let row = doc.map(|d| Arc::new(UsageRow { cwd: d.cwd, updated: d.updated, model: d.model, turns: d.messages, totals: d.totals }));
-        USAGE_ROWS.lock().ok()?.insert(p.clone(), (*stamp, row.clone()));
-        row
+        Some((stamp, row))
     });
+    if !missing.is_empty() {
+        let mut cache = USAGE_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        for ((i, p), result) in missing.into_iter().zip(parsed) {
+            if let Some((stamp, row)) = result {
+                rows[i] = row.clone();
+                cache.insert(p.clone(), (stamp, row));
+            }
+        }
+    }
 
     for doc in rows.into_iter().flatten() {
         if cutoff.is_some_and(|c| doc.updated < c) {
@@ -3091,6 +3163,81 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_revalidates_the_session_and_its_archive_and_repairs_a_broken_index() {
+        let root = std::env::temp_dir().join(format!("lscode-revalidate-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("s_1.json");
+        let archive = path.with_extension("history.jsonl");
+        let put = |id, word| std::fs::write(&path, serde_json::to_vec(&saved(id, "m", 1, &[word])).unwrap()).unwrap();
+        let hits = |word| search_bm25_in(&root, word, None, 5, None).len();
+        let disk = || serde_json::from_slice::<FtsDiskIndex>(&std::fs::read(fts_index_path(&root)).unwrap()).unwrap();
+        assert_eq!(hits("walrus"), 0);
+        put("s_1", "walrus");
+        assert_eq!(hits("walrus"), 1);
+        assert_eq!(hits("gazelle"), 0);
+        std::fs::write(&archive, b"not JSON\n{\"role\":\"user\",\"content\":\"gazelle\"}\n").unwrap();
+        assert_eq!(hits("gazelle"), 1);
+        std::fs::write(&archive, br#"{"role":"assistant","content":"rhinoceros"}"#).unwrap();
+        assert_eq!(hits("gazelle"), 0);
+        assert_eq!(hits("rhinoceros"), 1);
+        std::fs::remove_file(&archive).unwrap();
+        assert_eq!(hits("rhinoceros"), 0);
+
+        // A broken or scheduled replacement must not keep the old entry alive. Skipping
+        // unreadable JSON is only valid until the file changes again.
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(hits("walrus"), 0);
+        assert!(disk().entries.is_empty());
+        assert!(list_all_in(&root).is_empty());
+        assert_eq!(compute_stats_in(&root, None).sessions, 0);
+        put("s_sched_1", "walrus");
+        assert_eq!(hits("walrus"), 0);
+        put("s_1", "elephant");
+        assert_eq!(hits("elephant"), 1);
+        assert_eq!(list_all_in(&root).len(), 1);
+        assert_eq!(compute_stats_in(&root, None).sessions, 1);
+        std::fs::write(fts_index_path(&root), b"invalid").unwrap();
+        assert_eq!(hits("elephant"), 1);
+        assert_eq!(disk().entries.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(hits("elephant"), 0);
+        assert!(disk().entries.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_short_page_of_results_is_the_start_of_the_full_ranking() {
+        let root = std::env::temp_dir().join(format!("lscode-top-search-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        for n in 0..40 {
+            let id = format!("s_{n:02}");
+            let text = "Review café changes. ".repeat(n % 4 + 1);
+            let doc = saved(&id, "m", 100 + (n % 3) as u64, &[&text]);
+            std::fs::write(file_in(&root, &id), serde_json::to_vec(&doc).unwrap()).unwrap();
+        }
+        let mut q = parse_session_query("\"café changes\" role:user", None, 50, None);
+        assert!(search_until_cancelled(&root, &q, || true).is_empty());
+        assert!(!fts_index_path(&root).exists(), "an obsolete search should not start indexing");
+        let all = search_sessions_advanced(&root, &q);
+        assert_eq!(all.len(), 40);
+        assert!(all.iter().all(|h| h.matched_terms == q.terms && !h.snippets.is_empty()));
+        let stamp = std::fs::metadata(fts_index_path(&root)).unwrap().modified().unwrap();
+        for n in [0, 1, 5, 20, 39, 40, 41] {
+            q.limit = n;
+            let page = search_sessions_advanced(&root, &q);
+            assert_eq!(serde_json::to_value(page).unwrap(), serde_json::to_value(&all[..n.min(all.len())]).unwrap());
+        }
+        let calls = std::cell::Cell::new(0);
+        assert!(search_until_cancelled(&root, &q, || {
+            calls.set(calls.get() + 1);
+            calls.get() == 5
+        }).is_empty());
+        assert_eq!(calls.get(), 5, "stopped while scoring");
+        assert_eq!(stamp, std::fs::metadata(fts_index_path(&root)).unwrap().modified().unwrap(), "no rewrite of a fresh index");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Starting a program copies every open file into the new process for a moment, and a lock with it.

@@ -43,7 +43,7 @@ function rankOf(id, updated, busy) {
 const busyNow = (id) => (S.state && S.state.session === id && S.busy) || !!liveOf(id);
 function newestFirst(list) {
   const rank = new Map(list.map((x) => [x.id, rankOf(x.id, x.updated, busyNow(x.id))]));
-  return [...list].sort((a, b) => rank.get(b.id) - rank.get(a.id) || b.updated - a.updated || a.id.localeCompare(b.id));
+  return [...list].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || rank.get(b.id) - rank.get(a.id) || b.updated - a.updated || a.id.localeCompare(b.id));
 }
 // When each project was last opened in this window: opening one is using it.
 S.openedAt = new Map();
@@ -89,7 +89,7 @@ function listItems() {
   const find = $("find").value.trim().toLowerCase();
   const current = S.state ? S.state.session : "";
   const fits = (title, cwd) => !find || (title || "").toLowerCase().includes(find) || nameOf(cwd).toLowerCase().includes(find);
-  const known = new Set(S.sessions.map((s) => s.id));
+  const known = new Map(S.sessions.map((s) => [s.id, s]));
   const items = [];
   // The conversation on screen, while it is new and so not saved yet. One that is being left for
   // another is not shown as open any more.
@@ -102,15 +102,14 @@ function listItems() {
     if (known.has(r.saved) || (r.saved && r.saved === current) || !fits(r.title, r.cwd)) continue;
     items.push({ key: `run:${r.id}`, title: r.title, cwd: r.cwd, live: r, state: r.waiting ? "waiting" : "working" });
   }
-  const ordered = newestFirst(S.sessions);
-  const pinnedList = ordered.filter((s) => s.pinned);
-  const regularList = ordered.filter((s) => !s.pinned);
-  for (const s of [...pinnedList, ...regularList]) {
+  for (const s of newestFirst(S.sessions)) {
     if (!fits(s.title, s.cwd)) continue;
     const isCurrent = s.id === current;
     const live = isCurrent ? null : liveOf(s.id);
     const state = isCurrent ? (S.busy ? (S.question || S.permission ? "waiting" : "working") : "idle") : live ? (live.waiting ? "waiting" : "working") : "idle";
-    items.push({ key: s.id, saved: s, pinned: !!s.pinned, title: s.title, cwd: s.cwd, current: isCurrent, live, state, when: ago(s.updated), canDelete: !isCurrent && !live });
+    const parent = known.get(s.parent_session);
+    const fork = !s.parent_session ? "" : parent?.title ? `Forked from "${parent.title}"` : `Forked from ${s.parent_session}`;
+    items.push({ key: s.id, saved: s, pinned: !!s.pinned, title: s.title, cwd: s.cwd, current: isCurrent, live, state, when: ago(s.updated), canDelete: !isCurrent && !live, fork });
   }
   // The row the user has just chosen is the open one from the click on, before the program answers.
   if (S.opening && S.opening.key) for (const it of items) { it.current = it.key === S.opening.key; if (it.current) it.canDelete = false; }
@@ -190,17 +189,19 @@ function makeRow(key) {
 // Writes only what changed, so nothing that is in motion starts again.
 const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
 function fillRow(row, it) {
+  // Clicks must use the latest saved/live objects even when nothing visible changed. Compare
+  // the displayed values, not those objects: a pin can also change in place between polls.
+  const prev = row.item;
   row.item = it;
+  if (prev && prev.title === it.title && prev.cwd === it.cwd && prev.current === it.current &&
+      prev.state === it.state && prev.when === it.when && prev.pinned === it.pinned &&
+      prev.canDelete === it.canDelete && prev.fork === it.fork && !!prev.saved === !!it.saved) return;
   const p = row.parts;
   const title = it.title || "(no title)";
   setText(p.t, title);
   setText(p.when, WHEN[it.state] || it.when || "");
-  const parentId = it.saved && it.saved.parent_session ? String(it.saved.parent_session) : "";
-  p.fork.hidden = !parentId;
-  if (parentId) {
-    const parent = (S.sessions || []).find((s) => s.id === parentId);
-    p.fork.title = parent && parent.title ? `Forked from "${parent.title}"` : `Forked from ${parentId}`;
-  }
+  p.fork.hidden = !it.fork;
+  if (it.fork) p.fork.title = it.fork;
   const project = nameOf(it.cwd) || "";
   setText(p.pname, project);
   const letter = project.slice(0, 1).toUpperCase();
@@ -262,11 +263,11 @@ function drawList() {
     if (keys.has(k)) continue;
     Rows.delete(k);
     const h = moving && n.isConnected && !n.hidden ? n.offsetHeight : 0;
-    if (h && inView(was.get(k), h)) leaving.push([n, h]);
-    else n.remove();
+    leaving.push([n, h && inView(was.get(k), h) ? h : 0]);
   }
   // Batch offsetHeight reads above before mutating classes/animations to avoid layout thrashing.
   for (const [n, h] of leaving) {
+    if (!h) { n.remove(); continue; }
     n.classList.add("going");
     const a = n.animate([{ height: `${h}px`, opacity: 1 }, { height: "0px", opacity: 0 }], { duration: 170, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
     a.onfinish = a.oncancel = () => n.remove();
@@ -315,8 +316,10 @@ function drawList() {
 function drawWhere(list) {
   const here = keyOf(nowCwd());
   const fresh = isNew();
-  $("where-name").textContent = nameOf(nowCwd()) || "Choose a folder";
-  $("where").querySelector(".select-btn").title = `${nowCwd()}\n${fresh ? "Choose the folder this conversation works in" : "This conversation works in this folder. Choose another to start a new conversation there."}`;
+  setText($("where-name"), nameOf(nowCwd()) || "Choose a folder");
+  const button = $("where").querySelector(".select-btn");
+  const title = `${nowCwd()}\n${fresh ? "Choose the folder this conversation works in" : "This conversation works in this folder. Choose another to start a new conversation there."}`;
+  if (button.title !== title) button.title = title;
   const menu = $("where").querySelector(".menu");
   const projects = (list || projectList()).slice(0, 12);
   const whereSig = JSON.stringify([here, fresh, projects.map((p) => [p.key, p.cwd])]);
@@ -386,6 +389,6 @@ setInterval(() => {
     const it = row.item;
     if (!it || it.state !== "idle" || !it.saved || !it.saved.updated) continue;
     const text = ago(it.saved.updated);
-    if (row.parts && row.parts.when.textContent !== text) row.parts.when.textContent = text;
+    if (it.when !== text) fillRow(row, { ...it, when: text });
   }
 }, 30000);

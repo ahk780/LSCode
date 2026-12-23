@@ -7,19 +7,15 @@
 //! user is asked about, waits until the ones that only read are done, and runs alone, in the order
 //! it came.
 
-use std::collections::VecDeque;
-
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use super::*;
-use crate::sub_bridge::{BridgeCall, BridgeHandle, BridgeImage, BridgeReply};
+use crate::sub_bridge::{BridgeCall, BridgeHandle, BridgeImage, BridgeReply, MAX_CONCURRENT_READS};
 use crate::subscriptions::SubEvent;
 
-/// How many calls that only read run at once, at the most.
-const MOST: usize = 12;
 /// How long to wait for the next of several subagents sent together, where they have to be counted first.
 const TOGETHER: Duration = Duration::from_millis(150);
 /// How long subagents that were told to stop are given to say what they used.
@@ -32,10 +28,17 @@ pub(super) struct Finished {
     result: Research,
 }
 
+/// Read futures borrow the engine. Answer immediately and apply accounting once those
+/// borrows end. No need to keep the contents of successful replies.
+pub(super) struct Receipt {
+    error: Option<String>,
+    usages: Vec<Usage>,
+}
+
 /// What is under way for a program besides the call being looked at.
 pub(super) struct UnderWay {
-    /// Calls that came in while others ran and have to wait for those to end.
-    pub waiting: VecDeque<BridgeCall>,
+    /// Stop reading the channel at the first call that needs to wait.
+    pub waiting: Option<BridgeCall>,
     /// Research subagents at work. They end with the program that asked for them.
     pub helpers: JoinSet<Finished>,
     /// What the subagents say they are doing: which one, and what.
@@ -48,13 +51,17 @@ pub(super) struct UnderWay {
 impl UnderWay {
     pub(super) fn new(slots: Arc<Semaphore>, cancel: &CancellationToken) -> Self {
         let (tell, news) = mpsc::unbounded_channel();
-        Self { waiting: VecDeque::new(), helpers: JoinSet::new(), news, tell, slots, stop: cancel.child_token() }
+        Self { waiting: None, helpers: JoinSet::new(), news, tell, slots, stop: cancel.child_token() }
+    }
+
+    pub(super) fn can_receive(&self) -> bool {
+        !self.stop.is_cancelled() && (self.helpers.is_empty() || (self.waiting.is_none() && self.helpers.len() < MAX_CONCURRENT_READS))
     }
 }
 
 /// The next call to look at: one that was held back first, then what the program sends.
-pub(super) async fn next(waiting: &mut VecDeque<BridgeCall>, bridge: Option<&mut BridgeHandle>) -> Option<BridgeCall> {
-    if let Some(call) = waiting.pop_front() {
+pub(super) async fn next(waiting: &mut Option<BridgeCall>, bridge: Option<&mut BridgeHandle>) -> Option<BridgeCall> {
+    if let Some(call) = waiting.take() {
         return Some(call);
     }
     match bridge {
@@ -78,13 +85,12 @@ impl Engine {
     pub(super) fn runs_beside(&self, call: &BridgeCall) -> bool {
         self.collab_active.is_none()
             && self.plugins.active_count() == 0
-            && !self.settings.tools_deny.iter().any(|d| d.eq_ignore_ascii_case(&call.name))
             && self.reads_without_asking(&call.name, &call.arguments)
     }
 
     /// Whether this call is run by [`start_helpers`](Self::start_helpers).
     pub(super) fn is_helper(&self, call: &BridgeCall) -> bool {
-        call.name == "task" && self.collab_active.is_none()
+        call.name == "task" && self.collab_active.is_none() && self.tool_exclusion(&call.name).is_none()
     }
 
     /// Runs calls that only read side by side: `first`, and those like it that come in meanwhile.
@@ -93,13 +99,13 @@ impl Engine {
     pub(super) async fn run_beside(
         &self,
         first: BridgeCall,
-        calls: &mut mpsc::UnboundedReceiver<BridgeCall>,
+        calls: &mut mpsc::Receiver<BridgeCall>,
         under_way: &mut UnderWay,
         seq: &mut usize,
         said: &mut mpsc::UnboundedReceiver<SubEvent>,
         show: &mut (dyn FnMut(SubEvent) + Send),
         cancel: &CancellationToken,
-    ) -> Vec<(bool, String)> {
+    ) -> Vec<Receipt> {
         let ctx = ToolContext { cwd: self.cwd.clone(), api: self.api.clone(), cancel: cancel.clone(), jobs: self.jobs.clone(), proxy: self.settings.proxy_mode, progress: None };
         let ctx = &ctx;
         let run = |call: BridgeCall, id: String| async move {
@@ -114,20 +120,30 @@ impl Engine {
         while !running.is_empty() {
             tokio::select! {
                 Some((reply, out, images)) = running.next() => {
-                    went.push((out.ok, tools::clip(&out.content, 200)));
+                    went.push(Receipt { error: (!out.ok).then(|| tools::clip(&out.content, 200)), usages: Vec::new() });
                     let images = images.iter().filter_map(|(_, data)| BridgeImage::from_data_url(data)).collect();
                     let _ = reply.send(BridgeReply { ok: out.ok, content: crate::secrets::guard(out.content, !self.settings.secrets_hidden), images });
                 }
-                // Once one has to wait, those after it wait behind it, so everything keeps its order.
-                Some(mut call) = calls.recv(), if under_way.waiting.is_empty() && running.len() < MOST => {
+                // A fast helper's answer and progress must not wait behind a slow lookup.
+                Some(done) = under_way.helpers.join_next(), if !under_way.helpers.is_empty() => {
+                    if let Ok(done) = done {
+                        went.push(self.send_report(done));
+                    }
+                }
+                Some((id, text)) = under_way.news.recv() => self.emit(Event::ToolProgress { id, text }),
+                // Periodically return to the outer loop to settle usage, pump commands and save.
+                Some(mut call) = calls.recv(), if !cancel.is_cancelled() && under_way.waiting.is_none()
+                    && running.len() + under_way.helpers.len() < MAX_CONCURRENT_READS && went.len() < MAX_CONCURRENT_READS => {
                     tools::usual_argument_names(&call.name, &mut call.arguments);
                     if self.runs_beside(&call) {
                         *seq += 1;
                         running.push(run(call, format!("sub-bridge-{seq}")));
                     } else if self.is_helper(&call) && self.budget_usd.is_none() {
-                        self.start_helper(call, None, under_way, seq);
+                        if let Err(receipt) = self.start_helper(call, None, under_way, seq) {
+                            went.push(receipt);
+                        }
                     } else {
-                        under_way.waiting.push_back(call);
+                        under_way.waiting = Some(call);
                     }
                 }
                 Some(ev) = said.recv() => show(ev),
@@ -138,53 +154,82 @@ impl Engine {
 
     /// Starts the research subagents a program sent together. With a limit on what the task may
     /// spend they share what is left of it, so they are all counted before the first one starts.
-    pub(super) async fn start_helpers(&self, first: BridgeCall, calls: &mut mpsc::UnboundedReceiver<BridgeCall>, under_way: &mut UnderWay, seq: &mut usize) {
+    pub(super) async fn start_helpers(&mut self, first: BridgeCall, calls: &mut mpsc::Receiver<BridgeCall>, under_way: &mut UnderWay, seq: &mut usize) {
         let mut together = vec![first];
         let left = match self.budget_usd {
             None => None,
             Some(budget) => {
-                while let Ok(Some(call)) = tokio::time::timeout(TOGETHER, calls.recv()).await {
-                    if self.is_helper(&call) && under_way.waiting.is_empty() {
-                        together.push(call);
-                    } else {
-                        under_way.waiting.push_back(call);
+                let until = tokio::time::Instant::now() + TOGETHER;
+                while together.len() < MAX_CONCURRENT_READS && !self.over_budget() {
+                    let mut call = tokio::select! {
+                        _ = under_way.stop.cancelled() => return,
+                        result = tokio::time::timeout_at(until, calls.recv()) => match result {
+                            Ok(Some(call)) => call,
+                            _ => break,
+                        },
+                    };
+                    if !self.is_helper(&call) {
+                        under_way.waiting = Some(call);
+                        break;
                     }
+                    tools::usual_argument_names(&call.name, &mut call.arguments);
+                    together.push(call);
                 }
-                Some(((budget - self.totals.task_usd) / together.len() as f64).max(0.01))
+                Some((budget - self.totals.task_usd).max(0.0) / together.len() as f64)
             }
         };
         for call in together {
-            self.start_helper(call, left, under_way, seq);
+            if let Err(receipt) = self.start_helper(call, left, under_way, seq) {
+                self.record_bridge_result(receipt);
+            }
         }
     }
 
-    fn start_helper(&self, call: BridgeCall, left: Option<f64>, under_way: &mut UnderWay, seq: &mut usize) {
+    fn start_helper(&self, call: BridgeCall, left: Option<f64>, under_way: &mut UnderWay, seq: &mut usize) -> Result<(), Receipt> {
         *seq += 1;
         let id = format!("sub-bridge-{seq}");
         let asked = ToolCall { id: id.clone(), name: call.name, arguments: call.arguments.to_string() };
         let job = match self.subagent_job(&id, &asked, left, &under_way.stop) {
             Ok(job) => job,
             Err(why) => {
-                let _ = call.reply.send(BridgeReply::text(false, why.content));
-                return;
+                let error = Some(tools::clip(&why.content, 200));
+                let _ = call.reply.send(BridgeReply::text(false, crate::secrets::guard(why.content, !self.settings.secrets_hidden)));
+                return Err(Receipt { error, usages: Vec::new() });
             }
         };
         let (slots, tell, who, reply) = (under_way.slots.clone(), under_way.tell.clone(), id.clone(), call.reply);
         under_way.helpers.spawn(async move {
             let _slot = slots.acquire_owned().await;
-            let result = research(job, |text| {
-                let _ = tell.send((who.clone(), text));
-            })
-            .await;
+            let result = if job.cancel.is_cancelled() {
+                Research { ok: false, text: "Stopped by the user.".into(), usages: Vec::new() }
+            } else {
+                research(job, |text| {
+                    let _ = tell.send((who.clone(), text));
+                }).await
+            };
             Finished { id, reply, result }
         });
+        Ok(())
+    }
+
+    fn send_report(&self, done: Finished) -> Receipt {
+        self.show_subagent_result(done.id, &done.result);
+        let Research { ok, text, usages } = done.result;
+        let error = (!ok).then(|| tools::clip(&text, 200));
+        let _ = done.reply.send(BridgeReply::text(ok, crate::secrets::guard(text, !self.settings.secrets_hidden)));
+        Receipt { error, usages }
+    }
+
+    pub(super) fn record_bridge_result(&mut self, receipt: Receipt) {
+        for usage in &receipt.usages {
+            self.add_usage(usage, false);
+        }
+        self.count_call(receipt.error.is_none(), receipt.error.as_deref().unwrap_or_default());
     }
 
     /// Hands a finished subagent's report to the program that asked for it.
     pub(super) fn answer_helper(&mut self, done: Finished) {
-        let out = self.subagent_done(done.id, done.result);
-        self.count_call(out.ok, &out.content);
-        let _ = done.reply.send(BridgeReply::text(out.ok, crate::secrets::guard(out.content, !self.settings.secrets_hidden)));
+        self.record_bridge_result(self.send_report(done));
     }
 
     /// The program has ended. Subagents still at work for it are stopped, and what they used is counted.
@@ -237,15 +282,29 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let (searches, helpers) = (Arc::new(Barrier::new(3)), Arc::new(Barrier::new(3)));
+        let overlap = Arc::new(Barrier::new(2));
+        let release = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let (searches, helpers, project) = (searches.clone(), helpers.clone(), project.clone());
+                let (overlap, release) = (overlap.clone(), release.clone());
                 tokio::spawn(async move {
                     let Some((path, asked)) = request(&mut socket).await else { return };
                     let (kind, body) = if path == "/v1/search" {
                         let query = asked["query"].as_str().unwrap_or_default();
                         let found = match query {
                             q if q.starts_with("together") => all_here(&searches).await.to_string(),
+                            "hold" => {
+                                all_here(&overlap).await;
+                                match tokio::time::timeout(Duration::from_secs(5), release.notified()).await {
+                                    Ok(()) => "resumed".to_string(),
+                                    Err(_) => "timed out".to_string(),
+                                }
+                            }
+                            "release" => {
+                                release.notify_one();
+                                "released".to_string()
+                            }
                             "slow" => {
                                 tokio::time::sleep(Duration::from_millis(800)).await;
                                 format!("one.txt is {}", if project.join("one.txt").exists() { "there" } else { "not there" })
@@ -257,6 +316,8 @@ mod tests {
                         let asked = asked.to_string();
                         let said = if asked.contains("Never answer this.") {
                             std::future::pending().await
+                        } else if asked.contains("Overlap with the lookup.") {
+                            all_here(&overlap).await
                         } else if asked.contains("Look at part") {
                             all_here(&helpers).await
                         } else {
@@ -335,6 +396,8 @@ mod tests {
                 permission_mode: PermissionMode::Full,
                 proxy_mode: crate::settings::ProxyMode::Off,
                 model_subagent: Some("helper".into()),
+                tools_only: Some(["read_file", "write_file", "web_search", "task", "list_dir"].map(String::from).to_vec()),
+                tools_deny: vec!["list_dir".into()],
                 mcp_off: vec!["*".into()],
                 auto_update_off: true,
                 sounds_off: true,
@@ -358,6 +421,14 @@ mod tests {
         for answer in t.said["helpers"].as_array().unwrap() {
             went(answer, true, "together");
         }
+        // The second search, which unblocks the first, is only sent after receiving the
+        // helper's report. Waiting for all reads before replying would deadlock the client.
+        went(&t.said["overlap"][0], true, "resumed");
+        went(&t.said["overlap"][1], true, "together");
+        let (lookup, helper) = (t.call(": hold"), t.call("during lookup"));
+        assert!(lookup.0 < helper.1 && helper.1 < lookup.1, "{:?}", t.calls);
+        went(&t.said["excluded"][0], false, "--disallowed-tools");
+        went(&t.said["excluded"][1], false, "--tools");
         // A call that changes something waited for the lookup before it, and those after it waited for it.
         let mixed = &t.said["mixed"];
         went(&mixed[0], true, "one.txt is not there");

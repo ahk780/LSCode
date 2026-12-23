@@ -186,6 +186,109 @@ class WindowSpeed(unittest.TestCase):
         self.page.evaluate("() => new Promise(r => setTimeout(r, 80))")
         self.assertEqual(self.page.evaluate(thought), "The walrus is first. Then the carpenter. And the oysters.")
 
+    def test_long_blocks_grow_without_rebuilding_their_first_line(self):
+        # Feed each piece separately so a rendering shortcut based on waiting longer or
+        # skipping frames cannot pass. Measure work, not elapsed time on the runner.
+        for kind, pieces in {
+            "prose": [f"Sentence {n} with <tags> & text. " for n in range(180)],
+            "table": ["| Name | Status |\n| --- | --- |\n"] + [f"| `part{n}` | **ready** |\n" for n in range(180)],
+            "list": [f"{n}. Inspect **part {n}** & `file`\n" for n in range(180)],
+        }.items():
+            with self.subTest(kind=kind):
+                seen = self.page.evaluate(r"""pieces => {
+                    const render = window.md, st = {node: document.createElement('div'), text: ''};
+                    let parsed = 0, first, replaced = 0;
+                    window.md = text => { parsed += text.length; return render(text); };
+                    try {
+                        for (const piece of pieces) {
+                            st.text += piece;
+                            renderStream(st, false);
+                            first ??= st.node.querySelector('tr, li, p').firstChild;
+                            if (!st.node.contains(first)) replaced++;
+                        }
+                        const before = st.tail.innerHTML;
+                        renderStream(st, true);
+                        const whole = document.createElement('div');
+                        whole.innerHTML = render(st.text);
+                        return {replaced, parsed, live: before === whole.innerHTML, final: st.tail.innerHTML === whole.innerHTML};
+                    } finally { window.md = render; }
+                }""", pieces)
+                self.assertTrue(seen["live"] and seen["final"], seen)
+                self.assertEqual(seen["replaced"], 0, seen)
+                self.assertLess(seen["parsed"], len("".join(pieces)) * 3, seen)
+
+    def test_markup_split_at_every_character_matches_the_whole_message(self):
+        # Includes markup that changes the meaning of earlier text, rows split after a
+        # delimiter, list continuations and a switch from an active block to another one.
+        texts = [
+            "Crème brûlée & 東京 <i>…</i> https://example.test/x **strong** and `code`.\n\nSecond paragraph.",
+            "- one\n- [x] two\n- [ ] three\n  - nested\n  continuation\n- back\n\n# Heading\nPlain",
+            "1. item\n2) [a link](https://example.test/)\n10. [file](./doc.pdf)\n\n- item",
+            "| name | info |\n| --- | :---: |\n| <div> | **bold** |\n| café | `x` |\n\nFinal.",
+            "| a | b |\n| - | - |\n| 1 | 2 |\n| not a row\n\n- still here",
+            "\n\nPlain\n\n### Next\n\n> x\n> y\n\n- item\n- last",
+        ]
+        mismatch = self.page.evaluate("""texts => {
+            const whole = document.createElement('div');
+            for (const text of texts) {
+                const st = {node: document.createElement('div'), text: ''};
+                for (const ch of text) {
+                    st.text += ch;
+                    renderStream(st, false);
+                    const live = Array.from(st.node.children, b => b.innerHTML).join('');
+                    whole.innerHTML = md(st.text);
+                    if (live !== whole.innerHTML) return {text: st.text, live, expected: whole.innerHTML};
+                }
+            }
+            return null;
+        }""", texts)
+        self.assertIsNone(mismatch, mismatch)
+
+    def test_code_offsets_and_a_split_carriage_return_survive_turn_end(self):
+        self.events({"UserMessage": "Write"}, "TurnStarted")
+        for piece in ["\r", "\n\r\n```js\r", "\nconst x = 1;\r", "\n```\r\n", "\r\n- one\r", "\n- two"]:
+            self.events({"Text": piece})
+            self.page.evaluate(f"async () => {{ {FRAME} await frame(); await frame(); }}")
+        self.events({"Text": " and **more**"}, {"TurnFinished": "Done"})
+        expect(self.find("#feed .msg-ai pre code")).to_have_text("const x = 1;")
+        expect(self.find("#feed .msg-ai li")).to_have_text(["one", "two and more"])
+        expect(self.find("#feed .msg-ai li strong")).to_have_text("more")
+
+    def test_unchanged_sidebar_keeps_focus_and_uses_the_latest_live_session(self):
+        now = int(time.time())
+        rows = [{"id": f"s_{n}", "title": f"Task {n}", "cwd": "/project", "updated": now - 3600 * (n + 1),
+                 "parent_session": "s_0" if n else None} for n in range(150)]
+        def send(live, waiting=False):
+            self.recv({"t": "sessions", "list": rows, "pinned": [], "hidden": [], "cwd": "/project",
+                       "running": [{"id": live, "saved": "s_1", "cwd": "/project", "waiting": waiting}]})
+            self.page.evaluate(f"async () => {{ {FRAME} await frame(); await frame(); }}")
+
+        send("old")
+        row = self.find('#sessions .row[data-id="s_1"]')
+        button = row.locator(".open")
+        button.focus()
+        self.page.evaluate("""() => {
+            window.observed = [];
+            window.watch = new MutationObserver(records => observed.push(...records));
+            watch.observe(document.getElementById('sessions'), {attributes: true, childList: true, characterData: true, subtree: true});
+        }""")
+        send("new")
+        edits = self.page.evaluate("() => { watch.disconnect(); return observed.map(m => m.attributeName || m.type); }")
+        self.assertEqual(edits, [])
+        expect(button).to_be_focused()
+        # Changes in place and changes in a different row affect the labels too.
+        rows[0]["title"] = "Renamed parent"
+        rows[1]["title"] = "Updated"
+        rows[1]["pinned"] = True
+        send("new", waiting=True)
+        expect(row.locator(".fork-tag")).to_have_attribute("title", 'Forked from "Renamed parent"')
+        expect(row.locator(".pin")).to_have_attribute("aria-pressed", "true")
+        expect(button).to_have_attribute("aria-label", "Updated, waiting for you, in project")
+        expect(row.locator(".del")).to_be_hidden()
+        send("latest", waiting=True)
+        button.press("Enter")
+        self.assertEqual(self.page.evaluate("outgoing.filter(m => m.t === 'attach').at(-1)?.id"), "latest")
+
     def test_only_the_conversations_in_view_are_set_moving(self):
         now = int(time.time())
         rows = [{"id": f"s_{n:03}", "title": f"Conversation {n}", "cwd": "/project", "named": False, "updated": now - 600 * (n + 1)} for n in range(150)]

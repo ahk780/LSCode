@@ -148,6 +148,19 @@ function inline(s) {
   s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => links[+i]);
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[+i]}</code>`);
 }
+// The ordinary renderer and the streaming tail use the same syntax and escaping.
+const TABLE_LINE = /^\s*\|.*\|\s*$/;
+const LIST_LINE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+function tableRowHtml(line, heading = false) {
+  const tag = heading ? "th" : "td";
+  const cells = line.trim().replace(/^\||\|$/g, "").split("|");
+  return `<tr>${cells.map((c) => `<${tag}>${inline(c.trim())}</${tag}>`).join("")}</tr>`;
+}
+function listItemHtml(t) {
+  const chk = t.match(/^\[([ xX])\]\s+(.*)$/);
+  if (chk) return `<li class="task-li"><span class="task-box${chk[1] !== " " ? " checked" : ""}" aria-hidden="true"></span><span>${inline(chk[2])}</span></li>`;
+  return `<li>${inline(t)}</li>`;
+}
 function md(text) {
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
@@ -172,26 +185,24 @@ function md(text) {
       out.push(`<pre${lang ? ` data-lang="${esc(lang)}"` : ""}><button class="copy">Copy</button><code>${window.highlight ? window.highlight(body.join("\n"), lang) : esc(body.join("\n"))}</code></pre>`);
       continue;
     }
-    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+    if (TABLE_LINE.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
       flush();
-      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-      const head = cells(l);
       i += 2;
       const rows = [];
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
-      out.push(`<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+      while (i < lines.length && TABLE_LINE.test(lines[i])) rows.push(tableRowHtml(lines[i++]));
+      out.push(`<table><thead>${tableRowHtml(l, true)}</thead><tbody>${rows.join("")}</tbody></table>`);
       continue;
     }
     const h = l.match(/^(#{1,4})\s+(.+)$/);
     if (h) { flush(); const n = Math.min(h[1].length, 3); out.push(`<h${n}>${inline(h[2])}</h${n}>`); i++; continue; }
     if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flush(); out.push("<hr>"); i++; continue; }
-    const li = l.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    const li = l.match(LIST_LINE);
     if (li) {
       flush();
       const ordered = /\d/.test(li[2]);
       const items = [];
       while (i < lines.length) {
-        const m = lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        const m = lines[i].match(LIST_LINE);
         if (m) items.push([m[1].length, m[3]]);
         else if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && items.length) items[items.length - 1][1] += " " + lines[i].trim();
         else break;
@@ -200,14 +211,9 @@ function md(text) {
       const base = items[0][0];
       let html = "";
       let open = false;
-      const liHtml = (t) => {
-        const chk = t.match(/^\[([ xX])\]\s+(.*)$/);
-        if (chk) return `<li class="task-li"><span class="task-box${chk[1] !== " " ? " checked" : ""}" aria-hidden="true"></span><span>${inline(chk[2])}</span></li>`;
-        return `<li>${inline(t)}</li>`;
-      };
       for (const [indent, t] of items) {
-        if (indent > base && open) { html = html.replace(/<\/li>$/, "") + `<ul>${liHtml(t)}</ul></li>`; }
-        else { html += liHtml(t); open = true; }
+        if (indent > base && open) { html = html.replace(/<\/li>$/, "") + `<ul>${listItemHtml(t)}</ul></li>`; }
+        else { html += listItemHtml(t); open = true; }
       }
       out.push(`<${ordered ? "ol" : "ul"}>${html.replace(/<\/ul><\/li><ul>/g, "")}</${ordered ? "ol" : "ul"}>`);
       continue;
@@ -279,10 +285,10 @@ function splitBlocksFrom(text, startPos) {
   }
   push();
   // Always advance stablePos to the exact start of the trailing active block (blocks[last]).
-  const nextStablePos = !hasCr && blocks.length > 1 ? startPos + starts[blocks.length - 1] : startPos;
-  return { blocks, nextStablePos };
+  const nextStablePos = !hasCr && blocks.length ? startPos + starts[blocks.length - 1] : startPos;
+  return { blocks, nextStablePos, openFence: fenceLen > 0 };
 }
-const OPEN_FENCE_RE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)\n([\s\S]*)$/;
+const OPEN_FENCE_RE = /^[^\S\n]*(`{3,}|~{3,})[^\S\n]*([^\s`~]*)\n/;
 function isFenceCloseLine(line, ch, minLen) {
   const t = line.trim();
   if (t.length < minLen || t[0] !== ch) return false;
@@ -295,8 +301,69 @@ function isPartialFenceClose(line, ch) {
   for (let i = 0; i < t.length; i++) if (t[i] !== ch) return false;
   return true;
 }
+// A single plain paragraph can grow without parsing again until a character that can
+// change its markup arrives. Never append untrusted text as HTML.
+const INLINE_MARK = /[\r\n`~*_\[\/\x00\x01]/;
+function incrementalTail(st, block) {
+  const root = st.tail.firstElementChild;
+  if (!root || st.tail.childElementCount !== 1) return null;
+  const end = st.stablePos + block.length;
+  if (root.tagName === "P" && end === st.text.length && /^\p{L}/u.test(block) && !INLINE_MARK.test(block) &&
+      root.childNodes.length === 1 && root.firstChild.nodeType === Node.TEXT_NODE) {
+    return { text: root.firstChild, pos: end };
+  }
+
+  // Only the unfinished line can still change. Wait for the list's first line or both
+  // lines of the table header before treating its container as stable.
+  const table = root.tagName === "TABLE";
+  if (!table && root.tagName !== "UL" && root.tagName !== "OL") return null;
+  if (st.text.length > end + 1) return null;
+  const pos = st.text.lastIndexOf("\n") + 1;
+  if (pos <= st.stablePos || (table && pos <= st.stablePos + block.indexOf("\n") + 1)) return null;
+  const host = table ? root.tBodies[0] : root;
+  const indent = table ? null : block.match(/^\s*/)[0].length;
+  const pending = pos < st.text.length ? host.lastElementChild : null;
+  // Never remove a parent item because its last line is a child or a continuation.
+  if (!table && pending && st.text.slice(pos).match(LIST_LINE)?.[1].length !== indent) return null;
+  return { host, table, indent, pending, pos };
+}
+
+function extendTail(st) {
+  const tail = st.incremental;
+  const addition = st.text.slice(tail.pos);
+  if (tail.text) {
+    if (INLINE_MARK.test(addition) || !st.tail.contains(tail.text)) return false;
+    tail.text.appendData(addition);
+    tail.pos = st.text.length;
+    return true;
+  }
+  if (addition.includes("\r")) return false;
+  const lines = addition.split("\n");
+  const partial = lines.pop();
+  let html = "", preview = "";
+  if (partial) lines.push(partial);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const item = !tail.table && line.match(LIST_LINE);
+    if (tail.table && TABLE_LINE.test(line)) html += tableRowHtml(line);
+    else if (item && item[1].length === tail.indent) html += listItemHtml(item[3]);
+    else if (partial && i === lines.length - 1 && (tail.table ? /^\s*\|/.test(line) : /^\d+[.)]?$|^[-+*]$/.test(line))) {
+      // A partial row that doesn't parse yet is prose following the table/list.
+      preview = md(line);
+    } else return false; // Block boundary, nested list or continuation: let md decide.
+  }
+  tail.pending?.remove();
+  if (html) tail.host.insertAdjacentHTML("beforeend", html);
+  if (preview) st.tail.insertAdjacentHTML("beforeend", preview);
+  tail.pending = !partial ? null : preview ? st.tail.lastElementChild : tail.host.lastElementChild;
+  tail.pos = st.text.length - partial.length;
+  return true;
+}
+
 function renderStream(st, final) {
-  if (!st.done) { st.done = []; st.tail = null; st.tailText = ""; st.stablePos = 0; st.openCode = null; }
+  st.stablePos ??= 0;
+  if (!final && st.incremental && extendTail(st)) return;
+  st.incremental = null;
   // Fast O(1) path while inside an unclosed fenced code block: only scan newly arrived characters
   // past `scanPos` for a closing fence line, appending directly into a single Text node.
   if (!final && st.openCode) {
@@ -330,8 +397,9 @@ function renderStream(st, final) {
     st.openCode = null;
   }
 
-  const { blocks, nextStablePos } = splitBlocksFrom(st.text, st.stablePos);
+  const { blocks, nextStablePos, openFence } = splitBlocksFrom(st.text, st.stablePos);
   if (!blocks.length) return;
+  st.stablePos = nextStablePos;
   const stableCount = blocks.length - 1;
   if (stableCount > 0) {
     st.openCode = null;
@@ -340,11 +408,9 @@ function renderStream(st, final) {
       b.innerHTML = md(blocks[i]);
       if (st.tail) st.node.insertBefore(b, st.tail);
       else st.node.appendChild(b);
-      st.done.push(blocks[i]);
       // Upgrade finalized code blocks & file refs immediately so they never jump/collapse at turn end.
       if (!S.loading && window.enhanceElement) window.enhanceElement(b);
     }
-    if (nextStablePos > st.stablePos) st.stablePos = nextStablePos;
     st.tailText = "";
   }
   if (!st.tail) {
@@ -352,7 +418,7 @@ function renderStream(st, final) {
     st.node.appendChild(st.tail);
   }
   const last = blocks[blocks.length - 1];
-  const fm = !final && OPEN_FENCE_RE.exec(last);
+  const fm = !final && openFence && OPEN_FENCE_RE.exec(last);
   if (fm) {
     const fence = fm[1];
     const lang = fm[2].toLowerCase();
@@ -382,6 +448,7 @@ function renderStream(st, final) {
     st.tailText = last;
     st.tail.innerHTML = md(last);
   }
+  if (!final) st.incremental = incrementalTail(st, last);
 }
 
 // ---------- Small helpers ----------
@@ -525,7 +592,7 @@ function endStream() {
     const st = S.streaming;
     if (st.pendingCr) { st.text += "\n"; st.pendingCr = false; }
     if (st.throttleTimer) { clearTimeout(st.throttleTimer); st.throttleTimer = 0; }
-    if (st.pending || S.unseen.has(st) || st.openCode || st.dirty) {
+    if (st.pending || S.unseen.has(st) || st.openCode || st.incremental || st.dirty) {
       st.pending = false;
       st.dirty = false;
       S.unseen.delete(st);
@@ -838,7 +905,7 @@ function onEvent(ev) {
       break;
     case "Text": {
       endThinking();
-      if (!S.streaming) { S.streaming = { node: add(el("div", "msg-ai streaming")), text: "", done: [], tail: null, tailText: "", stablePos: 0, openCode: null, pendingCr: false, lastRenderAt: 0, throttleTimer: 0, dirty: false }; setStatus("Writing"); }
+      if (!S.streaming) { S.streaming = { node: add(el("div", "msg-ai streaming")), text: "", tail: null, tailText: "", stablePos: 0, openCode: null, pendingCr: false, lastRenderAt: 0, throttleTimer: 0, dirty: false }; setStatus("Writing"); }
       const st = S.streaming;
       let chunk = String(v || "");
       if (st.pendingCr) { chunk = "\r" + chunk; st.pendingCr = false; }
@@ -847,8 +914,8 @@ function onEvent(ev) {
       st.text += chunk;
       st.dirty = true;
       if (S.loading) { S.unseen.add(st); break; }
-      // A long paragraph is set in type again whole each time, so it is drawn less often.
-      paced(st, !st.openCode && st.text.length - st.stablePos > 2500 ? 55 : FRAME_MS, () => {
+      // Slow the redraw only when a long, complex block still has to be set in type whole.
+      paced(st, !st.openCode && !st.incremental && st.text.length - st.stablePos > 2500 ? 55 : FRAME_MS, () => {
         st.dirty = false;
         renderStream(st, false);
         follow();

@@ -832,7 +832,9 @@ pub fn search_sessions_cancellable(query: &str, limit: usize, cancel: Option<(&A
     let limit = limit.clamp(1, 40);
     let parsed = crate::history::parse_session_query(q, None, limit, None);
     let sessions_root = crate::history::sessions_dir();
-    let bm25_hits = crate::history::search_sessions_advanced(&sessions_root, &parsed);
+    let bm25_hits = crate::history::search_until_cancelled(&sessions_root, &parsed, || {
+        cancel.is_some_and(|(counter, seq)| counter.load(Ordering::Relaxed) != seq)
+    });
     if let Some((counter, seq)) = cancel {
         if counter.load(Ordering::Relaxed) != seq {
             return json!({ "query": q, "hits": [], "cancelled": true });

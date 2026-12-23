@@ -57,6 +57,8 @@ jobs:
           python -m pip install playwright
           python -m playwright install chromium
       - run: python dev/check-surface.py ${{ matrix.surface }}
+      - if: matrix.surface == 'browser'
+        run: python dev/check-surface.py window-speed
       - if: matrix.surface == 'windows-engine'
         run: python dev/test-collaboration-webview.py
       - if: matrix.surface == 'python'

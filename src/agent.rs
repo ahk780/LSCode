@@ -2730,7 +2730,7 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                 let mut running = futures_util::stream::FuturesUnordered::new();
                 let outcome = loop {
                     tokio::select! {
-                        Some(call) = bridge.calls_rx.recv() => running.push(run(call)),
+                        Some(call) = bridge.calls_rx.recv(), if running.len() < crate::sub_bridge::MAX_CONCURRENT_READS && !job.cancel.is_cancelled() => running.push(run(call)),
                         Some(()) = futures_util::StreamExt::next(&mut running), if !running.is_empty() => {}
                         joined = &mut cli_handle => {
                             break match joined {
@@ -7559,13 +7559,20 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if !is_robot && !crate::subscriptions::uses_cli(&self.model) && std::env::var_os("LSCODE_FULL_TOOLS").is_none() {
             crate::catalog::defer_with_options(&mut defs, &self.selected_connectors, compact_builtins);
         }
-        if let Some(ref only) = self.settings.tools_only {
-            defs.retain(|t| only.iter().any(|w| w.eq_ignore_ascii_case(&t.name)));
-        }
-        if !self.settings.tools_deny.is_empty() {
-            defs.retain(|t| !self.settings.tools_deny.iter().any(|d| d.eq_ignore_ascii_case(&t.name)));
-        }
+        defs.retain(|t| self.tool_exclusion(&t.name).is_none());
         defs
+    }
+
+    /// Catalog filtering alone isn't enough: a connected program may still ask for a tool
+    /// by name. The parallel and ordinary paths must enforce the same session restrictions.
+    fn tool_exclusion(&self, name: &str) -> Option<&'static str> {
+        if self.settings.tools_deny.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+            Some("--disallowed-tools")
+        } else if self.settings.tools_only.as_ref().is_some_and(|only| !only.iter().any(|w| w.eq_ignore_ascii_case(name))) {
+            Some("--tools")
+        } else {
+            None
+        }
     }
 
     /// Runs one interactive turn via a connected official subscription CLI (Claude Code, ChatGPT Codex,
@@ -7741,20 +7748,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         // time without making another LS Code bridge call.
                         self.save_periodic();
                     }
-                    Some(mut call) = bridge_calls::next(&mut under_way.waiting, bridge.as_mut()) => {
+                    Some(mut call) = bridge_calls::next(&mut under_way.waiting, bridge.as_mut()), if under_way.can_receive() => {
                             self.pump();
                             self.save_periodic();
                             tools::usual_argument_names(&call.name, &mut call.arguments);
                             if let Some(b) = bridge.as_mut() {
-                                if self.is_helper(&call) {
+                                let helper = self.is_helper(&call);
+                                let read = !helper && self.runs_beside(&call);
+                                // A change, a prompt or a second group sharing the turn's
+                                // remaining budget must wait for earlier research to finish.
+                                let can_overlap = read || (helper && self.budget_usd.is_none());
+                                if !can_overlap && !under_way.helpers.is_empty() {
+                                    under_way.waiting = Some(call);
+                                    continue;
+                                }
+                                if helper {
                                     self.start_helpers(call, &mut b.calls_rx, &mut under_way, &mut bridge_seq).await;
                                     continue;
                                 }
-                                if self.runs_beside(&call) {
+                                if read {
                                     let mut show = |ev| forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
                                     let went = self.run_beside(call, &mut b.calls_rx, &mut under_way, &mut bridge_seq, &mut sub_ev_rx, &mut show, cancel).await;
-                                    for (ok, said) in went {
-                                        self.count_call(ok, &said);
+                                    for receipt in went {
+                                        self.record_bridge_result(receipt);
                                     }
                                     continue;
                                 }
@@ -7773,7 +7789,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 proxy: self.settings.proxy_mode,
                                 progress: None,
                             };
-                            let out = if self.collab_active.is_none() && tc.name == "delegate" {
+                            let out = if self.collab_active.is_none() && tc.name == "delegate" && self.tool_exclusion(&tc.name).is_none() {
                                 self.run_delegates(std::slice::from_ref(&tc), cancel)
                                     .await
                                     .into_iter()
@@ -8419,7 +8435,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 };
                 if !stopped && !cancel.is_cancelled() && research[i].is_none() && can_batch(&calls[i]) {
                     let mut j = i + 1;
-                    while j < calls.len() && j - i < 12 && research[j].is_none() && can_batch(&calls[j]) {
+                    while j < calls.len() && j - i < crate::sub_bridge::MAX_CONCURRENT_READS && research[j].is_none() && can_batch(&calls[j]) {
                         j += 1;
                     }
                     if j - i > 1 {
@@ -8585,7 +8601,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             _ => None,
         };
         self.emit(Event::ToolStarted { id: id.to_string(), summary: format!("{who}: {}", tools::clip(&description, 70)), detail: about, access: Access::Read });
-        let problem = if prompt.is_empty() { Some("The subagent needs a prompt.".to_string()) } else { chosen.as_ref().err().cloned() };
+        let problem = if let Some(flag) = self.tool_exclusion(&call.name) {
+            Some(format!("Tool `{}` is disabled by {flag} for this session.", call.name))
+        } else if self.over_budget() {
+            Some("The task's spending limit has been reached.".into())
+        } else if prompt.is_empty() {
+            Some("The subagent needs a prompt.".to_string())
+        } else {
+            chosen.as_ref().err().cloned()
+        };
         if let Some(msg) = problem {
             self.emit(Event::ToolFinished { id: id.to_string(), ok: false, output: msg.clone() });
             return Err(ToolOutput::err(msg));
@@ -8635,9 +8659,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         for u in &r.usages {
             self.add_usage(u, false);
         }
+        self.show_subagent_result(id, &r);
+        ToolOutput { ok: r.ok, content: r.text }
+    }
+
+    fn show_subagent_result(&self, id: String, r: &Research) {
         let cost: f64 = r.usages.iter().map(Usage::value_usd).sum();
         self.emit(Event::ToolFinished { id, ok: r.ok, output: format!("{} requests, ${cost:.4}", r.usages.len()) });
-        ToolOutput { ok: r.ok, content: r.text }
     }
 
     /// How many subagents may work at once. Leaves room under the account's limit for the main conversation.
@@ -8898,7 +8926,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let mut jobs: Vec<WorkerJob> = Vec::new();
         let mut index: Vec<usize> = Vec::new();
         for (i, call) in calls.iter().enumerate() {
-            if call.name != "delegate" {
+            if call.name != "delegate" || self.tool_exclusion(&call.name).is_some() {
                 continue;
             }
             let id = if call.id.is_empty() { format!("worker-{}-{i}", self.totals.requests) } else { call.id.clone() };
@@ -9127,6 +9155,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// like it do: the built-in `RESEARCH_TOOLS`, `lsp`, `session_search`, and `mcp__*` tools that say
     /// they only read and are already allowed (a call the user is to be asked about never is).
     fn reads_without_asking(&self, name: &str, args: &Value) -> bool {
+        if self.tool_exclusion(name).is_some() {
+            return false;
+        }
         let target = args
             .get("path")
             .and_then(Value::as_str)
@@ -9362,8 +9393,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             })
             .map(|real| ToolCall { name: real.to_string(), ..call.clone() });
         let call = meant.as_ref().unwrap_or(call);
-        if self.settings.tools_deny.iter().any(|d| d.eq_ignore_ascii_case(&call.name)) {
-            return ToolOutput::err(format!("Tool `{}` is disabled by --disallowed-tools for this session.", call.name));
+        if let Some(flag) = self.tool_exclusion(&call.name) {
+            return ToolOutput::err(format!("Tool `{}` is disabled by {flag} for this session.", call.name));
         }
         // Connected CLIs can also send several bridge calls in one response.
         if self.collab_active.is_some() && self.over_budget() {
