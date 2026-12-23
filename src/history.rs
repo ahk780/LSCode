@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,34 @@ static META_CACHE: LazyLock<Mutex<HashMap<PathBuf, (FileStamp, Option<SavedInfo>
 static INDEX_STATE: LazyLock<Mutex<(Option<PathBuf>, Option<FileStamp>)>> = LazyLock::new(|| Mutex::new((None, None)));
 static LAST_PRUNE: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `f` over `items` on a few threads and gives the results back in order. For going through
+/// saved conversations that are not known yet, each of which can be 25 MB of JSON: more threads
+/// than this would hold more of them in memory at once than it is worth.
+fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const THREADS: usize = 4;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS).min(items.len());
+    if threads < 2 {
+        return items.iter().map(f).collect();
+    }
+    let at = std::sync::atomic::AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = at.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let r = f(item);
+                    done.lock().unwrap().push((i, r));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
+}
 
 fn file_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     let mtime = meta.modified().ok()?;
@@ -424,9 +452,8 @@ pub fn save_in(d: &Path, s: &Saved) -> Result<(), String> {
             // record of the conversation was read back and counted again, and the index of every
             // conversation written out again, each time a turn was saved. A search checks each
             // entry against its file and renews the stale ones itself, so nothing is lost by waiting.
-            if fts_update_is_due(&path) {
-                let arch_stamp = std::fs::metadata(path.with_extension("history.jsonl")).ok().and_then(|m| file_stamp(&m));
-                update_fts_entry_from_saved(d, &path, stamp, arch_stamp, s);
+            if !is_scheduled(&s.id) && !s.messages.is_empty() && fts_update_is_due(&path) {
+                refresh_fts_soon(d);
             }
         }
     }
@@ -455,18 +482,8 @@ pub fn archive(id: &str, messages: &[Msg]) -> Result<(PathBuf, String), String> 
 
 fn archive_range(path: &Path, messages: &[Msg], limit: u64) -> Result<String, String> {
     use std::io::Write;
-    let save = || -> std::io::Result<(u64, u64, usize)> {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(path)?;
-        let _lock = file.try_lock().map_err(std::io::Error::other)?;
-        let start = std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))?;
+    let write = |file: &mut std::fs::File| -> std::io::Result<(u64, u64, usize)> {
+        let start = std::io::Seek::seek(file, std::io::SeekFrom::End(0))?;
         let (mut end, mut count) = (start, 0);
         for m in messages {
             // Pictures are large and useless as text; a note stands in for each.
@@ -490,6 +507,23 @@ fn archive_range(path: &Path, messages: &[Msg], limit: u64) -> Result<String, St
         }
         file.sync_data()?;
         Ok((start, end, count))
+    };
+    let save = || -> std::io::Result<(u64, u64, usize)> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path)?;
+        file.try_lock().map_err(std::io::Error::other)?;
+        let saved = write(&mut file);
+        // Given back here, not left to the closing of the file: a program that is being started at this
+        // moment holds a copy of every open file until it begins, and the lock would stay with that copy.
+        let _ = file.unlock();
+        saved
     };
     let n = messages.len();
     let (start, end, count) = save().map_err(|e| format!("Archive error ({e}). Messages [0,{n}) not confirmed saved."))?;
@@ -722,9 +756,9 @@ fn read_info(path: &Path) -> (Option<SavedInfo>, bool) {
             }
         }
     }
-    let Ok(file) = std::fs::File::open(path) else { return (None, false) };
-    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    let info = serde_json::from_reader::<_, SavedHeader>(reader).ok().and_then(|s| {
+    // Read whole and then gone through: much quicker for JSON than a piece at a time.
+    let Ok(bytes) = std::fs::read(path) else { return (None, false) };
+    let info = serde_json::from_slice::<SavedHeader>(&bytes).ok().and_then(|s| {
         if !s.messages {
             return None;
         }
@@ -756,8 +790,7 @@ pub fn list_all_in(d: &Path) -> Vec<SavedInfo> {
     let pinned_set = load_pinned_in(d);
     let mut parsed_any = false;
     let mut out: Vec<SavedInfo> = Vec::with_capacity(paths.len());
-    for p in &paths {
-        let (info, parsed) = read_info(p);
+    for (info, parsed) in side_by_side(&paths, |p| read_info(p)) {
         if parsed {
             parsed_any = true;
         }
@@ -983,14 +1016,22 @@ struct FtsEntry {
     snippets: Vec<FtsSnippet>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct FtsDiskIndex {
     version: u32,
     entries: HashMap<String, FtsEntry>,
 }
 
+/// [`FtsDiskIndex`] as it is written, from the entries where they are.
+#[derive(Serialize)]
+struct FtsDiskIndexRef<'a> {
+    version: u32,
+    entries: HashMap<&'a str, &'a FtsEntry>,
+}
+
 const FTS_INDEX_VERSION: u32 = 2;
-static FTS_CACHE: LazyLock<Mutex<HashMap<PathBuf, FtsEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Shared, not copied, with every search: an entry holds the count of every word of a conversation.
+static FTS_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<FtsEntry>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static FTS_STATE: LazyLock<Mutex<(Option<PathBuf>, Option<FileStamp>)>> = LazyLock::new(|| Mutex::new((None, None)));
 
 fn fts_index_path(d: &Path) -> PathBuf {
@@ -1383,12 +1424,16 @@ fn build_fts_entry(
 
 fn load_archived_messages(session_json: &Path) -> Vec<Msg> {
     let arch = session_json.with_extension("history.jsonl");
-    let Ok(raw) = std::fs::read_to_string(&arch) else {
+    // The record may be 40 MB long; only its first lines are asked for.
+    let Ok(file) = std::fs::File::open(&arch) else {
         return Vec::new();
     };
-    raw.lines()
+    use std::io::BufRead;
+    std::io::BufReader::with_capacity(64 * 1024, file)
+        .lines()
         .take(400)
-        .filter_map(|line| serde_json::from_str::<Msg>(line).ok())
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Msg>(&line).ok())
         .collect()
 }
 
@@ -1419,22 +1464,18 @@ fn sync_fts_from_disk(d: &Path) {
     if let Ok(mut cache) = FTS_CACHE.lock() {
         cache.retain(|p, _| p.parent() != Some(d));
         for (name, entry) in loaded {
-            cache.insert(d.join(name), entry);
+            cache.insert(d.join(name), Arc::new(entry));
         }
     }
 }
 
 fn persist_fts_index(d: &Path) {
-    let entries: HashMap<String, FtsEntry> = if let Ok(cache) = FTS_CACHE.lock() {
-        cache
-            .iter()
-            .filter(|(p, _)| p.parent() == Some(d))
-            .filter_map(|(p, e)| Some((p.file_name()?.to_str()?.to_string(), e.clone())))
-            .collect()
-    } else {
-        return;
+    let kept: Vec<(PathBuf, Arc<FtsEntry>)> = match FTS_CACHE.lock() {
+        Ok(cache) => cache.iter().filter(|(p, _)| p.parent() == Some(d)).map(|(p, e)| (p.clone(), Arc::clone(e))).collect(),
+        Err(_) => return,
     };
-    let disk = FtsDiskIndex { version: FTS_INDEX_VERSION, entries };
+    let entries = kept.iter().filter_map(|(p, e)| Some((p.file_name()?.to_str()?, e.as_ref()))).collect();
+    let disk = FtsDiskIndexRef { version: FTS_INDEX_VERSION, entries };
     let idx = fts_index_path(d);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = d.join(format!(".fts.{}.{}.tmp", std::process::id(), seq));
@@ -1473,30 +1514,12 @@ fn fts_update_is_due(path: &Path) -> bool {
     true
 }
 
-fn update_fts_entry_from_saved(d: &Path, path: &Path, stamp: FileStamp, arch_stamp: Option<FileStamp>, s: &Saved) {
-    if is_scheduled(&s.id) || s.messages.is_empty() {
-        return;
-    }
-    sync_fts_from_disk(d);
-    let archived = if arch_stamp.is_some() { load_archived_messages(path) } else { Vec::new() };
-    let entry = build_fts_entry(
-        stamp,
-        arch_stamp,
-        &s.id,
-        &s.cwd,
-        &s.title,
-        &s.model,
-        s.updated,
-        s.summary.as_deref(),
-        &s.ledger.files,
-        &s.ledger.commands,
-        &s.messages,
-        &archived,
-    );
-    if let Ok(mut cache) = FTS_CACHE.lock() {
-        cache.insert(path.to_path_buf(), entry);
-    }
-    persist_fts_index(d);
+/// Brings the search index up to date with what was just saved, on a thread of its own. Going
+/// through a long conversation takes a good part of a tenth of a second, and it is the session
+/// itself that saves, at the start of a turn: the user's message waited that long to be sent.
+fn refresh_fts_soon(d: &Path) {
+    let d = d.to_path_buf();
+    let _ = std::thread::Builder::new().name("search-index".into()).spawn(move || drop(load_or_refresh_fts_entries(&d)));
 }
 
 fn remove_fts_entry(d: &Path, path: &Path) {
@@ -1508,7 +1531,7 @@ fn remove_fts_entry(d: &Path, path: &Path) {
 
 /// Incrementally synchronizes `~/.lscode/sessions/.fts.idx` against files on disk, parsing only
 /// newly added or modified session files, and returns a snapshot of all indexed session entries.
-fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<FtsEntry> {
+fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<Arc<FtsEntry>> {
     sync_fts_from_disk(sessions_root);
     let Ok(rd) = std::fs::read_dir(sessions_root) else {
         return Vec::new();
@@ -1571,17 +1594,15 @@ fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<FtsEntry> {
     }
 
     if !to_index.is_empty() {
-        let mut newly_built: Vec<(PathBuf, FtsEntry)> = Vec::new();
-        for (p, stamp, arch_stamp) in to_index {
-            let Ok(raw) = std::fs::read_to_string(&p) else { continue };
-            let Ok(doc) = serde_json::from_str::<IndexDoc>(&raw) else { continue };
+        let newly_built: Vec<(PathBuf, FtsEntry)> = side_by_side(&to_index, |(p, stamp, arch_stamp)| {
+            let doc = std::fs::read(p).ok().and_then(|raw| serde_json::from_slice::<IndexDoc>(&raw).ok())?;
             if is_scheduled(&doc.id) {
-                continue;
+                return None;
             }
-            let archived = if arch_stamp.is_some() { load_archived_messages(&p) } else { Vec::new() };
+            let archived = if arch_stamp.is_some() { load_archived_messages(p) } else { Vec::new() };
             let entry = build_fts_entry(
-                stamp,
-                arch_stamp,
+                *stamp,
+                *arch_stamp,
                 &doc.id,
                 &doc.cwd,
                 &doc.title,
@@ -1593,12 +1614,15 @@ fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<FtsEntry> {
                 &doc.messages,
                 &archived,
             );
-            newly_built.push((p, entry));
-        }
+            Some((p.clone(), entry))
+        })
+        .into_iter()
+        .flatten()
+        .collect();
         if !newly_built.is_empty() {
             if let Ok(mut cache) = FTS_CACHE.lock() {
                 for (p, e) in newly_built {
-                    cache.insert(p, e);
+                    cache.insert(p, Arc::new(e));
                 }
             }
             dirty = true;
@@ -1611,7 +1635,7 @@ fn load_or_refresh_fts_entries(sessions_root: &Path) -> Vec<FtsEntry> {
     FTS_CACHE
         .lock()
         .ok()
-        .map(|c| c.iter().filter(|(p, _)| p.parent() == Some(sessions_root)).map(|(_, e)| e.clone()).collect())
+        .map(|c| c.iter().filter(|(p, _)| p.parent() == Some(sessions_root)).map(|(_, e)| Arc::clone(e)).collect())
         .unwrap_or_default()
 }
 
@@ -1966,6 +1990,19 @@ pub fn compute_stats(days: Option<u64>) -> UsageStats {
     compute_stats_in(&dir(), days)
 }
 
+/// What one saved conversation adds to the statistics.
+struct UsageRow {
+    cwd: String,
+    updated: u64,
+    model: String,
+    turns: usize,
+    totals: Totals,
+}
+
+/// The rows worked out so far, each good for as long as its file is as it was. None for a file that
+/// is no conversation of the user's (a scheduled run, or one that cannot be read).
+static USAGE_ROWS: LazyLock<Mutex<HashMap<PathBuf, (FileStamp, Option<Arc<UsageRow>>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub fn compute_stats_in(sessions_root: &Path, days: Option<u64>) -> UsageStats {
     // Zero-allocation streaming turn counter: skips multi-MB base64 images & tool outputs cleanly.
     fn count_user_messages<'de, D>(de: D) -> Result<usize, D::Error>
@@ -2042,24 +2079,34 @@ pub fn compute_stats_in(sessions_root: &Path, days: Option<u64>) -> UsageStats {
     let mut by_model: HashMap<String, (usize, f64)> = HashMap::new();
     let mut by_project: HashMap<String, (String, usize)> = HashMap::new();
 
+    let mut files: Vec<(PathBuf, FileStamp)> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&p) else { continue };
-        let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-        let Ok(doc) = serde_json::from_reader::<_, StatDoc>(reader) else { continue };
-        if is_scheduled(&doc.id) {
+        let Some(stamp) = entry.metadata().ok().and_then(|m| file_stamp(&m)) else { continue };
+        // A file that was not written since then holds nothing from since then.
+        if cutoff.is_none_or(|c| stamp.0 >= c) {
+            files.push((p, stamp));
+        }
+    }
+    let rows = side_by_side(&files, |(p, stamp)| {
+        if let Some((_, row)) = USAGE_ROWS.lock().ok()?.get(p).filter(|(seen, _)| seen == stamp) {
+            return row.clone();
+        }
+        let doc = std::fs::read(p).ok().and_then(|raw| serde_json::from_slice::<StatDoc>(&raw).ok()).filter(|d| !is_scheduled(&d.id));
+        let row = doc.map(|d| Arc::new(UsageRow { cwd: d.cwd, updated: d.updated, model: d.model, turns: d.messages, totals: d.totals }));
+        USAGE_ROWS.lock().ok()?.insert(p.clone(), (*stamp, row.clone()));
+        row
+    });
+
+    for doc in rows.into_iter().flatten() {
+        if cutoff.is_some_and(|c| doc.updated < c) {
             continue;
         }
-        if let Some(c) = cutoff {
-            if doc.updated < c {
-                continue;
-            }
-        }
         stats.sessions += 1;
-        stats.total_turns += doc.messages;
+        stats.total_turns += doc.turns;
         stats.input_tokens += doc.totals.input_tokens;
         stats.cached_tokens += doc.totals.cached_tokens;
         stats.output_tokens += doc.totals.output_tokens;
@@ -2078,9 +2125,10 @@ pub fn compute_stats_in(sessions_root: &Path, days: Option<u64>) -> UsageStats {
     }
 
     stats.models = by_model.into_iter().map(|(m, (c, usd))| (m, c, usd)).collect();
-    stats.models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)));
+    // Equal ones by name, so the list does not change places each time it is asked for.
+    stats.models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)).then_with(|| a.0.cmp(&b.0)));
     stats.projects = by_project.into_values().collect();
-    stats.projects.sort_by(|a, b| b.1.cmp(&a.1));
+    stats.projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     stats
 }
 
@@ -2925,6 +2973,168 @@ mod tests {
         let hit = extract_snippet(uni, "needle").unwrap();
         assert!(hit.contains("needle"));
         assert!(extract_snippet("nothing matches", "xyz").is_none());
+    }
+
+    #[test]
+    fn work_done_side_by_side_comes_back_in_order() {
+        assert!(side_by_side(&[] as &[u8], |n| *n).is_empty());
+        assert_eq!(side_by_side(&[7], |n| n + 1), [8]);
+        let items: Vec<u64> = (0..300).collect();
+        // The first ones take the longest, so the later ones are done before them.
+        let done = side_by_side(&items, |n| {
+            if *n < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(30 - n * 5));
+            }
+            n * 2
+        });
+        assert_eq!(done, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+    }
+
+    /// A saved conversation with nothing in it but what a test gives it.
+    fn saved(id: &str, model: &str, updated: u64, turns: &[&str]) -> Saved {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "cwd": "/home/sam/shop", "title": id, "updated": updated, "model": model,
+            "messages": turns.iter().map(|t| serde_json::json!({ "role": "user", "content": t })).collect::<Vec<_>>(),
+            "transcript": [], "totals": Totals { input_tokens: 100, output_tokens: 10, ..Totals::default() }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn statistics_follow_the_files_and_keep_their_order() {
+        let root = std::env::temp_dir().join(format!("lscode-stats-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let day = 86_400;
+        let put = |s: &Saved, age: u64| {
+            let path = root.join(format!("{}.json", s.id));
+            std::fs::write(&path, serde_json::to_string(s).unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        };
+        put(&saved("s_new", "b-model", now(), &["one"]), 0);
+        put(&saved("s_old", "a-model", now() - 30 * day, &["one", "two"]), 30 * day);
+        // Written again today (renamed, pinned), but not used since.
+        put(&saved("s_touched", "c-model", now() - 20 * day, &["one"]), 0);
+        put(&saved(&scheduled_slot("ac715512"), "d-model", now(), &["one"]), 0);
+        std::fs::write(root.join("s_broken.json"), "{ not a conversation").unwrap();
+        std::fs::write(root.join("notes.txt"), "not one either").unwrap();
+
+        for _ in 0..3 {
+            let all = compute_stats_in(&root, None);
+            assert_eq!((all.sessions, all.total_turns, all.input_tokens), (3, 4, 300));
+            assert_eq!(all.models.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["a-model", "b-model", "c-model"]);
+            let week = compute_stats_in(&root, Some(7));
+            assert_eq!((week.sessions, week.total_turns), (1, 1));
+        }
+        // One that goes on is counted as it is now, not as it was when it was last looked at.
+        put(&saved("s_new", "b-model", now(), &["one", "two", "three"]), 0);
+        std::fs::remove_file(root.join("s_old.json")).unwrap();
+        let all = compute_stats_in(&root, None);
+        assert_eq!((all.sessions, all.total_turns), (2, 4));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_conversation_that_is_being_saved_is_never_missing_from_the_list() {
+        let root = std::env::temp_dir().join(format!("lscode-list-busy-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let long = "a word or two ".repeat(4000);
+        save_in(&root, &saved("s_busy", "m", now(), &[&long])).unwrap();
+        save_in(&root, &saved("s_quiet", "m", now(), &["one"])).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut looked, mut missing) = (0, 0);
+        std::thread::scope(|s| {
+            // As the background service saves it: another program, whose saves this one only sees on the disk.
+            s.spawn(|| {
+                for n in 0..400 {
+                    let text = serde_json::to_string(&saved("s_busy", "m", now(), &[&long, &format!("message {n}")])).unwrap();
+                    let tmp = root.join(format!("s_busy.json.{n}.tmp"));
+                    std::fs::write(&tmp, text).unwrap();
+                    let _ = std::fs::rename(&tmp, root.join("s_busy.json"));
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+            while !done.load(Ordering::Relaxed) {
+                looked += 1;
+                let listed = list_all_in(&root);
+                if !["s_busy", "s_quiet"].iter().all(|id| listed.iter().any(|l| l.id == *id)) {
+                    missing += 1;
+                }
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(missing, 0, "of {looked} looks at the list");
+    }
+
+    #[test]
+    fn a_search_finds_what_was_saved_a_moment_ago() {
+        let root = std::env::temp_dir().join(format!("lscode-search-now-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The index is brought up to date on a thread of its own; a search does not depend on when that is done.
+        for (n, word) in ["walrus", "marmalade", "gondola"].iter().enumerate() {
+            let told: Vec<&str> = ["walrus", "marmalade", "gondola"][..=n].to_vec();
+            save_in(&root, &saved("s_growing", "m", now(), &told)).unwrap();
+            let hits = search_bm25_in(&root, word, None, 5, None);
+            assert_eq!(hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["s_growing"], "{word}");
+        }
+        // Both ways at once leave an index that can be read, with everything in it.
+        for n in 0..6 {
+            save_in(&root, &saved(&format!("s_{n}"), "m", now(), &["zeppelin"])).unwrap();
+        }
+        assert_eq!(search_bm25_in(&root, "zeppelin", None, 20, None).len(), 6);
+        let until = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let index = std::fs::read(fts_index_path(&root)).ok().and_then(|raw| serde_json::from_slice::<FtsDiskIndex>(&raw).ok());
+            if index.is_some_and(|i| i.version == FTS_INDEX_VERSION && i.entries.len() == 7) {
+                break;
+            }
+            assert!(Instant::now() < until, "the index was never written whole");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Starting a program copies every open file into the new process for a moment, and a lock with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_can_be_added_to_while_programs_are_being_started() {
+        let root = std::env::temp_dir().join(format!("lscode-record-lock-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("s_1.history.jsonl");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let refused = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        // A function to run before the program begins makes this a fork, as the shell tool's is.
+                        use std::os::unix::process::CommandExt;
+                        let mut c = std::process::Command::new("true");
+                        unsafe { c.pre_exec(|| Ok(())) };
+                        let _ = c.status();
+                    }
+                });
+            }
+            let refused: Vec<String> = (0..150).filter_map(|n| archive_range(&path, &[Msg::User { content: format!("message {n}") }], MAX_ARCHIVE_BYTES).err()).collect();
+            done.store(true, Ordering::Relaxed);
+            refused
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(refused.is_empty(), "{} of 150 were refused, such as: {}", refused.len(), refused[0]);
+    }
+
+    #[test]
+    fn only_the_first_lines_of_a_long_record_are_read() {
+        let root = std::env::temp_dir().join(format!("lscode-record-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("s_1.json");
+        assert!(load_archived_messages(&path).is_empty(), "there is none");
+        let line = |n: usize| serde_json::to_string(&Msg::User { content: format!("message {n}") }).unwrap();
+        let mut lines: Vec<String> = (0..1000).map(line).collect();
+        lines[5] = "not a message".into();
+        std::fs::write(path.with_extension("history.jsonl"), lines.join("\n")).unwrap();
+        let read = load_archived_messages(&path);
+        assert_eq!(read.len(), 399);
+        assert!(matches!(&read[398], Msg::User { content } if content == "message 399"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::skills::{self, Skill};
 use crate::settings::{PermissionMode, Settings};
 use crate::tools::{self, Access, ToolContext, ToolOutput};
 
+mod bridge_calls;
 mod verification;
 pub use verification::Proof;
 mod collab_writers;
@@ -2695,36 +2696,42 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                     )
                     .await
                 });
+                let (job_r, ctx_r, lsp_r, progress_r) = (&job, &ctx, &lsp, &progress);
+                let run = |call: crate::sub_bridge::BridgeCall| async move {
+                    let (job, ctx) = (job_r, ctx_r);
+                    let (ok, text) = if !RESEARCH_TOOLS.contains(&call.name.as_str()) {
+                        (false, format!("A research subagent cannot use {}. It can only read, search and look things up.", call.name))
+                    } else {
+                        let target = call.arguments.get("path").and_then(Value::as_str)
+                            .map(|p| tools::display_path(&job.cwd, &tools::resolve(&job.cwd, p)))
+                            .or_else(|| call.arguments.get("url").or_else(|| call.arguments.get("query")).or_else(|| call.arguments.get("pattern")).and_then(Value::as_str).map(str::to_string))
+                            .unwrap_or_default();
+                        if let Some(m) = job.rules.evaluate(&call.name, &target).filter(|m| m.effect == crate::rules::Effect::Deny) {
+                            (false, format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary))
+                        } else if call.name == "lsp" {
+                            let act = call.arguments.get("action").and_then(Value::as_str).unwrap_or("status");
+                            progress_r(format!("LSP {act}"));
+                            lsp_r.run_tool(&job.cwd, &call.arguments).await
+                        } else {
+                            match tools::prepare(&call.name, &call.arguments, ctx) {
+                                Err(msg) => (false, msg),
+                                Ok(p) => {
+                                    progress_r(p.summary);
+                                    let out = tools::execute(&call.name, &call.arguments, ctx).await;
+                                    (out.ok, out.content)
+                                }
+                            }
+                        }
+                    };
+                    let guarded = crate::secrets::guard(text, job.secrets_visible);
+                    let _ = call.reply.send(crate::sub_bridge::BridgeReply::text(ok, guarded));
+                };
+                // All a subagent may use only reads, so the calls it sends together run side by side.
+                let mut running = futures_util::stream::FuturesUnordered::new();
                 let outcome = loop {
                     tokio::select! {
-                        Some(call) = bridge.calls_rx.recv() => {
-                            let (ok, text) = if !RESEARCH_TOOLS.contains(&call.name.as_str()) {
-                                (false, format!("A research subagent cannot use {}. It can only read, search and look things up.", call.name))
-                            } else {
-                                let target = call.arguments.get("path").and_then(Value::as_str)
-                                    .map(|p| tools::display_path(&job.cwd, &tools::resolve(&job.cwd, p)))
-                                    .or_else(|| call.arguments.get("url").or_else(|| call.arguments.get("query")).or_else(|| call.arguments.get("pattern")).and_then(Value::as_str).map(str::to_string))
-                                    .unwrap_or_default();
-                                if let Some(m) = job.rules.evaluate(&call.name, &target).filter(|m| m.effect == crate::rules::Effect::Deny) {
-                                    (false, format!("Blocked by {} permission rule ({}).", m.source, m.rule_summary))
-                                } else if call.name == "lsp" {
-                                    let act = call.arguments.get("action").and_then(Value::as_str).unwrap_or("status");
-                                    progress(format!("LSP {act}"));
-                                    lsp.run_tool(&job.cwd, &call.arguments).await
-                                } else {
-                                    match tools::prepare(&call.name, &call.arguments, &ctx) {
-                                        Err(msg) => (false, msg),
-                                        Ok(p) => {
-                                            progress(p.summary);
-                                            let out = tools::execute(&call.name, &call.arguments, &ctx).await;
-                                            (out.ok, out.content)
-                                        }
-                                    }
-                                }
-                            };
-                            let guarded = crate::secrets::guard(text, job.secrets_visible);
-                            let _ = call.reply.send(crate::sub_bridge::BridgeReply::text(ok, guarded));
-                        }
+                        Some(call) = bridge.calls_rx.recv() => running.push(run(call)),
+                        Some(()) = futures_util::StreamExt::next(&mut running), if !running.is_empty() => {}
                         joined = &mut cli_handle => {
                             break match joined {
                                 Ok(r) => r,
@@ -7719,22 +7726,39 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 .await
             });
 
+            let mut under_way = bridge_calls::UnderWay::new(self.subagent_slots(), cancel);
             let outcome: Result<crate::subscriptions::SubTurnResult, ApiError> = loop {
                 tokio::select! {
+                    Some(done) = under_way.helpers.join_next(), if !under_way.helpers.is_empty() => {
+                        if let Ok(done) = done {
+                            self.answer_helper(done);
+                        }
+                    }
+                    Some((id, text)) = under_way.news.recv() => self.emit(Event::ToolProgress { id, text }),
                     Some(ev) = sub_ev_rx.recv() => {
                         forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
                         // Native tools and streamed answers can run for a long
                         // time without making another LS Code bridge call.
                         self.save_periodic();
                     }
-                    Some(call) = async {
-                        match bridge.as_mut() {
-                            Some(b) => b.calls_rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
+                    Some(mut call) = bridge_calls::next(&mut under_way.waiting, bridge.as_mut()) => {
                             self.pump();
                             self.save_periodic();
+                            tools::usual_argument_names(&call.name, &mut call.arguments);
+                            if let Some(b) = bridge.as_mut() {
+                                if self.is_helper(&call) {
+                                    self.start_helpers(call, &mut b.calls_rx, &mut under_way, &mut bridge_seq).await;
+                                    continue;
+                                }
+                                if self.runs_beside(&call) {
+                                    let mut show = |ev| forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
+                                    let went = self.run_beside(call, &mut b.calls_rx, &mut under_way, &mut bridge_seq, &mut sub_ev_rx, &mut show, cancel).await;
+                                    for (ok, said) in went {
+                                        self.count_call(ok, &said);
+                                    }
+                                    continue;
+                                }
+                            }
                             bridge_seq += 1;
                             let tc = ToolCall {
                                 id: format!("sub-bridge-{bridge_seq}"),
@@ -7749,14 +7773,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 proxy: self.settings.proxy_mode,
                                 progress: None,
                             };
-                            let out = if self.collab_active.is_none() && tc.name == "task" {
-                                self.run_subagents(std::slice::from_ref(&tc), cancel)
-                                    .await
-                                    .into_iter()
-                                    .flatten()
-                                    .next()
-                                    .unwrap_or_else(|| ToolOutput::err("Subagent returned no result."))
-                            } else if self.collab_active.is_none() && tc.name == "delegate" {
+                            let out = if self.collab_active.is_none() && tc.name == "delegate" {
                                 self.run_delegates(std::slice::from_ref(&tc), cancel)
                                     .await
                                     .into_iter()
@@ -7766,11 +7783,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             } else {
                                 self.run_tool(&tc, &ctx, cancel, None).await
                             };
-                            self.turn_tool_calls += 1;
-                            if !out.ok {
-                                self.turn_tool_errors += 1;
-                                self.turn_last_error = Some(tools::clip(&out.content, 200));
-                            }
+                            self.count_call(out.ok, &out.content);
                             if matches!(tc.name.as_str(), "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "shell") {
                                 self.ledger.note(&tc.name, &call.arguments, out.ok);
                                 if tc.name == "shell" {
@@ -7819,6 +7832,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     }
                 }
             };
+            self.stop_helpers(under_way).await;
 
             // A turn that did not end well runs no board block, as before: what a robot said and was
             // not shown yet is shown as it was said.
@@ -8399,32 +8413,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     }
                     break;
                 }
-                // Batch contiguous read-only calls concurrently: built-in RESEARCH_TOOLS, `lsp`, `session_search`,
-                // and already-permitted read-only `mcp__*` calls (never bypassing interactive `Ask` gates!).
-                let can_batch = |c: &ToolCall| -> bool {
-                    let Ok(a) = serde_json::from_str::<Value>(if c.arguments.trim().is_empty() { "{}" } else { &c.arguments }) else {
-                        return RESEARCH_TOOLS.contains(&c.name.as_str());
-                    };
-                    let target = a
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .map(|p| tools::display_path(&self.cwd, &tools::resolve(&self.cwd, p)))
-                        .or_else(|| a.get("url").or_else(|| a.get("pattern")).or_else(|| a.get("query")).or_else(|| a.get("session_id")).and_then(Value::as_str).map(str::to_string))
-                        .unwrap_or_default();
-                    let rule_eff = self.rules.evaluate(&c.name, &target).map(|m| m.effect);
-                    if rule_eff == Some(crate::rules::Effect::Ask) {
-                        return false;
-                    }
-                    if RESEARCH_TOOLS.contains(&c.name.as_str()) || c.name == "lsp" || c.name == "session_search" {
-                        return true;
-                    }
-                    if c.name.starts_with("mcp__") && self.mcp.says_read_only(&c.name) && self.mode != PermissionMode::Plan {
-                        let permitted = self.mode == PermissionMode::Full
-                            || rule_eff == Some(crate::rules::Effect::Allow)
-                            || self.mcp.allow_key(&c.name).is_some_and(|k| self.allowed_mcp.contains(&k));
-                        return permitted;
-                    }
-                    false
+                let can_batch = |c: &ToolCall| match serde_json::from_str::<Value>(if c.arguments.trim().is_empty() { "{}" } else { &c.arguments }) {
+                    Ok(args) => self.reads_without_asking(&c.name, &args),
+                    Err(_) => RESEARCH_TOOLS.contains(&c.name.as_str()),
                 };
                 if !stopped && !cancel.is_cancelled() && research[i].is_none() && can_batch(&calls[i]) {
                     let mut j = i + 1;
@@ -8574,6 +8565,86 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
     }
 
+    /// Gets one `task` call ready: shows that it starts, and returns its job. `left` is what it may
+    /// spend. An `Err` is the answer to a call that cannot be run, already shown as failed.
+    fn subagent_job(&self, id: &str, call: &ToolCall, left: Option<f64>, cancel: &CancellationToken) -> Result<ResearchJob, ToolOutput> {
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let description = args.get("description").and_then(Value::as_str).unwrap_or("research").trim().to_string();
+        let wanted_agent = args.get("agent").and_then(Value::as_str).map(str::trim).filter(|a| !a.is_empty());
+        let who = wanted_agent.map(|a| format!("Agent {a}")).unwrap_or_else(|| "Subagent".to_string());
+        // The user's own choice of subagent model comes first; otherwise research runs on the fast model.
+        let usual = if args.get("model").and_then(Value::as_str) == Some("main") { self.model.clone() } else { self.subagent_model().unwrap_or_else(|| self.fast_model()) };
+        let chosen = match wanted_agent {
+            Some(name) => self.agent_named(name, usual.clone()).map(Some).ok_or_else(|| self.no_such_agent(name)),
+            None => Ok(None),
+        };
+        // One of the user's agents says which file it is and which model it runs on.
+        let about = match &chosen {
+            Ok(Some((agent, model))) => Some(format!("{} agent from {} · runs on {}", agent.origin, tools::display_path(&self.cwd, &agent.path), self.model_label(model))),
+            _ => None,
+        };
+        self.emit(Event::ToolStarted { id: id.to_string(), summary: format!("{who}: {}", tools::clip(&description, 70)), detail: about, access: Access::Read });
+        let problem = if prompt.is_empty() { Some("The subagent needs a prompt.".to_string()) } else { chosen.as_ref().err().cloned() };
+        if let Some(msg) = problem {
+            self.emit(Event::ToolFinished { id: id.to_string(), ok: false, output: msg.clone() });
+            return Err(ToolOutput::err(msg));
+        }
+        let (system, model) = match chosen.ok().flatten() {
+            Some((agent, model)) => (format!("{SUBAGENT_PROMPT}{}", agent_brief(&agent)), model),
+            None => (SUBAGENT_PROMPT.to_string(), usual),
+        };
+        let effort = self.effort_for(&model, &self.settings.effort_subagent);
+        let job = ResearchJob {
+            collaboration: false,
+            brief_only: false,
+            writer: None,
+            api: self.api.clone(),
+            cwd: self.cwd.clone(),
+            features: self.remote.features.clone(),
+            max_tokens: self.max_tokens_for(&model),
+            context_window: self.models.iter().find(|m| m.id == model).map(|m| m.context_length).unwrap_or(0),
+            model,
+            session: self.session.clone(),
+            task: self.task_id(),
+            system,
+            prompt,
+            budget_usd: left,
+            effort,
+            cancel: cancel.clone(),
+            temperature: self.settings.temperature(),
+            max_steps: self.settings.limit("research"),
+            secrets_visible: !self.settings.secrets_hidden,
+            proxy: self.settings.proxy_mode,
+            rules: self.rules.clone(),
+            depth: 0,
+            max_depth: self.settings.subagent_max_depth.unwrap_or(2).clamp(1, 4),
+        };
+        if !self.settings.safe_mode {
+            if let Ok(h) = crate::hooks::Hooks::load() {
+                if !h.on_subagent_start.is_empty() {
+                    crate::hooks::on_subagent_start(&h, &self.cwd, &description);
+                }
+            }
+        }
+        Ok(job)
+    }
+
+    /// Counts what a subagent used and shows that it is done. Returns its report.
+    fn subagent_done(&mut self, id: String, r: Research) -> ToolOutput {
+        for u in &r.usages {
+            self.add_usage(u, false);
+        }
+        let cost: f64 = r.usages.iter().map(Usage::value_usd).sum();
+        self.emit(Event::ToolFinished { id, ok: r.ok, output: format!("{} requests, ${cost:.4}", r.usages.len()) });
+        ToolOutput { ok: r.ok, content: r.text }
+    }
+
+    /// How many subagents may work at once. Leaves room under the account's limit for the main conversation.
+    fn subagent_slots(&self) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new((self.remote.limits.max_concurrent.saturating_sub(1)).clamp(1, 6) as usize))
+    }
+
     /// Runs every `task` call of one reply at the same time. Returns one slot per call: Some for
     /// the subagent calls, None for the calls that are ordinary tools.
     async fn run_subagents(&mut self, calls: &[ToolCall], cancel: &CancellationToken) -> Vec<Option<ToolOutput>> {
@@ -8589,76 +8660,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 continue;
             }
             let id = if call.id.is_empty() { format!("task-{}-{i}", self.totals.requests) } else { call.id.clone() };
-            let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-            let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
-            let description = args.get("description").and_then(Value::as_str).unwrap_or("research").trim().to_string();
-            let wanted_agent = args.get("agent").and_then(Value::as_str).map(str::trim).filter(|a| !a.is_empty());
-            let who = wanted_agent.map(|a| format!("Agent {a}")).unwrap_or_else(|| "Subagent".to_string());
-            // The user's own choice of subagent model comes first; otherwise research runs on the fast model.
-            let usual = if args.get("model").and_then(Value::as_str) == Some("main") { self.model.clone() } else { self.subagent_model().unwrap_or_else(|| self.fast_model()) };
-            let chosen = match wanted_agent {
-                Some(name) => self.agent_named(name, usual.clone()).map(Some).ok_or_else(|| self.no_such_agent(name)),
-                None => Ok(None),
-            };
-            // One of the user's agents says which file it is and which model it runs on.
-            let about = match &chosen {
-                Ok(Some((agent, model))) => Some(format!("{} agent from {} · runs on {}", agent.origin, tools::display_path(&self.cwd, &agent.path), self.model_label(model))),
-                _ => None,
-            };
-            self.emit(Event::ToolStarted { id: id.clone(), summary: format!("{who}: {}", tools::clip(&description, 70)), detail: about, access: Access::Read });
-            let problem = if prompt.is_empty() { Some("The subagent needs a prompt.".to_string()) } else { chosen.as_ref().err().cloned() };
-            if let Some(msg) = problem {
-                self.emit(Event::ToolFinished { id, ok: false, output: msg.clone() });
-                out[i] = Some(ToolOutput::err(msg));
-                continue;
-            }
-            let (system, model) = match chosen.ok().flatten() {
-                Some((agent, model)) => (format!("{SUBAGENT_PROMPT}{}", agent_brief(&agent)), model),
-                None => (SUBAGENT_PROMPT.to_string(), usual),
-            };
-            let effort = self.effort_for(&model, &self.settings.effort_subagent);
-            jobs.push((
-                i,
-                id,
-                ResearchJob {
-                    collaboration: false,
-                    brief_only: false,
-                    writer: None,
-                    api: self.api.clone(),
-                    cwd: self.cwd.clone(),
-                    features: self.remote.features.clone(),
-                    max_tokens: self.max_tokens_for(&model),
-                    context_window: self.models.iter().find(|m| m.id == model).map(|m| m.context_length).unwrap_or(0),
-                    model,
-                    session: self.session.clone(),
-                    task: self.task_id(),
-                    system,
-                    prompt,
-                    budget_usd: left,
-                    effort,
-                    cancel: cancel.clone(),
-                    temperature: self.settings.temperature(),
-                    max_steps: self.settings.limit("research"),
-                    secrets_visible: !self.settings.secrets_hidden,
-                    proxy: self.settings.proxy_mode,
-                    rules: self.rules.clone(),
-                    depth: 0,
-                    max_depth: self.settings.subagent_max_depth.unwrap_or(2).clamp(1, 4),
-                },
-            ));
-            if !self.settings.safe_mode {
-                if let Ok(h) = crate::hooks::Hooks::load() {
-                    if !h.on_subagent_start.is_empty() {
-                        crate::hooks::on_subagent_start(&h, &self.cwd, &description);
-                    }
-                }
+            match self.subagent_job(&id, call, left, cancel) {
+                Ok(job) => jobs.push((i, id, job)),
+                Err(why) => out[i] = Some(why),
             }
         }
         if jobs.is_empty() {
             return out;
         }
-        // Leave room under the account's limit for the main conversation.
-        let slots = Arc::new(Semaphore::new((self.remote.limits.max_concurrent.saturating_sub(1)).clamp(1, 6) as usize));
+        let slots = self.subagent_slots();
         let (ptx, mut prx) = mpsc::unbounded_channel::<(String, String)>();
         let order: Vec<(usize, String)> = jobs.iter().map(|(i, id, _)| (*i, id.clone())).collect();
         let running = join_all(jobs.into_iter().map(|(_, id, job)| {
@@ -8683,12 +8693,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
         };
         for ((i, id), r) in order.into_iter().zip(results) {
-            for u in &r.usages {
-                self.add_usage(u, false);
-            }
-            let cost: f64 = r.usages.iter().map(Usage::value_usd).sum();
-            self.emit(Event::ToolFinished { id, ok: r.ok, output: format!("{} requests, ${cost:.4}", r.usages.len()) });
-            out[i] = Some(ToolOutput { ok: r.ok, content: r.text });
+            out[i] = Some(self.subagent_done(id, r));
         }
         out
     }
@@ -9116,6 +9121,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 },
             }
         }
+    }
+
+    /// Whether a call only reads and would run without a question, so that it may run while others
+    /// like it do: the built-in `RESEARCH_TOOLS`, `lsp`, `session_search`, and `mcp__*` tools that say
+    /// they only read and are already allowed (a call the user is to be asked about never is).
+    fn reads_without_asking(&self, name: &str, args: &Value) -> bool {
+        let target = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| tools::display_path(&self.cwd, &tools::resolve(&self.cwd, p)))
+            .or_else(|| args.get("url").or_else(|| args.get("pattern")).or_else(|| args.get("query")).or_else(|| args.get("session_id")).and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        let rule = self.rules.evaluate(name, &target).map(|m| m.effect);
+        if rule == Some(crate::rules::Effect::Ask) {
+            return false;
+        }
+        if RESEARCH_TOOLS.contains(&name) || name == "session_search" {
+            return true;
+        }
+        name.starts_with("mcp__")
+            && self.mcp.says_read_only(name)
+            && self.mode != PermissionMode::Plan
+            && (self.mode == PermissionMode::Full || rule == Some(crate::rules::Effect::Allow) || self.mcp.allow_key(name).is_some_and(|k| self.allowed_mcp.contains(&k)))
     }
 
     /// Runs a batch of built-in read-only tool calls concurrently (used by the Judge).
@@ -14784,7 +14812,7 @@ mod tests {
         let (handle, mut events) = spawn(EngineConfig {
             api: Api::new_with_base(base, None),
             cwd: tmp.clone(),
-            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, ..Settings::default() },
+            settings: Settings { proxy_mode: crate::settings::ProxyMode::Off, sounds_off: true, mcp_off: vec!["*".into()], ..Settings::default() },
             remote: RemoteConfig::guest(),
             models: Vec::new(),
         })

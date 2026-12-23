@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 const PORT = process.env.APP_PORT || "9333";
 const scenario = process.argv[2] || "look";
 const targets = await (await fetch(`http://127.0.0.1:${PORT}/json`)).json();
-const ws = new WebSocket(targets.find((t) => t.type === "page").webSocketDebuggerUrl);
+const ws = new WebSocket(targets.find((t) => t.type === "page" && t.url.endsWith("/index.html")).webSocketDebuggerUrl);
 await new Promise((r) => (ws.onopen = r));
 let id = 0; const pending = new Map();
 ws.onmessage = (m) => { const msg = JSON.parse(m.data); if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); } };

@@ -10,7 +10,7 @@
 .crew-btn[aria-pressed="true"] { background: var(--bg-3); color: var(--ink); border-color: var(--line-strong); }
 
 #main.crew-open > #top, #main.crew-open > #scroll, #main.crew-open > #to-bottom, #main.crew-open > #sheet, #main.crew-open > #composer { display: none; }
-#shell:has(#main.crew-open) > .inspector { display: none; }
+#main.crew-open ~ .inspector { display: none; }
 .crew { flex: 1; min-height: 0; overflow-y: auto; padding: 0 0 42px; background: radial-gradient(980px 340px at 50% -130px, color-mix(in srgb, var(--info) 8%, transparent), transparent 72%), radial-gradient(640px 260px at 84% -80px, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%), var(--bg-1); }
 .crew-in { width: min(1180px, 100%); margin: 0 auto; padding: 0 22px; }
 .crew-hello.crew-page, .crew-form.crew-page { animation: crew-in 0.36s var(--ease) both; }

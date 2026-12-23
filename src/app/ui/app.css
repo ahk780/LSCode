@@ -166,6 +166,7 @@ pre:hover .copy, .copy:focus-visible { opacity: 1; }
 .think summary::before { content: "›"; display: inline-block; transition: transform 0.15s; }
 .think[open] summary::before { transform: rotate(90deg); }
 .think div { white-space: pre-wrap; border-left: 2px solid var(--line); padding: 4px 0 4px 12px; margin-top: 6px; }
+.think-part { display: block; }
 
 .tool { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-2); overflow: hidden; min-width: 0; }
 .tool-head { display: flex; align-items: center; gap: 9px; padding: 7px 11px; width: 100%; text-align: left; }

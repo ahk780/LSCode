@@ -31,6 +31,13 @@ when the judge says it cannot be finished without the user, at the task budget, 
 The main agent can start research subagents with the `task` tool. They have their own context,
 can only read and search, and run in parallel when several are started in one reply.
 
+Calls that only read (files, searches, web pages, MCP tools that say so) run side by side too. The
+same holds when the model is a connected program such as Claude Code, which reaches LS Code's tools
+through `lscode mcp-serve --bridge`: it sends the calls of one reply that only read all together, and
+each is handed on as it comes and answered when it is done (`src/agent/bridge_calls.rs`). A call that
+may change something, or that the user is asked about, waits for the ones before it and runs alone, in
+the order it came. A call has no time limit besides its tool's own.
+
 **Who runs on what.** Each role has its own model and reasoning effort, set with a command or in
 `/settings`: `/model` and `/effort` for the main agent, `/judge` and `/judge effort` for the judge of
 goal mode, `/subagent` and `/subagent effort` for subagents (the research subagents of `task` and the
@@ -793,6 +800,8 @@ test stack and checks the whole exchange.
 | `src/builtin_skills.rs` | The skills that ship with LS Code |
 | `src/design_skill.rs`, `src/design_check.rs` | The design skill with its parts; the rule-based design checker |
 | `src/worktree.rs` | Isolated copies of the project for workers (race, coding subagents) |
+| `src/subscriptions.rs` | Connected programs as the model (Claude Code, Codex and others): finding them, starting them, reading what they say |
+| `src/sub_bridge.rs`, `src/mcp_serve.rs`, `src/agent/bridge_calls.rs` | LS Code's own tools for those programs: the connection, the MCP server they talk to, and which of their calls run side by side |
 | `src/dbs.rs` | The database vault and its built-in PostgreSQL and MySQL clients |
 | `src/crew.rs` | Crews: robots that take turns by themselves and pass work along a board |
 | `src/secrets.rs`, `src/runbooks.rs`, `src/schedule.rs` | Secret firewall, saved tasks, tasks that start by themselves |
@@ -825,6 +834,13 @@ Release builds always talk to https://lessstrict.com. Debug builds accept `LSCOD
 at a local server, and `LSCODE_HOME` to keep settings somewhere other than `~/.lscode`.
 
 `cargo test screen -- --nocapture` prints the screens the interface draws.
+
+`python dev/test-window-speed.py` checks that the window does no more work than it has to in a long
+conversation: how many elements a few more words go through, how often an answer is drawn, how many
+rows of the list are set moving. It counts work, not time, so it says the same on every computer. The
+rule behind it: no style rule may ask what the whole conversation holds (`#main:has(...)`), because
+the engine then works out the style of all of it again for every line added. Set a class from the
+script instead; a unit test refuses such a rule.
 
 ## Release
 

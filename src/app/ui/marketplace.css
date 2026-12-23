@@ -127,7 +127,7 @@
 #main.marketplace-open > #to-bottom,
 #main.marketplace-open > #sheet,
 #main.marketplace-open > #composer { display: none !important; }
-#shell:has(#main.marketplace-open) > .inspector { display: none !important; }
+#main.marketplace-open ~ .inspector { display: none !important; }
 
 .marketplace {
   flex: 1;

@@ -1021,13 +1021,19 @@ window.collaboration = (() => {
     run.list.insertBefore(row, next || null);
     return { index, row, who, stage, usage, cancel, details, summary, notes, assignment };
   }
+  // The bar that leads to the team, above the message box, and the class that goes with it (collaboration.css).
+  function showNavigation(run, on) {
+    if (!on) run.navigation.remove();
+    else if (!run.navigation.isConnected) $("collab-bar").before(run.navigation);
+    $("main").classList.toggle("team-at-work", on);
+  }
   function complete(label) {
     const run = running;
     if (!run) return;
     running = null;
     closedRuns.add(run.id);
     if (closedRuns.size > 64) closedRuns.delete(closedRuns.values().next().value);
-    run.navigation.remove();
+    showNavigation(run, false);
     if (viewedTeam === run.box) resumeFollowing();
     showLimits(run);
     let failed = 0, stopped = 0;
@@ -1093,7 +1099,7 @@ window.collaboration = (() => {
     }
     const progress = limit ? `Round ${round} of ${limit}` : `Round ${round}`;
     if (multi || teamwork(run.strategy)) {
-      if (!run.navigation.isConnected) $("collab-bar").before(run.navigation);
+      showNavigation(run, true);
       run.view.textContent = multi ? progress + " · View team" : "View team";
       if (!S.replaying && (!ev.member || teamwork(run.strategy)) &&
           ["planning", "working", "discussing", "revising", "waiting", "reviewing", "checking", "integrating"].includes(ev.stage)) {

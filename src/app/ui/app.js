@@ -477,13 +477,46 @@ function add(node) {
   follow();
   return node;
 }
+// Text that is being written is drawn about 60 times a second, on any screen. Drawing it in every
+// frame the screen has costs four times as much at 240 Hz as at 60 Hz, and nobody reads faster for it.
+const FRAME_MS = 16;
+// Runs `draw` in the next frame, but not sooner than `gap` after `x` was last drawn. Asked again
+// before then, it is still drawn once, with everything that has arrived by that time.
+function paced(x, gap, draw) {
+  if (x.pending || x.throttleTimer) return;
+  const go = () => {
+    x.throttleTimer = 0;
+    x.pending = true;
+    x.lastRenderAt = performance.now();
+    requestAnimationFrame(() => { if (x.pending) { x.pending = false; draw(); } });
+  };
+  const wait = (x.lastRenderAt || 0) + gap - performance.now();
+  if (wait > 0) x.throttleTimer = setTimeout(go, wait);
+  else go();
+}
+// Text is laid out again whole each time something is added to it. A thought can be a hundred pages long,
+// so it is kept in parts, each a block of its own that ends at the end of a line, and only the last one grows.
+const THINK_PART = 3000;
+function thinkPart(th) {
+  th.tn = document.createTextNode("");
+  th.part = el("span", "think-part");
+  th.part.appendChild(th.tn);
+  th.body.appendChild(th.part);
+}
 function flushThinking(th) {
   if (!th) return;
+  if (th.throttleTimer) { clearTimeout(th.throttleTimer); th.throttleTimer = 0; }
   th.pending = false;
   S.unseenThink.delete(th);
   if (!th.buf) return;
-  if (th.tn) th.tn.appendData(th.buf);
-  else th.body.textContent += th.buf;
+  // Looking for a word (studio.js) puts marks in the place of the text it is in: what comes after goes behind them.
+  if (!th.tn.isConnected) th.part.appendChild(th.tn = document.createTextNode(""));
+  const end = th.tn.length > THINK_PART ? th.buf.lastIndexOf("\n") + 1 : 0;
+  if (end) {
+    th.tn.appendData(th.buf.slice(0, end));
+    thinkPart(th);
+  }
+  th.tn.appendData(th.buf.slice(end));
   th.buf = "";
 }
 function endStream() {
@@ -814,66 +847,44 @@ function onEvent(ev) {
       st.text += chunk;
       st.dirty = true;
       if (S.loading) { S.unseen.add(st); break; }
-      if (!st.pending && !st.throttleTimer) {
-        const tailLen = st.text.length - st.stablePos;
-        const waitMs = !st.openCode && tailLen > 2500 ? 55 : 0;
-        const runFrame = () => {
-          st.throttleTimer = 0;
-          if (st.pending) return;
-          st.pending = true;
-          requestAnimationFrame(() => {
-            if (!st.pending) return;
-            st.pending = false;
-            st.dirty = false;
-            renderStream(st, false);
-            follow();
-          });
-        };
-        if (waitMs > 0 && performance.now() - st.lastRenderAt < waitMs) {
-          st.throttleTimer = setTimeout(() => { st.lastRenderAt = performance.now(); runFrame(); }, waitMs);
-        } else {
-          st.lastRenderAt = performance.now();
-          runFrame();
-        }
-      }
+      // A long paragraph is set in type again whole each time, so it is drawn less often.
+      paced(st, !st.openCode && st.text.length - st.stablePos > 2500 ? 55 : FRAME_MS, () => {
+        st.dirty = false;
+        renderStream(st, false);
+        follow();
+      });
       break;
     }
-    case "Reasoning":
+    case "Reasoning": {
       // Some models think again in the middle of a sentence. The answer is not broken in two for that:
       // the thought joins the thinking shown before the answer, and the sentence carries on.
       if (S.streaming) {
         if (S.lastThink) {
           S.lastThink.buf = (S.lastThink.buf || "") + v;
           if (S.loading) { S.unseenThink.add(S.lastThink); break; }
-          if (!S.lastThink.pending) {
-            S.lastThink.pending = true;
-            const th = S.lastThink;
-            requestAnimationFrame(() => flushThinking(th));
-          }
+          const th = S.lastThink;
+          paced(th, FRAME_MS, () => flushThinking(th));
         }
         break;
       }
-      endStream();
       if (!S.thinking) {
+        endStream();
         const d = el("details", "think");
         const summary = el("summary", "", "Thinking…");
         const body = el("div");
-        const tn = document.createTextNode("");
-        body.appendChild(tn);
         d.append(summary, body);
         add(d);
-        S.thinking = { body, tn, summary, t0: Date.now(), buf: "", pending: false };
+        S.thinking = { node: d, body, summary, t0: Date.now(), buf: "", pending: false };
+        thinkPart(S.thinking);
         S.lastThink = S.thinking;
         setStatus("Thinking");
       }
       S.thinking.buf += v;
       if (S.loading) { S.unseenThink.add(S.thinking); break; }
-      if (!S.thinking.pending) {
-        S.thinking.pending = true;
-        const th = S.thinking;
-        requestAnimationFrame(() => flushThinking(th));
-      }
+      const th = S.thinking;
+      paced(th, FRAME_MS, () => flushThinking(th));
       break;
+    }
     case "ToolStarted": toolCard(v); break;
     case "ToolProgress": {
       const t = S.tools.get(v.id);

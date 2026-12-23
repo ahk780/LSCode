@@ -8,7 +8,7 @@ const targets = await (await fetch(`http://127.0.0.1:9333/json`)).json();
 let ws, id = 0; const pending = new Map();
 const connect = async () => {
   const t = await (await fetch(`http://127.0.0.1:9333/json`)).json();
-  ws = new WebSocket(t.find((x) => x.type === "page").webSocketDebuggerUrl);
+  ws = new WebSocket(t.find((x) => x.type === "page" && x.url.endsWith("/index.html")).webSocketDebuggerUrl);
   await new Promise((r) => (ws.onopen = r));
   ws.onmessage = (m) => { const msg = JSON.parse(m.data); if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); } };
 };

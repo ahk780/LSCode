@@ -250,6 +250,10 @@ function drawList() {
   // Rows that move are slid to their new place, not jumped there: where each one was is noted
   // first. Skip FLIP layout reads completely when the row keys and order have not changed.
   const moving = orderChanged && !first && !calmMotion() && find === drawnFind && !document.hidden;
+  // Only what is in view is slid: a row that moves out of sight, from one place to another, has
+  // nobody watching it, and a long list would set off an animation for every row it has.
+  const top = moving ? box.scrollTop : 0, bottom = moving ? top + box.clientHeight : 0;
+  const inView = (y, h) => y + h > top && y < bottom;
   const was = new Map();
   if (moving) for (const [k, n] of Rows) if (!n.hidden) was.set(k, n.offsetTop);
   const keys = new Set(nextKeys);
@@ -257,7 +261,8 @@ function drawList() {
   for (const [k, n] of Rows) {
     if (keys.has(k)) continue;
     Rows.delete(k);
-    if (moving && n.isConnected && !n.hidden) leaving.push([n, n.offsetHeight]);
+    const h = moving && n.isConnected && !n.hidden ? n.offsetHeight : 0;
+    if (h && inView(was.get(k), h)) leaving.push([n, h]);
     else n.remove();
   }
   // Batch offsetHeight reads above before mutating classes/animations to avoid layout thrashing.
@@ -267,19 +272,18 @@ function drawList() {
     a.onfinish = a.oncancel = () => n.remove();
   }
   let before = box.firstElementChild;
+  const added = new Set();
   // Rows on their way out and non-row decorations (date-group headers, empty notices) stay skipped
   // so unchanged rows are never shuffled in the DOM.
   const isMeta = (n) => n.classList.contains("going") || n.classList.contains("none") || n.classList.contains("side-group") || n.classList.contains("studio-fts-wrap") || n.classList.contains("side-empty");
   const skipGoing = () => { while (before && isMeta(before)) before = before.nextElementSibling; };
   for (const it of items) {
     let row = Rows.get(it.key);
-    const fresh = !row;
-    if (fresh) { row = makeRow(it.key); Rows.set(it.key, row); }
+    if (!row) { row = makeRow(it.key); Rows.set(it.key, row); added.add(row); }
     fillRow(row, it);
     skipGoing();
     if (before === row) before = row.nextElementSibling;
     else box.insertBefore(row, before);
-    if (fresh && moving) row.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
   }
   let none = box.querySelector(":scope > .none");
   if (!items.length) {
@@ -290,14 +294,14 @@ function drawList() {
   // headers never cause false jump animations.
   if (typeof window.decorateSessions === "function") window.decorateSessions();
   if (moving) {
-    const deltas = [];
+    const deltas = [], arrived = [];
     for (const [k, n] of Rows) {
       if (n.hidden) continue;
-      const from = was.get(k);
-      if (from === undefined) continue;
-      const by = from - n.offsetTop;
-      if (by) deltas.push([n, by]);
+      const from = was.get(k), to = n.offsetTop, h = n.offsetHeight;
+      if (added.has(n)) { if (inView(to, h)) arrived.push(n); }
+      else if (from !== undefined && from !== to && (inView(from, h) || inView(to, h))) deltas.push([n, from - to]);
     }
+    for (const n of arrived) n.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }], { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
     for (const [n, by] of deltas) n.animate([{ transform: `translateY(${by}px)` }, { transform: "none" }], { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
   }
   prevKeys = nextKeys;

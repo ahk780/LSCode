@@ -11,7 +11,7 @@ use std::ffi::c_void;
 
 use serde_json::{Value, json};
 use tao::dpi::LogicalSize;
-use tao::event_loop::{EventLoop, EventLoopProxy};
+use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder, WindowId};
 use wry::http::Request;
@@ -45,7 +45,7 @@ pub struct VoiceOverlay {
 
 impl VoiceOverlay {
     pub fn create(
-        event_loop: &EventLoop<Ui>,
+        event_loop: &EventLoopWindowTarget<Ui>,
         context: &mut WebContext,
         proxy: EventLoopProxy<Ui>,
     ) -> Option<Self> {
@@ -74,13 +74,16 @@ impl VoiceOverlay {
         configure_overlay_hwnd(hwnd, captions, cfg.overlay_x, cfg.overlay_y);
 
         let ipc_proxy = proxy.clone();
-        let webview = WebViewBuilder::new_with_web_context(context)
+        let mut builder = WebViewBuilder::new_with_web_context(context)
             .with_transparent(true)
             .with_background_color((0, 0, 0, 0))
             .with_asynchronous_custom_protocol("lscode".into(), move |_id, request: Request<Vec<u8>>, responder| {
                 responder.respond(asset(request.uri().path()));
             })
             .with_browser_accelerator_keys(false)
+            // It is made while the user may be typing in the main window: a page takes the keyboard when
+            // it is made, unless it is told not to.
+            .with_focused(false)
             .with_url("lscode://localhost/voice-overlay.html")
             .with_navigation_handler(|url: String| is_own_page(&url))
             .with_ipc_handler(move |req: Request<String>| {
@@ -110,9 +113,11 @@ impl VoiceOverlay {
                         _ => {}
                     }
                 }
-            })
-            .build(&window)
-            .ok()?;
+            });
+        if let Some(args) = super::testing_args() {
+            builder = builder.with_additional_browser_args(args);
+        }
+        let webview = builder.build(&window).ok()?;
 
         grant_own_microphone_permission(&webview);
         // Re-assert zero-border/zero-shadow styles & pure alpha after WebView2 attaches its child HWND,
@@ -241,11 +246,16 @@ impl VoiceOverlay {
         }));
     }
 
-    pub fn reset_position(&mut self) {
+    /// Forgets where the user put the robot, so it is next shown in its usual place.
+    pub fn forget_position() {
         let _ = crate::voice::VoiceConfig::apply_patch(&json!({
             "overlay_x": Value::Null,
             "overlay_y": Value::Null,
         }));
+    }
+
+    pub fn reset_position(&mut self) {
+        Self::forget_position();
         let hwnd = self.window.hwnd() as *mut c_void;
         position_overlay(hwnd, self.captions, None, None, self.visible);
     }
@@ -638,6 +648,33 @@ mod tests {
     unsafe extern "system" {
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetFocus(hwnd: *mut c_void) -> *mut c_void;
+        fn GetFocus() -> *mut c_void;
+    }
+
+    #[test]
+    #[ignore = "makes real windows (none of them is shown)"]
+    fn making_the_overlay_leaves_the_keyboard_where_it_was() {
+        use std::time::{Duration, Instant};
+        use tao::event_loop::{ControlFlow, EventLoopBuilder};
+        use tao::platform::run_return::EventLoopExtRunReturn;
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+
+        let mut event_loop = EventLoopBuilder::<Ui>::with_user_event().with_any_thread(true).build();
+        let typing = WindowBuilder::new().with_visible(false).build(&event_loop).unwrap();
+        let here = typing.hwnd() as *mut c_void;
+        unsafe { SetFocus(here) };
+        assert_eq!(unsafe { GetFocus() }, here, "the window being typed in has the keyboard to begin with");
+
+        let data_dir = std::env::temp_dir().join("lscode-voice-overlay-live-test");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let mut ctx = WebContext::new(Some(data_dir));
+        let proxy = event_loop.create_proxy();
+        let _overlay = VoiceOverlay::create(&event_loop, &mut ctx, proxy).expect("create VoiceOverlay");
+        // A page asks for the keyboard from a program of its own, so it would get it a moment later.
+        let until = Instant::now() + Duration::from_millis(1500);
+        event_loop.run_return(|_, _, flow| *flow = if Instant::now() < until { ControlFlow::WaitUntil(until) } else { ControlFlow::Exit });
+        assert_eq!(unsafe { GetFocus() }, here, "the voice window took the keyboard");
     }
 
     #[test]

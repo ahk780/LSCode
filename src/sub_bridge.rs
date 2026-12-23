@@ -188,6 +188,9 @@ fn is_read_only_tool(name: &str, mcp_ro: &HashSet<String>, plugin_ro: &HashSet<S
             | "view_image"
             | "todo"
             | "ask_user"
+            // A research subagent is given only tools that read. Claude Code runs calls side by side
+            // only when their tool says it reads, so without this its subagents worked one at a time.
+            | "task"
     ) {
         return true;
     }
@@ -625,18 +628,23 @@ pub fn has_live_bridge() -> bool {
 /// Pure stdlib synchronous HTTP/1.1 loopback request to `LSCODE_BRIDGE_URL`.
 /// Zero Tokio runtime creation and zero TLS/proxy overhead — safe to call from `#[tokio::main]`,
 /// `spawn_blocking`, or any plain thread without ever risking nested-runtime panics.
-fn bridge_http_request(method: &str, path: &str, body: Option<&[u8]>, timeout: Duration) -> Result<(u16, Vec<u8>), String> {
-    use std::io::{Read, Write};
+fn bridge_http_request(method: &str, path: &str, body: Option<&[u8]>, wait: Option<Duration>) -> Result<(u16, Vec<u8>), String> {
     let (url, token) = active_bridge_env()
         .ok_or_else(|| "No active LS Code session bridge found (LSCODE_BRIDGE_URL / LSCODE_BRIDGE_TOKEN not set).".to_string())?;
+    http_request(&url, &token, method, path, body, wait)
+}
+
+/// `wait` is how long the session may be silent; without it, for as long as it is there.
+fn http_request(url: &str, token: &str, method: &str, path: &str, body: Option<&[u8]>, wait: Option<Duration>) -> Result<(u16, Vec<u8>), String> {
+    use std::io::{Read, Write};
     let host_port = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(&url)
+        .unwrap_or(url)
         .trim_end_matches('/');
     let mut stream = std::net::TcpStream::connect(host_port)
         .map_err(|e| format!("Could not reach LS Code session bridge ({host_port}): {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(wait);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let payload = body.unwrap_or(&[]);
@@ -670,7 +678,7 @@ fn bridge_http_request(method: &str, path: &str, body: Option<&[u8]>, timeout: D
 
 /// Fetches live tool definitions from the parent LS Code session bridge (blocking, for stdio MCP / CLI).
 pub fn client_list_tools() -> Result<Vec<Value>, String> {
-    let (status, bytes) = bridge_http_request("GET", "/tools", None, Duration::from_secs(15))?;
+    let (status, bytes) = bridge_http_request("GET", "/tools", None, Some(Duration::from_secs(15)))?;
     if !(200..300).contains(&status) {
         return Err(format!("LS Code bridge returned HTTP {status}"));
     }
@@ -678,13 +686,18 @@ pub fn client_list_tools() -> Result<Vec<Value>, String> {
     Ok(body.get("tools").and_then(Value::as_array).cloned().unwrap_or_default())
 }
 
+/// How long the answer to a call is waited for: as long as it takes. Every tool has its own limit
+/// (a command may run for ten minutes, a coding worker or a question to the user takes longer), the
+/// user can stop the task, and when the session ends the connection ends with it. The ten minutes
+/// there used to be here only threw away the results of work that was done.
+const CALL_WAIT: Option<Duration> = None;
+
 /// Executes one tool call against the parent LS Code session bridge, returning text and any
-/// attached images (e.g. `view_image`, browser screenshots). Uses a 10-minute timeout to
-/// accommodate SSH commands, DB queries, browser runs, subagents, and interactive Ask approvals.
+/// attached images (e.g. `view_image`, browser screenshots).
 pub fn client_call_tool_rich(name: &str, arguments: &Value) -> Result<BridgeReply, String> {
     let payload = serde_json::to_vec(&json!({ "name": name, "arguments": arguments }))
         .map_err(|e| format!("Could not encode tool call JSON: {e}"))?;
-    let (status, bytes) = bridge_http_request("POST", "/call", Some(&payload), Duration::from_secs(600))?;
+    let (status, bytes) = bridge_http_request("POST", "/call", Some(&payload), CALL_WAIT)?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid bridge response JSON: {e}"))?;
     if !(200..300).contains(&status) {
         let err = body.get("content").or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("Bridge call failed");
@@ -923,6 +936,32 @@ mod tests {
 
         cancel.cancel();
         let _ = responder.await;
+    }
+
+    #[test]
+    fn a_call_is_waited_for_for_as_long_as_its_session_is_there() {
+        use std::io::{Read, Write};
+        // A session that is silent for a while before it answers, twice, and then ends in the middle of a call.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let session = std::thread::spawn(move || {
+            for answers in [true, true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                std::thread::sleep(Duration::from_millis(600));
+                if answers {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
+                }
+            }
+        });
+        let ask = |wait| http_request(&url, "token", "POST", "/call", Some(b"{}"), wait);
+        assert!(ask(Some(Duration::from_millis(200))).is_err(), "a limit is kept where there is one");
+        assert_eq!(CALL_WAIT, None);
+        assert_eq!(ask(CALL_WAIT), Ok((200, b"done".to_vec())));
+        let began = std::time::Instant::now();
+        assert!(ask(CALL_WAIT).is_err());
+        assert!(began.elapsed() < Duration::from_secs(5), "a session that is gone is not waited for: {:?}", began.elapsed());
+        session.join().unwrap();
     }
 
     #[test]

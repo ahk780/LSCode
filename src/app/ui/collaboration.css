@@ -77,10 +77,13 @@
 .collab-config, .collab-link { color: var(--accent); font-weight: 600; }
 /* A desktop scrollbar takes up space inside #scroll but not #composer.
    Give the active team and the composer one centered column in either
-   scrollbar mode, including when a streamed reply first begins to scroll. */
-#main:has(#composer > .collab-navigation) { container-type: inline-size; }
-#main:has(#composer > .collab-navigation) #scroll { scrollbar-gutter: stable both-edges; }
-#main:has(#composer > .collab-navigation) :is(#feed, #composer > *) {
+   scrollbar mode, including when a streamed reply first begins to scroll.
+   collaboration.js puts the class on #main with the team's bar. It is a class and not a :has():
+   one that asks about #main or #shell makes the browser work out the style of the whole page
+   again each time anything is added to the conversation, which is every word of an answer. */
+#main.team-at-work { container-type: inline-size; }
+#main.team-at-work #scroll { scrollbar-gutter: stable both-edges; }
+#main.team-at-work :is(#feed, #composer > *) {
   width: min(780px, 100cqi - 36px, 100%);
 }
 .collab-navigation { display: flex; align-items: center; margin-bottom: 5px; }

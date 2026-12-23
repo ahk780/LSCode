@@ -43,6 +43,17 @@ use process::collect_turn_output;
 mod process_tests;
 #[cfg(test)]
 pub(crate) const QUEUE_TEST_MODEL: &str = "sub:codex/offline-queue-fixture";
+#[cfg(test)]
+pub(crate) const BRIDGE_TEST_MODEL: &str = "sub:claude/offline-bridge-fixture";
+/// The program behind a model that exists only in tests: this one itself, playing the case named here.
+#[cfg(test)]
+fn test_case(model_id: &str) -> Option<&'static str> {
+    match model_id {
+        QUEUE_TEST_MODEL => Some("queued_follow_up"),
+        BRIDGE_TEST_MODEL => Some("calls_tools"),
+        _ => None,
+    }
+}
 // Only for process teardown. Research, edits and tools have no idle cutoff.
 const CLI_EXIT_GRACE: Duration = Duration::from_secs(4);
 
@@ -794,7 +805,7 @@ pub fn route(model_id: &str) -> Option<SubRoute> {
     let (kind_id, raw_slug) = rest.split_once('/')?;
     let kind = SubKind::from_id(kind_id)?;
     #[cfg(test)]
-    if model_id == QUEUE_TEST_MODEL {
+    if test_case(model_id).is_some() {
         // Keep the fixture independent of installed CLIs and the shared discovery cache.
         let cli_caps = CliCaps::default();
         return Some(SubRoute {
@@ -4278,7 +4289,8 @@ pub fn build_turn_invocation_with_bridge(
                         "-c".into(),
                         "mcp_servers.lscode.startup_timeout_sec=15".into(),
                         "-c".into(),
-                        "mcp_servers.lscode.tool_timeout_sec=600".into(),
+                        // A day: a call ends when its tool does (see `sub_bridge::CALL_WAIT`).
+                        "mcp_servers.lscode.tool_timeout_sec=86400".into(),
                     ]);
                     // Auto-approve LS Code's bridge MCP tools inside Codex's non-interactive exec
                     // runner so Codex forwards them straight to LS Code's live Engine (where LS Code
@@ -4576,8 +4588,8 @@ where
 
     let mut cmd = build_cli_command(&binary, &args);
     #[cfg(test)]
-    if model_id == QUEUE_TEST_MODEL {
-        cmd = Command::from(process_tests::fixture_command("queued_follow_up"));
+    if let Some(case) = test_case(model_id) {
+        cmd = Command::from(process_tests::fixture_command(case));
         cmd.kill_on_drop(true);
     }
     cmd.current_dir(cwd)

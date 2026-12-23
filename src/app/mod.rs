@@ -84,6 +84,8 @@ enum Ui {
     Reveal,
     /// Transparent 3D LS-Line Robot overlay lifecycle, drag & messaging.
     VoiceOverlayReady,
+    /// A call begins: the overlay is needed from now on, whether or not it is to be seen.
+    VoiceNeeded,
     VoiceShow,
     VoiceHide,
     VoiceMsg(String),
@@ -102,6 +104,16 @@ enum Ui {
 /// again by itself. One that fails faster than that is left with the engine's own error page.
 const PAGE_RESTARTS: usize = 3;
 const PAGE_FAILURE_SPAN: Duration = Duration::from_secs(120);
+
+/// How long the page is left to itself, from the moment it shows, before the voice assistant's own window is made.
+const VOICE_AFTER: Duration = Duration::from_secs(3);
+
+/// Keeps what the voice assistant's window is told before it is made: the newest of each kind of message.
+fn keep_for_voice(told: &mut Vec<(String, String)>, json_text: String) {
+    let kind = serde_json::from_str::<Value>(&json_text).ok().and_then(|m| m["t"].as_str().map(str::to_string)).unwrap_or_default();
+    told.retain(|(k, _)| *k != kind);
+    told.push((kind, json_text));
+}
 
 /// Writes down that the page's process ended, in `window.log` in LS Code's folder: when, with what
 /// code, and whether it was started again. The code is what tells a fault in the computer from
@@ -209,6 +221,9 @@ impl Page {
         let _ = self.0.send_event(Ui::VoiceHide);
     }
     fn voice_msg(&self, msg: Value) {
+        if msg["t"] == "voice_start" {
+            let _ = self.0.send_event(Ui::VoiceNeeded);
+        }
         let _ = self.0.send_event(Ui::VoiceMsg(msg.to_string()));
     }
     fn voice_focus_main(&self) {
@@ -579,6 +594,17 @@ fn is_own_page(url: &str) -> bool {
     ["lscode://localhost", "http://lscode.localhost", "https://lscode.localhost"].iter().any(|own| url == *own || url.starts_with(&format!("{own}/")))
 }
 
+/// What the page's engine is started with in the build made for testing, so that the on-screen tests
+/// can look at the pages. Each of the program's own windows has to give it the same: the engine
+/// refuses a second one that asks for something else, and that window is then missing.
+fn testing_args() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let port: u16 = std::env::var("LSCODE_APP_DEBUG_PORT").ok()?.parse().ok()?;
+    Some(format!("--remote-debugging-port={port} --remote-allow-origins=*"))
+}
+
 /// Opens the window and stays in it until it is closed. Must be called on the program's first thread.
 pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
@@ -697,10 +723,8 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     // user's own hand, so the page takes no orders from another program: no port is opened, and
     // the setting by which the page's engine would open one for anybody is taken away.
     if cfg!(debug_assertions) {
-        if let Ok(port) = std::env::var("LSCODE_APP_DEBUG_PORT") {
-            if port.parse::<u16>().is_ok() {
-                builder = builder.with_additional_browser_args(format!("--remote-debugging-port={port} --remote-allow-origins=*"));
-            }
+        if let Some(args) = testing_args() {
+            builder = builder.with_additional_browser_args(args);
         }
     } else {
         // SAFETY: on Windows a variable is taken away by a call to the system, which other
@@ -709,9 +733,16 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     }
     let webview = builder.build(&window).map_err(|e| anyhow!("The window's page could not be shown ({e}). LS Code's window needs Microsoft Edge WebView2, which comes with Windows 10 and 11; installing it from Microsoft fixes this. The terminal works without it: run lscode."))?;
 
-    // Secondary frameless transparent always-on-top WebView2 overlay for the 3D LS-Line Robot.
-    // Starts completely hidden and only appears when called ("Hey LS" / hotkey / button / alert).
-    let mut voice_overlay = voice_overlay::VoiceOverlay::create(&event_loop, &mut context, event_loop.create_proxy());
+    // Secondary frameless transparent always-on-top WebView2 overlay for the 3D LS-Line Robot. It stays
+    // hidden until it is called for ("Hey LS" / hotkey / button / alert). Making it takes this thread some
+    // 200 ms and starts a second page beside the first: made here, it held the main window up (by 55 ms on
+    // a computer with four cores, less on a large one). So it is made when the page has been up for a
+    // moment, or at once if it is called for sooner. What it is told before then is kept for it.
+    let mut voice_overlay: Option<voice_overlay::VoiceOverlay> = None;
+    let mut voice_told: Vec<(String, String)> = Vec::new();
+    let mut voice_due: Option<Instant> = None;
+    let mut voice_planned = false;
+    let voice_proxy = event_loop.create_proxy();
 
     // Cloak the window in DWM before showing it so WebView2's GPU compositor runs unthrottled and
     // paints the first real frame completely out of sight, then uncloak cleanly in one frame.
@@ -761,13 +792,30 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
         let _ = closing.send(());
     });
 
-    event_loop.run(move |event, _, flow| {
+    event_loop.run(move |event, target, flow| {
         if !revealed && Instant::now() >= reveal_deadline {
             revealed = true;
             let hwnd = window.hwnd() as *mut std::ffi::c_void;
             placement::set_cloak(hwnd, false);
             placement::bring_to_front(hwnd);
             window.set_focus();
+        }
+        if revealed && !voice_planned {
+            voice_planned = true;
+            voice_due = Some(Instant::now() + VOICE_AFTER);
+        }
+        if voice_overlay.is_none() {
+            let due = voice_due.take_if(|at| Instant::now() >= *at).is_some();
+            let called = matches!(event, WinEvent::UserEvent(Ui::VoiceNeeded | Ui::VoiceShow));
+            // Someone who has the voice assistant switched off is not given a window for it.
+            if called || (due && crate::voice::VoiceConfig::load().enabled) {
+                voice_overlay = voice_overlay::VoiceOverlay::create(target, &mut context, voice_proxy.clone());
+                if let Some(ov) = voice_overlay.as_mut() {
+                    for (_, msg) in voice_told.drain(..) {
+                        ov.post(msg);
+                    }
+                }
+            }
         }
         // The place is written a moment after the window stops moving, so it is kept even when
         // LS Code is ended some other way than by closing its window.
@@ -781,8 +829,9 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
         *flow = if !revealed {
             ControlFlow::WaitUntil(reveal_deadline)
         } else {
-            match changed {
-                Some(at) => ControlFlow::WaitUntil(at + Duration::from_millis(400)),
+            let voice = voice_due.filter(|_| voice_overlay.is_none());
+            match changed.map(|at| at + Duration::from_millis(400)).into_iter().chain(voice).min() {
+                Some(at) => ControlFlow::WaitUntil(at),
                 None => ControlFlow::Wait,
             }
         };
@@ -820,11 +869,12 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 let h = windows_core::HSTRING::from(r#"{"t":"voice_state","active":false}"#);
                 let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
             }
-            WinEvent::UserEvent(Ui::VoiceMsg(json_text)) => {
-                if let Some(ov) = voice_overlay.as_mut() {
-                    ov.post(json_text);
-                }
-            }
+            WinEvent::UserEvent(Ui::VoiceMsg(json_text)) => match voice_overlay.as_mut() {
+                Some(ov) => ov.post(json_text),
+                None => keep_for_voice(&mut voice_told, json_text),
+            },
+            // Its window was made above, before the message that begins the call.
+            WinEvent::UserEvent(Ui::VoiceNeeded) => {}
             WinEvent::UserEvent(Ui::VoiceDragStart) => {
                 if let Some(ov) = voice_overlay.as_mut() {
                     ov.begin_drag();
@@ -840,11 +890,10 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                     ov.end_drag();
                 }
             }
-            WinEvent::UserEvent(Ui::VoiceResetPos) => {
-                if let Some(ov) = voice_overlay.as_mut() {
-                    ov.reset_position();
-                }
-            }
+            WinEvent::UserEvent(Ui::VoiceResetPos) => match voice_overlay.as_mut() {
+                Some(ov) => ov.reset_position(),
+                None => voice_overlay::VoiceOverlay::forget_position(),
+            },
             WinEvent::UserEvent(Ui::VoiceSetCaptions(enabled)) => {
                 if let Some(ov) = voice_overlay.as_mut() {
                     ov.set_captions(enabled);
@@ -4245,6 +4294,8 @@ pub(crate) fn desktop_cmd_allowed(c: &Command) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -4308,6 +4359,84 @@ mod tests {
         assert_eq!(asset("/collaboration.css").status(), 200);
         assert_eq!(asset("/media.js").status(), 200);
         assert_eq!(asset("/media.css").status(), 200);
+    }
+
+    /// The elements the conversation is inside of, each by every name a style sheet can use for it: `main`, `#main`, `.loading`.
+    fn around_the_conversation() -> HashSet<String> {
+        let (before, _) = INDEX.split_once("<div id=\"feed\"").expect("the conversation's own element");
+        let mut open: Vec<&str> = Vec::new();
+        for tag in before.split('<').skip(1).filter_map(|t| t.split('>').next()) {
+            let name = tag.trim_start_matches('/').split_whitespace().next().unwrap_or_default();
+            if tag.starts_with('/') {
+                while open.pop().is_some_and(|t| t.split_whitespace().next() != Some(name)) {}
+            } else if !(tag.starts_with('!') || tag.ends_with('/') || matches!(name, "meta" | "link" | "input" | "img" | "br" | "hr")) {
+                open.push(tag);
+            }
+        }
+        let mut names: HashSet<String> = [":root", "*"].map(String::from).into();
+        for tag in open {
+            names.insert(tag.split_whitespace().next().unwrap().to_string());
+            let value = |attr: &str| tag.split_once(&format!(" {attr}=\"")).and_then(|(_, rest)| rest.split('"').next()).unwrap_or_default();
+            names.extend(value("id").split_whitespace().map(|id| format!("#{id}")));
+            names.extend(value("class").split_whitespace().map(|c| format!(".{c}")));
+        }
+        names
+    }
+
+    #[test]
+    fn no_style_rule_asks_what_the_whole_conversation_holds() {
+        // `#main:has(...)` is a question about everything inside #main. The page's engine asks it again, and works out
+        // the style of all of it again, each time something is put anywhere inside: in a long conversation that was
+        // two thousand elements for every few words of an answer. A class that the script sets says the same for free.
+        let around = around_the_conversation();
+        for name in ["html", "body", "#app", "#shell", "main", "#main", "#scroll"] {
+            assert!(around.contains(name), "{name} is around the conversation: {around:?}");
+        }
+        assert!(!around.contains("#side") && !around.contains("#composer") && !around.contains("aside"), "{around:?}");
+        let mut looked_at = 0;
+        for (file, sheet) in [("app", STYLE), ("look", LOOK_STYLE), ("steps", STEPS_STYLE), ("theme", THEME_STYLE), ("crew", CREW_STYLE), ("channels", CHANNELS_STYLE), ("marketplace", MARKETPLACE_STYLE), ("finish", FINISH_STYLE), ("side", SIDE_STYLE), ("studio", STUDIO_STYLE), ("collaboration", COLLABORATION_STYLE), ("media", MEDIA_STYLE), ("voice", VOICE_STYLE)] {
+            // Without what is written for people.
+            let rules: String = sheet.split("/*").enumerate().map(|(i, part)| if i == 0 { part } else { part.split_once("*/").map_or("", |(_, rest)| rest) }).collect();
+            for (at, _) in rules.match_indices(":has(") {
+                looked_at += 1;
+                // The element it is asked of: what stands before it, back to a space or another sign between elements.
+                let mut depth = 0;
+                let from = rules[..at].char_indices().rev().find(|(_, c)| {
+                    match c {
+                        ')' => depth += 1,
+                        '(' if depth > 0 => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0 && matches!(c, ' ' | '\n' | '\r' | '\t' | ',' | '{' | '}' | '>' | '+' | '~' | '(')
+                });
+                let asked_of = &rules[from.map_or(0, |(i, c)| i + c.len_utf8())..at];
+                let mut names: Vec<String> = Vec::new();
+                for c in asked_of.chars() {
+                    if matches!(c, '#' | '.' | ':' | '[') || names.is_empty() {
+                        names.push(String::new());
+                    }
+                    names.last_mut().unwrap().push(c);
+                }
+                assert!(!names.is_empty() && !names.iter().any(|n| around.contains(n)), "{file}.css: {asked_of}:has(...) goes through the whole conversation again whenever a line is added to it. Set a class on it from the script instead");
+            }
+        }
+        assert!(looked_at > 5, "the rules are not found any more");
+    }
+
+    #[test]
+    fn what_the_voice_window_is_told_before_it_is_made_is_kept_for_it() {
+        let mut told = Vec::new();
+        for msg in [json!({ "t": "voice_init", "ws_url": "first" }), json!({ "t": "voice_changed", "voice": "Puck" }), json!({ "t": "voice_init", "ws_url": "second" }), json!({ "t": "voice_start" })] {
+            keep_for_voice(&mut told, msg.to_string());
+        }
+        // The newest of each kind, in the order they were said: how to reach the voice comes before the call.
+        let kept: Vec<Value> = told.iter().map(|(_, text)| serde_json::from_str(text).unwrap()).collect();
+        assert_eq!(kept, [json!({ "t": "voice_changed", "voice": "Puck" }), json!({ "t": "voice_init", "ws_url": "second" }), json!({ "t": "voice_start" })]);
+        // Said over and over while no window is made, it does not pile up.
+        for n in 0..100 {
+            keep_for_voice(&mut told, json!({ "t": "voice_changed", "voice": n }).to_string());
+        }
+        assert_eq!(told.len(), 3);
     }
 
     #[test]

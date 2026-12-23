@@ -8,8 +8,10 @@
 //!
 //! Standard output belongs strictly to JSON-RPC messages (one JSON object per line).
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -33,13 +35,36 @@ fn normalize_cwd(cwd: &Path) -> std::path::PathBuf {
 /// servers, databases, browser, channels, MCP servers, plugins, interactive Ask prompts, etc.),
 /// falling back cleanly to standalone LS Code tools when no parent bridge is active.
 pub fn run_with_bridge(cwd: &Path, prefer_bridge: bool) -> anyhow::Result<()> {
-    let root = normalize_cwd(cwd);
     let live_bridge = (prefer_bridge || crate::sub_bridge::has_live_bridge()) && crate::sub_bridge::has_live_bridge();
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(stdout.lock());
+    serve(cwd, live_bridge, std::io::stdin().lock(), std::io::stdout())
+}
 
-    for line in stdin.lock().lines() {
+/// The names of the tools in a `tools/list` answer that say they only read.
+fn reading_tools(answer: &Value) -> HashSet<String> {
+    let tools = answer["result"]["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
+    tools.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).filter_map(|t| t["name"].as_str().map(str::to_string)).collect()
+}
+
+/// Answers requests from `input` on `output`, one JSON object per line.
+///
+/// A client such as Claude Code sends the calls of one reply that only read all together, and waits
+/// for the answers. With a live session behind it, each of those is handed on as it comes and
+/// answered when it is done, so they run side by side there. (They used to be handed on one after
+/// the other: five lookups of a second each took five seconds, and four research subagents worked
+/// one at a time.) A call that may change something is still handed on alone, in the order it came.
+fn serve(cwd: &Path, live_bridge: bool, input: impl BufRead, output: impl Write + Send + 'static) -> anyhow::Result<()> {
+    let root = Arc::new(normalize_cwd(cwd));
+    let out = Arc::new(Mutex::new(std::io::BufWriter::new(output)));
+    let say = |out: &Mutex<std::io::BufWriter<_>>, msg: &Value| {
+        let mut w = out.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writeln!(w, "{msg}");
+        let _ = w.flush();
+    };
+    // Known once the client has asked for the list, which it does before it calls anything.
+    let mut reading = HashSet::new();
+    let mut under_way: Vec<std::thread::JoinHandle<()>> = Vec::new();
+
+    for line in input.lines() {
         let Ok(raw) = line else { break };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -53,15 +78,30 @@ pub fn run_with_bridge(cwd: &Path, prefer_bridge: bool) -> anyhow::Result<()> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {e}") }
                 });
-                let _ = writeln!(out, "{err}");
-                let _ = out.flush();
+                say(&out, &err);
                 continue;
             }
         };
-        if let Some(resp) = handle_request_inner(&req, &root, live_bridge) {
-            let _ = writeln!(out, "{resp}");
-            let _ = out.flush();
+        if live_bridge && req["method"] == "tools/call" && req["params"]["name"].as_str().is_some_and(|n| reading.contains(n)) {
+            under_way.retain(|t| !t.is_finished());
+            let (out, root) = (out.clone(), root.clone());
+            under_way.push(std::thread::spawn(move || {
+                if let Some(resp) = handle_request_inner(&req, &root, true) {
+                    say(&out, &resp);
+                }
+            }));
+            continue;
         }
+        if let Some(resp) = handle_request_inner(&req, &root, live_bridge) {
+            if req["method"] == "tools/list" {
+                reading = reading_tools(&resp);
+            }
+            say(&out, &resp);
+        }
+    }
+    // The client has nothing more to ask; what it did ask is still answered.
+    for t in under_way {
+        let _ = t.join();
     }
     Ok(())
 }
@@ -565,6 +605,135 @@ fn call_tool(name: &str, args: &Value, cwd: &Path) -> (bool, String) {
 mod tests {
     use super::*;
 
+    /// The live session is named in the program's environment, which all tests share: one at a time.
+    static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// What `serve` is asked: each piece as it is sent, and the end when no more will come.
+    struct Asked(std::sync::mpsc::Receiver<String>);
+    impl std::io::Read for Asked {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(piece) = self.0.recv() else { return Ok(0) };
+            buf[..piece.len()].copy_from_slice(piece.as_bytes());
+            Ok(piece.len())
+        }
+    }
+
+    /// What `serve` wrote.
+    #[derive(Clone, Default)]
+    struct Said(Arc<Mutex<Vec<u8>>>);
+    impl Write for Said {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Said {
+        /// Every line has to be one whole answer, however many were written at once: its id and its words.
+        fn answers(&self) -> Vec<(Value, String)> {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+                .map(|v| (v["id"].clone(), v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string()))
+                .collect()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn calls_that_only_read_are_handed_on_together_and_the_others_one_by_one() {
+        use crate::sub_bridge::{BridgeCall, BridgeReply};
+        use std::time::Duration;
+        let _alone = LIVE.lock().await;
+        let tools = ["web_search", "web_fetch", "task", "server_exec", "db_query"].map(|name| crate::api::ToolDef { name: name.into(), description: name.into(), parameters: json!({ "type": "object" }) });
+        let tools = crate::sub_bridge::build_bridge_tools(&tools, true, &Default::default(), &Default::default());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut bridge = crate::sub_bridge::start_bridge(tools, cancel.clone()).await.unwrap();
+        let (url, token) = (bridge.url.clone(), bridge.token.clone());
+
+        // The session behind it. It answers a call that only reads when all three have come, the last one
+        // first; if they do not come, it says so. One that may change something it answers after a moment,
+        // in which the next one must not come.
+        let session = tokio::spawn(async move {
+            let (mut held, mut changing, mut too_early) = (Vec::<BridgeCall>::new(), Vec::new(), Vec::new());
+            loop {
+                let next = match tokio::time::timeout(Duration::from_secs(if held.is_empty() { 60 } else { 5 }), bridge.calls_rx.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        held.drain(..).for_each(|c| drop(c.reply.send(BridgeReply::text(false, "alone".into()))));
+                        continue;
+                    }
+                };
+                let Some(call) = next else { break };
+                let n = call.arguments["n"].as_u64().unwrap();
+                if matches!(call.name.as_str(), "web_search" | "web_fetch" | "task") {
+                    held.push(call);
+                    if held.len() == 3 {
+                        held.sort_by_key(|c| std::cmp::Reverse(c.arguments["n"].as_u64()));
+                        for call in held.drain(..) {
+                            let words = format!("read {}", call.arguments["n"]);
+                            let _ = call.reply.send(BridgeReply::text(true, words));
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                    }
+                } else {
+                    changing.push(n);
+                    if let Ok(Some(next)) = tokio::time::timeout(Duration::from_millis(150), bridge.calls_rx.recv()).await {
+                        too_early.push(next.arguments["n"].clone());
+                    }
+                    let _ = call.reply.send(BridgeReply::text(true, format!("changed {n}")));
+                }
+            }
+            (changing, too_early)
+        });
+
+        let (ask, asked) = std::sync::mpsc::channel();
+        let said = Said::default();
+        let served = tokio::task::spawn_blocking({
+            let said = said.clone();
+            move || {
+                unsafe {
+                    std::env::set_var(crate::sub_bridge::ENV_BRIDGE_URL, &url);
+                    std::env::set_var(crate::sub_bridge::ENV_BRIDGE_TOKEN, &token);
+                }
+                let done = serve(&std::env::temp_dir(), true, std::io::BufReader::new(Asked(asked)), said);
+                unsafe {
+                    std::env::remove_var(crate::sub_bridge::ENV_BRIDGE_URL);
+                    std::env::remove_var(crate::sub_bridge::ENV_BRIDGE_TOKEN);
+                }
+                done
+            }
+        });
+        let call = |n: u64, name: &str| format!("{}\n", json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": name, "arguments": { "n": n } } }));
+        let list = format!("{}\n", json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list" }));
+        ask.send([list, call(1, "web_search"), call(2, "web_fetch"), call(3, "task"), "not json\n".into()].concat()).unwrap();
+        // The rest is asked for when these are answered, as Claude Code does.
+        for _ in 0..2000 {
+            if said.answers().len() == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = said.answers();
+        ask.send([call(4, "server_exec"), call(5, "db_query"), call(6, "server_exec")].concat()).unwrap();
+        drop(ask);
+        served.await.unwrap().unwrap();
+        cancel.cancel();
+        let (changing, too_early) = session.await.unwrap();
+
+        let words: Vec<&str> = first.iter().map(|(_, words)| words.as_str()).filter(|w| !w.is_empty()).collect();
+        assert_eq!(words, ["read 3", "read 2", "read 1"], "all three were under way at once, and each was answered when it was done: {first:?}");
+        for (id, words) in first.iter().filter(|(_, w)| !w.is_empty()) {
+            assert_eq!(words, &format!("read {id}"), "the answer to another call");
+        }
+        assert!(first.iter().any(|(id, _)| *id == json!(0)) && first.iter().any(|(id, _)| id.is_null()), "the list, and the line that was not JSON: {first:?}");
+
+        let then = said.answers().split_off(5);
+        assert_eq!(then, [(json!(4), "changed 4".into()), (json!(5), "changed 5".into()), (json!(6), "changed 6".into())]);
+        assert_eq!(changing, [4, 5, 6]);
+        assert!(too_early.is_empty(), "handed on before the one before it was done: {too_early:?}");
+    }
     #[test]
     fn mcp_serve_handles_initialize_list_memory_outline_and_stats() {
         let tmp = std::env::temp_dir().join(format!("lscode-mcp-serve-{}", uuid::Uuid::new_v4().simple()));
@@ -664,6 +833,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mcp_serve_bridge_mode_proxies_live_tools_list_and_call() {
+        let _alone = LIVE.lock().await;
         let defs = vec![
             crate::api::ToolDef {
                 name: "server_exec".into(),

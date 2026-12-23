@@ -72,6 +72,52 @@ fn mock_cli() {
             std::thread::sleep(Duration::from_secs(45));
             return;
         }
+        // Claude Code at work in LS Code's harness: it sends the calls of one reply that only read all
+        // together, the others one at a time, and says at the end what it got back.
+        "calls_tools" => {
+            let mut prompt = String::new();
+            std::io::stdin().read_to_string(&mut prompt).unwrap();
+            send(r#"{"type":"system","subtype":"init","session_id":"offline-claude"}"#);
+            let call = |name: &str, args: Value| match crate::sub_bridge::client_call_tool_rich(name, &args) {
+                Ok(r) => json!([r.ok, r.content]),
+                Err(e) => json!([false, format!("no answer: {e}")]),
+            };
+            let together = |calls: Vec<(&'static str, Value)>| -> Vec<Value> {
+                std::thread::scope(|s| {
+                    let sent: Vec<_> = calls.into_iter().map(|(name, args)| s.spawn(move || call(name, args))).collect();
+                    sent.into_iter().map(|t| t.join().unwrap()).collect()
+                })
+            };
+            let helper = |n: u32| ("task", json!({ "description": format!("part {n}"), "prompt": format!("Look at part {n}.") }));
+            let got = if prompt.contains("all kinds") {
+                let read = together(vec![("web_search", json!({ "query": "together 1" })), ("web_search", json!({ "query": "together 2" })), ("web_search", json!({ "query": "together 3" })), ("read_file", json!({ "path": "missing.txt" }))]);
+                let helpers = together(vec![helper(1), helper(2), helper(3)]);
+                // Another program than Claude Code may not wait with a call that changes something.
+                let mixed = std::thread::scope(|s| {
+                    let slow = s.spawn(|| call("web_search", json!({ "query": "slow" })));
+                    std::thread::sleep(Duration::from_millis(150));
+                    let one = s.spawn(|| call("write_file", json!({ "path": "one.txt", "content": "1" })));
+                    std::thread::sleep(Duration::from_millis(50));
+                    let two = s.spawn(|| call("write_file", json!({ "path": "two.txt", "content": "2" })));
+                    std::thread::sleep(Duration::from_millis(50));
+                    let late = s.spawn(|| call("read_file", json!({ "path": "two.txt" })));
+                    [slow, one, two, late].map(|t| t.join().unwrap())
+                });
+                json!({ "read": read, "helpers": helpers, "mixed": mixed })
+            } else if prompt.contains("share the money") {
+                json!({ "helpers": together(vec![helper(1), helper(2), helper(3)]) })
+            } else if prompt.contains("leave one at work") {
+                std::thread::spawn(move || call("task", json!({ "description": "for ever", "prompt": "Never answer this." })));
+                std::thread::sleep(Duration::from_millis(900));
+                json!("left")
+            } else {
+                json!({ "read": together(vec![("web_search", json!({ "query": "never 1" })), ("web_search", json!({ "query": "never 2" }))]) })
+            };
+            let text = got.to_string();
+            send(&json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": text }] } }).to_string());
+            send(&json!({ "type": "result", "subtype": "success", "is_error": false, "session_id": "offline-claude", "result": text, "usage": { "input_tokens": 10, "output_tokens": 5 } }).to_string());
+            std::process::exit(0);
+        }
         "progress" => {
             send(r#"{"type":"thread.started","thread_id":"offline-thread"}"#);
             send(r#"{"type":"item.completed","item":{"type":"agent_message","id":"progress","text":"Checking. "}}"#);

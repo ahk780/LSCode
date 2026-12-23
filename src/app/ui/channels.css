@@ -60,7 +60,7 @@
 #main.channels-open > #to-bottom,
 #main.channels-open > #sheet,
 #main.channels-open > #composer { display: none !important; }
-#shell:has(#main.channels-open) > .inspector { display: none !important; }
+#main.channels-open ~ .inspector { display: none !important; }
 
 /* Show sidebar reopen button inside both Crew and Channels headers when sidebar is collapsed on desktop */
 #shell.side-collapsed .mob-menu { display: inline-flex; }
