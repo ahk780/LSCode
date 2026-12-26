@@ -412,16 +412,28 @@ fn prefix_assistant(lines: &mut [Line<'static>], is_first: bool) {
 
 /// Incrementally renders a streaming Assistant message: finalized blocks before the latest safe
 /// boundary (blank line outside code fences, or completed line inside/closing a code fence) are
-/// rendered once and reused across frames so streaming stays O(1) per token instead of O(N^2).
-fn render_assistant_incremental(text: &str, width: u16, stream: &mut Option<super::StreamCache>) -> Vec<Line<'static>> {
+/// rendered once and held in `stable_lines` without cloning on subsequent frames (`O(1)` per token).
+fn update_assistant_incremental(text: &str, width: u16, stream: &mut Option<super::StreamCache>) {
     let trimmed = text.trim_end();
     let md_w = (width as usize).saturating_sub(2);
     let reset = match stream.as_ref() {
-        Some(c) if c.width == width && c.stable_bytes <= trimmed.len() && trimmed.is_char_boundary(c.stable_bytes) => false,
+        Some(c) if c.width == width && c.stable_bytes <= trimmed.len() && trimmed.is_char_boundary(c.stable_bytes) => {
+            if c.rendered_len == trimmed.len() {
+                return;
+            }
+            false
+        }
         _ => true,
     };
     if reset {
-        *stream = Some(super::StreamCache { width, stable_bytes: 0, stable_fence: markdown::CodeFenceState::default(), stable_lines: Vec::new() });
+        *stream = Some(super::StreamCache {
+            width,
+            stable_bytes: 0,
+            stable_fence: markdown::CodeFenceState::default(),
+            stable_lines: Vec::new(),
+            tail_lines: Vec::new(),
+            rendered_len: 0,
+        });
     }
     let c = stream.as_mut().unwrap();
     let tail = &trimmed[c.stable_bytes..];
@@ -458,10 +470,8 @@ fn render_assistant_incremental(text: &str, width: u16, stream: &mut Option<supe
     let mut tail_state = c.stable_fence.clone();
     let mut tail_lines = markdown::render_from_state(rest, md_w, &mut tail_state);
     prefix_assistant(&mut tail_lines, c.stable_lines.is_empty());
-    let mut full = Vec::with_capacity(c.stable_lines.len() + tail_lines.len());
-    full.extend(c.stable_lines.iter().cloned());
-    full.extend(tail_lines);
-    full
+    c.tail_lines = tail_lines;
+    c.rendered_len = trimmed.len();
 }
 
 fn ensure_cache(app: &mut App, width: u16) {
@@ -469,8 +479,24 @@ fn ensure_cache(app: &mut App, width: u16) {
     let streaming_last = app.streaming();
     for i in 0..app.items.len() {
         let is_streaming_assistant = streaming_last && i == last_idx && matches!(app.items[i].kind, Kind::Assistant(_));
-        if !is_streaming_assistant && app.items[i].stream.is_some() {
-            app.items[i].stream = None;
+        if !is_streaming_assistant {
+            if let Some(sc) = app.items[i].stream.take() {
+                if sc.width == width && matches!(&app.items[i].kind, Kind::Assistant(t) if t.trim_end().len() == sc.rendered_len) {
+                    // Move finalized lines into `cache` with zero cloning or re-parsing!
+                    let mut full = sc.stable_lines;
+                    full.extend(sc.tail_lines);
+                    app.items[i].cache = Some((width, full));
+                    continue;
+                }
+            }
+        }
+        if is_streaming_assistant {
+            let item = &mut app.items[i];
+            if let Kind::Assistant(text) = &item.kind {
+                update_assistant_incremental(text, width, &mut item.stream);
+                item.cache = None;
+                continue;
+            }
         }
         let running = matches!(&app.items[i].kind, Kind::Tool(t) if t.status == ToolStatus::Running);
         let fresh = matches!(&app.items[i].cache, Some((w, _)) if *w == width);
@@ -490,14 +516,6 @@ fn ensure_cache(app: &mut App, width: u16) {
                 }
             }
         }
-        if is_streaming_assistant {
-            let item = &mut app.items[i];
-            if let Kind::Assistant(text) = &item.kind {
-                let lines = render_assistant_incremental(text, width, &mut item.stream);
-                item.cache = Some((width, lines));
-                continue;
-            }
-        }
         // The header card runs edge to edge, like the input box. Everything else keeps a one-column margin.
         let lines = if matches!(app.items[i].kind, Kind::Welcome) {
             welcome_lines(app, width as usize + 2)
@@ -512,8 +530,44 @@ fn ensure_cache(app: &mut App, width: u16) {
     }
 }
 
-fn lines_of(item: &Item) -> &[Line<'static>] {
-    item.cache.as_ref().map(|c| c.1.as_slice()).unwrap_or(&[])
+fn item_line_count(item: &Item) -> usize {
+    if let Some(sc) = &item.stream {
+        return sc.stable_lines.len() + sc.tail_lines.len();
+    }
+    item.cache.as_ref().map(|c| c.1.len()).unwrap_or(0)
+}
+
+fn for_each_item_line<'a>(item: &'a Item, skip: usize, take: usize, mut f: impl FnMut(usize, &'a Line<'static>)) {
+    if take == 0 {
+        return;
+    }
+    if let Some(sc) = &item.stream {
+        let s_len = sc.stable_lines.len();
+        let mut emitted = 0usize;
+        if skip < s_len {
+            let s_take = take.min(s_len - skip);
+            for (k, l) in sc.stable_lines[skip..skip + s_take].iter().enumerate() {
+                f(k, l);
+            }
+            emitted = s_take;
+        }
+        if emitted < take {
+            let t_skip = skip.saturating_sub(s_len);
+            let t_take = (take - emitted).min(sc.tail_lines.len().saturating_sub(t_skip));
+            for (k, l) in sc.tail_lines[t_skip..t_skip + t_take].iter().enumerate() {
+                f(emitted + k, l);
+            }
+        }
+        return;
+    }
+    if let Some((_, lines)) = &item.cache {
+        let end = (skip + take).min(lines.len());
+        if skip < end {
+            for (k, l) in lines[skip..end].iter().enumerate() {
+                f(k, l);
+            }
+        }
+    }
 }
 
 fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
@@ -525,7 +579,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
     // One blank line between items; a tool that follows a tool sits directly under it.
     let gap = |prev: &Item, next: &Item| !(matches!(prev.kind, Kind::Tool(_)) && matches!(next.kind, Kind::Tool(_)));
     // Items that draw nothing right now (thinking in progress) take no room, not even a blank line.
-    let shown: Vec<&Item> = app.items.iter().filter(|i| !lines_of(i).is_empty()).collect();
+    let shown: Vec<&Item> = app.items.iter().filter(|i| item_line_count(i) > 0).collect();
     let mut total = 0usize;
     // The line each of the user's messages starts on, for jumping between them.
     let mut marks: Vec<usize> = Vec::new();
@@ -536,7 +590,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
         if matches!(item.kind, Kind::User(_)) {
             marks.push(total);
         }
-        total += lines_of(item).len();
+        total += item_line_count(item);
     }
     let height = area.height as usize;
     let max_scroll = total.saturating_sub(height);
@@ -558,15 +612,14 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
                 break;
             }
         }
-        let lines = lines_of(item);
-        let n = lines.len();
+        let n = item_line_count(item);
         if pos + n <= start {
             pos += n;
             continue;
         }
         let skip = start.saturating_sub(pos);
         let take = (end - (pos + skip)).min(n - skip);
-        visible.extend(lines[skip..skip + take].iter().cloned());
+        for_each_item_line(item, skip, take, |_, l| visible.push(l.clone()));
         pos += n;
         if pos >= end {
             break;
@@ -613,17 +666,14 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
                         break;
                     }
                 }
-                let lines = lines_of(item);
-                let n = lines.len();
+                let n = item_line_count(item);
                 if pos + n <= l0 {
                     pos += n;
                     continue;
                 }
                 let skip = l0.saturating_sub(pos);
                 let limit = (l1 + 1 - (pos + skip)).min(n - skip);
-                for (k, l) in lines[skip..skip + limit].iter().enumerate() {
-                    take_line(pos + skip + k, Some(l));
-                }
+                for_each_item_line(item, skip, limit, |k, l| take_line(pos + skip + k, Some(l)));
                 pos += n;
                 if pos > l1 {
                     break;

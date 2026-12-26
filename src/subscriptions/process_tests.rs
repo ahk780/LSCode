@@ -207,9 +207,9 @@ async fn delayed_codex_tool_and_final_text_survive_hanging_process() {
     assert_usage(&state);
     assert!(
         matches!(&events[..], [
-        SubEvent::Text(first), SubEvent::ToolStarted { id, .. },
+        SubEvent::SessionId(sid), SubEvent::Text(first), SubEvent::ToolStarted { id, .. },
         SubEvent::ToolFinished { id: finished, ok: true, .. }, SubEvent::Text(last)
-    ] if first == "Checking. " && id == "check" && finished == id && last == "Verified."),
+    ] if sid == "offline-thread" && first == "Checking. " && id == "check" && finished == id && last == "Verified."),
         "{events:?}"
     );
 }
@@ -290,5 +290,5 @@ async fn antigravity_terminal_result_is_emitted_once_even_if_process_lingers() {
     result.unwrap();
     assert_eq!(state.session_id.as_deref(), Some("offline-agy"));
     assert_usage(&state);
-    assert!(matches!(&events[..], [SubEvent::Text(text)] if text == "Verified."), "{events:?}");
+    assert!(matches!(&events[..], [SubEvent::SessionId(sid), SubEvent::Text(text)] if sid == "offline-agy" && text == "Verified."), "{events:?}");
 }

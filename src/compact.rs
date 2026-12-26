@@ -76,6 +76,9 @@ pub struct Cleared {
     /// How many pieces of output were cleared.
     pub count: usize,
     pub freed_tokens: u64,
+    /// Raw file paths of `read_file` results that were cleared, so callers can evict only those
+    /// entries from `read_cache` instead of wiping unaffected files still active in context.
+    pub cleared_read_paths: Vec<String>,
 }
 
 fn first_line(text: &str, max: usize) -> String {
@@ -339,13 +342,21 @@ pub fn clear_old_output(msgs: &mut [Msg], keep_recent: u64) -> Cleared {
     let protected_from = protected_index(msgs, keep_recent);
     let (last_todo_call, last_todo_res) = latest_todo_indices(msgs);
     let stale_reads = superseded_read_indices(msgs);
-    // Collect call_id -> target hint before mutating tool call arguments so cleared tool results keep exact context.
+    // Collect call_id -> target hint (and raw read_file path) before mutating tool call arguments.
     let mut hints: HashMap<String, String> = HashMap::new();
+    let mut read_paths: HashMap<String, String> = HashMap::new();
     for m in msgs.iter() {
         if let Msg::Assistant { tool_calls, .. } = m {
             for call in tool_calls {
                 if let Some(h) = call_target_hint(&call.arguments) {
                     hints.insert(call.id.clone(), h);
+                }
+                if call.name == "read_file" {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&call.arguments) {
+                        if let Some(p) = map.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            read_paths.insert(call.id.clone(), p.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -383,6 +394,13 @@ pub fn clear_old_output(msgs: &mut [Msg], keep_recent: u64) -> Cleared {
         };
         match m {
             Msg::Tool { tool_call_id, name, content } => {
+                if name == "read_file" {
+                    if let Some(rp) = read_paths.get(tool_call_id) {
+                        if !out.cleared_read_paths.contains(rp) {
+                            out.cleared_read_paths.push(rp.clone());
+                        }
+                    }
+                }
                 if is_stale_read {
                     let target = hints.get(tool_call_id).map(|h| format!(" ({h})")).unwrap_or_default();
                     let lines = content.lines().count();
@@ -922,6 +940,16 @@ pub fn file_attachments(ledger: &Ledger, cwd: &Path, guard: impl Fn(String) -> S
 }
 
 pub fn file_attachments_with_budget(ledger: &Ledger, cwd: &Path, budget: usize, guard: impl Fn(String) -> String) -> Vec<Attachment> {
+    file_attachments_excluding(ledger, cwd, budget, &std::collections::HashSet::new(), guard)
+}
+
+pub fn file_attachments_excluding(
+    ledger: &Ledger,
+    cwd: &Path,
+    budget: usize,
+    skip_canonical: &std::collections::HashSet<std::path::PathBuf>,
+    guard: impl Fn(String) -> String,
+) -> Vec<Attachment> {
     let mut out = Vec::new();
     let mut left = budget.min(FILE_BUDGET);
     let per_file = PER_FILE.min(left.max(500));
@@ -932,6 +960,9 @@ pub fn file_attachments_with_budget(ledger: &Ledger, cwd: &Path, budget: usize, 
         }
         let full = crate::tools::resolve(cwd, path);
         let Ok(real) = full.canonicalize() else { continue };
+        if skip_canonical.contains(&real) {
+            continue;
+        }
         if !real.starts_with(&root) || !real.is_file() || std::fs::metadata(&real).map(|m| m.len() > 400_000).unwrap_or(true) {
             continue;
         }
@@ -951,8 +982,20 @@ pub fn skill_attachments(ledger: &Ledger, load: impl Fn(&str) -> Option<String>)
 }
 
 pub fn skill_attachments_with_budget(ledger: &Ledger, budget: usize, load: impl Fn(&str) -> Option<String>) -> (Vec<Attachment>, Vec<String>) {
+    skill_attachments_excluding(ledger, budget, &std::collections::HashSet::new(), load)
+}
+
+pub fn skill_attachments_excluding(
+    ledger: &Ledger,
+    budget: usize,
+    skip_skills: &std::collections::HashSet<String>,
+    load: impl Fn(&str) -> Option<String>,
+) -> (Vec<Attachment>, Vec<String>) {
     let (mut out, mut left_out, mut left) = (Vec::new(), Vec::new(), budget.min(SKILL_BUDGET));
     for name in &ledger.skills {
+        if skip_skills.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
         match load(name) {
             Some(body) if body.len() <= left => {
                 left -= body.len();

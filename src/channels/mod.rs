@@ -1125,7 +1125,7 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
             _ => return OutboundDecision::Denied("Mattermost is not connected.".to_string()),
         },
         "signal" => match &cfg.signal {
-            Some(s) if s.enabled => (&s.policy, Some(s.phone_number.clone())),
+            Some(s) if s.enabled => (&s.policy, (!s.phone_number.trim().is_empty()).then(|| s.phone_number.clone())),
             _ => return OutboundDecision::Denied("Signal is not connected.".to_string()),
         },
         "teams" => match &cfg.teams {
@@ -1137,7 +1137,7 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
             _ => return OutboundDecision::Denied("Google Chat is not connected.".to_string()),
         },
         "irc" => match &cfg.irc {
-            Some(i) if i.enabled => (&i.policy, i.channels.first().cloned()),
+            Some(i) if i.enabled => (&i.policy, i.channels.first().map(|c| c.trim().to_string()).filter(|c| !c.is_empty())),
             _ => return OutboundDecision::Denied("IRC is not connected.".to_string()),
         },
         "zulip" => match &cfg.zulip {
@@ -1172,10 +1172,19 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
         target_trim
     };
 
-    // Match by explicit Outbound Contact (exact ID, normalized phone, or case-insensitive label).
+    // Match by explicit Outbound Contact (exact ID, normalized phone, case-insensitive label, or "Label (target)").
+    let matches_display_pair = |c: &OutboundContact, raw: &str| -> bool {
+        if c.label.is_empty() {
+            return false;
+        }
+        let Some(open) = raw.rfind('(') else { return false };
+        let Some(inner) = raw[open + 1..].strip_suffix(')') else { return false };
+        raw[..open].trim().eq_ignore_ascii_case(&c.label) && ids_match(&ch, &c.target, inner.trim())
+    };
     if let Some(c) = policy.outbound_contacts.iter().find(|c| {
         ids_match(&ch, &c.target, effective_query)
             || (!c.label.is_empty() && c.label.eq_ignore_ascii_case(target_trim))
+            || matches_display_pair(c, target_trim)
     }) {
         let label = if c.label.is_empty() { c.target.clone() } else { format!("{} ({})", c.label, c.target) };
         if policy.outbound_policy == OutboundPolicy::AllowlistAuto && c.mode.eq_ignore_ascii_case("auto") {
@@ -1185,12 +1194,33 @@ pub fn check_outbound(channel: &str, target: &str) -> OutboundDecision {
     }
 
     // Convenience: allow messaging "self" / own paired chat if configured.
+    // Follows the channel's OutboundPolicy (Auto-send under AllowlistAuto, AskUser under AskFirst);
+    // an explicit entry in `outbound_contacts` for the own target above can still override to "ask".
     if let Some(own) = self_target {
-        if is_self_alias || ids_match(&ch, &own, target_trim) {
+        let self_display_match = target_trim
+            .rfind('(')
+            .and_then(|open| {
+                let prefix = target_trim[..open].trim();
+                let inner = target_trim[open + 1..].strip_suffix(')')?.split(',').next()?.trim();
+                let ok_prefix = prefix.eq_ignore_ascii_case("self")
+                    || prefix.eq_ignore_ascii_case("me")
+                    || prefix.eq_ignore_ascii_case("yourself");
+                Some(ok_prefix && ids_match(&ch, &own, inner))
+            })
+            .unwrap_or(false);
+        if is_self_alias || ids_match(&ch, &own, target_trim) || self_display_match {
+            let label = format!("Yourself ({own})");
+            if policy.outbound_policy == OutboundPolicy::AllowlistAuto {
+                return OutboundDecision::AllowAuto {
+                    channel: ch,
+                    resolved_target: own,
+                    label,
+                };
+            }
             return OutboundDecision::AskUser {
                 channel: ch,
-                resolved_target: own.clone(),
-                label: format!("Yourself ({own})"),
+                resolved_target: own,
+                label,
             };
         }
     }
@@ -1212,10 +1242,10 @@ pub fn has_ai_outbound_configured() -> bool {
         || cfg.slack.as_ref().is_some_and(|s| check_pol(s.enabled, &s.policy, false))
         || cfg.matrix.as_ref().is_some_and(|m| check_pol(m.enabled, &m.policy, false))
         || cfg.mattermost.as_ref().is_some_and(|m| check_pol(m.enabled, &m.policy, false))
-        || cfg.signal.as_ref().is_some_and(|s| check_pol(s.enabled, &s.policy, true))
+        || cfg.signal.as_ref().is_some_and(|s| check_pol(s.enabled, &s.policy, !s.phone_number.trim().is_empty()))
         || cfg.teams.as_ref().is_some_and(|t| check_pol(t.enabled, &t.policy, t.has_webhook))
         || cfg.gchat.as_ref().is_some_and(|g| check_pol(g.enabled, &g.policy, g.has_webhook))
-        || cfg.irc.as_ref().is_some_and(|i| check_pol(i.enabled, &i.policy, !i.channels.is_empty()))
+        || cfg.irc.as_ref().is_some_and(|i| check_pol(i.enabled, &i.policy, i.channels.first().is_some_and(|c| !c.trim().is_empty())))
         || cfg.zulip.as_ref().is_some_and(|z| check_pol(z.enabled, &z.policy, false))
         || cfg.notify.iter().any(|n| n.allow_ai_send)
 }
@@ -1229,14 +1259,20 @@ pub fn describe_outbound_contacts_for_ai() -> String {
             return;
         }
         let mut items = Vec::new();
-        if let Some(sid) = self_id {
-            items.push(format!("  - self ({sid}) [ask]"));
-        }
+        // Saved outbound contacts come first so requests like "send to my saved numbers/contacts"
+        // target them directly instead of defaulting to self-chat.
         for c in &p.outbound_contacts {
             let lbl = if c.label.is_empty() { c.target.as_str() } else { c.label.as_str() };
-            let mode = if p.outbound_policy == OutboundPolicy::AllowlistAuto && c.mode == "auto" { "auto" } else { "ask" };
+            let mode = if p.outbound_policy == OutboundPolicy::AllowlistAuto && c.mode.eq_ignore_ascii_case("auto") { "auto" } else { "ask" };
             let note = if c.note.is_empty() { String::new() } else { format!(" — {}", c.note) };
             items.push(format!("  - {lbl} ({}) [{mode}]{note}", c.target));
+        }
+        if let Some(sid) = self_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let already_listed = p.outbound_contacts.iter().any(|c| ids_match(name, &c.target, sid));
+            if !already_listed {
+                let self_mode = if p.outbound_policy == OutboundPolicy::AllowlistAuto { "auto" } else { "ask" };
+                items.push(format!("  - self ({sid}, linked self-chat) [{self_mode}]"));
+            }
         }
         if !items.is_empty() {
             let sent = daily_outbound_count(name);
@@ -3009,6 +3045,133 @@ mod tests {
             }
         );
         assert!(matches!(check_outbound("whatsapp", "+1 (555) 111-2222"), OutboundDecision::AskUser { .. }));
+        // Exact "Label (target)" format copied from channel_contacts also resolves cleanly.
+        assert_eq!(
+            check_outbound("whatsapp", "Client Support (15559876543)"),
+            OutboundDecision::AllowAuto {
+                channel: "whatsapp".into(),
+                resolved_target: "15559876543".into(),
+                label: "Client Support (15559876543)".into(),
+            }
+        );
+        // Under AllowlistAuto, "self" / own linked phone auto-sends instead of forcing a confirmation prompt.
+        assert_eq!(
+            check_outbound("whatsapp", "self"),
+            OutboundDecision::AllowAuto {
+                channel: "whatsapp".into(),
+                resolved_target: "15550001111".into(),
+                label: "Yourself (15550001111)".into(),
+            }
+        );
+        // Saved contacts are listed BEFORE linked self-chat, and self reflects its true [auto] mode.
+        let desc = describe_outbound_contacts_for_ai();
+        let idx_saved = desc.find("Client Support (15559876543) [auto]").expect("saved contact missing");
+        let idx_self = desc.find("self (15550001111, linked self-chat) [auto]").expect("self-chat missing");
+        assert!(idx_saved < idx_self, "saved outbound contacts must be listed before self:\n{desc}");
+
+        // Explicit "ask" entry for own number overrides implicit self auto-send and avoids duplicate rows.
+        let mut cfg2 = Config::load();
+        cfg2.whatsapp.as_mut().unwrap().policy.outbound_contacts.push(OutboundContact {
+            target: "15550001111".into(),
+            label: "My Phone".into(),
+            note: String::new(),
+            mode: "ask".into(),
+        });
+        cfg2.save().unwrap();
+        assert!(matches!(check_outbound("whatsapp", "self"), OutboundDecision::AskUser { .. }));
+        let desc2 = describe_outbound_contacts_for_ai();
+        assert!(desc2.contains("My Phone (15550001111) [ask]"));
+        assert!(!desc2.contains("linked self-chat"), "duplicate self row should be suppressed:\n{desc2}");
+
+        // AskFirst vs AllowlistAuto across platforms (Telegram, Signal, Teams, GChat, IRC, Slack, Webhooks).
+        let mut tg_pol = ChannelPolicy::default();
+        tg_pol.outbound_policy = OutboundPolicy::AllowlistAuto;
+        let tg = Telegram {
+            bot: "mybot".into(),
+            chat_id: Some(424242),
+            chat_name: Some("Me".into()),
+            folder: String::new(),
+            pair_code: None,
+            pair_expires: 0,
+            enabled: true,
+            policy: tg_pol,
+        };
+        let mut sg_pol = ChannelPolicy::default();
+        sg_pol.outbound_policy = OutboundPolicy::AskFirst;
+        let sg = SignalConfig {
+            enabled: true,
+            api_url: "http://127.0.0.1:8080".into(),
+            phone_number: "+15553334444".into(),
+            policy: sg_pol,
+        };
+        let mut tm_pol = ChannelPolicy::default();
+        tm_pol.outbound_policy = OutboundPolicy::AllowlistAuto;
+        let tm = TeamsConfig {
+            enabled: true,
+            bot_name: "LSCode".into(),
+            has_hmac: false,
+            has_webhook: true,
+            policy: tm_pol,
+        };
+        let mut gc_pol = ChannelPolicy::default();
+        gc_pol.outbound_policy = OutboundPolicy::AllowlistAuto;
+        let gc = GChatConfig {
+            enabled: true,
+            space_name: "Ops".into(),
+            has_token: false,
+            has_webhook: true,
+            policy: gc_pol,
+        };
+        let mut irc_pol = ChannelPolicy::default();
+        irc_pol.outbound_policy = OutboundPolicy::AllowlistAuto;
+        let irc = IrcConfig {
+            enabled: true,
+            server: "irc.libera.chat".into(),
+            port: 6697,
+            use_tls: true,
+            nick: "lscode".into(),
+            channels: vec!["#ops".into()],
+            policy: irc_pol,
+        };
+        let mut sl_pol = ChannelPolicy::default();
+        sl_pol.outbound_policy = OutboundPolicy::AllowlistAuto;
+        sl_pol.outbound_contacts.push(OutboundContact {
+            target: "C12345".into(),
+            label: "Ops".into(),
+            note: String::new(),
+            mode: "auto".into(),
+        });
+        let sl = SlackConfig {
+            enabled: true,
+            bot_name: "lscode".into(),
+            team_name: "Acme".into(),
+            bot_user_id: "U1".into(),
+            thread_replies: true,
+            policy: sl_pol,
+        };
+        let cfg3 = Config {
+            telegram: Some(tg),
+            signal: Some(sg),
+            teams: Some(tm),
+            gchat: Some(gc),
+            irc: Some(irc),
+            slack: Some(sl),
+            notify: vec![
+                Notify { name: "alerts".into(), kind: NotifyKind::Slack, events: vec!["done".into()], allow_ai_send: true, note: String::new() },
+                Notify { name: "locked".into(), kind: NotifyKind::Slack, events: vec!["done".into()], allow_ai_send: false, note: String::new() },
+            ],
+            ..Default::default()
+        };
+        cfg3.save().unwrap();
+        assert!(matches!(check_outbound("telegram", "self"), OutboundDecision::AllowAuto { .. }));
+        assert!(matches!(check_outbound("signal", "self"), OutboundDecision::AskUser { .. }));
+        assert!(matches!(check_outbound("teams", "default"), OutboundDecision::AllowAuto { .. }));
+        assert!(matches!(check_outbound("gchat", "self"), OutboundDecision::AllowAuto { .. }));
+        assert!(matches!(check_outbound("irc", "self"), OutboundDecision::AllowAuto { .. }));
+        assert!(matches!(check_outbound("slack", "Ops (C12345)"), OutboundDecision::AllowAuto { .. }));
+        assert!(matches!(check_outbound("slack", "C99999"), OutboundDecision::Denied(_)));
+        assert!(matches!(check_outbound("webhook", "alerts"), OutboundDecision::AskUser { .. }));
+        assert!(matches!(check_outbound("webhook", "locked"), OutboundDecision::Denied(_)));
 
         crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&home);

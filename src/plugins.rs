@@ -176,7 +176,12 @@ fn fingerprint(dir: &Path) -> String {
             let path = entry.path();
             match entry.file_type() {
                 Ok(t) if t.is_dir() => {
-                    if entry.file_name() != ".git" {
+                    let name = entry.file_name();
+                    let skip = matches!(
+                        name.to_str(),
+                        Some(".git" | "node_modules" | "target" | ".venv" | "venv" | "dist" | "build" | "__pycache__" | ".next" | ".turbo" | ".cache")
+                    );
+                    if !skip {
                         stack.push(path);
                     }
                 }

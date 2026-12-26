@@ -2546,7 +2546,7 @@ dependencies = [
 
 [[package]]
 name = "lscode"
-version = "0.59.2"
+version = "0.60.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2560,6 +2560,7 @@ dependencies = [
  "ignore",
  "jsonschema",
  "keyring",
+ "libc",
  "mysql_async",
  "open",
  "ratatui",

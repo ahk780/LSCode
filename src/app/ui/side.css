@@ -81,10 +81,11 @@
 #sessions .session.row .sign { display: none; position: absolute; top: 10px; right: 10px; width: 14px; height: 14px; pointer-events: none; }
 #sessions .session.row.live .sign {
   display: block; border-radius: 50%;
-  background: conic-gradient(from 0deg, transparent 0 20%, var(--live) 96%, transparent 100%);
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.3px), #000 calc(100% - 2px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 2.3px), #000 calc(100% - 2px));
-  animation: spin 1s linear infinite;
+  border: 2px solid color-mix(in srgb, var(--live) 22%, transparent);
+  border-top-color: var(--live);
+  border-right-color: var(--live);
+  will-change: transform;
+  animation: spin 0.8s steps(24, end) infinite;
 }
 #sessions .session.row.live .when { color: var(--live); font-weight: 600; }
 /* The running light is clipped to the row, but the row is not made a scroll container: in the
@@ -98,15 +99,15 @@
   content: ""; position: absolute; left: 14px; bottom: 2px; width: 42%; height: 1.5px; border-radius: 2px; pointer-events: none;
   background: linear-gradient(90deg, transparent, var(--live), transparent);
   will-change: transform;
-  animation: side-run 1.7s cubic-bezier(0.45, 0, 0.3, 1) infinite;
+  animation: side-run 1.6s steps(48, end) infinite;
 }
 @keyframes side-run { from { transform: translateX(-110%); } to { transform: translateX(260%); } }
 /* A live row being deleted folds to nothing, so it clips the way every leaving row does. */
 #sessions .session.row.live.going { overflow: hidden; }
 /* It has stopped to ask something: no running light, a steady call instead. */
 #sessions .session.row.waiting .sign {
-  top: 13px; right: 13px; width: 8px; height: 8px; background: var(--accent); -webkit-mask: none; mask: none;
-  animation: pulse 1.4s ease-in-out infinite;
+  top: 13px; right: 13px; width: 8px; height: 8px; border: 0; background: var(--accent);
+  animation: pulse 1.6s steps(24, end) infinite;
 }
 #sessions .session.row.waiting .when { color: var(--accent); }
 #sessions .session.row.waiting::after { content: none; animation: none; }
@@ -127,10 +128,11 @@
 /* Only a conversation that takes long to arrive says that it is on its way. */
 #main.slow::after {
   content: ""; position: absolute; left: 50%; top: 42%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; pointer-events: none;
-  background: conic-gradient(from 0deg, transparent 0 20%, var(--accent) 96%, transparent 100%);
-  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2.8px), #000 calc(100% - 2.5px));
-  mask: radial-gradient(farthest-side, transparent calc(100% - 2.8px), #000 calc(100% - 2.5px));
-  animation: spin 0.9s linear infinite, conv-fade 0.2s linear both;
+  border: 2.5px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+  will-change: transform;
+  animation: spin 0.8s steps(24, end) infinite, conv-fade 0.2s linear both;
 }
 
 :root[data-theme="light"] #sessions .session.row.current { background-image: linear-gradient(100deg, transparent 38%, hsl(var(--h, 40) 70% 45% / 0.13)); }

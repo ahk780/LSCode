@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use globset::Glob;
+use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::home_dir;
@@ -50,10 +50,88 @@ struct RulesFile {
     rules: Vec<Rule>,
 }
 
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    rule: Rule,
+    tool_lower: String,
+    tool_glob: Option<GlobMatcher>,
+    match_any_target: bool,
+    target_has_slash: bool,
+    target_glob: Option<GlobMatcher>,
+}
+
+impl CompiledRule {
+    fn compile(rule: Rule) -> Self {
+        let tool_lower = rule.tool.trim().to_ascii_lowercase();
+        let tool_glob = if tool_lower != "*" && (tool_lower.contains('*') || tool_lower.contains('?')) {
+            compile_glob(&tool_lower).ok().map(|g| g.compile_matcher())
+        } else {
+            None
+        };
+        let p = rule.pattern.trim();
+        let match_any_target = p.is_empty() || p == "*" || p == "**";
+        let low_pat = p.replace('\\', "/").to_ascii_lowercase();
+        let target_has_slash = low_pat.contains('/');
+        let target_glob = if match_any_target {
+            None
+        } else {
+            Glob::new(&low_pat).ok().map(|g| g.compile_matcher())
+        };
+        Self {
+            rule,
+            tool_lower,
+            tool_glob,
+            match_any_target,
+            target_has_slash,
+            target_glob,
+        }
+    }
+
+    fn matches_tool(&self, actual_lower: &str) -> bool {
+        let r = self.tool_lower.as_str();
+        if r == "*" || r == actual_lower {
+            return true;
+        }
+        match r {
+            "edit" => matches!(actual_lower, "edit_file" | "multi_edit" | "apply_patch"),
+            "write" => matches!(actual_lower, "write_file" | "apply_patch"),
+            "read" => matches!(actual_lower, "read_file" | "list_dir" | "glob" | "grep" | "view_image"),
+            "shell" | "bash" => matches!(actual_lower, "shell" | "shell_inline"),
+            "webfetch" | "web" => matches!(actual_lower, "web_fetch" | "web_search"),
+            "mcp" => actual_lower.starts_with("mcp__"),
+            "lsp" => actual_lower == "lsp",
+            "browser" => actual_lower == "browser",
+            _ => self.tool_glob.as_ref().is_some_and(|m| m.is_match(actual_lower)),
+        }
+    }
+
+    fn matches_target(&self, low_tgt: &str) -> bool {
+        if self.match_any_target {
+            return true;
+        }
+        let Some(m) = self.target_glob.as_ref() else {
+            return false;
+        };
+        if m.is_match(low_tgt) {
+            return true;
+        }
+        if !self.target_has_slash {
+            if let Some(leaf) = low_tgt.rsplit('/').next() {
+                if m.is_match(leaf) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RuleSet {
     user: Vec<Rule>,
     project: Vec<Rule>,
+    user_compiled: Vec<CompiledRule>,
+    project_compiled: Vec<CompiledRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,15 +203,17 @@ impl RuleSet {
             }
             Err(None) => Vec::new(),
         };
-        (Self { user, project }, warnings)
+        let user_compiled = user.iter().cloned().map(CompiledRule::compile).collect();
+        let project_compiled = project.iter().cloned().map(CompiledRule::compile).collect();
+        (Self { user, project, user_compiled, project_compiled }, warnings)
     }
 
     #[cfg(test)]
     pub fn from_parts(user: Vec<Rule>, project: Vec<Rule>) -> Self {
-        Self {
-            user,
-            project: project.into_iter().filter(|r| r.effect != Effect::Allow).collect(),
-        }
+        let project: Vec<Rule> = project.into_iter().filter(|r| r.effect != Effect::Allow).collect();
+        let user_compiled = user.iter().cloned().map(CompiledRule::compile).collect();
+        let project_compiled = project.iter().cloned().map(CompiledRule::compile).collect();
+        Self { user, project, user_compiled, project_compiled }
     }
 
     #[allow(dead_code)]
@@ -157,17 +237,20 @@ impl RuleSet {
     ///    safety denials cannot be bypassed accidentally — and an explicit `deny` from either
     ///    source always blocks execution.
     pub fn evaluate(&self, tool_name: &str, target: &str) -> Option<Match> {
+        if self.user_compiled.is_empty() && self.project_compiled.is_empty() {
+            return None;
+        }
+        let actual_lower = tool_name.trim().to_ascii_lowercase();
+        let low_tgt = target.trim().replace('\\', "/").to_ascii_lowercase();
         let mut winner: Option<Match> = None;
         let mut hard_deny: Option<Match> = None;
 
-        for (source, list) in [("user", &self.user), ("project", &self.project)] {
-            for r in list {
-                if !tool_matches(&r.tool, tool_name) {
+        for (source, list) in [("user", &self.user_compiled), ("project", &self.project_compiled)] {
+            for cr in list {
+                if !cr.matches_tool(&actual_lower) || !cr.matches_target(&low_tgt) {
                     continue;
                 }
-                if !target_matches(&r.pattern, target) {
-                    continue;
-                }
+                let r = &cr.rule;
                 let m = Match {
                     effect: r.effect,
                     source,
@@ -271,58 +354,8 @@ fn effect_word(e: Effect) -> &'static str {
     }
 }
 
-fn tool_matches(rule_tool: &str, actual_tool: &str) -> bool {
-    let r = rule_tool.trim().to_ascii_lowercase();
-    let a = actual_tool.trim().to_ascii_lowercase();
-    if r == "*" || r == a {
-        return true;
-    }
-    match r.as_str() {
-        "edit" => matches!(a.as_str(), "edit_file" | "multi_edit" | "apply_patch"),
-        "write" => matches!(a.as_str(), "write_file" | "apply_patch"),
-        "read" => matches!(a.as_str(), "read_file" | "list_dir" | "glob" | "grep" | "view_image"),
-        "shell" | "bash" => matches!(a.as_str(), "shell" | "shell_inline"),
-        "webfetch" | "web" => matches!(a.as_str(), "web_fetch" | "web_search"),
-        "mcp" => a.starts_with("mcp__"),
-        "lsp" => a == "lsp",
-        "browser" => a == "browser",
-        _ => {
-            if r.contains('*') || r.contains('?') {
-                compile_glob(&r).is_ok_and(|g| g.compile_matcher().is_match(&a))
-            } else {
-                false
-            }
-        }
-    }
-}
-
 fn compile_glob(pattern: &str) -> Result<Glob, globset::Error> {
     Glob::new(&pattern.replace('\\', "/"))
-}
-
-fn target_matches(pattern: &str, target: &str) -> bool {
-    let p = pattern.trim();
-    if p.is_empty() || p == "*" || p == "**" {
-        return true;
-    }
-    let normalized = target.trim().replace('\\', "/");
-    let low_pat = p.replace('\\', "/").to_ascii_lowercase();
-    let low_tgt = normalized.to_ascii_lowercase();
-    if let Ok(g) = Glob::new(&low_pat) {
-        let m = g.compile_matcher();
-        if m.is_match(&low_tgt) {
-            return true;
-        }
-        // Also match against just the basename for path globs like `*.env` or `.env*` without `**/`.
-        if !low_pat.contains('/') {
-            if let Some(leaf) = low_tgt.rsplit('/').next() {
-                if m.is_match(leaf) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ struct Job {
     told: bool,
     stop: CancellationToken,
     exited: Arc<tokio::sync::Notify>,
+    output_notify: Arc<tokio::sync::Notify>,
     /// On Windows the job and everything it starts, held together. It ends them when the job is
     /// stopped and when the session lets go of it, also when LS Code itself is ended without a
     /// chance to tidy up: a dev server no longer stays behind holding its port.
@@ -134,14 +135,17 @@ impl Jobs {
     pub fn clear_evidence(&self) {
         self.0.lock().unwrap().evidence = Default::default();
     }
-    pub fn has_evidence(&self) -> bool {
-        !self.0.lock().unwrap().evidence.is_empty()
-    }
-    pub fn has_any(&self) -> bool {
-        !self.0.lock().unwrap().jobs.is_empty()
-    }
     pub fn evidence(&self, args: &serde_json::Value) -> Result<String, String> {
         self.0.lock().unwrap().evidence.read(args)
+    }
+    /// Returns `Some(code)` when `id` has already exited with a non-zero exit code.
+    pub fn nonzero_exit(&self, id: u32) -> Option<i32> {
+        let inner = self.0.lock().unwrap();
+        let job = inner.jobs.get(&id)?;
+        match *job.ended.lock().unwrap() {
+            Some(Some(code)) if code != 0 => Some(code),
+            _ => None,
+        }
     }
 
     /// Starts `cmd` (already set up with its shell, folder and environment) as a job.
@@ -161,8 +165,15 @@ impl Jobs {
         let ended = Arc::new(Mutex::new(None));
         let stop = CancellationToken::new();
         let exited = Arc::new(tokio::sync::Notify::new());
+        let output_notify = Arc::new(tokio::sync::Notify::new());
+        // Register and enable early-exit notification BEFORE spawning the waiter task so a process
+        // that crashes in <1 ms never misses notify_waiters() and stalls the full 2.5 s startup wait.
+        let early_exit = exited.notified();
+        tokio::pin!(early_exit);
+        early_exit.as_mut().enable();
         for mut pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
             let output = output.clone();
+            let output_notify = output_notify.clone();
             tokio::spawn(async move {
                 // Chunked lossy UTF-8 reader: survives Windows CP1252 / arbitrary binary bytes and
                 // flushes `\r`-only progress spinners immediately without waiting for `\n`.
@@ -176,11 +187,15 @@ impl Jobs {
                             held.extend_from_slice(&buf[..n]);
                             let whole = whole_chars(&held);
                             append_chunk(&output, &String::from_utf8_lossy(&held[..whole]));
+                            output_notify.notify_waiters();
                             held.drain(..whole);
                         }
                     }
                 }
-                append_chunk(&output, &String::from_utf8_lossy(&held));
+                if !held.is_empty() {
+                    append_chunk(&output, &String::from_utf8_lossy(&held));
+                    output_notify.notify_waiters();
+                }
             });
         }
         {
@@ -216,13 +231,14 @@ impl Jobs {
                 told: false,
                 stop,
                 exited: exited.clone(),
+                output_notify,
                 #[cfg(windows)]
                 _tree: Some(tree),
             });
             id
         };
         // Wait briefly for initial output, waking right away if the command finishes early.
-        let _ = tokio::time::timeout(Duration::from_millis(2500), exited.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(2500), early_exit).await;
         // If it just exited, give pipe reader tasks a short beat to flush final stdout/stderr lines.
         if self.0.lock().unwrap().jobs.get(&id).and_then(|j| *j.ended.lock().unwrap()).is_some() {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -283,8 +299,49 @@ impl Jobs {
     /// Before this the only way to wait for a server's ready line or the end of a build was to ask
     /// again and again, each time a full request to the model, and after a few identical calls the
     /// loop guard ended the task.
+    /// Non-destructively inspects a job's retained output with optional `tail_lines` and/or `grep`
+    /// regex filter without advancing the incremental `read_to` cursor.
+    pub fn read_inspect(&self, id: u32, tail_lines: Option<usize>, grep: Option<&regex::Regex>) -> Result<String, String> {
+        let mut inner = self.0.lock().unwrap();
+        let known: Vec<String> = inner.jobs.keys().map(|k| k.to_string()).collect();
+        let job = inner.jobs.get(&id).ok_or_else(|| if known.is_empty() { "There are no background jobs.".to_string() } else { format!("There is no background job {id}. Jobs: {}.", known.join(", ")) })?;
+        let raw = job.output.lock().unwrap().text.clone();
+        let ended = *job.ended.lock().unwrap();
+        let state = match ended {
+            None => format!("(job {id} is still running, {}s so far)", job.started.elapsed().as_secs()),
+            Some(Some(0)) => format!("(job {id} has finished)"),
+            Some(Some(code)) => format!("(job {id} ended with exit code {code})"),
+            Some(None) => format!("(job {id} was stopped)"),
+        };
+        let cleaned = crate::tools::clean_shell_output(raw.trim_end());
+        let mut lines: Vec<&str> = cleaned.lines().collect();
+        if let Some(re) = grep {
+            lines.retain(|l| re.is_match(l));
+        }
+        if let Some(n) = tail_lines {
+            let keep = n.clamp(1, 2000);
+            if lines.len() > keep {
+                lines.drain(..lines.len() - keep);
+            }
+        }
+        let body = inner.evidence.preview(&lines.join("\n"), 30_000);
+        Ok(if body.is_empty() {
+            format!("No matching output.\n{state}")
+        } else {
+            format!("{body}\n{state}")
+        })
+    }
+
     pub async fn read_when(&self, id: u32, wait: Option<Duration>, until: Option<&regex::Regex>, cancel: &CancellationToken) -> Result<String, String> {
-        // What there is to see now: whether the job has ended, and whether the awaited text is in the unread output.
+        let notifiers = {
+            let inner = self.0.lock().unwrap();
+            inner.jobs.get(&id).map(|j| (j.exited.clone(), j.output_notify.clone()))
+        };
+        let Some((exited_n, output_n)) = notifiers else {
+            return self.read(id);
+        };
+        // Check whether the job ended, `until` matched (including the last 64 KB of already-printed
+        // output so a ready line printed during start() never stalls for 30s), or new output arrived.
         let look = |me: &Self| -> Option<(bool, bool, bool)> {
             let inner = me.0.lock().unwrap();
             let job = inner.jobs.get(&id)?;
@@ -294,12 +351,21 @@ impl Jobs {
                 rel += 1;
             }
             let unread = &out.text[rel..];
-            // Only the end of a long output is searched: the line waited for is a recent one.
-            let mut from = unread.len().saturating_sub(256 * 1024);
-            while from < unread.len() && !unread.is_char_boundary(from) {
-                from += 1;
-            }
-            let hit = until.is_some_and(|re| re.is_match(&crate::tools::clean_shell_output(&unread[from..])));
+            let hit = until.is_some_and(|re| {
+                // Search unread tail first, then fall back to the most recent 64 KB of retained output.
+                let mut u_from = unread.len().saturating_sub(256 * 1024);
+                while u_from < unread.len() && !unread.is_char_boundary(u_from) {
+                    u_from += 1;
+                }
+                if re.is_match(&crate::tools::clean_shell_output(&unread[u_from..])) {
+                    return true;
+                }
+                let mut r_from = out.text.len().saturating_sub(64 * 1024);
+                while r_from < out.text.len() && !out.text.is_char_boundary(r_from) {
+                    r_from += 1;
+                }
+                re.is_match(&crate::tools::clean_shell_output(&out.text[r_from..]))
+            });
             Some((job.ended.lock().unwrap().is_some(), hit, !unread.trim().is_empty()))
         };
         let asked = wait.is_some() || until.is_some();
@@ -307,17 +373,29 @@ impl Jobs {
         let started = Instant::now();
         let mut timed_out = false;
         loop {
+            // Enable both notifies BEFORE checking state so a wakeup between `look` and `select!` is never missed.
+            let out_wait = output_n.notified();
+            let exit_wait = exited_n.notified();
+            tokio::pin!(out_wait);
+            tokio::pin!(exit_wait);
+            out_wait.as_mut().enable();
+            exit_wait.as_mut().enable();
+
             let Some((ended, hit, fresh)) = look(self) else { break };
-            // Not asked to wait: anything new is an answer. Asked: only the end, or the awaited text.
             if ended || hit || (!asked && fresh) {
                 break;
             }
-            if started.elapsed() >= limit {
+            let Some(rem) = limit.checked_sub(started.elapsed()) else {
                 timed_out = asked;
                 break;
-            }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                _ = out_wait => {}
+                _ = exit_wait => {}
+                _ = tokio::time::sleep(rem) => {
+                    timed_out = asked;
+                    break;
+                }
                 _ = cancel.cancelled() => return Err("Stopped.".to_string()),
             }
         }
@@ -564,6 +642,7 @@ mod tests {
                     told: false,
                     stop: CancellationToken::new(),
                     exited: Arc::new(tokio::sync::Notify::new()),
+                    output_notify: Arc::new(tokio::sync::Notify::new()),
                     #[cfg(windows)]
                     _tree: None,
                 },

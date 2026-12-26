@@ -24,9 +24,10 @@ use crate::settings::home_dir;
 const MAX_FACT_CHARS: usize = 300;
 const MAX_FACTS: usize = 200;
 const MAX_PROMPT_CHARS: usize = 7000;
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
+const BM25_DELTA: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,8 +218,9 @@ fn merge_tags(text: &str, explicit: &[String]) -> Vec<String> {
     tags
 }
 
-/// Lightweight token normalizer: splits identifiers & punctuation, lowercases, strips trivial English
-/// inflection suffixes on longer stems so `tests`/`testing` and `migrations`/`migration` match naturally.
+/// Splits `camelCase`, `PascalCase`, and letter-digit boundaries BEFORE lowercasing, splits
+/// `snake_case`/`kebab-case`, applies light stemming on both full terms and subparts, and
+/// deduplicates expansions per source word so term frequencies are never artificially inflated.
 fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -226,26 +228,64 @@ fn tokenize(text: &str) -> Vec<String> {
         if cur.is_empty() {
             return;
         }
-        let low = cur.to_ascii_lowercase();
-        cur.clear();
-        if low.len() < 2 {
-            return;
-        }
-        out.push(low.clone());
-        // Emit light stem for words >= 5 chars so inflection variants match.
+        let raw = std::mem::take(cur);
+        let mut emitted: Vec<String> = Vec::new();
+        let mut push_once = |tok: String| {
+            if tok.len() >= 2 && !emitted.contains(&tok) {
+                emitted.push(tok);
+            }
+        };
+        let low = raw.to_ascii_lowercase();
+        push_once(low.clone());
         if let Some(stem) = light_stem(&low) {
-            if stem != low && stem.len() >= 3 {
-                out.push(stem);
+            if stem.len() >= 3 {
+                push_once(stem);
             }
         }
-        // Also emit sub-parts of hyphenated/underscored identifiers (e.g. `4-space`, `cargo_test`).
-        if low.contains('-') || low.contains('_') {
-            for part in low.split(['-', '_']) {
-                if part.len() >= 2 && part != low {
-                    out.push(part.to_string());
+        // Split hyphen/underscore segments AND camelCase/digit transitions inside each segment.
+        for seg in raw.split(['-', '_']) {
+            if seg.len() < 2 {
+                continue;
+            }
+            let seg_low = seg.to_ascii_lowercase();
+            push_once(seg_low.clone());
+            if let Some(stem) = light_stem(&seg_low) {
+                if stem.len() >= 3 {
+                    push_once(stem);
+                }
+            }
+            let chars: Vec<char> = seg.chars().collect();
+            let mut start = 0usize;
+            for i in 1..chars.len() {
+                let prev = chars[i - 1];
+                let ch = chars[i];
+                let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+                let boundary = (prev.is_lowercase() && ch.is_uppercase())
+                    || (prev.is_uppercase() && ch.is_uppercase() && next_lower)
+                    || (prev.is_ascii_alphabetic() && ch.is_ascii_digit())
+                    || (prev.is_ascii_digit() && ch.is_ascii_alphabetic());
+                if boundary {
+                    let piece: String = chars[start..i].iter().collect::<String>().to_ascii_lowercase();
+                    push_once(piece.clone());
+                    if let Some(stem) = light_stem(&piece) {
+                        if stem.len() >= 3 {
+                            push_once(stem);
+                        }
+                    }
+                    start = i;
+                }
+            }
+            if start > 0 {
+                let tail: String = chars[start..].iter().collect::<String>().to_ascii_lowercase();
+                push_once(tail.clone());
+                if let Some(stem) = light_stem(&tail) {
+                    if stem.len() >= 3 {
+                        push_once(stem);
+                    }
                 }
             }
         }
+        out.extend(emitted);
     };
     for ch in text.chars() {
         if ch.is_alphanumeric() || ch == '_' || ch == '-' {
@@ -448,6 +488,20 @@ fn clean_fact(raw: &str) -> Result<String, String> {
     Ok(fact.chars().take(MAX_FACT_CHARS).collect())
 }
 
+/// Evicts oldest lowest-importance unpinned entries first when a scope exceeds `MAX_FACTS`,
+/// ensuring pinned facts (`importance == 5`) are never dropped before lower-importance ones.
+fn evict_to_cap(docs: &mut Vec<IndexedFact>) {
+    while docs.len() > MAX_FACTS {
+        let drop_pos = docs
+            .iter()
+            .enumerate()
+            .min_by_key(|(i, d)| (d.importance, *i))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        docs.remove(drop_pos);
+    }
+}
+
 /// Adds a fact. Returns false when the same fact is already there.
 pub fn add(scope: Scope, cwd: &Path, fact: &str) -> Result<bool, String> {
     add_with_meta(scope, cwd, fact, &[], None)
@@ -491,19 +545,7 @@ pub fn add_with_meta(scope: Scope, cwd: &Path, fact: &str, tags: &[String], impo
         access_count: 0,
         last_accessed_at: 0,
     });
-    if idx.docs.len() > MAX_FACTS {
-        // Evict oldest lowest-importance entry first when full.
-        while idx.docs.len() > MAX_FACTS {
-            let drop_pos = idx
-                .docs
-                .iter()
-                .enumerate()
-                .min_by_key(|(i, d)| (d.importance, *i))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            idx.docs.remove(drop_pos);
-        }
-    }
+    evict_to_cap(&mut idx.docs);
     persist_scope_and_index(scope, cwd, idx.docs)?;
     Ok(true)
 }
@@ -561,9 +603,7 @@ pub fn replace_with_meta(
             access_count: 0,
             last_accessed_at: 0,
         });
-        if idx.docs.len() > MAX_FACTS {
-            idx.docs.drain(..idx.docs.len() - MAX_FACTS);
-        }
+        evict_to_cap(&mut idx.docs);
         persist_scope_and_index(scope, cwd, idx.docs)?;
     }
     Ok(format!("Saved to {} memory: \"{replacement}\"", scope.label()))
@@ -696,7 +736,7 @@ pub fn curate(scope: Scope, cwd: &Path, opts: &CurateOptions) -> Result<CurateRe
         let is_stale = opts.stale_days.is_some_and(|days| {
             let cutoff = now.saturating_sub(days.min(365_000).saturating_mul(86_400) as i64);
             let last_seen = doc.updated_at.max(doc.last_accessed_at);
-            doc.importance <= max_imp && doc.access_count == 0 && last_seen > 0 && last_seen <= cutoff
+            doc.importance <= max_imp && last_seen > 0 && last_seen <= cutoff
         });
         if is_stale {
             pruned += 1;
@@ -785,9 +825,9 @@ pub fn format_all(cwd: &Path) -> String {
     sections.join("\n\n")
 }
 
-/// Indexed BM25+ full-text retrieval across all three memory tiers (or a single `scope`),
-/// with optional `tag` filter, exact-phrase boost, tag boost, importance weight, and recency bias.
-pub fn search_ranked(
+/// Pure read-only BM25+ full-text retrieval across memory tiers with zero sidecar disk writes.
+/// Call [`record_hits`] explicitly only on the final facts actually surfaced to the model.
+pub fn search_ranked_readonly(
     cwd: &Path,
     query: &str,
     scope: Option<Scope>,
@@ -808,16 +848,20 @@ pub fn search_ranked(
             q_terms.push(t);
         }
     }
+    // Drop conversational filler stop-words when the query also carries specific technical terms.
+    if q_terms.iter().any(|t| !is_filler(t)) {
+        q_terms.retain(|t| !is_filler(t));
+    }
     if q_terms.is_empty() && tag_filter.is_none() {
         return Vec::new();
     }
 
-    let mut loaded: Vec<(Scope, ScopeIndex)> = scopes
+    let loaded: Vec<(Scope, ScopeIndex)> = scopes
         .into_iter()
         .map(|s| (s, sync_scope_index(s, cwd, false)))
         .collect();
 
-    // Global corpus statistics for true cross-tier BM25 IDF.
+    // Global corpus statistics for true cross-tier BM25+ IDF.
     let total_docs: usize = loaded.iter().map(|(_, idx)| idx.docs.len()).sum();
     if total_docs == 0 {
         return Vec::new();
@@ -832,7 +876,6 @@ pub fn search_ranked(
             if let Some(postings) = idx.inverted.get(term) {
                 df += postings.len();
             } else {
-                // Count prefix hits if exact term absent in inverted map.
                 let mut matched_docs = HashSet::new();
                 for (k, postings) in idx.inverted.range(term.clone()..) {
                     if !k.starts_with(term.as_str()) {
@@ -849,12 +892,11 @@ pub fn search_ranked(
     }
 
     let now = now_epoch();
-    let mut hits: Vec<(usize, usize, MemoryHit)> = Vec::new();
-    for (scope_pos, (sc, idx)) in loaded.iter().enumerate() {
+    let mut hits: Vec<MemoryHit> = Vec::new();
+    for (sc, idx) in &loaded {
         if idx.docs.is_empty() {
             continue;
         }
-        // Gather per-doc term frequencies via the inverted index.
         let mut doc_scores: HashMap<usize, f64> = HashMap::new();
         if q_terms.is_empty() {
             for doc_idx in 0..idx.docs.len() {
@@ -868,11 +910,10 @@ pub fn search_ranked(
                     for &(doc_idx, tf) in postings {
                         let dl = (idx.docs[doc_idx].doc_len as f64).max(1.0);
                         let tf_f = tf as f64;
-                        let bm25 = idf * ((tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl)));
+                        let bm25 = idf * (((tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl))) + BM25_DELTA);
                         *doc_scores.entry(doc_idx).or_insert(0.0) += bm25;
                     }
                 } else {
-                    // Prefix match fallback (e.g. searching `migr` finds `migration`).
                     let mut prefix_tf: HashMap<usize, u32> = HashMap::new();
                     for (k, postings) in idx.inverted.range(term.clone()..) {
                         if !k.starts_with(term.as_str()) {
@@ -885,12 +926,11 @@ pub fn search_ranked(
                     for (doc_idx, tf) in prefix_tf {
                         let dl = (idx.docs[doc_idx].doc_len as f64).max(1.0);
                         let tf_f = tf as f64;
-                        let bm25 = 0.85 * idf * ((tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl)));
+                        let bm25 = 0.85 * idf * (((tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avg_dl))) + BM25_DELTA);
                         *doc_scores.entry(doc_idx).or_insert(0.0) += bm25;
                     }
                 }
             }
-            // Substring fallback for punctuation/symbolic queries (e.g. `4-space`, `v0.54`, `C++`).
             for (doc_idx, doc) in idx.docs.iter().enumerate() {
                 if !doc_scores.contains_key(&doc_idx) && !q_low.is_empty() && doc.text.to_ascii_lowercase().contains(&q_low) {
                     doc_scores.insert(doc_idx, 1.2);
@@ -906,24 +946,19 @@ pub fn search_ranked(
                 }
             }
             let text_low = doc.text.to_ascii_lowercase();
-            // Exact phrase boost
             if q_low.len() >= 3 && text_low.contains(&q_low) {
                 score *= 1.6;
             }
-            // Tag match boost
             let tag_hits = q_terms.iter().filter(|qt| doc.tags.iter().any(|t| t == *qt)).count();
             if tag_hits > 0 {
                 score += 2.0 * tag_hits as f64;
             }
-            // Importance weight (`1..=5`, neutral at 3)
             let imp_mult = 1.0 + 0.12 * (doc.importance as f64 - 3.0);
             score *= imp_mult;
-            // Mild recency boost (up to +0.15 for facts touched recently)
             if doc.updated_at > 0 && now >= doc.updated_at {
                 let age_days = (now - doc.updated_at) as f64 / 86_400.0;
                 score += 0.15 / (1.0 + age_days / 30.0);
             }
-            // Scope tie-break preference (Project > UserProfile > Personal)
             let scope_bonus = match sc {
                 Scope::Project => 0.03,
                 Scope::UserProfile => 0.02,
@@ -931,58 +966,77 @@ pub fn search_ranked(
             };
             score += scope_bonus;
 
-            hits.push((
-                scope_pos,
-                doc_idx,
-                MemoryHit {
-                    scope: *sc,
-                    number: doc.number,
-                    text: doc.text.clone(),
-                    tags: doc.tags.clone(),
-                    importance: doc.importance,
-                    score: (score * 1000.0).round() / 1000.0,
-                    access_count: doc.access_count,
-                    updated_at: doc.updated_at,
-                },
-            ));
+            hits.push(MemoryHit {
+                scope: *sc,
+                number: doc.number,
+                text: doc.text.clone(),
+                tags: doc.tags.clone(),
+                importance: doc.importance,
+                score: (score * 1000.0).round() / 1000.0,
+                access_count: doc.access_count,
+                updated_at: doc.updated_at,
+            });
         }
     }
 
     hits.sort_by(|a, b| {
-        b.2.score
-            .partial_cmp(&a.2.score)
+        b.score
+            .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.2.number.cmp(&b.2.number))
+            .then_with(|| a.number.cmp(&b.number))
     });
     let cap = if limit == 0 { 20 } else { limit.min(100) };
     hits.truncate(cap);
+    hits
+}
 
-    // Record access telemetry on top recalled facts.
-    if !hits.is_empty() {
-        let mut dirty_scopes: HashSet<usize> = HashSet::new();
-        for (scope_pos, doc_idx, hit) in &mut hits {
-            if let Some((_, idx)) = loaded.get_mut(*scope_pos) {
-                if let Some(doc) = idx.docs.get_mut(*doc_idx) {
-                    doc.access_count = doc.access_count.saturating_add(1);
-                    doc.last_accessed_at = now;
-                    hit.access_count = doc.access_count;
-                    dirty_scopes.insert(*scope_pos);
-                }
+/// Persists access telemetry ONLY for facts explicitly surfaced to the user or model.
+pub fn record_hits(cwd: &Path, hits: &mut [MemoryHit]) {
+    if hits.is_empty() {
+        return;
+    }
+    let now = now_epoch();
+    let mut by_scope: HashMap<Scope, Vec<usize>> = HashMap::new();
+    for (i, h) in hits.iter().enumerate() {
+        by_scope.entry(h.scope).or_default().push(i);
+    }
+    for (sc, indices) in by_scope {
+        let md_p = path(sc, cwd);
+        if !md_p.exists() {
+            continue;
+        }
+        let mut idx = sync_scope_index(sc, cwd, false);
+        let mut touched = false;
+        for hi in indices {
+            let num = hits[hi].number;
+            if let Some(doc) = num.checked_sub(1).and_then(|i| idx.docs.get_mut(i)) {
+                doc.access_count = doc.access_count.saturating_add(1);
+                doc.last_accessed_at = now;
+                hits[hi].access_count = doc.access_count;
+                touched = true;
             }
         }
-        for scope_pos in dirty_scopes {
-            let (sc, ref idx) = loaded[scope_pos];
-            let md_p = path(sc, cwd);
-            if md_p.exists() {
-                save_sidecar(&index_path(sc, cwd), idx);
-                if let Ok(mut guard) = cache().lock() {
-                    guard.insert(md_p, idx.clone());
-                }
+        if touched {
+            save_sidecar(&index_path(sc, cwd), &idx);
+            if let Ok(mut guard) = cache().lock() {
+                guard.insert(md_p, idx);
             }
         }
     }
+}
 
-    hits.into_iter().map(|(_, _, h)| h).collect()
+/// Indexed BM25+ full-text retrieval across all three memory tiers (or a single `scope`),
+/// recording access telemetry for the returned explicit search results.
+pub fn search_ranked(
+    cwd: &Path,
+    query: &str,
+    scope: Option<Scope>,
+    tag: Option<&str>,
+    limit: usize,
+) -> Vec<MemoryHit> {
+    let mut hits = search_ranked_readonly(cwd, query, scope, tag, limit);
+    record_hits(cwd, &mut hits);
+    hits
 }
 
 /// Searches across all three memory tiers for matching facts (ranked by BM25+).
@@ -1290,7 +1344,8 @@ pub fn recall_for_task(root: &Path, query: &str, shown: &str) -> String {
     }
     let low = query.to_ascii_lowercase();
     let wanted = telling_words(&low);
-    let mut hits = search_ranked(root, crate::tools::clip(query, 1200).as_str(), None, None, 60);
+    // Read-only candidate retrieval prevents 60-fact disk thrash & access-count pollution every turn.
+    let mut hits = search_ranked_readonly(root, crate::tools::clip(query, 1200).as_str(), None, None, 60);
     hits.sort_by_key(|h| std::cmp::Reverse((h.updated_at, h.number)));
     // In how many of the found facts each word of the task appears: a word that is everywhere ties nothing.
     let words: Vec<HashSet<String>> = hits.iter().map(|h| telling_words(&h.text)).collect();
@@ -1324,8 +1379,10 @@ pub fn recall_for_task(root: &Path, query: &str, shown: &str) -> String {
         tied
     });
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(6);
+    record_hits(root, &mut hits);
     let mut out = String::new();
-    for h in hits.into_iter().take(6) {
+    for h in hits {
         let date = chrono::DateTime::from_timestamp(h.updated_at, 0).map(|t| t.date_naive().to_string()).unwrap_or_default();
         out.push_str(&format!("\n- {:?} #{} (task match, {date}) {}", h.scope, h.number, crate::tools::clip(&h.text, 360)));
     }
@@ -1439,4 +1496,37 @@ fn status_is_task_scoped_and_latest() {
     assert!(text.contains("stopped at 12"));
     crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn camel_case_readonly_search_and_stale_pruning_behave_accurately() {
+    let root = std::env::temp_dir().join(format!("lscode-mem-wave4-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&root).unwrap();
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = Some(root.join("home")));
+    add_with_meta(Scope::Project, &root, "Authentication helper getUserById caches tokens in redis", &[], Some(3)).unwrap();
+    add_with_meta(Scope::Project, &root, "Temporary debug note about old port 9999", &[], Some(1)).unwrap();
+
+    // camelCase splitting finds `getUserById` when searching `user` or `getuserbyid`.
+    let ro = search_ranked_readonly(&root, "user redis", Some(Scope::Project), None, 5);
+    assert_eq!(ro.len(), 1);
+    assert!(ro[0].text.contains("getUserById"));
+    assert_eq!(ro[0].access_count, 0, "readonly search must not mutate access_count");
+
+    // Stale pruning prunes low-importance facts even if previously accessed, once older than stale_days.
+    let mut idx = sync_scope_index(Scope::Project, &root, false);
+    let old_ts = now_epoch() - 90 * 86_400;
+    for d in &mut idx.docs {
+        if d.importance == 1 {
+            d.updated_at = old_ts;
+            d.last_accessed_at = old_ts;
+            d.access_count = 2;
+        }
+    }
+    save_sidecar(&index_path(Scope::Project, &root), &idx);
+    cache().lock().unwrap().clear();
+    let rep = curate(Scope::Project, &root, &CurateOptions { stale_days: Some(30), ..Default::default() }).unwrap();
+    assert_eq!(rep.pruned, 1, "previously accessed stale low-importance fact should be pruned: {rep:?}");
+    assert_eq!(facts(Scope::Project, &root).len(), 1);
+    crate::settings::TEST_HOME.with(|h| *h.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&root);
 }

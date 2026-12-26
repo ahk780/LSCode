@@ -372,7 +372,8 @@ fn diff_of(edit: &crate::tools::FileEdit) -> (Value, Value) {
 
 /// Whether saying "always" to this question changes anything later. The engine remembers it for a
 /// change inside the project, a plain command (by its first words), a tool of an MCP server, the
-/// browser and a saved server; everything else is asked again each time, and so is anything the guard holds.
+/// browser, a saved server, and an allowlisted channel recipient; everything else is asked again
+/// each time, and so is anything the guard holds.
 fn remembers_always(access: &Access, detail: Option<&str>, guarded: bool, mode: PermissionMode) -> bool {
     if guarded {
         return false;
@@ -382,7 +383,7 @@ fn remembers_always(access: &Access, detail: Option<&str>, guarded: bool, mode: 
         Access::Shell => detail.is_some_and(|d| agent::command_key(crate::tools::command_of(d)).is_some()),
         // In plan mode a tool is asked about each time, whatever was said before.
         Access::Mcp => mode != PermissionMode::Plan,
-        Access::Browser | Access::Server => true,
+        Access::Browser | Access::Server | Access::Channel => true,
         _ => false,
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "lscode"
-version = "0.59.2"
+version = "0.60.0"
 edition = "2024"
 description = "LS Code: an open-source AI coding agent for your desktop window and terminal, written in Rust"
 license = "Apache-2.0"
@@ -66,3 +66,6 @@ wry = "0.57.3"
 # The same versions wry itself is built with: the window listens for the page's process ending.
 webview2-com = "0.39.1"
 windows-core = "0.62"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

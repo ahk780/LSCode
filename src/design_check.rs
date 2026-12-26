@@ -437,7 +437,7 @@ fn blocks(text: &str, from: usize, to: usize) -> Vec<Block<'_>> {
 
 /// The value of a property in a rule block; the last one wins, as in CSS.
 fn decl<'a>(body: &'a str, prop: &str) -> Option<&'a str> {
-    body.split(';').filter_map(|d| d.split_once(':')).filter(|(p, _)| p.trim().eq_ignore_ascii_case(prop)).map(|(_, v)| v.trim()).last()
+    body.split(';').filter_map(|d| d.split_once(':')).filter(|(p, _)| p.trim().eq_ignore_ascii_case(prop)).map(|(_, v)| v.trim()).next_back()
 }
 
 fn has_delegated_focus_ring(css: &str, selector: &str) -> bool {

@@ -64,8 +64,11 @@
     shell.classList.toggle("side-collapsed", !!collapsed);
     lsSet("studio_side_collapsed", !!collapsed);
   }
-  if (lsGet("studio_side_collapsed", false) && window.innerWidth > 860) setSideCollapsed(true);
-  if ($("side-collapse")) $("side-collapse").addEventListener("click", () => setSideCollapsed(true));
+  if (lsGet("studio_side_collapsed", false)) setSideCollapsed(true);
+  if ($("side-collapse")) $("side-collapse").addEventListener("click", () => {
+    if (window.innerWidth <= 860) setSideOpen(false);
+    else setSideCollapsed(true);
+  });
   if ($("side-toggle")) {
     $("side-toggle").addEventListener("click", (e) => {
       if (window.innerWidth > 860 && $("shell").classList.contains("side-collapsed")) {
@@ -73,6 +76,72 @@
         setSideCollapsed(false);
       }
     }, true);
+  }
+
+  const sideGrip = $("side-resize");
+  if (sideGrip) {
+    const side = $("side"), inspector = $("inspector");
+    const min = Number(sideGrip.getAttribute("aria-valuemin"));
+    const initial = Number(sideGrip.getAttribute("aria-valuenow"));
+    const saved = lsGet("studio_side_w", initial);
+    let preferred = Number.isFinite(saved) && saved >= min ? saved : initial;
+    let max, width, drag = null;
+
+    function showWidth(w) {
+      width = Math.max(min, Math.min(max, Math.round(w)));
+      side.style.setProperty("--side-width", width + "px");
+      sideGrip.setAttribute("aria-valuenow", width);
+      sideGrip.setAttribute("aria-valuetext", width + " pixels");
+    }
+    function saveWidth(w) {
+      showWidth(w);
+      preferred = width;
+      lsSet("studio_side_w", preferred);
+    }
+    // Leave room for chat. A smaller window or a docked inspector only limits the
+    // displayed width, so the user's choice comes back when there's space again.
+    function fitSidebar() {
+      const docked = window.innerWidth > 980 ? inspector.offsetWidth : 0;
+      max = Math.max(min, Math.min(Math.floor(window.innerWidth / 2), window.innerWidth - docked - 520));
+      sideGrip.setAttribute("aria-valuemax", max);
+      showWidth(preferred);
+    }
+    fitSidebar();
+    const layout = new ResizeObserver(fitSidebar);
+    layout.observe($("shell"));
+    layout.observe(inspector);
+
+    sideGrip.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !e.isPrimary || drag) return;
+      e.preventDefault();
+      sideGrip.setPointerCapture(e.pointerId);
+      drag = { id: e.pointerId, x: e.clientX, width };
+    });
+    sideGrip.addEventListener("pointermove", (e) => {
+      if (drag?.id === e.pointerId) showWidth(drag.width + e.clientX - drag.x);
+    });
+    sideGrip.addEventListener("pointerup", (e) => {
+      if (drag?.id !== e.pointerId) return;
+      if (width !== drag.width) saveWidth(width);
+      drag = null;
+    });
+    sideGrip.addEventListener("lostpointercapture", (e) => {
+      if (drag?.id !== e.pointerId) return;
+      drag = null;
+      showWidth(preferred);
+    });
+    sideGrip.addEventListener("dblclick", () => saveWidth(initial));
+    sideGrip.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const step = e.shiftKey ? 1 : 10;
+      if (e.key === "ArrowLeft") saveWidth(width - step);
+      else if (e.key === "ArrowRight") saveWidth(width + step);
+      else if (e.key === "Home") saveWidth(min);
+      else if (e.key === "End") saveWidth(max);
+      else if (e.key === "Enter") saveWidth(initial);
+      else return;
+      e.preventDefault();
+    });
   }
 
   // Filter tabs above #sessions
@@ -2073,22 +2142,26 @@
     const streamingTail = S.streaming && S.streaming.tail;
     const insideAi = !!(root.closest && root.closest(".msg-ai"));
 
-    // 1. Code block toolbars (upgrade finalized blocks immediately, skipping only the active streaming tail)
+    // 1. Code block toolbars (upgrade finalized blocks immediately, skipping already-enhanced blocks and the active tail)
     const pres = root.matches && root.matches("pre:not([data-studio-code])") && insideAi
       ? [root]
       : insideAi
-        ? root.querySelectorAll("pre:not([data-studio-code])")
-        : root.querySelectorAll(".msg-ai pre:not([data-studio-code])");
+        ? (root.classList && root.classList.contains("md-blk")
+          ? root.querySelectorAll("pre:not([data-studio-code])")
+          : root.querySelectorAll(".md-blk:not([data-enhanced]) pre:not([data-studio-code]), :scope > pre:not([data-studio-code])"))
+        : root.querySelectorAll(".msg-ai .md-blk:not([data-enhanced]) pre:not([data-studio-code]), .msg-ai > pre:not([data-studio-code])");
     pres.forEach((pre) => {
       if (streamingTail && streamingTail.contains(pre)) return;
       if (streamingNode && streamingNode.contains(pre) && !pre.closest(".md-blk")) return;
       upgradeCodeBlock(pre);
     });
 
-    // 2. Clickable project file references in inline <code> (skip fenced code blocks inside <pre> / .code-body)
+    // 2. Clickable project file references in inline <code> (skip fenced code blocks and already-enhanced blocks)
     const codes = insideAi
-      ? root.querySelectorAll(":not(pre):not(.code-body) > code:not([data-fref])")
-      : root.querySelectorAll(".msg-ai :not(pre):not(.code-body) > code:not([data-fref])");
+      ? (root.classList && root.classList.contains("md-blk")
+        ? root.querySelectorAll(":not(pre):not(.code-body) > code:not([data-fref])")
+        : root.querySelectorAll(".md-blk:not([data-enhanced]) :not(pre):not(.code-body) > code:not([data-fref]), :scope > :not(.md-blk):not(pre):not(.code-body) code:not([data-fref])"))
+      : root.querySelectorAll(".msg-ai .md-blk:not([data-enhanced]) :not(pre):not(.code-body) > code:not([data-fref]), .msg-ai > :not(.md-blk):not(pre):not(.code-body) code:not([data-fref])");
     codes.forEach((c) => {
       if (streamingTail && streamingTail.contains(c)) return;
       if (c.closest("pre, .code-body")) return;
@@ -3099,14 +3172,19 @@
   // Update composer hint with the new power-user shortcuts
   if ($("hint")) $("hint").textContent = "Enter send · @ models & files · / commands · Ctrl+K · Ctrl+Shift+D";
 
-  // Initial sync once booted
-  const bootPoll = setInterval(() => {
-    if (S.boot && (S.boot.ready || S.boot.signedIn)) {
-      clearInterval(bootPoll);
-      ST.gitCwd = (S.state && S.state.cwd) || S.cwd || "";
-      refreshGit(true);
-      drawTopWorkspace();
-      applySideDecorations();
-    }
-  }, 300);
+  // Initial sync immediately on boot (no 300ms post-reveal layout pop-in); keep fallback poll only if boot fired earlier.
+  let studioBooted = false;
+  function runStudioBoot() {
+    if (studioBooted) return;
+    if (!S.boot || !(S.boot.ready || S.boot.signedIn)) return;
+    studioBooted = true;
+    clearInterval(bootPoll);
+    ST.gitCwd = (S.state && S.state.cwd) || S.cwd || "";
+    refreshGit(true);
+    drawTopWorkspace();
+    applySideDecorations();
+  }
+  window.onStudioBoot = runStudioBoot;
+  const bootPoll = setInterval(runStudioBoot, 300);
+  runStudioBoot();
 })();

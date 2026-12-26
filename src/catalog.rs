@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 const COMPACT_DEFERRED: &[&str] = &[
     "browser", "session_search", "design_check", "todo", "delegate", "task",
     "multi_edit", "skill", "generate_image", "generate_video", "deploy_site", "skill_manage",
+    "crew", "schedule", "timer", "channel_send", "channel_contacts", "session_control",
 ];
 
 #[allow(dead_code)]
@@ -22,37 +23,45 @@ pub fn defer_with_options(defs: &mut Vec<ToolDef>, selected: &HashSet<String>, c
         conn_bytes += serde_json::to_vec(d).map(|v| v.len()).unwrap_or(0);
         *counts.entry(d.name.split("__").nth(1).unwrap_or("other").to_string()).or_insert(0) += 1;
     }
-    let defer_conn = conn_bytes >= 24000;
-    let mut deferred_builtins = 0usize;
+    let defer_conn = conn_bytes >= 12000;
+    let mut total_compact_builtins = 0usize;
     if compact_builtins {
+        // Count ALL compact-deferred built-ins (independent of `selected`) so `tool_search`'s
+        // description stays byte-identical after loading deferred tools and never busts KV cache.
         for d in defs.iter() {
-            if COMPACT_DEFERRED.contains(&d.name.as_str()) && !selected.contains(&d.name) {
-                deferred_builtins += 1;
+            if COMPACT_DEFERRED.contains(&d.name.as_str()) {
+                total_compact_builtins += 1;
             }
         }
-        if deferred_builtins > 0 {
-            counts.insert("builtin".into(), deferred_builtins);
+        if total_compact_builtins > 0 {
+            counts.insert("builtin".into(), total_compact_builtins);
         }
     }
-    if !defer_conn && deferred_builtins == 0 {
+    if !defer_conn && total_compact_builtins == 0 {
         return;
     }
-    defs.retain(|d| {
-        if defer_conn && connector(d) && !selected.contains(&d.name) {
-            return false;
+    let mut core = Vec::with_capacity(defs.len());
+    let mut enabled_deferred = Vec::new();
+    for d in defs.drain(..) {
+        let is_deferrable = (defer_conn && connector(&d)) || (compact_builtins && COMPACT_DEFERRED.contains(&d.name.as_str()));
+        if !is_deferrable {
+            core.push(d);
+        } else if selected.contains(&d.name) {
+            enabled_deferred.push(d);
         }
-        if compact_builtins && COMPACT_DEFERRED.contains(&d.name.as_str()) && !selected.contains(&d.name) {
-            return false;
-        }
-        true
-    });
-    if !defs.iter().any(|d| d.name == "tool_search") {
-        defs.push(ToolDef {
+    }
+    // Keep core + `tool_search` as a 100% immutable prefix and append enabled deferred tools at the
+    // tail in deterministic name order so loading a tool never invalidates earlier tool KV cache.
+    if !core.iter().any(|d| d.name == "tool_search") {
+        core.push(ToolDef {
             name: "tool_search".into(),
-            description: format!("Find and enable matching deferred tools and their input schemas by name, server or keywords. Available counts: {}. Use query * to page through all tools.", json!(counts)),
+            description: format!("Find and enable deferred tools by name, server or keywords. Catalog: {}. Use query * to browse.", json!(counts)),
             parameters: json!({"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["query"]}),
         });
     }
+    enabled_deferred.sort_by(|a, b| a.name.cmp(&b.name));
+    core.extend(enabled_deferred);
+    *defs = core;
 }
 
 pub fn is_compact_deferred(name: &str) -> bool {

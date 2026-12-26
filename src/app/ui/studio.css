@@ -150,21 +150,47 @@ body {
 #side {
   width: 268px;
   flex: none;
+  container: sidebar / inline-size;
   background: var(--bg-0);
   border-right: 1px solid var(--line);
   transition: opacity 0.14s var(--ease);
 }
-#shell.side-collapsed #side {
-  width: 0 !important;
-  min-width: 0 !important;
-  padding: 0 !important;
-  border-right: 0 !important;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
+@container sidebar (max-width: 240px) {
+  #new-session .keys { display: none; }
+  #side-hubs { grid-template-columns: 3fr 4fr 5fr; }
 }
-#shell.side-collapsed #side-toggle {
-  display: grid !important;
+#side-resize { display: none; }
+@media (width > 860px) {
+  #side {
+    position: relative;
+    width: var(--side-width, 268px);
+    z-index: 21; /* Keep the edge above the composer even while the sidebar fades in. */
+  }
+  #shell.side-collapsed #side {
+    width: 0;
+    min-width: 0;
+    padding: 0;
+    border-right: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+  #shell.side-collapsed #side-toggle { display: grid; }
+  #shell:not(.side-collapsed) #side-resize {
+    display: grid;
+    position: absolute;
+    inset: 0 -5px 0 auto;
+    width: 10px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  #side-resize:focus-visible { outline-offset: -5px; border-radius: 0; }
+  #side-resize:is(:hover, :active, :focus-visible)::after {
+    content: "";
+    justify-self: center;
+    width: 2px;
+    background: var(--accent);
+  }
 }
 .brand {
   display: flex;
@@ -481,6 +507,13 @@ body {
   align-self: stretch !important;
   padding: 11px 15px !important;
 }
+.msg-user.queued {
+  border-style: dashed !important;
+  border-left-style: solid !important;
+}
+.msg-user.long {
+  padding-bottom: 36px !important;
+}
 :root[data-theme="light"] .msg-user {
   background: #ffffff !important;
   border-color: var(--line) !important;
@@ -492,9 +525,9 @@ body {
   color: var(--ink);
   line-height: 1.62;
 }
-/* Keep user message action bars unclipped (app.css sets content-visibility: auto which implies contain: paint). */
+/* Keep user message action bars unclipped (app.css sets content-visibility: auto which implies contain: paint).
+   AI turn-acts sit inside .msg-ai (top:6px right:6px), so toggling content-visibility on hover is unnecessary and causes layout/paint churn. */
 #feed > .msg-user { content-visibility: visible; margin-bottom: 14px; }
-#feed > .msg-ai:hover, #feed > .msg-ai:focus-within { content-visibility: visible; }
 .msg-user:hover .turn-acts, .msg-ai:hover .turn-acts, .turn-acts:focus-within {
   opacity: 1;
   pointer-events: auto;
@@ -1810,7 +1843,7 @@ body {
   fill: none;
 }
 .repeat-bar.working .repeat-ico svg {
-  animation: repeat-spin 2.8s linear infinite;
+  animation: repeat-spin 2.4s steps(36, end) infinite;
 }
 @keyframes repeat-spin {
   from { transform: rotate(0deg); }
@@ -1950,8 +1983,14 @@ body {
   mask: radial-gradient(circle, transparent 5px, #000 5.5px);
 }
 .gp-ring.spin {
-  background: conic-gradient(from 0deg, transparent 0 25%, var(--accent) 95%, transparent 100%);
-  animation: repeat-spin 1.15s linear infinite;
+  -webkit-mask: none;
+  mask: none;
+  background: transparent;
+  border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+  will-change: transform;
+  animation: repeat-spin 0.8s steps(24, end) infinite;
 }
 .gp-ring.ok {
   -webkit-mask: none;
@@ -2011,7 +2050,7 @@ body {
   flex: none;
 }
 .gp-dot.pulse {
-  animation: gp-pulse 1.5s ease-in-out infinite;
+  animation: gp-pulse 1.6s steps(24, end) infinite;
 }
 @keyframes gp-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -2135,7 +2174,8 @@ body {
 .gp-bar.indet .seg-indet {
   width: 36%;
   background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  animation: gp-slide 1.5s ease-in-out infinite;
+  will-change: transform;
+  animation: gp-slide 1.6s steps(48, end) infinite;
 }
 @keyframes gp-slide {
   0% { transform: translateX(-110%); }
@@ -2435,7 +2475,8 @@ body {
   border-radius: 50%;
   border: 2px solid var(--bg-4);
   border-top-color: var(--accent);
-  animation: repeat-spin 0.9s linear infinite;
+  will-change: transform;
+  animation: repeat-spin 0.8s steps(24, end) infinite;
   flex: none;
 }
 

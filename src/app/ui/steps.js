@@ -296,7 +296,11 @@ toolCard = function (e) {
       t.body.insertBefore(el("div", "tool-label", "The command"), pre);
     } else if (pre && access === "Write") {
       const kinds = readDiff(e.detail).map((d) => d.kind);
-      const [plus, minus] = [kinds.filter((k) => k === "add").length, kinds.filter((k) => k === "del").length];
+      let plus = 0, minus = 0;
+      for (const k of kinds) {
+        if (k === "add") plus++;
+        else if (k === "del") minus++;
+      }
       if (plus || minus) { const d = el("span", "tool-delta"); if (plus) d.appendChild(el("b", "add", `+${plus}`)); if (minus) d.appendChild(el("b", "del", `−${minus}`)); card.querySelector(".tool-head").insertBefore(d, t.meta); }
       t.body.insertBefore(el("div", "tool-label", "The change"), pre);
     }

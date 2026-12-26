@@ -3,13 +3,23 @@
 // changes. Until one is made, LS Code is light. The choice is remembered. The window's own title
 // bar is told too, so it matches. (first.js, in the head, puts the look on before anything is drawn.)
 const savedTheme = stored("theme", null);
-S.theme = savedTheme === "dark" || savedTheme === "light" || savedTheme === "system" ? savedTheme : "light";
+const initTheme = typeof window.__LS_INITIAL_THEME === "string" ? window.__LS_INITIAL_THEME : null;
+S.theme = savedTheme === "dark" || savedTheme === "light" || savedTheme === "system"
+  ? savedTheme
+  : (initTheme === "dark" || initTheme === "light" || initTheme === "system" ? initTheme : "light");
 const systemDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const themeNow = () => (S.theme === "system" ? (systemDark && systemDark.matches ? "dark" : "light") : S.theme === "dark" ? "dark" : "light");
+let lastPostedTheme = typeof window.__LS_INITIAL_DARK === "boolean" && initTheme
+  ? `${window.__LS_INITIAL_DARK}:${initTheme === "system"}`
+  : null;
 function applyTheme() {
   const look = themeNow();
   document.documentElement.dataset.theme = look;
-  post({ t: "theme", dark: look === "dark", system: S.theme === "system" });
+  const sig = `${look === "dark"}:${S.theme === "system"}`;
+  if (sig !== lastPostedTheme) {
+    lastPostedTheme = sig;
+    post({ t: "theme", dark: look === "dark", system: S.theme === "system" });
+  }
   // The switch in the sidebar and the choice in Settings show the same thing.
   const sw = document.getElementById("theme-switch");
   if (sw) { sw.dataset.on = look; for (const b of sw.children) b.setAttribute("aria-pressed", String(b.dataset.theme === look)); }

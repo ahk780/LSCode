@@ -93,9 +93,7 @@ html, body {
   height: 24px;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(12, 16, 24, 0.68);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: rgba(12, 16, 24, 0.86);
   color: rgba(244, 248, 255, 0.94);
   display: grid;
   place-items: center;
@@ -154,10 +152,8 @@ html, body {
   max-width: 332px;
   padding: 6px 12px;
   border-radius: 12px;
-  background: rgba(10, 14, 22, 0.72);
+  background: rgba(10, 14, 22, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   color: rgba(244, 248, 255, 0.96);
   text-align: center;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36);

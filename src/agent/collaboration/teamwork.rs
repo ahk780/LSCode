@@ -161,8 +161,11 @@ impl Engine {
         if available.is_empty() || self.over_budget() {
             return None;
         }
+        // Keep the tool schema static across consultations (minimum..maximum instead of a shrinking
+        // enum) so consulting helper #1 does not mutate `tools` and bust the lead's KV cache.
+        let max_member = r.team.len().saturating_sub(1).max(1);
         let mut properties = json!({
-            "member": {"type":"integer","enum":available,"description":"The selected helper's number."},
+            "member": {"type":"integer","minimum":1,"maximum":max_member,"description":"The selected helper's number (1-based; each helper can be consulted once per round)."},
             "focus": {"type":"string","enum":["verify","challenge","reconcile"]}
         });
         if r.share_draft {
@@ -230,8 +233,8 @@ impl Engine {
                 ToolOutput::ok(note)
             } else {
                 // The normal tool result is persisted. Deliver the actual reply
-                // through the transient evidence attached to the current pass.
-                self.collab_active.as_mut().unwrap().notes.push_str(&format!("\n{note}"));
+                // through trailing transient evidence so earlier turns stay cache-stable.
+                self.collab_active.as_mut().unwrap().late_notes.push_str(&format!("\n{note}"));
                 ToolOutput::ok(format!("Helper #{i} responded. See the updated team evidence for this pass."))
             }
         } else {

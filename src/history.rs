@@ -757,6 +757,7 @@ pub fn delete(id: &str) -> Result<bool, String> {
         index.sync_from_disk(&d);
         index.skipped.remove(&path);
         if index.entries.remove(&path).is_some() {
+            index.snapshot = None;
             index.persist(&d);
         }
     }
@@ -1066,7 +1067,67 @@ struct FtsDiskIndexRef<'a> {
     entries: HashMap<&'a str, &'a FtsEntry>,
 }
 
-const FTS_INDEX_VERSION: u32 = 2;
+const FTS_INDEX_VERSION: u32 = 3;
+
+/// Immutable in-memory inverted index snapshot built lazily from `SearchIndex.entries`
+/// so live keystroke searches run in O(log V + matching_docs) instead of O(N * vocab).
+struct SearchSnapshot {
+    entries: Vec<Arc<FtsEntry>>,
+    titles_compact: Vec<String>,
+    sorted_terms: Vec<String>,
+    postings: Vec<Vec<usize>>,
+    total_len: u64,
+}
+
+impl SearchSnapshot {
+    fn build(entries: Vec<Arc<FtsEntry>>) -> Self {
+        let mut titles_compact = Vec::with_capacity(entries.len());
+        let mut total_len = 0u64;
+        let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+        for (doc_idx, e) in entries.iter().enumerate() {
+            titles_compact.push(compact_alnum(&e.title));
+            total_len += e.doc_len as u64;
+            let mut doc_terms: HashSet<&str> = HashSet::new();
+            for field in [&e.tf_title, &e.tf_user, &e.tf_assistant, &e.tf_files, &e.tf_tools] {
+                for k in field.keys() {
+                    doc_terms.insert(k.as_str());
+                }
+            }
+            for term in doc_terms {
+                map.entry(term.to_string()).or_default().push(doc_idx);
+            }
+        }
+        let mut pairs: Vec<(String, Vec<usize>)> = map.into_iter().collect();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut sorted_terms = Vec::with_capacity(pairs.len());
+        let mut postings = Vec::with_capacity(pairs.len());
+        for (t, p) in pairs {
+            sorted_terms.push(t);
+            postings.push(p);
+        }
+        Self { entries, titles_compact, sorted_terms, postings, total_len }
+    }
+
+    fn collect_term_docs(&self, term: &str, out: &mut HashSet<usize>) {
+        let start = self.sorted_terms.partition_point(|k| k.as_str() < term);
+        if start < self.sorted_terms.len() && self.sorted_terms[start] == term {
+            for &doc_idx in &self.postings[start] {
+                out.insert(doc_idx);
+            }
+        }
+        if term.chars().count() >= 3 {
+            let mut i = start;
+            let mut scanned = 0usize;
+            while i < self.sorted_terms.len() && self.sorted_terms[i].starts_with(term) && scanned < 256 {
+                for &doc_idx in &self.postings[i] {
+                    out.insert(doc_idx);
+                }
+                i += 1;
+                scanned += 1;
+            }
+        }
+    }
+}
 
 /// Only one refresh per folder, including when a foreground search meets a background save.
 /// Ranking uses a snapshot of Arcs and doesn't hold up the next refresh.
@@ -1075,6 +1136,7 @@ struct SearchIndex {
     stamp: Option<FileStamp>,
     dirty: bool,
     entries: HashMap<PathBuf, Arc<FtsEntry>>,
+    snapshot: Option<Arc<SearchSnapshot>>,
     // Scheduled runs and malformed files aren't part of the persistent search index. Remember
     // checking them until the file changes. An I/O failure, on the other hand, must be retried.
     skipped: HashMap<PathBuf, FileStamp>,
@@ -1309,16 +1371,27 @@ pub fn parse_session_query(raw: &str, cwd_filter: Option<&Path>, limit: usize, m
     q
 }
 
-fn push_tf(map: &mut HashMap<String, u32>, text: &str, cap: usize) -> u32 {
+fn push_tf(map: &mut HashMap<String, u32>, text: &str) -> u32 {
     let mut added = 0u32;
     for tok in tokenize_bm25(text) {
-        if map.len() >= cap && !map.contains_key(&tok) {
-            continue;
-        }
         *map.entry(tok).or_insert(0) += 1;
         added += 1;
     }
     added
+}
+
+/// Evicts the lowest-frequency terms when a field map exceeds `cap`, so important late-session
+/// terms are never blinded by early filler words hitting a first-come cap.
+fn trim_tf_to_cap(map: &mut HashMap<String, u32>, cap: usize) {
+    if map.len() <= cap {
+        return;
+    }
+    let mut entries: Vec<(String, u32)> = map.drain().collect();
+    entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.len().cmp(&a.0.len())).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(cap);
+    for (k, v) in entries {
+        map.insert(k, v);
+    }
 }
 
 fn extract_tool_call_files_and_text(calls: &[crate::api::ToolCall], files: &mut Vec<String>, file_seen: &mut HashSet<String>) -> String {
@@ -1384,24 +1457,32 @@ fn build_fts_entry(
     let mut files: Vec<String> = Vec::new();
     let mut file_seen: HashSet<String> = HashSet::new();
     let mut snippets: Vec<FtsSnippet> = Vec::new();
+    let mut first_snippets: Vec<FtsSnippet> = Vec::new();
+    let mut tail_snippets: std::collections::VecDeque<FtsSnippet> = std::collections::VecDeque::with_capacity(17);
+    let mut error_snippets: Vec<FtsSnippet> = Vec::new();
     let mut doc_len = 0u32;
 
-    doc_len += push_tf(&mut tf_title, title, 128);
+    doc_len += push_tf(&mut tf_title, title);
     for fn_note in ledger_files {
         let clean = fn_note.path.trim().to_string();
         if !clean.is_empty() && file_seen.insert(clean.to_ascii_lowercase()) && files.len() < 80 {
             files.push(clean.clone());
         }
-        doc_len += push_tf(&mut tf_files, &clean, 256);
+        doc_len += push_tf(&mut tf_files, &clean);
     }
     for cn in ledger_commands {
-        doc_len += push_tf(&mut tf_tools, &cn.command, 512);
+        doc_len += push_tf(&mut tf_tools, &cn.command);
     }
     if let Some(sum) = summary.filter(|s| !s.trim().is_empty()) {
-        doc_len += push_tf(&mut tf_assistant, sum, 1024);
+        doc_len += push_tf(&mut tf_assistant, sum);
         let (red, _) = crate::secrets::redact(&crate::tools::clip(sum.trim(), 500));
         snippets.push(FtsSnippet { role: "summary".into(), turn: 0, text: red });
     }
+
+    let is_error_like = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("error") || low.contains("fail") || low.contains("panic") || low.contains("exception") || low.contains("traceback")
+    };
 
     let mut turn_idx = 0usize;
     let all_msgs = archived_messages.iter().chain(messages.iter());
@@ -1413,42 +1494,68 @@ fn build_fts_entry(
                 if c.is_empty() {
                     continue;
                 }
-                doc_len += push_tf(&mut tf_user, c, 1024);
-                if snippets.len() < 28 {
-                    let (red, _) = crate::secrets::redact(&crate::tools::clip(c, 360));
-                    snippets.push(FtsSnippet { role: "user".into(), turn: turn_idx, text: format!("User: {red}") });
+                doc_len += push_tf(&mut tf_user, c);
+                let (red, _) = crate::secrets::redact(&crate::tools::clip(c, 360));
+                let sn = FtsSnippet { role: "user".into(), turn: turn_idx, text: format!("User: {red}") };
+                if first_snippets.len() < 4 {
+                    first_snippets.push(sn.clone());
                 }
+                if tail_snippets.len() >= 16 {
+                    tail_snippets.pop_front();
+                }
+                tail_snippets.push_back(sn);
             }
             Msg::Assistant { content, tool_calls, .. } => {
                 let c = content.trim();
                 if !c.is_empty() {
-                    doc_len += push_tf(&mut tf_assistant, c, 1536);
-                    if snippets.len() < 28 {
-                        let (red, _) = crate::secrets::redact(&crate::tools::clip(c, 360));
-                        snippets.push(FtsSnippet { role: "assistant".into(), turn: turn_idx, text: format!("Assistant: {red}") });
+                    doc_len += push_tf(&mut tf_assistant, c);
+                    let (red, _) = crate::secrets::redact(&crate::tools::clip(c, 360));
+                    let sn = FtsSnippet { role: "assistant".into(), turn: turn_idx, text: format!("Assistant: {red}") };
+                    if first_snippets.len() < 4 {
+                        first_snippets.push(sn.clone());
                     }
+                    if tail_snippets.len() >= 16 {
+                        tail_snippets.pop_front();
+                    }
+                    tail_snippets.push_back(sn);
                 }
                 if !tool_calls.is_empty() {
                     let tc_text = extract_tool_call_files_and_text(tool_calls, &mut files, &mut file_seen);
-                    doc_len += push_tf(&mut tf_tools, &tc_text, 768);
+                    doc_len += push_tf(&mut tf_tools, &tc_text);
                 }
             }
             Msg::Tool { name, content, .. } => {
-                // Index compact head/tail of tool outputs (compiler errors, test failures, diff paths) without bloating RAM.
-                let clipped = crate::tools::clip_middle(content.trim(), 600);
+                // Tail-heavy clipping preserves compiler errors, stack traces, and test failures at the end of tool output.
+                let clipped = crate::tools::clip_tail_heavy(content.trim(), 600);
                 if !clipped.is_empty() {
-                    doc_len += push_tf(&mut tf_tools, &format!("{name} {clipped}"), 768);
-                    if snippets.len() < 28 && (clipped.contains("error") || clipped.contains("FAILED") || clipped.contains("panicked")) {
-                        let (red, _) = crate::secrets::redact(&crate::tools::clip(&clipped, 260));
-                        snippets.push(FtsSnippet { role: "tool".into(), turn: turn_idx, text: format!("Tool({name}): {red}") });
+                    doc_len += push_tf(&mut tf_tools, &format!("{name} {clipped}"));
+                    if error_snippets.len() < 8 && is_error_like(&clipped) {
+                        let (red, _) = crate::secrets::redact(&crate::tools::clip_tail_heavy(&clipped, 260));
+                        error_snippets.push(FtsSnippet { role: "tool".into(), turn: turn_idx, text: format!("Tool({name}): {red}") });
                     }
                 }
             }
         }
     }
     for fp in &files {
-        doc_len += push_tf(&mut tf_files, fp, 256);
+        doc_len += push_tf(&mut tf_files, fp);
     }
+
+    // Merge balanced full-session snippets (summary + first 4 + up to 8 error/decision turns + last 16) deduped by turn.
+    let mut seen_turns: HashSet<usize> = snippets.iter().map(|s| s.turn).collect();
+    for sn in first_snippets.into_iter().chain(error_snippets).chain(tail_snippets) {
+        if seen_turns.insert(sn.turn) {
+            snippets.push(sn);
+        }
+    }
+    snippets.sort_by_key(|s| s.turn);
+    snippets.truncate(28);
+
+    trim_tf_to_cap(&mut tf_title, 128);
+    trim_tf_to_cap(&mut tf_user, 1024);
+    trim_tf_to_cap(&mut tf_assistant, 1536);
+    trim_tf_to_cap(&mut tf_files, 256);
+    trim_tf_to_cap(&mut tf_tools, 768);
 
     let (am_s, am_n, a_len) = arch_stamp.unwrap_or((0, 0, 0));
     FtsEntry {
@@ -1479,21 +1586,73 @@ fn load_archived_messages(session_json: &Path) -> Vec<Msg> {
 }
 
 fn read_archive(session_json: &Path) -> (Option<FileStamp>, Vec<Msg>) {
-    // The record may be 40 MB long; only its first lines are asked for.
-    let Ok(file) = std::fs::File::open(session_json.with_extension("history.jsonl")) else {
+    // Bounded head+tail archive read: captures up to the first 100 lines (initial context/goals)
+    // AND, when the record is longer, tail-reads up to the last 2 MB / 300 lines so recently
+    // compacted turns in multi-MB sessions remain searchable without loading 40 MB into RAM.
+    let Ok(mut file) = std::fs::File::open(session_json.with_extension("history.jsonl")) else {
         return (None, Vec::new());
     };
-    use std::io::BufRead;
-    let stamp = file.metadata().ok().and_then(|m| file_stamp(&m));
-    let mut messages = Vec::new();
-    for line in std::io::BufReader::with_capacity(64 * 1024, file).split(b'\n').take(400) {
-        // Don't mark a transient failure as a successful read of this version of the archive.
-        let Ok(line) = line else { return (None, messages) };
-        if let Ok(msg) = serde_json::from_slice(&line) {
-            messages.push(msg);
+    use std::io::{BufRead, Seek, SeekFrom};
+    let meta = file.metadata().ok();
+    let stamp = meta.as_ref().and_then(file_stamp);
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, &mut file);
+    let mut head = Vec::new();
+    let mut line = Vec::with_capacity(4096);
+    let mut head_lines = 0usize;
+    let mut eof = false;
+    while head_lines < 100 {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(_) => {
+                head_lines += 1;
+                if let Ok(msg) = serde_json::from_slice::<Msg>(&line) {
+                    head.push(msg);
+                }
+            }
+            Err(_) => return (None, head),
         }
     }
-    (stamp, messages)
+    if eof {
+        return (stamp, head);
+    }
+    let after_head_pos = reader.stream_position().unwrap_or(0);
+    drop(reader);
+    const MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+    let tail_start = len.saturating_sub(MAX_TAIL_BYTES).max(after_head_pos);
+    let seeked_mid = tail_start > after_head_pos;
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return (stamp, head);
+    }
+    let mut tail_reader = std::io::BufReader::with_capacity(64 * 1024, &mut file);
+    if seeked_mid {
+        line.clear();
+        if tail_reader.read_until(b'\n', &mut line).is_err() {
+            return (None, head);
+        }
+    }
+    let mut tail_ring: std::collections::VecDeque<Msg> = std::collections::VecDeque::with_capacity(301);
+    loop {
+        line.clear();
+        match tail_reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Ok(msg) = serde_json::from_slice::<Msg>(&line) {
+                    if tail_ring.len() >= 300 {
+                        tail_ring.pop_front();
+                    }
+                    tail_ring.push_back(msg);
+                }
+            }
+            Err(_) => return (None, head),
+        }
+    }
+    head.extend(tail_ring);
+    (stamp, head)
 }
 
 impl SearchIndex {
@@ -1513,6 +1672,7 @@ impl SearchIndex {
         self.stamp = Some(stamp);
         self.dirty = false;
         self.entries = index.entries.into_iter().map(|(name, entry)| (d.join(name), Arc::new(entry))).collect();
+        self.snapshot = None;
     }
 
     fn persist(&mut self, d: &Path) {
@@ -1580,7 +1740,7 @@ fn refresh_fts_soon(d: &Path) {
     let root = d.to_path_buf();
     running.insert(root.clone(), false);
     let start = std::thread::Builder::new().name("search-index".into()).spawn(move || loop {
-        drop(load_or_refresh_fts_entries(&root, || false));
+        drop(load_or_refresh_fts_snapshot(&root, || false));
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         if running.get_mut(&root).is_some_and(std::mem::take) {
             continue;
@@ -1594,16 +1754,16 @@ fn refresh_fts_soon(d: &Path) {
 }
 
 /// Incrementally synchronizes `~/.lscode/sessions/.fts.idx` against files on disk, parsing only
-/// newly added or modified session files, and returns a snapshot of all indexed session entries.
-fn load_or_refresh_fts_entries(sessions_root: &Path, cancelled: impl Fn() -> bool) -> Vec<Arc<FtsEntry>> {
+/// newly added or modified session files, and returns a cached in-memory inverted-index snapshot.
+fn load_or_refresh_fts_snapshot(sessions_root: &Path, cancelled: impl Fn() -> bool) -> Option<Arc<SearchSnapshot>> {
     let index = search_index(sessions_root);
     let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
     if cancelled() {
-        return Vec::new(); // A newer search arrived while we waited for another refresh.
+        return None; // A newer search arrived while we waited for another refresh.
     }
     index.sync_from_disk(sessions_root);
     let Ok(rd) = std::fs::read_dir(sessions_root) else {
-        return Vec::new();
+        return None;
     };
     // Both the session and its optional pre-compaction archive are in this listing. Do not
     // open a path that usually doesn't exist for every conversation on every keystroke.
@@ -1631,7 +1791,10 @@ fn load_or_refresh_fts_entries(sessions_root: &Path, cancelled: impl Fn() -> boo
         disk_files.get(p) == Some(&(e.mtime_secs, e.mtime_nanos, e.len))
             && archives.get(p).copied().unwrap_or_default() == (e.arch_mtime_secs, e.arch_mtime_nanos, e.arch_len)
     });
-    index.dirty |= before != index.entries.len();
+    if before != index.entries.len() {
+        index.dirty = true;
+        index.snapshot = None;
+    }
     index.skipped.retain(|p, stamp| disk_files.get(p) == Some(stamp));
     let mut to_index = Vec::new();
     for p in disk_files.into_keys() {
@@ -1687,6 +1850,7 @@ fn load_or_refresh_fts_entries(sessions_root: &Path, cancelled: impl Fn() -> boo
         if let Some(entry) = entry {
             index.entries.insert(p, entry);
             index.dirty = true;
+            index.snapshot = None;
         } else {
             index.skipped.insert(p, stamp);
         }
@@ -1694,7 +1858,14 @@ fn load_or_refresh_fts_entries(sessions_root: &Path, cancelled: impl Fn() -> boo
     if index.dirty {
         index.persist(sessions_root);
     }
-    index.entries.values().cloned().collect()
+    if index.entries.is_empty() {
+        return None;
+    }
+    if index.snapshot.is_none() {
+        let built = Arc::new(SearchSnapshot::build(index.entries.values().cloned().collect()));
+        index.snapshot = Some(built);
+    }
+    index.snapshot.clone()
 }
 
 fn entry_weighted_tf(entry: &FtsEntry, term: &str, role_filter: Option<&str>) -> f64 {
@@ -1770,47 +1941,77 @@ pub(crate) fn search_until_cancelled(sessions_root: &Path, q: &SessionSearchQuer
     if q.limit == 0 || (q.terms.is_empty() && q.phrases.is_empty() && !has_filters) {
         return Vec::new();
     }
-    let all_entries = load_or_refresh_fts_entries(sessions_root, &cancelled);
-    if all_entries.is_empty() {
+    let Some(snap) = load_or_refresh_fts_snapshot(sessions_root, &cancelled) else {
+        return Vec::new();
+    };
+    if snap.entries.is_empty() {
         return Vec::new();
     }
 
-    // Each candidate with the weight of every query term in it, worked out once per conversation.
     let compact_q = compact_alnum(&q.raw);
     let mut candidates = Vec::new();
     let mut df = vec![0usize; q.terms.len()];
     let mut total_docs = 0usize;
     let mut total_len = 0u64;
 
-    for e in &all_entries {
-        if cancelled() {
-            return Vec::new();
-        }
-        if q.after_epoch.is_some_and(|after| e.updated < after)
+    let passes_filters = |e: &FtsEntry| -> bool {
+        !(q.after_epoch.is_some_and(|after| e.updated < after)
             || q.before_epoch.is_some_and(|before| e.updated > before)
             || q.cwd_filter.as_ref().is_some_and(|folder| !same_folder(&e.cwd, folder))
             || q.project_filter.as_ref().is_some_and(|proj| !e.cwd.to_ascii_lowercase().contains(proj))
             || q.model_filter.as_ref().is_some_and(|model| !e.model.to_ascii_lowercase().contains(model))
             || q.file_filter.as_ref().is_some_and(|file| !e.files.iter().any(|f| f.to_ascii_lowercase().contains(file)))
-            || q.exclude.iter().any(|ex| entry_has_any_term(e, ex))
-        {
-            continue;
-        }
-        total_docs += 1;
-        total_len += e.doc_len as u64;
+            || q.exclude.iter().any(|ex| entry_has_any_term(e, ex)))
+    };
 
-        let tfs: Vec<f64> = q.terms.iter().map(|t| entry_term_tf(e, t, q.role_filter.as_deref())).collect();
-        let compact_title_hit = compact_q.len() >= 4 && compact_alnum(&e.title).contains(&compact_q);
-        let matches_terms = q.terms.is_empty() || tfs.iter().any(|f| *f > 0.0) || compact_title_hit;
-        if !matches_terms {
-            continue;
+    if !q.terms.is_empty() {
+        // Use the prebuilt sorted-term inverted index so keystrokes only touch matching sessions.
+        let mut matched_ids: HashSet<usize> = HashSet::new();
+        for term in &q.terms {
+            snap.collect_term_docs(term, &mut matched_ids);
         }
-        for (count, f) in df.iter_mut().zip(&tfs) {
-            if *f > 0.0 {
-                *count += 1;
+        if compact_q.len() >= 4 {
+            for (idx, tc) in snap.titles_compact.iter().enumerate() {
+                if tc.contains(&compact_q) {
+                    matched_ids.insert(idx);
+                }
             }
         }
-        candidates.push((e.as_ref(), tfs, compact_title_hit));
+        total_docs = snap.entries.len();
+        total_len = snap.total_len;
+        for doc_idx in matched_ids {
+            if cancelled() {
+                return Vec::new();
+            }
+            let e = &snap.entries[doc_idx];
+            if !passes_filters(e) {
+                continue;
+            }
+            let tfs: Vec<f64> = q.terms.iter().map(|t| entry_term_tf(e, t, q.role_filter.as_deref())).collect();
+            let compact_title_hit = compact_q.len() >= 4 && snap.titles_compact[doc_idx].contains(&compact_q);
+            if !tfs.iter().any(|f| *f > 0.0) && !compact_title_hit {
+                continue;
+            }
+            for (count, f) in df.iter_mut().zip(&tfs) {
+                if *f > 0.0 {
+                    *count += 1;
+                }
+            }
+            candidates.push((e.as_ref(), tfs, compact_title_hit));
+        }
+    } else {
+        for (doc_idx, e) in snap.entries.iter().enumerate() {
+            if cancelled() {
+                return Vec::new();
+            }
+            if !passes_filters(e) {
+                continue;
+            }
+            total_docs += 1;
+            total_len += e.doc_len as u64;
+            let compact_title_hit = compact_q.len() >= 4 && snap.titles_compact[doc_idx].contains(&compact_q);
+            candidates.push((e.as_ref(), Vec::new(), compact_title_hit));
+        }
     }
 
     if candidates.is_empty() {
@@ -1955,9 +2156,28 @@ pub fn read_session_excerpt_around_in(sessions_root: &Path, id: &str, around_que
     if id.is_empty() || id.contains(['/', '\\', '.']) {
         return Err(format!("Invalid session id \"{id}\"."));
     }
+    // Lightweight projection skipping `transcript`, `totals`, `settings`, and `collab_checkpoint`
+    // so multi-MB sessions open in milliseconds with minimal RAM.
+    #[derive(Deserialize)]
+    struct ExcerptDoc {
+        id: String,
+        cwd: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        updated: u64,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        ledger: crate::compact::Ledger,
+        #[serde(default)]
+        messages: Vec<Msg>,
+    }
     let path = sessions_root.join(format!("{id}.json"));
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("No saved session found with id \"{id}\": {e}"))?;
-    let saved: Saved = serde_json::from_str(&text).map_err(|e| format!("Could not read session \"{id}\": {e}"))?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("No saved session found with id \"{id}\": {e}"))?;
+    let saved: ExcerptDoc = serde_json::from_slice(&bytes).map_err(|e| format!("Could not read session \"{id}\": {e}"))?;
     let archived = load_archived_messages(&path);
 
     let mut out = format!("Session {} ({}, updated {})\nFolder: {}\nModel: {}\n", saved.id, saved.title, ago(saved.updated), saved.cwd, saved.model);
@@ -1981,8 +2201,11 @@ pub fn read_session_excerpt_around_in(sessions_root: &Path, id: &str, around_que
             Msg::Assistant { content, .. } if !content.trim().is_empty() => {
                 turns.push(format!("Assistant: {}", crate::tools::clip(content.trim(), 900)));
             }
-            Msg::Tool { name, content, .. } if content.contains("error") || content.contains("FAILED") => {
-                turns.push(format!("Tool({name}): {}", crate::tools::clip_middle(content.trim(), 320)));
+            Msg::Tool { name, content, .. } => {
+                let low = content.to_ascii_lowercase();
+                if low.contains("error") || low.contains("fail") || low.contains("panic") || low.contains("exception") || low.contains("traceback") {
+                    turns.push(format!("Tool({name}): {}", crate::tools::clip_tail_heavy(content.trim(), 320)));
+                }
             }
             _ => {}
         }
@@ -3279,8 +3502,11 @@ mod tests {
         lines[5] = "not a message".into();
         std::fs::write(path.with_extension("history.jsonl"), lines.join("\n")).unwrap();
         let read = load_archived_messages(&path);
+        // Bounded head (first 100 lines, 1 malformed -> 99) + tail (last 300 lines -> 300) = 399 messages,
+        // preserving both early session context and latest compacted turns.
         assert_eq!(read.len(), 399);
-        assert!(matches!(&read[398], Msg::User { content } if content == "message 399"));
+        assert!(matches!(&read[0], Msg::User { content } if content == "message 0"));
+        assert!(matches!(&read[398], Msg::User { content } if content == "message 999"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -19,7 +19,7 @@
 //! is built, and an optional field a server turns out not to know is left off from then on.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -144,18 +144,36 @@ pub struct Provider {
     pub problem: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Saved {
     #[serde(default)]
     pub providers: Vec<Provider>,
 }
+
+static SAVED_CACHE: LazyLock<std::sync::Mutex<Option<(std::path::PathBuf, Option<std::time::SystemTime>, u64, Saved)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
 
 fn path() -> std::path::PathBuf {
     crate::settings::home_dir().join("providers.json")
 }
 
 pub fn load() -> Saved {
-    std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let p = path();
+    let meta = std::fs::metadata(&p).ok();
+    let stamp = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    if let Ok(cache) = SAVED_CACHE.lock() {
+        if let Some((ref cp, cm, cl, ref saved)) = *cache {
+            if cp == &p && cm == stamp && cl == len {
+                return saved.clone();
+            }
+        }
+    }
+    let saved: Saved = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    if let Ok(mut cache) = SAVED_CACHE.lock() {
+        *cache = Some((p, stamp, len, saved.clone()));
+    }
+    saved
 }
 
 fn save(saved: &Saved) -> Result<(), String> {
@@ -166,7 +184,11 @@ fn save(saved: &Saved) -> Result<(), String> {
     let text = serde_json::to_string_pretty(saved).map_err(|e| e.to_string())?;
     // Written beside the file and moved over it, so a crash never leaves half a list.
     let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| format!("could not save your providers ({e})"))
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &p)).map_err(|e| format!("could not save your providers ({e})"))?;
+    if let Ok(mut cache) = SAVED_CACHE.lock() {
+        *cache = None;
+    }
+    Ok(())
 }
 
 // ---- Keys: in the system keychain, one per provider, per LS Code home (a test home never shares them) ----
@@ -1372,10 +1394,14 @@ async fn read_events(res: reqwest::Response, cancel: &CancellationToken, chunk_t
             }
         }
     };
+    let chunk_timeout = Duration::from_secs(chunk_timeout_secs);
+    let stall_timer = tokio::time::sleep(chunk_timeout);
+    tokio::pin!(stall_timer);
     loop {
+        stall_timer.as_mut().reset(tokio::time::Instant::now() + chunk_timeout);
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(ApiError::Cancelled),
-            _ = tokio::time::sleep(Duration::from_secs(chunk_timeout_secs)) => return Err(ApiError::Network(format!("the stream stalled with no data for {chunk_timeout_secs}s"))),
+            _ = &mut stall_timer => return Err(ApiError::Network(format!("the stream stalled with no data for {chunk_timeout_secs}s"))),
             c = stream.next() => c,
         };
         let Some(chunk) = chunk else { break };
@@ -1529,7 +1555,13 @@ fn openai_body(p: &Provider, model: &str, req: &ChatRequest<'_>, dropped: &HashS
         body["prompt_cache_key"] = Value::String(req.session.to_string());
     }
     if !req.tools.is_empty() {
-        body["tools"] = Value::Array(req.tools.iter().map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } })).collect());
+        let mut tool_list: Vec<Value> = req.tools.iter().map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } })).collect();
+        if marks {
+            if let Some(last_tool) = tool_list.last_mut().and_then(Value::as_object_mut) {
+                last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+            }
+        }
+        body["tools"] = Value::Array(tool_list);
     }
     // Asked for so that the token counts come with the stream. Mistral sends them anyway and knows no such field.
     if preset != "mistral" && !dropped.contains("stream_options") {
@@ -2072,18 +2104,48 @@ fn claude_body(model: &str, own: Option<&OwnModel>, req: &ChatRequest<'_>) -> Va
     let max = req.max_tokens.map(u64::from).or_else(|| own.map(|m| m.max_output).filter(|n| *n > 0)).unwrap_or(16_000);
     let mut body = json!({ "model": model, "max_tokens": max, "stream": true, "messages": messages });
     if !req.system.trim().is_empty() {
-        let mut block = json!({ "type": "text", "text": req.system });
-        if req.cache {
-            block["cache_control"] = json!({ "type": "ephemeral" });
+        // Split static/session-stable prefix from trailing `# Environment` / mode block so changes to
+        // cwd (delegate worktrees), date rollover, or Plan/short_replies keep the prefix cached.
+        let mut sys_blocks: Vec<Value> = Vec::with_capacity(2);
+        if let Some(split_at) = req.system.find("\n# Environment\n") {
+            let head = req.system[..split_at].trim_end();
+            let tail = req.system[split_at..].trim_start_matches('\n');
+            if !head.is_empty() {
+                let mut b0 = json!({ "type": "text", "text": head });
+                if req.cache {
+                    b0["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                sys_blocks.push(b0);
+            }
+            if !tail.is_empty() {
+                let mut b1 = json!({ "type": "text", "text": tail });
+                if req.cache {
+                    b1["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                sys_blocks.push(b1);
+            }
+        } else {
+            let mut block = json!({ "type": "text", "text": req.system });
+            if req.cache {
+                block["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            sys_blocks.push(block);
         }
-        body["system"] = json!([block]);
+        body["system"] = Value::Array(sys_blocks);
     }
     if req.cache {
         // The newest part of the conversation is marked too, so the next request reuses all of this one.
+        // Total explicit breakpoints stay <= 4 (tools.last + up to 2 system blocks + top-level cache_control).
         body["cache_control"] = json!({ "type": "ephemeral" });
     }
     if !req.tools.is_empty() {
-        body["tools"] = Value::Array(req.tools.iter().map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters })).collect());
+        let mut tool_list: Vec<Value> = req.tools.iter().map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters })).collect();
+        if req.cache {
+            if let Some(last_tool) = tool_list.last_mut().and_then(Value::as_object_mut) {
+                last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+            }
+        }
+        body["tools"] = Value::Array(tool_list);
     }
     if thinks {
         // The model thinks when it judges it worth it, and a summary of the thinking is shown. LS

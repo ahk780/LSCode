@@ -1240,7 +1240,7 @@
         idPlaceholder: "+15551234567 or group",
         idHint: "Phone number with country code (e.g. +15551234567) or WhatsApp group",
         groups: rt.recent_groups || [],
-        selfHint: wa.linked_phone ? `Your linked number (+${wa.linked_phone}) can also be reached via target "self".` : "",
+        selfHint: wa.linked_phone ? `Your linked number (+${wa.linked_phone}) is also available as target "self" (auto-sends under Allowlist Auto, asks under Ask first).` : "",
       });
       if (wa.mode !== "cloud_api") {
         buildInboundCard(into, "whatsapp", wa.policy || {}, {
@@ -1349,7 +1349,7 @@
       buildOutboundCard(into, "telegram", t.policy || {}, {
         idPlaceholder: "Telegram Chat ID (e.g. 123456789 or -100123456)",
         idHint: "Numeric user or group chat ID",
-        selfHint: t.chat_id ? `Your paired chat (${t.chat_id}) is also available as target "self".` : "",
+        selfHint: t.chat_id ? `Your paired chat (${t.chat_id}) is also available as target "self" (auto-sends under Allowlist Auto, asks under Ask first).` : "",
       });
       buildInboundCard(into, "telegram", t.policy || {}, {
         senderPlaceholder: "Telegram User ID (e.g. 123456789)",
@@ -1764,6 +1764,7 @@
       buildOutboundCard(into, "signal", s.policy || {}, {
         idPlaceholder: "+15551234567 or group.<id>",
         idHint: "Phone number with country code or Signal group ID",
+        selfHint: s.phone_number ? `Your registered number (${s.phone_number}) is also available as target "self" (auto-sends under Allowlist Auto, asks under Ask first).` : "",
       });
       buildInboundCard(into, "signal", s.policy || {}, {
         senderPlaceholder: "+15551234567",
@@ -1814,7 +1815,11 @@
     }
     into.append(hero);
     if (t) {
-      buildOutboundCard(into, "teams", t.policy || {}, { idPlaceholder: "default or https://...", idHint: "Use 'default' for the saved Teams webhook or an explicit https:// webhook URL" });
+      buildOutboundCard(into, "teams", t.policy || {}, {
+        idPlaceholder: "default or https://...",
+        idHint: "Use 'default' for the saved Teams webhook or an explicit https:// webhook URL",
+        selfHint: t.has_webhook ? 'Target "default" / "self" uses your saved Teams webhook (auto-sends under Allowlist Auto, asks under Ask first).' : "",
+      });
       buildInboundCard(into, "teams", t.policy || {}, { senderPlaceholder: "Teams User ID", groupPlaceholder: "Teams Conversation ID" });
       buildWorkspaceCard(into, "teams", t.policy || {});
     }
@@ -1861,7 +1866,11 @@
     }
     into.append(hero);
     if (g) {
-      buildOutboundCard(into, "gchat", g.policy || {}, { idPlaceholder: "default or https://chat.googleapis.com/...", idHint: "Use 'default' for the saved Space webhook or an explicit https:// URL" });
+      buildOutboundCard(into, "gchat", g.policy || {}, {
+        idPlaceholder: "default or https://chat.googleapis.com/...",
+        idHint: "Use 'default' for the saved Space webhook or an explicit https:// URL",
+        selfHint: g.has_webhook ? 'Target "default" / "self" uses your saved Space webhook (auto-sends under Allowlist Auto, asks under Ask first).' : "",
+      });
       buildInboundCard(into, "gchat", g.policy || {}, { senderPlaceholder: "users/<id>", groupPlaceholder: "spaces/<id>" });
       buildWorkspaceCard(into, "gchat", g.policy || {});
     }
@@ -1906,7 +1915,11 @@
     }
     into.append(hero);
     if (i) {
-      buildOutboundCard(into, "irc", i.policy || {}, { idPlaceholder: "#channel or nick", idHint: "IRC channel name (#room) or user nickname" });
+      buildOutboundCard(into, "irc", i.policy || {}, {
+        idPlaceholder: "#channel or nick",
+        idHint: "IRC channel name (#room) or user nickname",
+        selfHint: i.channels && i.channels.length ? `Primary channel (${i.channels[0]}) is also available as target "self" (auto-sends under Allowlist Auto, asks under Ask first).` : "",
+      });
       buildInboundCard(into, "irc", i.policy || {}, { senderPlaceholder: "IRC nickname", groupPlaceholder: "#channel" });
       buildWorkspaceCard(into, "irc", i.policy || {});
     }
@@ -1959,7 +1972,7 @@
     const left = el("div");
     left.append(
       el("h2", "", "Where AI Can Contact (Outbound Firewall)"),
-      el("p", "ch-card-desc", "Strict recipient allowlist: the AI can ONLY send messages to contacts listed here. Unlisted numbers or channels are always blocked.")
+      el("p", "ch-card-desc", "Strict recipient allowlist: the AI can ONLY send messages to contacts listed here. Unlisted numbers or channels are always blocked. In Full access mode, allowed contacts send without prompting.")
     );
     const lim = policy.daily_outbound_limit ?? 25;
     const sent = policy.sent_today || 0;
@@ -2606,7 +2619,7 @@
     const aiChk = document.createElement("input");
     aiChk.type = "checkbox";
     bindDraft(aiChk, "wh_add", "allow_ai_send", false);
-    aiLbl.append(aiChk, document.createTextNode("Allow AI to send messages here (asks confirmation)"));
+    aiLbl.append(aiChk, document.createTextNode("Allow AI to send messages here (asks confirmation unless in Full access)"));
     evWrap.append(aiLbl);
     form.append(evWrap);
 

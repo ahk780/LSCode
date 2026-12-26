@@ -4,9 +4,11 @@ use crate::proc::Quiet;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{LazyLock, Mutex},
+    time::SystemTime,
 };
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -14,6 +16,9 @@ pub struct Reference {
     pub root: PathBuf,
     pub revision: Option<String>,
 }
+
+type RefCacheEntry = (PathBuf, Option<(Option<SystemTime>, u64)>, BTreeMap<String, Reference>);
+static REFS_CACHE: LazyLock<Mutex<HashMap<PathBuf, RefCacheEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn revision(dir: &Path) -> Option<String> {
     let out = std::process::Command::new("git").quiet().current_dir(dir).args(["rev-parse", "--verify", "HEAD"]).output().ok()?;
@@ -26,11 +31,30 @@ fn storage(cwd: &Path) -> Result<PathBuf> {
 }
 
 pub fn refs(cwd: &Path) -> Result<BTreeMap<String, Reference>> {
-    let path = storage(cwd)?;
-    if !path.try_exists()? {
-        return Ok(BTreeMap::new());
+    // Fast path: reuse cached storage path & file `(mtime, len)` stamp so `main_tools_raw()`
+    // avoids canonicalize + SHA-256 + disk reads on every LLM step.
+    let cached_path = REFS_CACHE.lock().ok().and_then(|c| c.get(cwd).map(|(p, s, m)| (p.clone(), *s, m.clone())));
+    if let Some((path, stamp, map)) = cached_path {
+        let cur = std::fs::metadata(&path).ok().map(|m| (m.modified().ok(), m.len()));
+        if cur == stamp {
+            return Ok(map);
+        }
     }
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    let path = storage(cwd)?;
+    let meta = std::fs::metadata(&path).ok();
+    let stamp = meta.as_ref().map(|m| (m.modified().ok(), m.len()));
+    let map = if meta.is_none() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_slice(&std::fs::read(&path)?)?
+    };
+    if let Ok(mut c) = REFS_CACHE.lock() {
+        if c.len() >= 64 {
+            c.clear();
+        }
+        c.insert(cwd.to_path_buf(), (path, stamp, map.clone()));
+    }
+    Ok(map)
 }
 
 impl Reference {

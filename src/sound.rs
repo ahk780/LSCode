@@ -12,6 +12,13 @@
 //! terminal's bell instead.
 
 use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Restore the original start of an in-progress turn after attaching to a session.
+pub fn turn_start(since_ms: u64) -> Option<Instant> {
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    Instant::now().checked_sub(Duration::from_millis(now_ms.saturating_sub(since_ms)))
+}
 
 /// What a sound is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -29,6 +36,17 @@ pub enum Cue {
 
 impl Cue {
     pub const ALL: [Cue; 4] = [Cue::Question, Cue::Attention, Cue::Done, Cue::Failed];
+
+    /// A quick reply or a task the user stopped should finish quietly on every screen.
+    pub fn turn_end(end: crate::agent::TurnEnd, elapsed: Duration) -> Option<Self> {
+        use crate::agent::TurnEnd;
+        match end {
+            TurnEnd::Done if elapsed >= Duration::from_secs(5) => Some(Self::Done),
+            TurnEnd::Failed => Some(Self::Failed),
+            TurnEnd::BudgetReached => Some(Self::Attention),
+            TurnEnd::Done | TurnEnd::Cancelled => None,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {

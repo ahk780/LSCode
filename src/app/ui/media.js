@@ -960,9 +960,34 @@
       hydrateMessageMedia(root);
       return;
     }
-    if (root.querySelectorAll) {
-      root.querySelectorAll(".msg-ai").forEach(hydrateMessageMedia);
+    if (!root.querySelectorAll) return;
+    // Batch all unhydrated AI messages in `root` into one deduplicated `stat_files` IPC call
+    // instead of firing N simultaneous IPCs when opening a long conversation.
+    const msgs = [...root.querySelectorAll(".msg-ai")];
+    const entries = [];
+    const uniquePaths = [];
+    const seenPath = new Set();
+    for (const msgEl of msgs) {
+      if (S.streaming && S.streaming.node === msgEl) continue;
+      if (msgEl.dataset.mediaHydrated) continue;
+      const cands = collectCandidates(msgEl);
+      if (!cands.length) {
+        msgEl.dataset.mediaHydrated = "0";
+        continue;
+      }
+      msgEl.dataset.mediaHydrated = "1";
+      entries.push({ msgEl, cands });
+      for (const c of cands) {
+        if (!seenPath.has(c.raw)) {
+          seenPath.add(c.raw);
+          uniquePaths.push(c.raw);
+        }
+      }
     }
+    if (!entries.length) return;
+    const seq = ++statSeq;
+    pendingStats.set(seq, { batch: entries });
+    post({ t: "stat_files", seq, paths: uniquePaths });
   }
 
   // Clicking an inline .file-link scrolls to its rich viewer card (or opens fullscreen if already focused).
@@ -1037,7 +1062,15 @@
       const entry = pendingStats.get(m.seq);
       if (entry) {
         pendingStats.delete(m.seq);
-        renderStatsForMessage(entry, m.items);
+        if (entry.batch && Array.isArray(m.items)) {
+          const byRaw = new Map(m.items.filter(Boolean).map((it) => [it.raw, it]));
+          for (const sub of entry.batch) {
+            const subItems = sub.cands.map((c) => byRaw.get(c.raw)).filter(Boolean);
+            renderStatsForMessage(sub, subItems);
+          }
+        } else {
+          renderStatsForMessage(entry, m.items);
+        }
       }
       return;
     }

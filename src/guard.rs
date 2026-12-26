@@ -246,7 +246,7 @@ impl<'a> Scene<'a> {
     fn resolve(&self, written: &str) -> Option<PathBuf> {
         let s = self.expand(unquoted(written), true)?;
         let rooted = s.starts_with('/') || s.starts_with('\\') || has_drive(&s);
-        let p = PathBuf::from(s.replace('\\', std::path::MAIN_SEPARATOR_STR).replace('/', std::path::MAIN_SEPARATOR_STR));
+        let p = PathBuf::from(s.replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR));
         let base = if p.is_absolute() || rooted { p } else { self.here.as_ref()?.join(p) };
         let mut out = PathBuf::new();
         for part in base.components() {
@@ -540,7 +540,7 @@ impl<'a> Scene<'a> {
                     sub = w.to_ascii_lowercase();
                 }
             }
-            let r = |w: &str| rest.iter().any(|x| *x == w);
+            let r = |w: &str| rest.contains(&w);
             let short = |c: char| rest.iter().any(|x| x.starts_with('-') && !x.starts_with("--") && x.len() <= 6 && x[1..].contains(c));
             let rehearsal = r("--dry-run") || (matches!(sub.as_str(), "clean" | "push") && short('n'));
             let lost = match sub.as_str() {

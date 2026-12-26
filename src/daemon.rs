@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, watch};
 use crate::agent::{self, Command, EngineConfig, EngineHandle, Event};
 use crate::api::VERSION;
 use crate::settings::{Settings, ensure_home, home_dir};
+use crate::sound::Cue;
 
 /// Events kept per session for replay. Streaming text is merged, so this is many screens of history.
 const MAX_LOG: usize = 6000;
@@ -108,6 +109,16 @@ pub struct SessionInfo {
     /// True when the session has an active Repeat Prompt loop armed or running.
     #[serde(default)]
     pub repeating: bool,
+    /// Older services only report busy/waiting flags, which cannot identify a turn's outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<SessionAlert>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SessionAlert {
+    pub pending: Option<u64>,
+    pub cue: Option<Cue>,
+    pub muted: bool,
 }
 
 /// Per-session live details reported by [`Hello::Status`].
@@ -417,7 +428,12 @@ pub struct Shared {
     /// How many events the session has produced so far.
     pub seq: u64,
     pub busy: bool,
+    /// Unix epoch milliseconds when the current active turn started (for preserving elapsed UI timers across tab switches).
+    pub busy_since_ms: Option<u64>,
     pub pending: Option<u64>,
+    /// Plain user messages sent while `busy` that have not yet been taken in (`Event::UserMessage`).
+    /// Replayed inside `Event::Replayed` so switching tabs/sessions never drops queued messages.
+    pub queued: Vec<String>,
     pub title: String,
     pub last_active: Instant,
     pub ended: bool,
@@ -431,11 +447,22 @@ pub struct Shared {
     pub current: Current,
 }
 
+impl Shared {
+    fn settle_prompt(&mut self, id: u64) {
+        if self.pending == Some(id) {
+            self.pending = None;
+            // An approval can be dismissed before a turn ever starts.
+            self.current.cue = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Current {
     // Keep only the latest status per participant while a turn is active.
     collaborators: std::collections::BTreeMap<usize, Event>,
-    turn_active: bool,
+    turn_started: Option<Instant>,
+    cue: Option<Cue>,
     collaboration_run: Option<String>,
     state: Option<Event>,
     usage: Option<Event>,
@@ -448,20 +475,26 @@ impl Current {
     fn note(&mut self, ev: &Event) {
         match ev {
             Event::TurnStarted | Event::TurnFinished(_) | Event::Cleared => {
-                self.turn_active = matches!(ev, Event::TurnStarted);
+                self.cue = match ev {
+                    Event::TurnFinished(end) => self.turn_started.and_then(|start| Cue::turn_end(*end, start.elapsed())),
+                    _ => None,
+                };
+                self.turn_started = matches!(ev, Event::TurnStarted).then(Instant::now);
                 self.collaboration_run = None;
                 self.collaborators.clear();
             }
+            Event::Question { .. } => self.cue = Some(Cue::Question),
+            Event::PermissionNeeded { .. } | Event::GoalReview { .. } => self.cue = Some(Cue::Attention),
             Event::ToolProgress { id, .. } if id.starts_with("collaboration/") => {
                 let mut parts = id.split('/').skip(1);
                 let (Some(run), Some(slot), Some(stage), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return };
                 let Some(slot) = slot.parse::<usize>().ok().filter(|n| *n <= 32) else { return };
                 if stage == "recovered" {
                     // This is a draft offered after opening history, never a live participant.
-                    if self.turn_active || slot != 0 { return; }
+                    if self.turn_started.is_some() || slot != 0 { return; }
                 } else {
                     // Late reports cannot revive a completed turn or join another team.
-                    if !self.turn_active { return; }
+                    if self.turn_started.is_none() { return; }
                     match self.collaboration_run.as_deref() {
                         None if slot == 0 && stage == "planning" => self.collaboration_run = Some(run.to_owned()),
                         Some(active) if active == run => {}
@@ -534,7 +567,16 @@ pub fn info(s: &Session) -> SessionInfo {
         _ => String::new(),
     };
     let repeating = matches!(&sh.current.state, Some(Event::State(st)) if st.repeat.is_some());
-    SessionInfo { id: s.id.clone(), cwd, title: sh.title.clone(), busy: sh.busy, waiting: sh.pending.is_some(), attached: sh.subs.iter().filter(|t| !t.is_closed()).count(), idle_secs: sh.last_active.elapsed().as_secs(), robot: s.robot, saved, repeating }
+    let alert = SessionAlert {
+        pending: sh.pending,
+        cue: if sh.busy && sh.pending.is_none() { None } else { sh.current.cue },
+        muted: sh.current.state().and_then(|st| st.settings.as_ref()).is_some_and(|s| s.sounds_off),
+    };
+    SessionInfo {
+        id: s.id.clone(), cwd, title: sh.title.clone(), busy: sh.busy, waiting: sh.pending.is_some(),
+        attached: sh.subs.iter().filter(|t| !t.is_closed()).count(), idle_secs: sh.last_active.elapsed().as_secs(),
+        robot: s.robot, saved, repeating, alert: Some(alert),
+    }
 }
 
 fn detail(s: &Session) -> SessionDetail {
@@ -642,6 +684,8 @@ async fn daemon_connect() -> Result<crate::Startup> {
 fn record(log: &mut Vec<(u64, Arc<Event>)>, seq: u64, ev: &Arc<Event>) {
     match ev.as_ref() {
         Event::Reasoning(_)
+        | Event::MessageQueued(_)
+        | Event::Replayed { .. }
         | Event::ToolProgress { .. }
         | Event::State(_)
         | Event::Usage(_)
@@ -765,7 +809,7 @@ fn register_session(
     startup_meta: Arc<Mutex<AttachedStartup>>,
 ) -> Arc<Session> {
     let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
-    let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, cuts: Default::default(), current: Current::default() }));
+    let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, busy_since_ms: None, pending: None, queued: Vec::new(), title: String::new(), last_active: Instant::now(), ended: false, cuts: Default::default(), current: Current::default() }));
     let session = Arc::new(Session { id: id.clone(), robot, cwd, handle, shared: shared.clone(), startup: startup_meta.clone() });
     sessions.lock().unwrap().insert(id, session.clone());
     tokio::spawn(async move {
@@ -779,14 +823,32 @@ fn register_session(
             }
             let mut sh = shared.lock().unwrap();
             match &ev {
-                Event::TurnStarted => sh.busy = true,
-                Event::TurnFinished(_) => {
-                    sh.busy = false;
-                    sh.pending = None;
+                Event::TurnStarted => {
+                    sh.busy = true;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    sh.busy_since_ms = Some(now_ms);
                 }
-                Event::PermissionOver { id } if sh.pending == Some(*id) => sh.pending = None,
+                Event::TurnFinished(end) => {
+                    sh.busy = false;
+                    sh.busy_since_ms = None;
+                    sh.pending = None;
+                    if matches!(end, crate::agent::TurnEnd::Cancelled) {
+                        sh.queued.clear();
+                    }
+                }
+                Event::PermissionOver { id } => sh.settle_prompt(*id),
                 Event::PermissionNeeded { id, .. } | Event::GoalReview { id, .. } | Event::Question { id, .. } => sh.pending = Some(*id),
-                Event::UserMessage(t) if sh.title.is_empty() => sh.title = t.lines().next().unwrap_or("").chars().take(80).collect(),
+                Event::UserMessage(t) => {
+                    if let Some(pos) = sh.queued.iter().position(|q| q == t) {
+                        sh.queued.remove(pos);
+                    }
+                    if sh.title.is_empty() {
+                        sh.title = t.lines().next().unwrap_or("").chars().take(80).collect();
+                    }
+                }
                 // Keep live session title in sync after `/rename`, `/resume` of a named chat, or `/fork`.
                 Event::State(st) if !st.title.trim().is_empty() => sh.title = st.title.clone(),
                 // A new conversation (/clear) or another one (/resume): what was shown before is not
@@ -794,6 +856,9 @@ fn register_session(
                 Event::Cleared => {
                     sh.log.clear();
                     sh.cuts.clear();
+                    sh.queued.clear();
+                    sh.pending = None;
+                    sh.busy_since_ms = None;
                     sh.title.clear();
                 }
                 _ => {}
@@ -1057,13 +1122,13 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
     // Taking the history and subscribing happen under one lock, so no event is missed or seen twice.
     // Cloning Vec<Arc<Event>> copies only pointer refcounts rather than deep-cloning multi-MB logs under the mutex.
     let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Arc<Event>)>();
-    let (history, current_snaps, pending) = {
+    let (history, current_snaps, pending, queued, busy_since_ms) = {
         let mut sh = session.shared.lock().unwrap();
         sh.subs.push(tx);
         sh.last_active = Instant::now();
         // The session as it is now follows the history, so a screen shows this session's own model
         // and settings even when the events that set them have dropped off a long history.
-        (replay_history(&sh.log, sh.busy), sh.current.all(), sh.pending)
+        (replay_history(&sh.log, sh.busy), sh.current.all(), sh.pending, sh.queued.clone(), sh.busy_since_ms)
     };
     let attached_startup = session.startup.lock().ok().map(|s| s.clone());
     let mut ok = send_buffered(&mut write, &ToClient::Attached { session: session.id.clone(), cwd: session.cwd.display().to_string(), fresh, collaboration: true, collaboration_rounds: true, collaboration_team: true, startup: attached_startup }).await.is_ok();
@@ -1079,7 +1144,7 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
         }
         ok = send_event_buffered(&mut write, ev).await.is_ok();
     }
-    ok = ok && send(&mut write, &ToClient::Event(Event::Replayed { pending })).await.is_ok();
+    ok = ok && send(&mut write, &ToClient::Event(Event::Replayed { pending, queued, busy_since_ms })).await.is_ok();
 
     let mut end = false;
     while ok {
@@ -1107,9 +1172,7 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
                             sh.last_active = Instant::now();
                             // An answer settles what is open at once (the engine also says so, for answers that reach it another way).
                             if let Command::Permission { id, .. } | Command::Answer { id, .. } = &c {
-                                if sh.pending == Some(*id) {
-                                    sh.pending = None;
-                                }
+                                sh.settle_prompt(*id);
                             }
                         }
                         if agent::starts_work(&c) && own.is_none() {
@@ -1122,7 +1185,19 @@ async fn serve_client(stream: TcpStream, sessions: Sessions, token: Arc<String>,
                             crate::auth::invalidate_token_cache();
                             *STARTUP_CACHE.lock().await = None;
                         }
-                        session.handle.send(if own == Some(false) && agent::starts_work(&c) { Command::Unproven(Box::new(c)) } else { c });
+                        let unproven = own == Some(false) && agent::starts_work(&c);
+                        if !unproven {
+                            if let Command::Submit(ref text) = c {
+                                let mut sh = session.shared.lock().unwrap();
+                                if sh.busy && !text.trim().is_empty() {
+                                    sh.queued.push(text.clone());
+                                    let seq = sh.seq;
+                                    let ev_arc = Arc::new(Event::MessageQueued(text.clone()));
+                                    sh.subs.retain(|tx| tx.send((seq, Arc::clone(&ev_arc))).is_ok());
+                                }
+                            }
+                        }
+                        session.handle.send(if unproven { Command::Unproven(Box::new(c)) } else { c });
                     }
                     Ok(ToDaemon::Cancel) => session.handle.cancel(),
                     Ok(ToDaemon::Detach) => break,
@@ -2095,6 +2170,30 @@ pub async fn open(hello: Hello) -> Result<Link> {
     open_link(&lock, hello, kept).await
 }
 
+// Older daemons recorded the Replayed marker from editing a message in the
+// middle of the log. That marker follows Cleared, but the actual attach marker
+// follows the current state snapshot. The two can be many reads apart.
+#[derive(Default)]
+struct AttachReplay {
+    after_clear: bool,
+    live: bool,
+}
+
+impl AttachReplay {
+    fn accept(&mut self, event: &Event) -> bool {
+        if !self.live {
+            match event {
+                Event::Cleared => self.after_clear = true,
+                Event::State(_) => self.after_clear = false,
+                Event::Replayed { pending: None, busy_since_ms: None, .. } if self.after_clear => return false,
+                Event::Replayed { .. } => self.live = true,
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
 async fn open_link(lock: &Lock, hello: Hello, kept: Option<Kept>) -> Result<Link> {
     let (mut lines, mut write) = dial(lock, hello).await?;
     // Creating a session connects quickly from cache or LessStrict without waiting on MCP servers.
@@ -2109,10 +2208,11 @@ async fn open_link(lock: &Lock, hello: Hello, kept: Option<Kept>) -> Result<Link
     let moved = Arc::new(AtomicBool::new(false));
     let saw_move = moved.clone();
     tokio::spawn(async move {
+        let mut replay = AttachReplay::default();
         while let Ok(Some(line)) = lines.next_line().await {
             match serde_json::from_str::<ToClient>(&line) {
                 Ok(ToClient::Event(ev)) => {
-                    if evt_tx.send(ev).is_err() {
+                    if replay.accept(&ev) && evt_tx.send(ev).is_err() {
                         break;
                     }
                 }
@@ -2396,7 +2496,7 @@ mod tests {
 
     #[test]
     fn an_older_service_is_only_kept_while_it_is_in_the_middle_of_something() {
-        let s = |busy, waiting, attached| SessionInfo { id: "s".into(), cwd: ".".into(), title: String::new(), busy, waiting, attached, idle_secs: 60, robot: false, saved: String::new(), repeating: false };
+        let s = |busy, waiting, attached| SessionInfo { id: "s".into(), cwd: ".".into(), title: String::new(), busy, waiting, attached, idle_secs: 60, robot: false, saved: String::new(), repeating: false, alert: None };
         assert!(!in_use(&[]), "nothing in it");
         assert!(!in_use(&[s(false, false, 0), s(false, false, 0)]), "sessions that only sit there are saved on disk");
         assert!(in_use(&[s(false, false, 0), s(true, false, 0)]), "a task is running");
@@ -2607,9 +2707,66 @@ mod tests {
     fn parked(id: &str, robot: bool, idle_secs: u64) -> Arc<Session> {
         let (handle, _commands) = EngineHandle::detached();
         let last_active = Instant::now().checked_sub(Duration::from_secs(idle_secs)).expect("the clock reaches back this far");
-        let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active, ended: false, cuts: Default::default(), current: Current::default() }));
+        let shared = Arc::new(Mutex::new(Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, busy_since_ms: None, pending: None, queued: Vec::new(), title: String::new(), last_active, ended: false, cuts: Default::default(), current: Current::default() }));
         let startup = Arc::new(Mutex::new(AttachedStartup { signed_in: false, remote: Default::default(), models: Vec::new(), offline_note: None }));
         Arc::new(Session { id: id.into(), robot, cwd: PathBuf::from("."), handle, shared, startup })
+    }
+
+    #[test]
+    fn only_the_attach_boundary_ends_replay_after_a_message_edit() {
+        let marker = Event::Replayed { pending: None, queued: vec![], busy_since_ms: None };
+        let mut replay = AttachReplay::default();
+        assert!(replay.accept(&Event::Cleared));
+        assert!(!replay.accept(&marker));
+        for _ in 0..500 {
+            assert!(replay.accept(&Event::TurnFinished(agent::TurnEnd::Failed)));
+        }
+        let state = serde_json::from_value(serde_json::json!({"session":"saved","model":"lead","mode":"ask"})).unwrap();
+        assert!(replay.accept(&Event::State(state)));
+        assert!(replay.accept(&marker));
+        assert!(replay.accept(&Event::Cleared));
+        assert!(replay.accept(&marker), "a live edit still reaches the screen");
+        assert!(AttachReplay::default().accept(&marker), "empty session");
+    }
+
+    #[test]
+    fn session_info_reports_the_actual_notification_for_background_work() {
+        use agent::TurnEnd;
+        let session = parked("chat", false, 0);
+        let finished = |end, seconds| {
+            let mut sh = session.shared.lock().unwrap();
+            sh.current.note(&Event::TurnStarted);
+            sh.current.turn_started = Some(Instant::now() - Duration::from_secs(seconds));
+            sh.current.note(&Event::TurnFinished(end));
+            drop(sh);
+            info(&session).alert.unwrap().cue
+        };
+        assert_eq!(finished(TurnEnd::Done, 1), None);
+        assert_eq!(finished(TurnEnd::Done, 5), Some(Cue::Done));
+        assert_eq!(finished(TurnEnd::Failed, 1), Some(Cue::Failed));
+        assert_eq!(finished(TurnEnd::Cancelled, 60), None);
+        assert_eq!(finished(TurnEnd::BudgetReached, 1), Some(Cue::Attention));
+        {
+            let mut sh = session.shared.lock().unwrap();
+            sh.busy = true;
+            sh.pending = Some(42);
+            sh.current.note(&Event::GoalReview { id: 42, criteria: vec![] });
+        }
+        let encoded = serde_json::to_value(info(&session)).unwrap();
+        let alert = serde_json::from_value::<SessionInfo>(encoded.clone()).unwrap().alert.unwrap();
+        assert_eq!((alert.pending, alert.cue), (Some(42), Some(Cue::Attention)));
+        {
+            let mut sh = session.shared.lock().unwrap();
+            sh.busy = false;
+            sh.settle_prompt(41);
+            assert_eq!(sh.pending, Some(42));
+            sh.settle_prompt(42);
+        }
+        let settled = info(&session).alert.unwrap();
+        assert_eq!((settled.pending, settled.cue), (None, None));
+        let mut legacy = encoded;
+        legacy.as_object_mut().unwrap().remove("alert");
+        assert!(serde_json::from_value::<SessionInfo>(legacy).unwrap().alert.is_none());
     }
 
     fn service(sessions: Vec<Arc<Session>>) -> HashMap<String, Arc<Session>> {
@@ -2752,5 +2909,131 @@ mod tests {
         assert_eq!(blockers[1].kind, "robot");
         assert_eq!(blockers[1].id, "rob00001");
         assert!(blockers[1].label.contains("QA Verifier"));
+    }
+
+    #[tokio::test]
+    async fn queued_mid_turn_messages_survive_tab_switch_and_clear_when_taken_or_cancelled() {
+        crate::copy::note();
+        tokio::task::spawn_blocking(crate::peer::note).await.unwrap();
+        let (handle, mut commands) = EngineHandle::detached();
+        let (tx, events) = mpsc::unbounded_channel();
+        tx.send(Event::TurnStarted).unwrap();
+
+        let sessions = Sessions::default();
+        let startup = AttachedStartup { signed_in: false, remote: crate::api::RemoteConfig::guest(), models: Vec::new(), offline_note: None };
+        let session = register_session(&sessions, PathBuf::from("."), false, handle, events, Arc::new(Mutex::new(startup)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.shared.lock().unwrap().busy {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let token = Arc::new(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
+        let lock = Lock {
+            port: listener.local_addr().unwrap().port(),
+            token: token.to_string(),
+            pid: std::process::id(),
+            version: VERSION.to_string(),
+        };
+        let sessions_srv = sessions.clone();
+        let token_srv = token.clone();
+        let (moved_tx, moved) = watch::channel(false);
+        let clients = Clients::default();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let s = sessions_srv.clone();
+                let t = token_srv.clone();
+                let c = clients.clone();
+                let m = moved.clone();
+                tokio::spawn(async move {
+                    serve_client(stream, s, t, c, crate::remote::SharedRemote::default(), m).await;
+                });
+            }
+        });
+
+        let attach = |sid: String| {
+            let lock = lock.clone();
+            async move { open_link(&lock, Hello::Attach { session: Some(sid) }, None).await.unwrap() }
+        };
+
+        // 1. Client 1 sends a mid-turn message while the AI is busy.
+        let mut c1 = attach(session.id.clone()).await;
+        while !matches!(c1.events.recv().await, Some(Event::Replayed { .. })) {}
+        let msg = "For this question the answer is the first one".to_string();
+        c1.handle.send(Command::Submit(msg.clone()));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap(),
+            Some(Command::Submit(ref s)) if s == &msg
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), c1.events.recv()).await.unwrap(),
+            Some(Event::MessageQueued(ref s)) if s == &msg
+        ));
+        c1.handle.leave(false);
+
+        // 2. Switching tabs & coming back (Client 2 re-attaches): queued message AND busy_since_ms MUST be replayed,
+        // and any engine-emitted Event::Replayed must NEVER pollute sh.log and prematurely end replay!
+        tx.send(Event::Replayed { pending: None, queued: Vec::new(), busy_since_ms: None }).unwrap();
+        let mut c2 = attach(session.id.clone()).await;
+        let mut replayed_queued = None;
+        let mut replayed_since = None;
+        let mut replayed_count = 0usize;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = c2.events.recv().await {
+                if let Event::Replayed { queued, busy_since_ms, .. } = ev {
+                    replayed_count += 1;
+                    replayed_queued = Some(queued);
+                    replayed_since = busy_since_ms;
+                    break;
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(replayed_count, 1);
+        assert_eq!(replayed_queued, Some(vec![msg.clone()]), "queued message vanished on tab switch!");
+        assert!(replayed_since.is_some_and(|ms| ms > 0), "busy_since_ms must preserve thinking timer across tab switch!");
+        assert!(
+            !session.shared.lock().unwrap().log.iter().any(|(_, e)| matches!(e.as_ref(), Event::Replayed { .. })),
+            "daemon::record must never store Event::Replayed in sh.log"
+        );
+        c2.handle.leave(false);
+
+        // 3. Once the engine takes it in (`Event::UserMessage`), re-attaching shows it as accepted with empty `queued`.
+        tx.send(Event::UserMessage(msg.clone())).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.shared.lock().unwrap().queued.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let mut c3 = attach(session.id.clone()).await;
+        let (mut saw_user, mut replayed_queued3) = (false, None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = c3.events.recv().await {
+                match ev {
+                    Event::UserMessage(ref s) if s == &msg => saw_user = true,
+                    Event::Replayed { queued, .. } => { replayed_queued3 = Some(queued); break; }
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        assert!(saw_user && replayed_queued3 == Some(Vec::new()));
+
+        // 4. Another queued message is cleared cleanly when the turn is Cancelled.
+        c3.handle.send(Command::Submit("drop me on stop".into()));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), c3.events.recv()).await.unwrap(),
+            Some(Event::MessageQueued(ref s)) if s == "drop me on stop"
+        ));
+        tx.send(Event::TurnFinished(crate::agent::TurnEnd::Cancelled)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.shared.lock().unwrap().queued.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        c3.handle.leave(false);
+        drop(moved_tx);
+        accept_task.abort();
+        drop(tx);
     }
 }

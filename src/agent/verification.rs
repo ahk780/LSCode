@@ -89,9 +89,51 @@ fn whole_suite(cmd: &str) -> Option<&'static str> {
         "npm" => matches!(rest, ["test"] | ["t"] | ["run", "test"] | ["run-script", "test"]).then_some("npm test"),
         "pnpm" => matches!(rest, ["test"] | ["t"] | ["run", "test"]).then_some("pnpm test"),
         "yarn" => matches!(rest, ["test"] | ["run", "test"]).then_some("yarn test"),
-        "mvn" => matches!(rest, ["test"] | ["-q", "test"] | ["test", "-q"] | ["--quiet", "test"]).then_some("mvn -q test"),
+        "bun" => matches!(rest, ["test"] | ["run", "test"]).then_some("bun run test"),
+        "mvn" | "mvnw" => matches!(
+            rest,
+            ["test"]
+                | ["-q", "test"]
+                | ["test", "-q"]
+                | ["--quiet", "test"]
+                | ["-B", "test"]
+                | ["test", "-B"]
+                | ["--batch-mode", "test"]
+                | ["-B", "-q", "test"]
+                | ["-q", "-B", "test"]
+                | ["--batch-mode", "-q", "test"]
+        )
+        .then_some("mvn -B test"),
+        "gradle" | "gradlew" => (rest.first() == Some(&"test")
+            && only(&rest[1..], &["-q", "--quiet", "--info", "--no-daemon", "--rerun-tasks"], &["--console"], &["--console="]))
+        .then_some("gradle test"),
+        "deno" => (rest.first() == Some(&"test")
+            && only(
+                &rest[1..],
+                &["-q", "--quiet", "-A", "--allow-all", "--allow-read", "--allow-write", "--allow-env", "--allow-net", "--allow-run", "--no-check"],
+                &[],
+                &["--allow-"],
+            ))
+        .then_some("deno test"),
+        "uv" => (rest.len() >= 2 && rest[0] == "run" && rest[1] == "pytest" && pytest(&rest[2..])).then_some("pytest"),
+        "tsc" => matches!(rest, ["--noEmit"] | ["--noEmit", "--pretty", "false"]).then_some("tsc --noEmit"),
+        "npx" => matches!(rest, ["tsc", "--noEmit"] | ["--no-install", "tsc", "--noEmit"]).then_some("tsc --noEmit"),
         "dotnet" => (rest.first() == Some(&"test") && only(&rest[1..], &["--nologo"], &["-v", "--verbosity"], &["--verbosity=", "-v:"])).then_some("dotnet test"),
         "cargo" => {
+            if rest.first() == Some(&"check") {
+                let flags = &rest[1..];
+                if flags.contains(&"--all-targets")
+                    && only(
+                        flags,
+                        &["--all-targets", "--locked", "--offline", "--frozen", "-q", "--quiet", "-v", "--verbose"],
+                        &["-j", "--jobs", "--color", "--message-format"],
+                        &["--jobs=", "--color=", "--message-format=", "-j"],
+                    )
+                {
+                    return Some("cargo check --all-targets");
+                }
+                return None;
+            }
             if rest.first() != Some(&"test") {
                 return None;
             }
@@ -175,8 +217,24 @@ fn empty_suite(output: &str) -> bool {
     static SKIPPED: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?im)^\s*(?:=+\s*)?[1-9]\d* skipped(?:\s+in\s+|\s*$)").unwrap()
     });
+    static SUREFIRE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?im)\bTests run:\s*(\d+),\s*Failures:\s*0,\s*Errors:\s*0(?:,\s*Skipped:\s*(\d+))?").unwrap()
+    });
     if PASSES.is_match(output) {
         return false;
+    }
+    let mut surefire_seen = false;
+    let mut surefire_ran = 0u64;
+    let mut surefire_skipped = 0u64;
+    for c in SUREFIRE.captures_iter(output) {
+        surefire_seen = true;
+        let total = c.get(1).and_then(|m| m.as_str().parse::<u64>().ok()).unwrap_or(0);
+        let skip = c.get(2).and_then(|m| m.as_str().parse::<u64>().ok()).unwrap_or(0);
+        surefire_ran = surefire_ran.saturating_add(total);
+        surefire_skipped = surefire_skipped.saturating_add(skip);
+    }
+    if surefire_seen {
+        return surefire_ran <= surefire_skipped;
     }
     let mut ran = 0u64;
     let mut skipped = 0u64;
@@ -282,11 +340,12 @@ fn fingerprint(path: &Path) -> String {
 
 fn package(root: &Path, p: &Path) -> PathBuf {
     for dir in p.ancestors().skip(1).take_while(|d| d.starts_with(root)) {
-        if [
+        let has_marker = [
             "Cargo.toml",
             "package.json",
             "pyproject.toml",
             "setup.py",
+            "conftest.py",
             "go.mod",
             "pytest.ini",
             "pom.xml",
@@ -294,6 +353,9 @@ fn package(root: &Path, p: &Path) -> PathBuf {
             "build.gradle.kts",
             "gradlew",
             "gradlew.bat",
+            "deno.json",
+            "deno.jsonc",
+            "CMakeLists.txt",
             "Justfile",
             "Makefile",
             "justfile",
@@ -301,7 +363,11 @@ fn package(root: &Path, p: &Path) -> PathBuf {
         ]
         .iter()
         .any(|f| dir.join(f).is_file())
-        {
+            || std::fs::read_dir(dir).ok().into_iter().flatten().flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                n.ends_with(".csproj") || n.ends_with(".sln")
+            });
+        if has_marker {
             return dir.into();
         }
     }
@@ -420,10 +486,14 @@ impl Checks {
                 "poetry.lock",
                 "npm-shrinkwrap.json",
                 "setup.py",
+                "conftest.py",
                 "pytest.ini",
                 "pom.xml",
                 "build.gradle",
                 "build.gradle.kts",
+                "deno.json",
+                "deno.jsonc",
+                "CMakeLists.txt",
                 "Makefile",
                 "justfile",
                 "Justfile",
@@ -723,6 +793,100 @@ fn config(dir: &Path) -> Value {
         .unwrap_or_default()
 }
 
+/// True when `cmd` pipes output through a top-level single `|` outside quotes without enabling
+/// `pipefail` or explicitly checking `$LASTEXITCODE` / `$PIPESTATUS`, which masks a failing
+/// verifier's non-zero exit code behind `head`/`tail`/`Select-Object`'s exit code 0.
+fn has_unpropagated_pipe(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    if low.contains("pipefail") || low.contains("pipestatus") || low.contains("$lastexitcode") {
+        return false;
+    }
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_single && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+        } else if !in_single && b == b'"' {
+            in_double = !in_double;
+        } else if !in_single && !in_double && b == b'|' {
+            if bytes.get(i + 1) == Some(&b'|') {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extracts an optional leading directory change (`cd dir && cmd`, `cd dir; cmd`,
+/// `Set-Location dir; cmd`, or PowerShell `Push-Location "dir"; try { cmd ... } finally { Pop-Location }`).
+fn split_leading_dir_change<'a>(cwd: &Path, cmd: &'a str) -> (PathBuf, &'a str) {
+    let s = cmd.trim();
+    let low = s.to_ascii_lowercase();
+    if let Some(after_push) = ["push-location ", "pushd "].iter().find_map(|p| low.strip_prefix(p).map(|_| &s[p.len()..])) {
+        if let Some((dir_tok, rest)) = after_push.split_once(';') {
+            let dir = tools::resolve(cwd, dir_tok.trim().trim_matches(['\'', '"']));
+            let rest = rest.trim();
+            if let Some(try_idx) = rest.to_ascii_lowercase().find("try {") {
+                let inside = &rest[try_idx + 5..];
+                if let Some(end_brace) = inside.find('}') {
+                    let mut inner = inside[..end_brace].trim();
+                    if let Some((before_ec, _)) = inner.split_once(";$lscode_ec").or_else(|| inner.split_once("; $lscode_ec")) {
+                        inner = before_ec.trim();
+                    }
+                    if !inner.is_empty() {
+                        return (dir, inner);
+                    }
+                }
+            }
+            if !rest.is_empty() {
+                return (dir, rest);
+            }
+        }
+    }
+    let Some(prefix_len) = ["set-location ", "chdir ", "cd ", "sl "]
+        .iter()
+        .find_map(|p| low.starts_with(p).then_some(p.len()))
+    else {
+        return (cwd.to_path_buf(), s);
+    };
+    let mut after = s[prefix_len..].trim_start();
+    for switch in ["-literalpath ", "-path ", "/d "] {
+        if after.to_ascii_lowercase().starts_with(switch) {
+            after = after[switch.len()..].trim_start();
+        }
+    }
+    let (dir_str, tail) = match after.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let Some(end) = after[1..].find(q) else { return (cwd.to_path_buf(), s) };
+            (&after[1..1 + end], &after[end + 2..])
+        }
+        Some(_) => {
+            let end = after.find(['&', ';', '\n']).unwrap_or(after.len());
+            (after[..end].trim(), &after[end..])
+        }
+        None => return (cwd.to_path_buf(), s),
+    };
+    let tail = tail.trim_start();
+    let Some(rest) = tail.strip_prefix("&&").or_else(|| tail.strip_prefix(';')) else {
+        return (cwd.to_path_buf(), s);
+    };
+    let rest = rest.trim();
+    if dir_str.is_empty() || rest.is_empty() {
+        return (cwd.to_path_buf(), s);
+    }
+    (tools::resolve(cwd, dir_str), rest)
+}
+
 impl Engine {
     pub(super) fn report_checks(&self, checks: &Checks) {
         let mut rows = checks.rows.clone();
@@ -746,22 +910,17 @@ impl Engine {
             .collect::<Vec<_>>()
             .join("\n");
         let cmd = cmd.trim();
-        let (dir, cmd) = if let Some((cd, rest)) = cmd
-            .split_once("&&")
-            .filter(|(s, _)| s.trim().starts_with("cd "))
-        {
-            (
-                tools::resolve(&self.cwd, cd.trim()[3..].trim_matches(['\'', '"'])),
-                rest.trim(),
-            )
-        } else {
-            (self.cwd.clone(), cmd)
-        };
+        let (dir, cmd) = split_leading_dir_change(&self.cwd, cmd);
         let is_required = checks
             .required
             .iter()
             .any(|(d, c, _)| d == &dir && key(c) == key(cmd));
         if !is_required && !is_pure_verification_shell_cmd(cmd) {
+            return;
+        }
+        // Never record an exit-0 piped command (`pytest | head`, `tsc | Select-Object`) as a pass:
+        // without `pipefail`, the exit status belongs to the downstream filter, not the verifier.
+        if output.ok && !is_required && has_unpropagated_pipe(cmd) {
             return;
         }
         let state = checks.record_result(&self.cwd, &dir, cmd, output, self.last_tool_rejected);
@@ -802,7 +961,7 @@ impl Engine {
     pub(super) async fn verify_changes(
         &mut self,
         checks: &mut Checks,
-        retry: u32,
+        allow_nudge: bool,
         cancel: &CancellationToken,
     ) -> Option<VerifyOutcome> {
         if checks.files.is_empty() {
@@ -817,6 +976,7 @@ impl Engine {
         }
         self.last_checks = checks.files.clone();
         let skip = self.settings.verify_on_finish_off || no_exec(&self.turn_prompt);
+        let mut need_permission: Vec<(PathBuf, String)> = Vec::new();
         for (idx, (dir, cmd, label)) in checks.required.clone().into_iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
@@ -874,13 +1034,7 @@ impl Engine {
                     || (!label.starts_with("configured")
                         && command_key(&cmd).is_some_and(|k| self.allowed_commands.contains(&k))));
             if !allowed {
-                if retry == 0 {
-                    return Some(VerifyOutcome::NudgeModel(format!(
-                        "[Mandatory completion check] Run {cmd} in {} with permission and fix errors before finishing.",
-                        dir.display()
-                    )));
-                }
-                checks.record(&self.cwd, &dir, &cmd, "blocked", "Permission required.");
+                need_permission.push((dir, cmd));
                 continue;
             }
             if let Ok(h) = crate::hooks::Hooks::load()
@@ -915,6 +1069,36 @@ impl Engine {
             });
             if status == "passed" {
                 self.turn_verify_cmds.push(tools::clip(&cmd, 120));
+            }
+        }
+        if !need_permission.is_empty() {
+            if allow_nudge && !cancel.is_cancelled() {
+                let items: Vec<String> = need_permission
+                    .iter()
+                    .map(|(d, c)| {
+                        if d == &self.cwd {
+                            format!("• `{c}`")
+                        } else {
+                            format!("• `{c}` in `{}`", d.display())
+                        }
+                    })
+                    .collect();
+                let prompt = if items.len() == 1 {
+                    let (d, c) = &need_permission[0];
+                    format!(
+                        "[Mandatory completion check] Run `{c}` in {} with permission and fix any errors before finishing.",
+                        d.display()
+                    )
+                } else {
+                    format!(
+                        "[Mandatory completion check] Run these required checks with permission and fix any errors before finishing:\n{}",
+                        items.join("\n")
+                    )
+                };
+                return Some(VerifyOutcome::NudgeModel(prompt));
+            }
+            for (dir, cmd) in need_permission {
+                checks.record(&self.cwd, &dir, &cmd, "blocked", "Permission required.");
             }
         }
         for (d, c, _) in checks.required.clone() {
@@ -974,7 +1158,13 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         let partial = checks.rows.iter().any(|r| r.status != "passed");
+        let blocking = !failed.is_empty()
+            || checks
+                .rows
+                .iter()
+                .any(|r| matches!(r.status.as_str(), "failed" | "blocked" | "stale" | "empty" | "pending"));
         self.unverified = partial;
+        self.unverified_blocking = blocking;
         self.unverified_detail = if !failed.is_empty() {
             Some(tools::clip(&failed.join("; "), 240))
         } else if partial {
@@ -1459,5 +1649,43 @@ mod tests {
         assert!(c.rows.iter().any(|r| r.command.contains("Select-Object") && r.status == "failed"), "current-revision failure must NEVER be pruned");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave3_surefire_multi_lang_keys_powershell_dir_and_pipe_guard() {
+        // Maven Surefire non-zero passing count is recognized, while 0 or all-skipped stay empty.
+        assert_eq!(result(true, false, true, "Tests run: 5, Failures: 0, Errors: 0, Skipped: 1"), "passed");
+        assert_eq!(result(true, false, true, "Tests run: 3, Failures: 0, Errors: 0, Skipped: 3"), "empty");
+        assert_eq!(result(true, false, true, "Tests run: 0, Failures: 0, Errors: 0"), "empty");
+
+        // Multi-language canonical check keys.
+        assert_eq!(key("mvn -B test"), "mvn -B test");
+        assert_eq!(key("mvn test"), "mvn -B test");
+        assert_eq!(key("bun test"), "bun run test");
+        assert_eq!(key("uv run pytest -q"), "pytest");
+        assert_eq!(key("./gradlew test --no-daemon"), "gradle test");
+        assert_eq!(key("deno test --allow-read"), "deno test");
+        assert_eq!(key("cargo check --all-targets --locked -q"), "cargo check --all-targets");
+        assert_eq!(key("npx --no-install tsc --noEmit"), "tsc --noEmit");
+        assert_eq!(key("npx tsc --noEmit"), "tsc --noEmit");
+
+        // Unpropagated pipe detection vs pipefail / $LASTEXITCODE.
+        assert!(has_unpropagated_pipe("pytest | head -20"));
+        assert!(has_unpropagated_pipe("npx tsc --noEmit 2>&1 | Select-Object -First 30"));
+        assert!(!has_unpropagated_pipe("set -o pipefail && pytest | head -20"));
+        assert!(!has_unpropagated_pipe("cargo test || cargo test -- --nocapture"));
+        assert!(!has_unpropagated_pipe(r#"pytest -k "a|b""#));
+
+        // PowerShell / POSIX directory prefix extraction.
+        let root = std::env::temp_dir();
+        let (d1, c1) = split_leading_dir_change(&root, "Set-Location packages/web; npm test");
+        assert_eq!(d1, root.join("packages/web"));
+        assert_eq!(c1, "npm test");
+        let (d2, c2) = split_leading_dir_change(
+            &root,
+            r#"Push-Location "api"; try { cargo test; $lscode_ec = $LASTEXITCODE } finally { Pop-Location }; exit $lscode_ec"#,
+        );
+        assert_eq!(d2, root.join("api"));
+        assert_eq!(c2, "cargo test");
     }
 }

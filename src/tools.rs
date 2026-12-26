@@ -106,44 +106,44 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
     let mut tools = vec![
         ToolDef {
             name: "read_file".into(),
-            description: "Read a text file. Each line comes back as `<line number> | <text>`. The number and the bar are not part of the file: everything after the bar and its one space is the line exactly as it is, including its indentation. Use offset and limit for large files.".into(),
+            description: "Read a text file as `<line> | <text>` (everything after `| ` is exact file content). Use offset/limit for large files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path, absolute or relative to the project folder." },
-                    "offset": { "type": "integer", "description": "First line to read, starting at 1." },
-                    "limit": { "type": "integer", "description": "How many lines to read (default 2000)." },
-                    "force": { "type": "boolean", "description": "Re-read even if this exact unchanged slice is already in context." }
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "description": "1-based start line." },
+                    "limit": { "type": "integer", "description": "Line count (default 2000)." },
+                    "force": { "type": "boolean", "description": "Re-read even if unchanged in context." }
                 },
                 "required": ["path"]
             }),
         },
         ToolDef {
             name: "write_file".into(),
-            description: "Create a file or replace its whole content. Missing folders are created. For a small change to an existing file use edit_file instead.".into(),
+            description: "Create or overwrite a file (creates parent dirs). Use edit_file for small changes.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "path": { "type": "string" }, "content": { "type": "string", "description": "The complete new content of the file." } },
+                "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
                 "required": ["path", "content"]
             }),
         },
         ToolDef {
             name: "edit_file".into(),
-            description: "Replace an exact piece of text in a file. old_string must match the file exactly, including indentation, and must appear only once unless replace_all is true. Read the file first.".into(),
+            description: "Replace exact text in a file (read first). old_string must match uniquely unless replace_all=true.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "old_string": { "type": "string", "description": "The exact text to replace." },
-                    "new_string": { "type": "string", "description": "The text to put in its place." },
-                    "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)." }
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" },
+                    "replace_all": { "type": "boolean" }
                 },
                 "required": ["path", "old_string", "new_string"]
             }),
         },
         ToolDef {
             name: "multi_edit".into(),
-            description: "Atomically apply multiple exact text replacements across one or more files in a single tool call. Every hunk is validated in memory BEFORE anything is written, so if any hunk fails no files are modified. Prefer this over calling edit_file repeatedly when updating several places at once.".into(),
+            description: "Atomically apply multiple exact replacements across one or more files in one call (all-or-nothing validation).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -151,14 +151,13 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 40,
-                        "description": "Ordered list of exact edits to apply atomically.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "path": { "type": "string", "description": "File path, absolute or relative to the project folder." },
-                                "old_string": { "type": "string", "description": "Exact text to replace." },
-                                "new_string": { "type": "string", "description": "Replacement text." },
-                                "replace_all": { "type": "boolean", "description": "Replace every occurrence in that file (default false)." }
+                                "path": { "type": "string" },
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
                             },
                             "required": ["path", "old_string", "new_string"]
                         }
@@ -169,59 +168,56 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
         },
         ToolDef {
             name: "apply_patch".into(),
-            description: "Atomically apply a structured multi-file patch supporting file creation, deletion, rename/move, and unified context hunks in one transactional call. Format:\n*** Begin Patch\n*** Add File: path/to/new.rs\n+line 1\n+line 2\n*** Update File: path/to/old.rs\n*** Move to: path/to/renamed.rs\n@@ optional anchor\n context line\n-removed line\n+added line\n*** Delete File: path/to/obsolete.rs\n*** End Patch\nA standard unified diff (`--- a/x`, `+++ b/x`, `@@ -1,3 +1,4 @@`) is accepted too. Every operation is validated in memory before anything touches disk, with full rollback on error.".into(),
+            description: "Atomically add/update/move/delete files in one transactional patch. Format:\n*** Begin Patch\n*** Add File: p\n+line\n*** Update File: p\n*** Move to: q\n@@ anchor\n ctx\n-old\n+new\n*** Delete File: p\n*** End Patch\nUnified diffs (`--- a/x`, `+++ b/x`, `@@ ... @@`) also accepted.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "patch": {
-                        "type": "string",
-                        "description": "The patch text, in the format above or as a unified diff."
-                    }
-                },
+                "properties": { "patch": { "type": "string" } },
                 "required": ["patch"]
             }),
         },
         ToolDef {
             name: "list_dir".into(),
-            description: "List the files and folders directly inside a folder.".into(),
-            parameters: json!({ "type": "object", "properties": { "path": { "type": "string", "description": "Folder to list (default: the project folder)." } } }),
+            description: "List immediate entries in a folder (default: project root).".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
         },
         ToolDef {
             name: "repo_map".into(),
-            description: "Fast one-shot architectural overview of an unfamiliar repository: returns detected build/test manifests, .gitignore-filtered directory layout, and top structural symbols (functions, classes, structs, traits, exports) per key source file. Call this FIRST when orienting in a new codebase.".into(),
+            description: "One-shot repo overview: manifests, layout, and top structural symbols per key file. Call FIRST in an unfamiliar repo.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Subfolder to map (default: project root)." },
-                    "cursor": {"type":"string","description":"Continuation from the preceding page. Repeat path and query."},
-                    "query": {"type":"string","description":"Prioritize this symbol, file, or import."},
-                    "edited": {"type":"array","items":{"type":"string"},"description":"Recently edited paths relative to map root."},
-                    "max_files": { "type": "integer", "description": "Max source files to include symbols for (default 45, up to 120)." }
+                    "path": { "type": "string" },
+                    "cursor": { "type": "string", "description": "Next-page cursor." },
+                    "query": { "type": "string", "description": "Prioritize symbol/file/import." },
+                    "edited": { "type": "array", "items": { "type": "string" } },
+                    "max_files": { "type": "integer", "description": "Default 45, max 120." }
                 }
             }),
         },
         ToolDef {
             name: "glob".into(),
-            description: "Find files by name pattern, e.g. \"**/*.rs\" or \"src/**/*.{ts,tsx}\". Files ignored by .gitignore are skipped. Newest files first.".into(),
+            description: "Find non-ignored files matching glob (e.g. `src/**/*.{ts,tsx}`), newest first.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "pattern": { "type": "string" }, "path": { "type": "string", "description": "Folder to search in (default: the project folder)." } },
+                "properties": { "pattern": { "type": "string" }, "path": { "type": "string" } },
                 "required": ["pattern"]
             }),
         },
         ToolDef {
             name: "grep".into(),
-            description: "Search file contents with a regular expression (or literal fixed string when literal=true). Returns matching lines as path:line: text. Files ignored by .gitignore are skipped.".into(),
+            description: "Search non-ignored file contents by Rust regex (or fixed string when literal=true). Supports negated globs like `*.ts,!*.test.ts`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Regular expression (Rust regex syntax), or literal text if literal is true." },
-                    "path": { "type": "string", "description": "File or folder to search (default: the project folder)." },
-                    "glob": { "type": "string", "description": "Only search files whose path matches, e.g. \"*.py\"." },
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "glob": { "type": "string" },
                     "case_insensitive": { "type": "boolean" },
-                    "literal": { "type": "boolean", "description": "Treat pattern as a plain literal string instead of a regex." },
-                    "files_only": { "type": "boolean", "description": "Return only the distinct matching file paths." },
-                    "context_lines": { "type": "integer", "description": "Include up to N lines of context before and after each match (0-10)." },
+                    "literal": { "type": "boolean" },
+                    "multiline": { "type": "boolean" },
+                    "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"] },
+                    "files_only": { "type": "boolean" },
+                    "context_lines": { "type": "integer", "description": "0-10." },
                     "max_results": { "type": "integer", "description": "Default 100." }
                 },
                 "required": ["pattern"]
@@ -230,34 +226,36 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
         ToolDef {
             name: "shell".into(),
             description: format!(
-                "Run a command in {} and return its output. It already starts in the project folder, so do not cd there first. A normal command must finish by itself and never wait for input; default timeout 120 seconds. For something that keeps running (a dev server, a watcher, a long build) set background to true: it starts as a numbered job and you get its first output back at once.{}",
+                "Run a {} command starting in the project folder (do not cd there). Must exit without waiting for input; default timeout 120s. Set background=true for servers/watchers/long builds.{}",
                 shell_name(),
-                if cfg!(windows) { " This is Windows PowerShell 5.1: chain commands with `;` (there is no `&&`), and use PowerShell commands, not bash ones." } else { "" }
+                if cfg!(windows) { " PowerShell 5.1: chain with `;` (no `&&`); use PowerShell syntax, not bash." } else { "" }
             ),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "description": { "type": "string", "description": "What this command is for, in three to eight plain words that someone who has never used a terminal understands, starting with a verb in -ing form. Examples: \"Checking which files changed\", \"Installing what the project needs\", \"Running the tests\", \"Sending the changes to GitHub\". No command names, flags or file paths. The user sees this line instead of the command." },
-                    "timeout_ms": { "type": "integer", "description": "Up to 600000." },
-                    "background": { "type": "boolean", "description": "Keep it running as a background job instead of waiting for it to finish." }
+                    "description": { "type": "string", "description": "3-8 plain words starting with an -ing verb shown to the user (e.g. \"Running the tests\"); no flags or paths." },
+                    "timeout_ms": { "type": "integer", "description": "Max 600000." },
+                    "background": { "type": "boolean" }
                 },
                 "required": ["command", "description"]
             }),
         },
         ToolDef {
             name: "shell_output".into(),
-            description: "Read what a background job has printed since you last looked, and whether it is still running. To wait for something, do not ask again and again: set wait_ms to wait for the job to end, and until to wait for a line of its output (a server's ready line, a test summary).".into(),
+            description: "Read incremental output & status of a background job; wait with wait_ms/until, or inspect retained logs non-destructively via tail_lines/grep.".into(),
             parameters: json!({ "type": "object", "properties": {
-                "job": { "type": "integer", "description": "The job's number." },
-                "wait_ms": { "type": "integer", "description": "Wait up to this long (at most 600000) for the job to end, or for `until`, before answering." },
-                "until": { "type": "string", "description": "Text or a regular expression to wait for in the new output. Without wait_ms it waits up to 30 seconds." }
+                "job": { "type": "integer" },
+                "wait_ms": { "type": "integer", "description": "Max 600000." },
+                "until": { "type": "string", "description": "Text/regex to wait for (default 30s)." },
+                "tail_lines": { "type": "integer" },
+                "grep": { "type": "string" }
             }, "required": ["job"] }),
         },
         ToolDef {
             name: "shell_stop".into(),
-            description: "Stop a background job and everything it started. Stop the jobs you started once the task no longer needs them.".into(),
-            parameters: json!({ "type": "object", "properties": { "job": { "type": "integer", "description": "The job's number." } }, "required": ["job"] }),
+            description: "Stop a background job and its process tree when no longer needed.".into(),
+            parameters: json!({ "type": "object", "properties": { "job": { "type": "integer" } }, "required": ["job"] }),
         },
     ];
     // The user's proxy, offered per command when they chose "when needed".
@@ -287,8 +285,17 @@ pub fn definitions(features: &Features, proxy: crate::settings::ProxyMode) -> Ve
     if features.web_fetch {
         tools.push(ToolDef {
             name: "web_fetch".into(),
-            description: "Open a public web page and return its text.".into(),
-            parameters: json!({ "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] }),
+            description: "Open a public web page and return its text. Large pages save a read_evidence handle or can be sliced with offset/search/max_chars.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "offset": { "type": "integer", "description": "Character offset to start reading from (default 0)." },
+                    "max_chars": { "type": "integer", "description": "Maximum characters to return (default 24000, max 60000)." },
+                    "search": { "type": "string", "description": "Optional text to jump to inside the fetched page." }
+                },
+                "required": ["url"]
+            }),
         });
     }
     if features.media_image {
@@ -337,6 +344,8 @@ pub(crate) fn by_another_name(name: &str) -> Option<&'static str> {
         "read" | "view_file" | "open_file" | "cat" | "file_read" | "readfile" | "get_file" | "read_text_file" => "read_file",
         "write" | "create_file" | "file_write" | "writefile" | "save_file" | "write_to_file" => "write_file",
         "edit" | "str_replace" | "replace_in_file" | "search_replace" | "file_edit" | "str_replace_in_file" => "edit_file",
+        "multiedit" | "multi_edit_file" => "multi_edit",
+        "apply_diff" | "patch_file" | "apply_file_patch" => "apply_patch",
         "ls" | "list_files" | "list_directory" | "listdir" | "list_dir_contents" => "list_dir",
         "search_files" | "ripgrep" | "rg" | "search_file_content" | "find_in_files" | "grep_search" => "grep",
         "find_files" | "file_search" | "glob_search" | "find_file" => "glob",
@@ -447,6 +456,26 @@ pub(crate) fn usual_argument_names(tool: &str, args: &mut Value) {
         "multi_edit" => {
             take("path", &PATHS);
             a_list_written_as_text(map, "edits");
+            if let Some(edits) = map.get_mut("edits").and_then(Value::as_array_mut) {
+                for item in edits.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else { continue };
+                    if !obj.contains_key("path") {
+                        if let Some(v) = PATHS.iter().find_map(|k| obj.remove(*k)) {
+                            obj.insert("path".into(), v);
+                        }
+                    }
+                    if !obj.contains_key("old_string") {
+                        if let Some(v) = ["old_str", "old_text", "old", "search"].iter().find_map(|k| obj.remove(*k)) {
+                            obj.insert("old_string".into(), v);
+                        }
+                    }
+                    if !obj.contains_key("new_string") {
+                        if let Some(v) = ["new_str", "new_text", "new", "replace", "replacement"].iter().find_map(|k| obj.remove(*k)) {
+                            obj.insert("new_string".into(), v);
+                        }
+                    }
+                }
+            }
         }
         "todo" => {
             take("items", &["todos", "tasks", "steps", "list", "plan"]);
@@ -784,11 +813,17 @@ pub(crate) fn diff_text(old: &str, new: &str, name: &str) -> String {
     text
 }
 
+enum TrimmedMatch {
+    None,
+    Unique(usize, usize),
+    Ambiguous(Vec<usize>),
+}
+
 /// Finds a unique line-trimmed match when an exact substring missed only due to trailing spaces
 /// or indentation drift. Handles an optional trailing `\n` on `old` cleanly without requiring a
-/// blank line in `text`, and returns `(byte_start, byte_end)` ONLY when strictly one
-/// non-empty-trimmed match exists.
-fn unique_trimmed_line_span(text: &str, old: &str) -> Option<(usize, usize)> {
+/// blank line in `text`, returning `Unique(byte_start, byte_end)` when strictly one match exists
+/// or `Ambiguous(line_numbers)` so callers can give an actionable disambiguation error.
+fn unique_trimmed_line_span(text: &str, old: &str) -> TrimmedMatch {
     let (old_body, old_has_trailing_nl) = match old.strip_suffix('\n') {
         Some(b) => (b, true),
         None => (old, false),
@@ -796,7 +831,7 @@ fn unique_trimmed_line_span(text: &str, old: &str) -> Option<(usize, usize)> {
     let old_lines: Vec<&str> = old_body.split('\n').collect();
     // Require at least one non-whitespace line so blank blocks never match fuzzily.
     if old_lines.is_empty() || !old_lines.iter().any(|l| !l.trim().is_empty()) {
-        return None;
+        return TrimmedMatch::None;
     }
     let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
     // Record `(byte_start, byte_end_without_nl)` for every line in `text`.
@@ -808,24 +843,25 @@ fn unique_trimmed_line_span(text: &str, old: &str) -> Option<(usize, usize)> {
         pos = end + 1;
     }
     if spans.len() < old_trimmed.len() {
-        return None;
+        return TrimmedMatch::None;
     }
-    let mut hit: Option<(usize, usize)> = None;
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
     for i in 0..=(spans.len() - old_trimmed.len()) {
         let matched = old_trimmed.iter().enumerate().all(|(j, want)| text[spans[i + j].0..spans[i + j].1].trim() == *want);
         if matched {
-            if hit.is_some() {
-                return None; // ambiguous
-            }
             let start = spans[i].0;
             let mut end = spans[i + old_trimmed.len() - 1].1;
             if old_has_trailing_nl && text.as_bytes().get(end) == Some(&b'\n') {
                 end += 1;
             }
-            hit = Some((start, end));
+            hits.push((i + 1, start, end));
         }
     }
-    hit
+    match hits.len() {
+        0 => TrimmedMatch::None,
+        1 => TrimmedMatch::Unique(hits[0].1, hits[0].2),
+        _ => TrimmedMatch::Ambiguous(hits.into_iter().map(|(lno, _, _)| lno).collect()),
+    }
 }
 
 fn leading_ws(line: &str) -> &str {
@@ -890,7 +926,43 @@ fn reindent_replacement(old_n: &str, new_n: &str, matched: &str) -> String {
     let disk_kind = side_kind(&mut pairs.iter().map(|(_, f)| *f));
     let convert = matches!((model_kind, disk_kind), (Some(IndentKind::Spaces), Some(IndentKind::Tabs)) | (Some(IndentKind::Tabs), Some(IndentKind::Spaces)));
     if !convert {
-        // The same kind of indentation on both sides: the block is only moved in or out.
+        // Same kind of indentation on both sides: check whether nested space widths drifted
+        // (e.g. model wrote 4-space nesting on a 2-space file even when the anchor line is at col 0).
+        if matches!((model_kind, disk_kind), (Some(IndentKind::Spaces), Some(IndentKind::Spaces))) {
+            let base_old = old_indent.len() as isize;
+            let base_file = file_indent.len() as isize;
+            let mut scale: Option<(isize, isize)> = None;
+            for &(o, f) in &pairs {
+                let do_ = o.len() as isize - base_old;
+                let df = f.len() as isize - base_file;
+                if do_ > 0 && df > 0 && do_ != df {
+                    if (df * 100 / do_) > 0 {
+                        scale = Some((df, do_));
+                        break;
+                    }
+                }
+            }
+            if let Some((num, den)) = scale {
+                let all_consistent = pairs.iter().all(|&(o, f)| {
+                    let do_ = o.len() as isize - base_old;
+                    let df = f.len() as isize - base_file;
+                    do_ <= 0 || (do_ * num == df * den)
+                });
+                if all_consistent {
+                    return map_lines(new_n, |line| {
+                        let ws = leading_ws(line);
+                        let delta = ws.len() as isize - base_old;
+                        let scaled = if delta >= 0 {
+                            (base_file + (delta * num) / den).max(0) as usize
+                        } else {
+                            (base_file + delta).max(0) as usize
+                        };
+                        format!("{}{}", " ".repeat(scaled), &line[ws.len()..])
+                    });
+                }
+            }
+        }
+        // Pure block shift (same width, shifted in or out).
         if file_indent == old_indent || new_indent == file_indent {
             return new_n.to_string();
         }
@@ -1117,8 +1189,19 @@ fn locate_edit(text: &str, old_n: &str, new_n: &str, replace_all: bool) -> Resul
         return Ok((vec![(first, first + old_n.len())], new_n.to_string()));
     }
     if !replace_all {
-        if let Some((start, end)) = unique_trimmed_line_span(text, old_n) {
-            return Ok((vec![(start, end)], reindent_replacement(old_n, new_n, &text[start..end])));
+        match unique_trimmed_line_span(text, old_n) {
+            TrimmedMatch::Unique(start, end) => {
+                return Ok((vec![(start, end)], reindent_replacement(old_n, new_n, &text[start..end])));
+            }
+            TrimmedMatch::Ambiguous(lines) => {
+                let shown: String = lines.iter().take(8).map(|l| l.to_string()).collect::<Vec<_>>().join(", ");
+                let suffix = if lines.len() > 8 { ", ..." } else { "" };
+                return Err(format!(
+                    "old_string did not match exact indentation, and ignoring indentation matched {} places (lines {shown}{suffix}). Include exact indentation or more surrounding context lines to make it unique.",
+                    lines.len()
+                ));
+            }
+            TrimmedMatch::None => {}
         }
     }
     // The text was copied from a read_file result with the line numbers still on it.
@@ -1547,10 +1630,21 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutput 
         "shell" => shell(args, ctx).await,
         "shell_output" => {
             let job = arg_u64(args, "job").unwrap_or(0) as u32;
-            let wait = arg_u64(args, "wait_ms").map(Duration::from_millis);
-            // Text that is not a regular expression is waited for as it is.
-            let until = arg_opt_str(args, "until").filter(|u| !u.is_empty()).map(|u| regex::Regex::new(u).unwrap_or_else(|_| regex::Regex::new(&regex::escape(u)).expect("escaped text is a valid pattern")));
-            ctx.jobs.read_when(job, wait, until.as_ref(), &ctx.cancel).await
+            let tail_lines = arg_u64(args, "tail_lines").map(|n| n as usize);
+            let grep_re = arg_opt_str(args, "grep").filter(|g| !g.is_empty()).map(|g| {
+                regex::RegexBuilder::new(g)
+                    .case_insensitive(true)
+                    .build()
+                    .unwrap_or_else(|_| regex::RegexBuilder::new(&regex::escape(g)).case_insensitive(true).build().expect("escaped text is a valid pattern"))
+            });
+            if tail_lines.is_some() || grep_re.is_some() {
+                ctx.jobs.read_inspect(job, tail_lines, grep_re.as_ref())
+            } else {
+                let wait = arg_u64(args, "wait_ms").map(Duration::from_millis);
+                // Text that is not a regular expression is waited for as it is.
+                let until = arg_opt_str(args, "until").filter(|u| !u.is_empty()).map(|u| regex::Regex::new(u).unwrap_or_else(|_| regex::Regex::new(&regex::escape(u)).expect("escaped text is a valid pattern")));
+                ctx.jobs.read_when(job, wait, until.as_ref(), &ctx.cancel).await
+            }
         }
         "shell_stop" => ctx.jobs.stop(arg_u64(args, "job").unwrap_or(0) as u32).await,
         "web_search" => web_search(args, ctx).await,
@@ -1936,7 +2030,25 @@ fn edit_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
     let updated = apply_edit(&file.text, arg_str(args, "old_string")?, arg_str(args, "new_string")?, replace_all)?;
     write_atomic(&p, &crate::textenc::encode(&updated, file.enc)?)?;
-    Ok(format!("Edited {}.", display_path(&ctx.cwd, &p)))
+    // Return a compact numbered snippet around the first changed line so models immediately see
+    // exact post-edit line numbers instead of burning thousands of tokens re-reading the whole file.
+    let old_lines: Vec<&str> = file.text.lines().collect();
+    let new_lines: Vec<&str> = updated.lines().collect();
+    let mut first_diff = 0usize;
+    while first_diff < old_lines.len() && first_diff < new_lines.len() && old_lines[first_diff] == new_lines[first_diff] {
+        first_diff += 1;
+    }
+    let disp = display_path(&ctx.cwd, &p);
+    if new_lines.is_empty() {
+        return Ok(format!("Edited {disp} (now empty)."));
+    }
+    let start = first_diff.saturating_sub(2).min(new_lines.len().saturating_sub(1));
+    let end = (first_diff + 4).min(new_lines.len());
+    let mut out = format!("Edited {disp} (lines {}-{} of {}):", start + 1, end, new_lines.len());
+    for (idx, line) in new_lines[start..end].iter().enumerate() {
+        out.push_str(&format!("\n{:>4} | {}", start + idx + 1, clip(line, 200)));
+    }
+    Ok(out)
 }
 
 /// Validates and stages every hunk of a `multi_edit` call in memory before touching disk.
@@ -1973,10 +2085,14 @@ fn stage_multi_edit(args: &Value, cwd: &Path) -> Result<Vec<StagedEdit>, String>
     if arr.len() > 40 {
         return Err("Too many edits in one call (maximum 40). Split into smaller batches.".to_string());
     }
+    let top_path = arg_opt_str(args, "path");
     let mut order: Vec<String> = Vec::new();
     let mut state: std::collections::HashMap<String, StagedEdit> = std::collections::HashMap::new();
     for (idx, item) in arr.iter().enumerate() {
-        let p = resolve(cwd, arg_str(item, "path").map_err(|e| format!("Edit #{}: {e}", idx + 1))?);
+        let raw_path = arg_opt_str(item, "path")
+            .or(top_path)
+            .ok_or_else(|| format!("Edit #{}: Missing argument: path", idx + 1))?;
+        let p = resolve(cwd, raw_path);
         let old = arg_str(item, "old_string").map_err(|e| format!("Edit #{}: {e}", idx + 1))?;
         let new = arg_str(item, "new_string").map_err(|e| format!("Edit #{}: {e}", idx + 1))?;
         if new.contains(crate::secrets::HIDDEN) {
@@ -2006,10 +2122,11 @@ pub fn multi_edit_paths(args: &Value, cwd: &Path) -> Vec<PathBuf> {
     let Some(arr) = args.get("edits").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let top_path = arg_opt_str(args, "path");
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in arr {
-        if let Some(p) = item.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(p) = item.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()).or(top_path) {
             let resolved = resolve(cwd, p);
             if seen.insert(path_dedup_key(&resolved)) {
                 out.push(resolved);
@@ -2380,6 +2497,11 @@ fn parse_structured_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                     idx += 1;
                     continue;
                 }
+                if l.starts_with("\\ ") {
+                    // "\ No newline at end of file": preserve the file's own trailing newline state.
+                    idx += 1;
+                    continue;
+                }
                 let pline = if let Some(s) = l.strip_prefix(' ') {
                     PatchLine::Context(s.to_string())
                 } else if let Some(s) = l.strip_prefix('-') {
@@ -2508,6 +2630,11 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
             }
         }
         let mut search_from = cursor.min(file_lines.len());
+        if let Some(line) = hunk.line {
+            if line.saturating_sub(1) < search_from {
+                search_from = 0;
+            }
+        }
         let mut anchor_pos: Option<usize> = None;
         if !hunk.anchor.is_empty() {
             let find_anchor_hits = |start: usize, exact: bool| -> Vec<usize> {
@@ -2531,15 +2658,18 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
                 hits = find_anchor_hits(0, false);
             }
             if hits.is_empty() {
-                let current_text = file_lines.join("\n");
-                let hint = closest_match_hint(&current_text, &hunk.anchor).unwrap_or_default();
-                return Err(format!(
-                    "{shown_path} (hunk #{}): patch anchor `{}` was not found in the file.{hint}",
-                    h_idx + 1,
-                    hunk.anchor
-                ));
-            }
-            if old_lines.is_empty() && hits.len() > 1 {
+                // When a standard `@@ -line,count +line,count @@ context` header also provides
+                // context lines, treat an outdated trailing anchor label as a soft hint.
+                if hunk.line.is_none() || old_lines.is_empty() {
+                    let current_text = file_lines.join("\n");
+                    let hint = closest_match_hint(&current_text, &hunk.anchor).unwrap_or_default();
+                    return Err(format!(
+                        "{shown_path} (hunk #{}): patch anchor `{}` was not found in the file.{hint}",
+                        h_idx + 1,
+                        hunk.anchor
+                    ));
+                }
+            } else if old_lines.is_empty() && hits.len() > 1 {
                 let lnos = hits.iter().take(6).map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ");
                 return Err(format!(
                     "{shown_path} (hunk #{}): patch anchor `{}` matched {} places in the file (lines {lnos}) — include surrounding context lines or a more specific anchor.",
@@ -2547,9 +2677,10 @@ fn apply_patch_hunks(original: &str, hunks: &[PatchHunk], shown_path: &str) -> R
                     hunk.anchor,
                     hits.len()
                 ));
+            } else {
+                anchor_pos = Some(hits[0]);
+                search_from = hits[0];
             }
-            anchor_pos = Some(hits[0]);
-            search_from = hits[0];
         }
         if old_lines.is_empty() {
             let insert_at = if hunk.eof {
@@ -2654,6 +2785,8 @@ struct StagedPatch {
     /// Each file to write, with the encoding its text came in (a moved file keeps its own).
     writes: Vec<(PathBuf, String, crate::textenc::Encoding)>,
     deletes: Vec<PathBuf>,
+    /// Case-only renames on case-insensitive filesystems (e.g. `Foo.rs` -> `foo.rs` on Windows).
+    case_renames: Vec<(PathBuf, PathBuf)>,
     all_paths: Vec<PathBuf>,
     summary: String,
     preview_diff: String,
@@ -2669,6 +2802,7 @@ fn stage_apply_patch(args: &Value, cwd: &Path) -> Result<StagedPatch, String> {
     let mut order: Vec<String> = Vec::new();
     let mut preview_parts: Vec<String> = Vec::new();
     let mut report_items: Vec<String> = Vec::new();
+    let mut case_renames: Vec<(PathBuf, PathBuf)> = Vec::new();
     let (mut n_add, mut n_upd, mut n_mov, mut n_del) = (0usize, 0usize, 0usize, 0usize);
 
     let ensure_loaded = |vfs: &mut std::collections::HashMap<String, (PathBuf, Option<String>, Option<String>)>,
@@ -2756,6 +2890,10 @@ fn stage_apply_patch(args: &Value, cwd: &Path) -> Result<StagedPatch, String> {
                         if let Some(enc) = src_enc {
                             encs.borrow_mut().insert(dst_key.clone(), enc);
                         }
+                    } else if src != dst {
+                        // Case-only rename on Windows/case-insensitive filesystems.
+                        case_renames.push((vfs[&src_key].0.clone(), dst.clone()));
+                        vfs.get_mut(&src_key).unwrap().0 = dst.clone();
                     }
                     vfs.get_mut(&dst_key).unwrap().2 = Some(updated.clone());
                     let header = format!("{shown_src} -> {shown_dst}");
@@ -2806,6 +2944,7 @@ fn stage_apply_patch(args: &Value, cwd: &Path) -> Result<StagedPatch, String> {
     Ok(StagedPatch {
         writes,
         deletes,
+        case_renames,
         all_paths,
         summary,
         preview_diff: preview_parts.join("\n"),
@@ -2882,8 +3021,13 @@ pub fn apply_patch_raw_paths(args: &Value) -> Vec<(String, bool)> {
 }
 
 fn apply_patch(args: &Value, ctx: &ToolContext) -> Result<String, String> {
-    let before = snapshot(apply_patch_paths(args, &ctx.cwd).0)?;
     let staged = stage_apply_patch(args, &ctx.cwd)?;
+    let mut snap_paths = apply_patch_paths(args, &ctx.cwd).0;
+    for (src, dst) in &staged.case_renames {
+        snap_paths.push(src.clone());
+        snap_paths.push(dst.clone());
+    }
+    let before = snapshot(snap_paths)?;
     let mut next = before.clone();
     for (p, content, enc) in &staged.writes {
         let bytes = crate::textenc::encode(content, *enc).map_err(|why| format!("{}: {why}", display_path(&ctx.cwd, p)))?;
@@ -2891,6 +3035,17 @@ fn apply_patch(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     }
     for p in &staged.deletes {
         next.insert(p.clone(), None);
+    }
+    // Perform two-step temp renames for case-only moves so Windows/macOS filesystems update casing.
+    for (src, dst) in &staged.case_renames {
+        if src.exists() && src != dst {
+            let tmp = src.with_file_name(format!(".lscode-rename-{}.tmp", uuid::Uuid::new_v4().simple()));
+            std::fs::rename(src, &tmp).map_err(|e| format!("Could not rename {}: {}", display_path(&ctx.cwd, src), io_reason(&e)))?;
+            if let Err(e) = std::fs::rename(&tmp, dst) {
+                let _ = std::fs::rename(&tmp, src);
+                return Err(format!("Could not rename to {}: {}", display_path(&ctx.cwd, dst), io_reason(&e)));
+            }
+        }
     }
     commit(&before, &next)?;
     Ok(format!("Applied patch ({} operation{}): {}.", staged.report_items.len(), if staged.report_items.len() == 1 { "" } else { "s" }, staged.report_items.join(", ")))
@@ -3005,7 +3160,7 @@ fn list_dir_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter
 
 fn walk_builder(root: &Path, allowed: Option<ReadFilter>) -> WalkBuilder {
     let mut b = WalkBuilder::new(root);
-    b.require_git(allowed.is_none()).hidden(false).filter_entry(move |e| {
+    b.require_git(false).hidden(false).filter_entry(move |e| {
         if allowed.as_ref().is_some_and(|accept| !accept(e.path())) {
             return false;
         }
@@ -3015,7 +3170,7 @@ fn walk_builder(root: &Path, allowed: Option<ReadFilter>) -> WalkBuilder {
         let name = e.file_name().to_string_lossy();
         !matches!(
             name.as_ref(),
-            ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | ".next" | ".nuxt" | ".turbo" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+            ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | ".next" | ".nuxt" | ".turbo" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | "dist" | "build" | "coverage" | ".cache"
         )
     });
     b
@@ -3130,13 +3285,87 @@ fn grep(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     grep_filtered(args, ctx, None)
 }
 
+/// Splits comma-separated glob specs while preserving `{a,b}` brace groups, supporting `!negated` patterns.
+struct GrepGlobFilter {
+    include: Option<(globset::GlobSet, bool)>,
+    exclude: Option<(globset::GlobSet, bool)>,
+}
+
+impl GrepGlobFilter {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let mut brace_depth = 0usize;
+        for ch in raw.chars() {
+            match ch {
+                '{' => { brace_depth += 1; cur.push(ch); }
+                '}' => { brace_depth = brace_depth.saturating_sub(1); cur.push(ch); }
+                ',' if brace_depth == 0 => {
+                    let t = cur.trim();
+                    if !t.is_empty() { parts.push(t.to_string()); }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        let t = cur.trim();
+        if !t.is_empty() { parts.push(t.to_string()); }
+        let mut inc_b = GlobSetBuilder::new();
+        let mut exc_b = GlobSetBuilder::new();
+        let (mut has_inc, mut inc_slash, mut has_exc, mut exc_slash) = (false, false, false, false);
+        for p in parts {
+            if let Some(neg) = p.strip_prefix('!') {
+                let neg = neg.trim();
+                if neg.is_empty() { continue; }
+                exc_b.add(Glob::new(neg).map_err(|e| format!("That glob is not valid: {e}"))?);
+                has_exc = true;
+                exc_slash |= neg.contains('/');
+            } else {
+                inc_b.add(Glob::new(&p).map_err(|e| format!("That glob is not valid: {e}"))?);
+                has_inc = true;
+                inc_slash |= p.contains('/');
+            }
+        }
+        Ok(Self {
+            include: if has_inc { Some((inc_b.build().map_err(|e| e.to_string())?, inc_slash)) } else { None },
+            exclude: if has_exc { Some((exc_b.build().map_err(|e| e.to_string())?, exc_slash)) } else { None },
+        })
+    }
+
+    fn matches(&self, rel: &str, fname: &std::ffi::OsStr) -> bool {
+        if let Some((ref exc, has_slash)) = self.exclude {
+            if exc.is_match(rel) || (!has_slash && exc.is_match(fname)) {
+                return false;
+            }
+        }
+        if let Some((ref inc, has_slash)) = self.include {
+            return inc.is_match(rel) || (!has_slash && inc.is_match(fname));
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrepMode {
+    Content,
+    FilesWithMatches,
+    Count,
+}
+
 fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -> Result<String, String> {
     // Redact before adding "path:line:" prefixes, which would obscure assignment
     // patterns such as API_KEY=... from the usual tool-output guard.
     let scoped = allowed.is_some();
     let raw_pattern = arg_str(args, "pattern")?;
     let literal = args.get("literal").and_then(Value::as_bool).unwrap_or(false);
+    let multiline = args.get("multiline").and_then(Value::as_bool).unwrap_or(false);
     let files_only = args.get("files_only").and_then(Value::as_bool).unwrap_or(false);
+    let mode = match arg_opt_str(args, "output_mode").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("files_with_matches" | "files") => GrepMode::FilesWithMatches,
+        Some("count") => GrepMode::Count,
+        _ if files_only => GrepMode::FilesWithMatches,
+        _ => GrepMode::Content,
+    };
     let context_lines = (arg_u64(args, "context_lines").unwrap_or(0) as usize).min(10);
     let mut pattern_owned = if literal { regex::escape(raw_pattern) } else { raw_pattern.to_string() };
     let root = resolve_dir(&ctx.cwd, arg_opt_str(args, "path").unwrap_or("."));
@@ -3144,11 +3373,19 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
         return Err(format!("Could not search {}: it does not exist.", display_path(&ctx.cwd, &root)));
     }
     let ci = args.get("case_insensitive").and_then(Value::as_bool).unwrap_or(false);
+    let build_re = |pat: &str| {
+        let mut b = regex::RegexBuilder::new(pat);
+        b.case_insensitive(ci);
+        if multiline {
+            b.multi_line(true).dot_matches_new_line(true);
+        }
+        b.build()
+    };
     // A pattern that is not a regular expression is nearly always a piece of code looked for as it
     // is (`foo(`, `a[0]`, `x++`). It is searched for as plain text, and the answer says so, instead
     // of costing a round trip to learn about escaping.
     let mut note = String::new();
-    let re = match regex::RegexBuilder::new(&pattern_owned).case_insensitive(ci).build() {
+    let re = match build_re(&pattern_owned) {
         Ok(re) => re,
         Err(e) => {
             if literal {
@@ -3156,111 +3393,196 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
             }
             pattern_owned = regex::escape(raw_pattern);
             note = "(The pattern is not a valid regular expression, so it was searched for as plain text.)\n".to_string();
-            regex::RegexBuilder::new(&pattern_owned).case_insensitive(ci).build().map_err(|e| format!("That regular expression is not valid: {e}"))?
+            build_re(&pattern_owned).map_err(|e| format!("That regular expression is not valid: {e}"))?
         }
     };
     let re = Arc::new(re);
     let pattern = pattern_owned.as_str();
     let pattern_ascii = pattern.is_ascii();
     // Whole-file bytes regex uses SIMD literal prefiltering so non-matching files short-circuit in microseconds.
-    // Enable multi_line + crlf so line anchors (`^` / `$`) match every line on both Unix and Windows files!
-    let bytes_re = Arc::new(regex::bytes::RegexBuilder::new(pattern).case_insensitive(ci).multi_line(true).crlf(true).build().ok());
+    let mut bytes_rb = regex::bytes::RegexBuilder::new(pattern);
+    bytes_rb.case_insensitive(ci).multi_line(true).crlf(true);
+    if multiline {
+        bytes_rb.dot_matches_new_line(true);
+    }
+    let bytes_re = Arc::new(bytes_rb.build().ok());
     let filter = match arg_opt_str(args, "glob") {
-        Some(g) => {
-            let mut b = GlobSetBuilder::new();
-            b.add(Glob::new(g).map_err(|e| format!("That glob is not valid: {e}"))?);
-            Some(Arc::new((b.build().map_err(|e| e.to_string())?, g.contains('/'))))
-        }
+        Some(g) => Some(Arc::new(GrepGlobFilter::parse(g)?)),
         None => None,
     };
     let max = (arg_u64(args, "max_results").unwrap_or(100) as usize).clamp(1, 1000);
-    // Fast-path single-file grep without spinning up a WalkBuilder threadpool, and match slash globs against display_path.
+
+    // Helper: extract matches for one file into `(matched_count, rendered_lines)`.
+    let match_in_text = |shown: &str, text: &str, per_file_cap: usize| -> (usize, Vec<(String, bool)>) {
+        if multiline {
+            let mut matched_lines: Vec<usize> = Vec::new();
+            let mut count = 0usize;
+            for m in re.find_iter(text) {
+                count += 1;
+                let line_idx = text[..m.start()].bytes().filter(|&b| b == b'\n').count();
+                if matched_lines.last().copied() != Some(line_idx) && matched_lines.len() <= per_file_cap {
+                    matched_lines.push(line_idx);
+                }
+                if mode == GrepMode::FilesWithMatches {
+                    return (1, vec![(shown.to_string(), true)]);
+                }
+                if mode == GrepMode::Content && matched_lines.len() > per_file_cap {
+                    break;
+                }
+            }
+            if count == 0 {
+                return (0, Vec::new());
+            }
+            if mode == GrepMode::Count {
+                return (1, vec![(format!("{shown}:{count}"), true)]);
+            }
+            matched_lines.truncate(per_file_cap);
+            let all_lines: Vec<&str> = text.lines().collect();
+            let matched_set: std::collections::HashSet<usize> = matched_lines.iter().copied().collect();
+            let mut out = Vec::new();
+            let mut emitted_until: Option<usize> = None;
+            for &mi in &matched_lines {
+                let lo = mi.saturating_sub(context_lines);
+                let hi = (mi + context_lines).min(all_lines.len().saturating_sub(1));
+                let start = match emitted_until {
+                    Some(prev) if lo <= prev + 1 => prev + 1,
+                    _ => {
+                        if emitted_until.is_some() && context_lines > 0 {
+                            out.push(("--".to_string(), false));
+                        }
+                        lo
+                    }
+                };
+                for idx in start..=hi {
+                    let is_m = matched_set.contains(&idx);
+                    let sep = if is_m { ':' } else { '-' };
+                    out.push((format!("{shown}:{}{sep} {}", idx + 1, clip(all_lines[idx].trim_end(), 300)), is_m));
+                }
+                emitted_until = Some(hi);
+            }
+            return (matched_lines.len(), out);
+        }
+        match mode {
+            GrepMode::FilesWithMatches => {
+                if text.lines().any(|line| re.is_match(line)) {
+                    (1, vec![(shown.to_string(), true)])
+                } else {
+                    (0, Vec::new())
+                }
+            }
+            GrepMode::Count => {
+                let c = text.lines().filter(|line| re.is_match(line)).count();
+                if c > 0 { (1, vec![(format!("{shown}:{c}"), true)]) } else { (0, Vec::new()) }
+            }
+            GrepMode::Content if context_lines == 0 => {
+                let mut hits = Vec::new();
+                for (i, line) in text.lines().enumerate() {
+                    if re.is_match(line) {
+                        hits.push((format!("{shown}:{}: {}", i + 1, clip(line.trim_end(), 300)), true));
+                        if hits.len() >= per_file_cap {
+                            break;
+                        }
+                    }
+                }
+                let n = hits.len();
+                (n, hits)
+            }
+            GrepMode::Content => {
+                let all_lines: Vec<&str> = text.lines().collect();
+                let mut matched_idx = Vec::new();
+                for (i, line) in all_lines.iter().enumerate() {
+                    if re.is_match(line) {
+                        matched_idx.push(i);
+                        if matched_idx.len() >= per_file_cap {
+                            break;
+                        }
+                    }
+                }
+                if matched_idx.is_empty() {
+                    return (0, Vec::new());
+                }
+                let matched_set: std::collections::HashSet<usize> = matched_idx.iter().copied().collect();
+                let mut hits = Vec::new();
+                let mut emitted_until: Option<usize> = None;
+                for &mi in &matched_idx {
+                    let lo = mi.saturating_sub(context_lines);
+                    let hi = (mi + context_lines).min(all_lines.len().saturating_sub(1));
+                    let start = match emitted_until {
+                        Some(prev) if lo <= prev + 1 => prev + 1,
+                        _ => {
+                            if emitted_until.is_some() {
+                                hits.push(("--".to_string(), false));
+                            }
+                            lo
+                        }
+                    };
+                    for idx in start..=hi {
+                        let is_m = matched_set.contains(&idx);
+                        let sep = if is_m { ':' } else { '-' };
+                        hits.push((format!("{shown}:{}{sep} {}", idx + 1, clip(all_lines[idx].trim_end(), 300)), is_m));
+                    }
+                    emitted_until = Some(hi);
+                }
+                (matched_idx.len(), hits)
+            }
+        }
+    };
+
+    // Fast-path single-file grep without spinning up a WalkBuilder threadpool.
     if root.is_file() {
         if is_binary_ext(&root) {
             return Ok("No matches.".to_string());
         }
         let shown = display_path(&ctx.cwd, &root);
         if let Some(f) = &filter {
-            let (set, has_slash) = f.as_ref();
             let fname = root.file_name().unwrap_or_default();
-            if !(set.is_match(&shown) || (!*has_slash && set.is_match(fname))) {
+            if !f.matches(&shown, fname) {
                 return Ok("No matches.".to_string());
             }
         }
-        // A file named outright is searched whatever its size: a large one line by line.
-        if std::fs::metadata(&root).map(|m| m.len() > MAX_GREP_WHOLE_FILE).unwrap_or(false) {
-            return grep_large_file(&root, &shown, &re, max, files_only, scoped, &ctx.cancel).map(|out| format!("{note}{out}"));
+        if !multiline && std::fs::metadata(&root).map(|m| m.len() > MAX_GREP_WHOLE_FILE).unwrap_or(false) {
+            return grep_large_file(&root, &shown, &re, max, mode, context_lines, scoped, &ctx.cancel).map(|out| format!("{note}{out}"));
         }
         let Ok(bytes) = std::fs::read(&root) else { return Ok("No matches.".to_string()) };
         let Some(text) = search_text(&bytes, bytes_re.as_ref().as_ref(), pattern_ascii) else {
             return Ok("No matches.".to_string());
         };
         let text = if scoped { std::borrow::Cow::Owned(crate::secrets::redact(&text).0) } else { text };
-        if files_only {
-            return Ok(if text.lines().any(|line| re.is_match(line)) { format!("{note}{shown}") } else { "No matches.".to_string() });
-        }
-        let all_lines: Vec<&str> = text.lines().collect();
-        let mut matched_idx = Vec::new();
-        for (i, line) in all_lines.iter().enumerate() {
-            if re.is_match(line) {
-                matched_idx.push(i);
-                if matched_idx.len() > max {
-                    break;
-                }
-            }
-        }
-        if matched_idx.is_empty() {
+        let (_, hits) = match_in_text(&shown, &text, max + 1);
+        if hits.is_empty() {
             return Ok("No matches.".to_string());
         }
-        let more_count = matched_idx.len() > max;
-        matched_idx.truncate(max);
-        let matched_set: std::collections::HashSet<usize> = matched_idx.iter().copied().collect();
         let mut out_lines = Vec::new();
         let mut total_chars = 0usize;
-        let mut truncated = more_count;
-        let mut emitted_until: Option<usize> = None;
-        for &mi in &matched_idx {
-            let lo = mi.saturating_sub(context_lines);
-            let hi = (mi + context_lines).min(all_lines.len().saturating_sub(1));
-            let start = match emitted_until {
-                Some(prev) if lo <= prev + 1 => prev + 1,
-                _ => {
-                    if emitted_until.is_some() {
-                        out_lines.push("--".to_string());
-                    }
-                    lo
-                }
-            };
-            for idx in start..=hi {
-                let sep = if matched_set.contains(&idx) { ':' } else { '-' };
-                let row = format!("{shown}:{}{sep} {}", idx + 1, clip(all_lines[idx].trim_end(), 300));
-                if !out_lines.is_empty() && total_chars + row.len() > MAX_GREP_CHARS {
-                    truncated = true;
-                    break;
-                }
-                total_chars += row.len() + 1;
-                out_lines.push(row);
-            }
-            if truncated {
+        let mut match_seen = 0usize;
+        let mut truncated = false;
+        for (row, is_m) in hits {
+            if (is_m && match_seen >= max) || (!out_lines.is_empty() && total_chars + row.len() > MAX_GREP_CHARS) {
+                truncated = true;
                 break;
             }
-            emitted_until = Some(hi);
+            if is_m { match_seen += 1; }
+            total_chars += row.len() + 1;
+            out_lines.push(row);
         }
         let mut text_out = out_lines.join("\n");
         if truncated {
-            text_out.push_str(&format!("\n... (showing first {} matches; narrow the pattern or path)", matched_idx.len()));
+            text_out.push_str(&format!("\n... (showing first {match_seen} matches; narrow the pattern or path)"));
         }
         return Ok(format!("{note}{text_out}"));
     }
-    // (each file's output lines, total chars, actual match count, truncated)
-    let state = Arc::new(Mutex::new((Vec::<(String, Vec<String>)>::new(), 0usize, 0usize, false)));
+
+    // Collect a bounded pre-sort candidate pool across threads with a per-file hit cap so one
+    // noisy file or tests/ worker never starves higher-priority `src/` files before sorting!
+    let pool_cap = (max.saturating_mul(8)).clamp(800, 4000);
+    let per_file_cap = if mode == GrepMode::Content { (max / 4).clamp(15, 100) } else { 1 };
+    let state = Arc::new(Mutex::new((Vec::<(String, Vec<(String, bool)>)>::new(), 0usize, false)));
     let skipped_large = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let cwd = ctx.cwd.clone();
     let cancel = ctx.cancel.clone();
     walk_builder(&root, allowed).build_parallel().run(|| {
-        let re = re.clone();
         let bytes_re = bytes_re.clone();
         let filter = filter.clone();
         let state = state.clone();
@@ -3287,9 +3609,8 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
                 return WalkState::Continue;
             }
             if let Some(f) = &filter {
-                let (set, has_slash) = f.as_ref();
                 let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-                if !(set.is_match(&rel) || (!*has_slash && set.is_match(entry.file_name()))) {
+                if !f.matches(&rel, entry.file_name()) {
                     return WalkState::Continue;
                 }
             }
@@ -3302,85 +3623,19 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
                 return WalkState::Continue;
             };
             let text = if scoped { std::borrow::Cow::Owned(crate::secrets::redact(&text).0) } else { text };
-            let mut shown: Option<String> = None;
-            let mut file_hits: Vec<(String, bool)> = Vec::new();
-            if files_only {
-                if text.lines().any(|line| re.is_match(line)) {
-                    file_hits.push((display_path(&cwd, path), true));
-                }
-            } else if context_lines == 0 {
-                for (i, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        let s = shown.get_or_insert_with(|| display_path(&cwd, path));
-                        file_hits.push((format!("{s}:{}: {}", i + 1, clip(line.trim_end(), 300)), true));
-                        if file_hits.len() > max {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let all_lines: Vec<&str> = text.lines().collect();
-                let mut matched_idx = Vec::new();
-                for (i, line) in all_lines.iter().enumerate() {
-                    if re.is_match(line) {
-                        matched_idx.push(i);
-                        if matched_idx.len() > max {
-                            break;
-                        }
-                    }
-                }
-                if !matched_idx.is_empty() {
-                    let matched_set: std::collections::HashSet<usize> = matched_idx.iter().copied().collect();
-                    let s = display_path(&cwd, path);
-                    let mut emitted_until: Option<usize> = None;
-                    for &mi in &matched_idx {
-                        let lo = mi.saturating_sub(context_lines);
-                        let hi = (mi + context_lines).min(all_lines.len().saturating_sub(1));
-                        let start = match emitted_until {
-                            Some(prev) if lo <= prev + 1 => prev + 1,
-                            _ => {
-                                if emitted_until.is_some() {
-                                    file_hits.push(("--".to_string(), false));
-                                }
-                                lo
-                            }
-                        };
-                        for idx in start..=hi {
-                            let is_match = matched_set.contains(&idx);
-                            let sep = if is_match { ':' } else { '-' };
-                            file_hits.push((format!("{s}:{}{sep} {}", idx + 1, clip(all_lines[idx].trim_end(), 300)), is_match));
-                        }
-                        emitted_until = Some(hi);
-                    }
-                }
-            }
+            let shown = display_path(&cwd, path);
+            let (mcount, file_hits) = match_in_text(&shown, &text, per_file_cap);
             if !file_hits.is_empty() {
                 let mut guard = state.lock().unwrap();
-                if guard.2 >= max {
-                    guard.3 = true;
+                if guard.1 >= pool_cap {
+                    guard.2 = true;
                     stop.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
                 }
-                // One file's lines stay together, so the files can be put in order at the end.
-                let key = display_path(&cwd, path);
-                let mut kept: Vec<String> = Vec::with_capacity(file_hits.len());
-                let mut full = false;
-                for (hit, is_match) in file_hits {
-                    if (is_match && guard.2 >= max) || (guard.1 > 0 && guard.1 + hit.len() > MAX_GREP_CHARS) {
-                        full = true;
-                        break;
-                    }
-                    guard.1 += hit.len() + 1;
-                    if is_match {
-                        guard.2 += 1;
-                    }
-                    kept.push(hit);
-                }
-                if !kept.is_empty() {
-                    guard.0.push((key, kept));
-                }
-                if full {
-                    guard.3 = true;
+                guard.1 += mcount.max(1);
+                guard.0.push((shown, file_hits));
+                if guard.1 >= pool_cap {
+                    guard.2 = true;
                     stop.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
                 }
@@ -3391,10 +3646,9 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
     if cancelled.load(Ordering::Relaxed) || ctx.cancel.is_cancelled() {
         return Err("Stopped.".to_string());
     }
-    let (mut groups, _, match_count, more) = Arc::try_unwrap(state).unwrap_or_else(|a| Mutex::new(a.lock().unwrap().clone())).into_inner().unwrap();
+    let (mut groups, _, pool_capped) = Arc::try_unwrap(state).unwrap_or_else(|a| Mutex::new(a.lock().unwrap().clone())).into_inner().unwrap();
     let skipped = skipped_large.load(Ordering::Relaxed);
     if groups.is_empty() {
-        // Said only here, where a file left out could be the one that was looked for.
         let skipped_note = match skipped {
             0 => String::new(),
             1 => "\n(1 file over 5 MB was not searched. Name it in `path` to search it.)".to_string(),
@@ -3402,10 +3656,27 @@ fn grep_filtered(args: &Value, ctx: &ToolContext, allowed: Option<ReadFilter>) -
         };
         return Ok(format!("{note}No matches.{skipped_note}"));
     }
-    // The files are walked by several threads at once, in no fixed order. Sorted, the same search
-    // gives the same answer every time, with source files before tests and generated files.
+    // Sort deterministically by `(path_priority, path)` BEFORE applying `max` and `MAX_GREP_CHARS`,
+    // so `src/` files always win over `tests/` / generated files regardless of thread scheduling.
     groups.sort_by(|a, b| path_priority(&a.0).cmp(&path_priority(&b.0)).then_with(|| a.0.cmp(&b.0)));
-    let mut s = groups.into_iter().flat_map(|(_, lines)| lines).collect::<Vec<_>>().join("\n");
+    let mut final_lines: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut match_count = 0usize;
+    let mut more = pool_capped;
+    'outer: for (_, file_hits) in groups {
+        for (hit, is_match) in file_hits {
+            if (is_match && match_count >= max) || (total_chars > 0 && total_chars + hit.len() > MAX_GREP_CHARS) {
+                more = true;
+                break 'outer;
+            }
+            total_chars += hit.len() + 1;
+            if is_match {
+                match_count += 1;
+            }
+            final_lines.push(hit);
+        }
+    }
+    let mut s = final_lines.join("\n");
     if more {
         s.push_str(&format!("\n... stopped at {match_count} matches. Narrow the search or pass a path/glob."));
     }
@@ -3440,13 +3711,25 @@ fn search_text<'a>(bytes: &'a [u8], bytes_re: Option<&regex::bytes::Regex>, patt
     }
 }
 
-/// Searches one large file line by line, without loading it.
-fn grep_large_file(path: &Path, shown: &str, re: &regex::Regex, max: usize, files_only: bool, scoped: bool, cancel: &CancellationToken) -> Result<String, String> {
+/// Searches one large file line by line, without loading it, supporting context lines and count mode.
+fn grep_large_file(
+    path: &Path,
+    shown: &str,
+    re: &regex::Regex,
+    max: usize,
+    mode: GrepMode,
+    context_lines: usize,
+    scoped: bool,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Could not read {}: {}", path.display(), io_reason(&e)))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut out: Vec<String> = Vec::new();
-    let (mut line_no, mut chars, mut more) = (0usize, 0usize, false);
+    let mut before_buf: std::collections::VecDeque<(usize, String)> = std::collections::VecDeque::with_capacity(context_lines + 1);
+    let (mut line_no, mut chars, mut matches, mut more) = (0usize, 0usize, 0usize, false);
+    let mut after_rem = 0usize;
+    let mut last_emitted = 0usize;
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf).map_err(|e| format!("Could not read {}: {}", path.display(), io_reason(&e)))?;
@@ -3462,28 +3745,80 @@ fn grep_large_file(path: &Path, shown: &str, re: &regex::Regex, max: usize, file
         }
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim_end_matches(['\n', '\r']);
-        if !re.is_match(line) {
-            continue;
+        let is_match = re.is_match(line);
+        if is_match {
+            matches += 1;
+            if mode == GrepMode::FilesWithMatches {
+                return Ok(shown.to_string());
+            }
+            if mode == GrepMode::Count {
+                continue;
+            }
+            if matches > max {
+                more = true;
+                break;
+            }
+            if context_lines > 0 && last_emitted > 0 {
+                let first_ctx = before_buf.front().map(|(ln, _)| *ln).unwrap_or(line_no);
+                if first_ctx > last_emitted + 1 {
+                    out.push("--".to_string());
+                }
+            }
+            while let Some((bln, bline)) = before_buf.pop_front() {
+                if bln > last_emitted {
+                    let row = format!("{shown}:{bln}- {}", clip(&bline, 300));
+                    if !out.is_empty() && chars + row.len() > MAX_GREP_CHARS {
+                        more = true;
+                        break;
+                    }
+                    chars += row.len() + 1;
+                    out.push(row);
+                    last_emitted = bln;
+                }
+            }
+            if more {
+                break;
+            }
+            let safe_line = if scoped { Cow::Owned(crate::secrets::redact(line).0) } else { Cow::Borrowed(line) };
+            let row = format!("{shown}:{line_no}: {}", clip(safe_line.trim_end(), 300));
+            if !out.is_empty() && chars + row.len() > MAX_GREP_CHARS {
+                more = true;
+                break;
+            }
+            chars += row.len() + 1;
+            out.push(row);
+            last_emitted = line_no;
+            after_rem = context_lines;
+        } else if mode == GrepMode::Content {
+            if after_rem > 0 {
+                let safe_line = if scoped { Cow::Owned(crate::secrets::redact(line).0) } else { Cow::Borrowed(line) };
+                let row = format!("{shown}:{line_no}- {}", clip(safe_line.trim_end(), 300));
+                if !out.is_empty() && chars + row.len() > MAX_GREP_CHARS {
+                    more = true;
+                    break;
+                }
+                chars += row.len() + 1;
+                out.push(row);
+                last_emitted = line_no;
+                after_rem -= 1;
+            } else if context_lines > 0 {
+                if before_buf.len() >= context_lines {
+                    before_buf.pop_front();
+                }
+                let safe_line = if scoped { crate::secrets::redact(line).0 } else { line.to_string() };
+                before_buf.push_back((line_no, safe_line));
+            }
         }
-        if files_only {
-            return Ok(shown.to_string());
-        }
-        let line = if scoped { Cow::Owned(crate::secrets::redact(line).0) } else { Cow::Borrowed(line) };
-        let row = format!("{shown}:{line_no}: {}", clip(line.trim_end(), 300));
-        if out.len() >= max || (!out.is_empty() && chars + row.len() > MAX_GREP_CHARS) {
-            more = true;
-            break;
-        }
-        chars += row.len() + 1;
-        out.push(row);
+    }
+    if mode == GrepMode::Count {
+        return Ok(if matches == 0 { "No matches.".to_string() } else { format!("{shown}:{matches}") });
     }
     if out.is_empty() {
         return Ok("No matches.".to_string());
     }
-    let shown_count = out.len();
     let mut text = out.join("\n");
     if more {
-        text.push_str(&format!("\n... (showing first {shown_count} matches; narrow the pattern)"));
+        text.push_str(&format!("\n... (showing first {} matches; narrow the pattern)", matches.min(max)));
     }
     Ok(text)
 }
@@ -3496,8 +3831,13 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         let mut c = tokio::process::Command::new("powershell.exe"); c.quiet();
         // PowerShell's own web commands ignore the proxy environment, so they are pointed at the proxy directly.
         let ps_proxy = proxy.as_deref().map(powershell_proxy).unwrap_or_default();
-        // Without both encoding lines, Windows PowerShell answers or pipes in the legacy code page and UTF-8 text arrives garbled.
-        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {ps_proxy}{command}")]);
+        // Preserve exact native `$LASTEXITCODE` across `;`-chained commands and prevent cmdlets from
+        // mangling exit codes (e.g. cargo 101 -> 1) or swallowing a failed native exit code.
+        // The leading newline before `$__ls_ok` guarantees trailing `# comments` in `command` never eat the trailer.
+        let script = format!(
+            "$global:LASTEXITCODE = 0; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {ps_proxy}{command}\n$__ls_ok = $?; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} elseif (-not $__ls_ok) {{ exit 1 }}"
+        );
+        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
         c
     } else {
         static HAS_BASH: OnceLock<bool> = OnceLock::new();
@@ -3507,6 +3847,19 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         c
     };
     cmd.current_dir(&ctx.cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // Safe non-interactive defaults (only when not already set in the user's environment) so git/pip/pagers
+    // never hang waiting for stdin in headless tool execution.
+    for (k, v) in [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_PAGER", "cat"),
+        ("PAGER", "cat"),
+        ("PIP_NO_INPUT", "1"),
+        ("DEBIAN_FRONTEND", "noninteractive"),
+    ] {
+        if std::env::var_os(k).is_none() {
+            cmd.env(k, v);
+        }
+    }
     // LS Code's own sign-in (as an automated run is given it) is not handed to the commands the AI
     // runs: text in a file or a pull request must not be able to talk it into printing or sending it.
     for name in ["LSCODE_TOKEN", "LSCODE_SETUP_CODE", crate::servers::ASKPASS_ENV] {
@@ -3522,6 +3875,9 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
             Some(p) => crate::settings::proxy_secrets(p).iter().fold(early, |t, secret| t.replace(secret.as_str(), "[proxy]")),
             None => early,
         };
+        if let Some(code) = ctx.jobs.nonzero_exit(id) {
+            return Err(format!("Background job {id} exited immediately with exit code {code}.\n{early}").trim_end().to_string());
+        }
         return Ok(format!("{SHELL_BACKGROUND_PREFIX}{id}. Read more of its output with shell_output, and stop it with shell_stop when the task no longer needs it.\n{early}"));
     }
     #[cfg(unix)]
@@ -3538,14 +3894,16 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         mut r: R,
         progress: Option<Arc<dyn Fn(String) + Send + Sync>>,
         last_emit: Arc<Mutex<std::time::Instant>>,
+        last_output_at: Arc<Mutex<std::time::Instant>>,
         drain_stop: CancellationToken,
     ) -> Vec<u8> {
         let mut head = Vec::new();
         let mut tail = Vec::new();
         let mut chunk = [0u8; 8192];
         let mut overflow = false;
-        let head_cap = MAX_SHELL_STREAM_BYTES * 2 / 3;
-        let tail_cap = MAX_SHELL_STREAM_BYTES / 3;
+        // Tail-heavy retention (1/3 head, 2/3 tail) keeps compiler errors, stack traces, and test summaries intact.
+        let head_cap = MAX_SHELL_STREAM_BYTES / 3;
+        let tail_cap = MAX_SHELL_STREAM_BYTES * 2 / 3;
         loop {
             let n = tokio::select! {
                 biased;
@@ -3555,6 +3913,9 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
                     Ok(n) => n,
                 },
             };
+            if let Ok(mut t) = last_output_at.lock() {
+                *t = std::time::Instant::now();
+            }
             if let Some(cb) = &progress {
                 let should_emit = last_emit
                     .lock()
@@ -3596,16 +3957,20 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
         }
         head
     }
-    let last_emit = Arc::new(Mutex::new(std::time::Instant::now() - Duration::from_secs(1)));
+    let started_at = std::time::Instant::now();
+    let last_emit = Arc::new(Mutex::new(started_at - Duration::from_secs(1)));
+    let last_output_at = Arc::new(Mutex::new(started_at));
     let drain_stop = CancellationToken::new();
     let p_out = ctx.progress.clone();
     let p_err = ctx.progress.clone();
     let le_out = last_emit.clone();
     let le_err = last_emit.clone();
+    let lo_out = last_output_at.clone();
+    let lo_err = last_output_at.clone();
     let ds_out = drain_stop.clone();
     let ds_err = drain_stop.clone();
-    let out_task = tokio::spawn(async move { read_bounded(stdout, p_out, le_out, ds_out).await });
-    let err_task = tokio::spawn(async move { read_bounded(stderr, p_err, le_err, ds_err).await });
+    let out_task = tokio::spawn(async move { read_bounded(stdout, p_out, le_out, lo_out, ds_out).await });
+    let err_task = tokio::spawn(async move { read_bounded(stderr, p_err, le_err, lo_err, ds_err).await });
 
     enum End {
         Done(std::io::Result<std::process::ExitStatus>),
@@ -3658,10 +4023,41 @@ async fn shell(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let text = ctx.jobs.output_preview(&text, MAX_OUTPUT_CHARS);
     match end {
         End::Cancelled => Err(format!("Stopped by the user.\n{text}").trim_end().to_string()),
-        End::TimedOut => Err(format!("The command was stopped after {} seconds without finishing.\n{text}", timeout.as_secs()).trim_end().to_string()),
+        End::TimedOut => {
+            let silent_secs = last_output_at.lock().map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let hint = if silent_secs >= 15 {
+                format!(" (no output for {silent_secs}s — process may be waiting for interactive input or hung; check non-interactive flags or use background: true)")
+            } else {
+                String::new()
+            };
+            Err(format!("The command was stopped after {} seconds without finishing.{hint}\n{text}", timeout.as_secs()).trim_end().to_string())
+        }
         End::Done(Err(e)) => Err(format!("The command could not be run: {e}")),
         End::Done(Ok(status)) if status.success() => Ok(if text.is_empty() { SHELL_NO_OUTPUT.to_string() } else { text }),
-        End::Done(Ok(status)) => Err(format!("Exit code {}.\n{text}", status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())).trim_end().to_string()),
+        End::Done(Ok(status)) => {
+            #[cfg(unix)]
+            let reason = {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(code) = status.code() {
+                    format!("Exit code {code}.")
+                } else if let Some(sig) = status.signal() {
+                    let name = match sig {
+                        6 => "SIGABRT",
+                        9 => "SIGKILL — possible OOM",
+                        11 => "SIGSEGV",
+                        13 => "SIGPIPE",
+                        15 => "SIGTERM",
+                        _ => "signal",
+                    };
+                    format!("Killed by signal {sig} ({name}).")
+                } else {
+                    "Exit code unknown.".to_string()
+                }
+            };
+            #[cfg(not(unix))]
+            let reason = format!("Exit code {}.", status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".into()));
+            Err(format!("{reason}\n{text}").trim_end().to_string())
+        }
     }
 }
 
@@ -3821,14 +4217,148 @@ async fn web_search(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     Ok(results.iter().enumerate().map(|(i, r)| format!("[{}] {}\n{}\n{}", i + 1, r.title, r.url, r.snippet)).collect::<Vec<_>>().join("\n\n"))
 }
 
+/// Blocks loopback, RFC1918 private, link-local, metadata, and non-HTTP(S) URLs for safe direct HTTP fallback.
+fn is_public_http_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http:// and https:// URLs are allowed.".to_string());
+    }
+    let host = url.host_str().ok_or("URL is missing a host.")?.to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") || host == "metadata.google.internal" {
+        return Err("Direct fetch blocked for local/private host.".to_string());
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if private {
+            return Err("Direct fetch blocked for private/loopback IP.".to_string());
+        }
+    }
+    Ok(url)
+}
+
+/// Converts HTML to readable text while preserving `<pre><code>` blocks and headings and stripping scripts/styles/nav.
+fn html_to_readable_text(html: &str) -> (String, String) {
+    static TITLE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap()
+    });
+    static STRIP_BLK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<script[^>]*>.*?</script>|<style[^>]*>.*?</style>|<noscript[^>]*>.*?</noscript>|<svg[^>]*>.*?</svg>|<nav[^>]*>.*?</nav>|<footer[^>]*>.*?</footer>").unwrap()
+    });
+    static PRE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<pre[^>]*>(.*?)</pre>").unwrap()
+    });
+    static TAG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<(/?)(h[1-6]|p|div|li|tr|br|hr|section|article|blockquote)[^>]*>|<[^>]+>").unwrap()
+    });
+    let decode_entities = |s: &str| {
+        s.replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+    };
+    let title = TITLE_RE
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| decode_entities(m.as_str()).split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let stripped = STRIP_BLK_RE.replace_all(html, "\n");
+    let with_fences = PRE_RE.replace_all(&stripped, |caps: &regex::Captures| {
+        let inner = TAG_RE.replace_all(&caps[1], "");
+        format!("\n```\n{}\n```\n", decode_entities(inner.trim()))
+    });
+    let plain = TAG_RE.replace_all(&with_fences, |caps: &regex::Captures| {
+        if caps.get(2).is_some() { "\n" } else { "" }
+    });
+    (title, decode_entities(&plain))
+}
+
+async fn direct_web_fetch(url: &str, client: &reqwest::Client) -> Result<crate::api::WebPage, String> {
+    let parsed = is_public_http_url(url)?;
+    // Verify resolved DNS addresses before connecting to prevent DNS-rebinding SSRF.
+    if let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) {
+        if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+            for addr in addrs {
+                let ip = addr.ip();
+                let private = match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified(),
+                    std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+                };
+                if private {
+                    return Err("Direct fetch blocked: host resolved to a private IP address.".to_string());
+                }
+            }
+        }
+    }
+    let res = client
+        .get(parsed.as_str())
+        .header("User-Agent", format!("LSCode/{}", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "text/markdown, text/plain, application/json, text/html;q=0.9, */*;q=0.5")
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| format!("Direct fetch failed: {e}"))?;
+    let final_url = res.url().to_string();
+    let status = res.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {} fetching {final_url}.", status.as_u16()));
+    }
+    let ctype = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ctype.contains("application/pdf") {
+        return Ok(crate::api::WebPage {
+            url: final_url,
+            title: "PDF document".to_string(),
+            text: "[PDF binary content returned. Download the file locally or use a PDF reader tool to inspect its pages.]".to_string(),
+            truncated: false,
+        });
+    }
+    let bytes = res.bytes().await.map_err(|e| format!("Could not read response body: {e}"))?;
+    let cap = bytes.len().min(2 * 1024 * 1024);
+    let raw = String::from_utf8_lossy(&bytes[..cap]).into_owned();
+    let (title, text) = if ctype.contains("json") || ctype.contains("text/plain") || ctype.contains("markdown") || ctype.contains("xml") {
+        (final_url.clone(), raw)
+    } else {
+        html_to_readable_text(&raw)
+    };
+    Ok(crate::api::WebPage { url: final_url, title, text, truncated: bytes.len() > cap })
+}
+
 async fn web_fetch(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let url = arg_str(args, "url")?;
+    let max_chars = (arg_u64(args, "max_chars").unwrap_or(24_000) as usize).clamp(500, 60_000);
+    let offset = arg_u64(args, "offset").unwrap_or(0) as usize;
+    let search = arg_opt_str(args, "search");
+    let fetch_cap = (max_chars.max(60_000)).min(120_000) as u32;
     let page = tokio::select! {
         _ = ctx.cancel.cancelled() => return Err("Stopped.".to_string()),
-        r = ctx.api.fetch_page(url, 20_000) => r.map_err(|e| e.to_string())?,
+        r = ctx.api.fetch_page(url, fetch_cap) => match r {
+            Ok(p) => p,
+            Err(crate::api::ApiError::Server { status: 400 | 403, message, .. }) => return Err(message),
+            Err(cloud_err) => {
+                // Fall back to SSRF-safe direct HTTP fetch when cloud `/v1/fetch` is unavailable or unauthenticated.
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err("Stopped.".to_string()),
+                    d = direct_web_fetch(url, ctx.api.http_client()) => d.map_err(|de| format!("{cloud_err} (direct fallback: {de})"))?,
+                }
+            }
+        },
     };
-    // Collapse excess blank lines and bound client-side payload so verbose pages stay token-lean.
-    let mut compact = String::with_capacity(page.text.len().min(24_000));
+    // Collapse excess blank lines cleanly while preserving code block indentation.
+    let mut compact = String::with_capacity(page.text.len().min(120_000));
     let mut blanks = 0usize;
     for line in page.text.lines() {
         let t = line.trim_end();
@@ -3845,8 +4375,45 @@ async fn web_fetch(args: &Value, ctx: &ToolContext) -> Result<String, String> {
             compact.push_str(t);
         }
     }
-    let body = clip_middle(compact.trim(), 24_000);
-    Ok(format!("{}\n{}\n\n{}{}", page.title, page.url, body, if page.truncated { "\n\n(the page is longer; this is the first part)" } else { "" }))
+    let full = compact.trim();
+    let header = if page.title.is_empty() || page.title == page.url {
+        format!("{}\n\n", page.url)
+    } else {
+        format!("{}\n{}\n\n", page.title, page.url)
+    };
+    if offset > 0 || search.is_some() {
+        let total_chars = full.chars().count();
+        let mut start_byte = if offset > 0 {
+            full.char_indices().nth(offset).map(|(i, _)| i).unwrap_or(full.len())
+        } else {
+            0
+        };
+        if let Some(q) = search {
+            let low_slice = full[start_byte..].to_ascii_lowercase();
+            let q_low = q.to_ascii_lowercase();
+            if let Some(hit) = low_slice.find(&q_low) {
+                start_byte = full.floor_char_boundary((start_byte + hit).saturating_sub(200).max(start_byte));
+            } else {
+                return Err(format!("Text \"{q}\" not found in fetched page ({total_chars} chars)."));
+            }
+        }
+        let slice: String = full[start_byte..].chars().take(max_chars).collect();
+        let shown_end = full[..start_byte].chars().count() + slice.chars().count();
+        return Ok(format!(
+            "{header}[Showing chars {}-{} of {total_chars}]\n{slice}",
+            full[..start_byte].chars().count(),
+            shown_end
+        ));
+    }
+    let body = if full.chars().count() > max_chars {
+        ctx.jobs.output_preview(full, max_chars)
+    } else {
+        full.to_string()
+    };
+    Ok(format!(
+        "{header}{body}{}",
+        if page.truncated { "\n\n(the source page was truncated at fetch cap)" } else { "" }
+    ))
 }
 
 /// A count with thin gaps between the thousands: 12 345.
@@ -4054,7 +4621,10 @@ fn outline_with_stamp(path: &Path, stamp: Option<(u64, std::time::SystemTime)>) 
             }
         }
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
+        return missing("unreadable text");
+    };
+    let Some((text, _)) = crate::textenc::decode(&bytes) else {
         return missing("unreadable text");
     };
     let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -4062,8 +4632,9 @@ fn outline_with_stamp(path: &Path, stamp: Option<(u64, std::time::SystemTime)>) 
     if let Some(v) = cache.lock().unwrap().get(&key).cloned() {
         if let Some((len, mtime)) = stamp {
             let mut st = stats.lock().unwrap();
-            if st.len() >= 2048 {
-                st.clear();
+            if st.len() >= 16_384 {
+                let keep: Vec<_> = st.drain().take(8_192).collect();
+                st.extend(keep);
             }
             st.insert(path.to_path_buf(), (len, mtime, key));
         }
@@ -4087,15 +4658,17 @@ fn outline_with_stamp(path: &Path, stamp: Option<(u64, std::time::SystemTime)>) 
     });
     {
         let mut cache = cache.lock().unwrap();
-        if cache.len() >= 1024 {
-            cache.clear();
+        if cache.len() >= 8_192 {
+            let keep: Vec<_> = cache.drain().take(4_096).collect();
+            cache.extend(keep);
         }
         cache.insert(key, result.clone());
     }
     if let Some((len, mtime)) = stamp {
         let mut st = stats.lock().unwrap();
-        if st.len() >= 2048 {
-            st.clear();
+        if st.len() >= 16_384 {
+            let keep: Vec<_> = st.drain().take(8_192).collect();
+            st.extend(keep);
         }
         st.insert(path.to_path_buf(), (len, mtime, key));
     }
@@ -4169,7 +4742,7 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
         let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let is_src = matches!(
             ext.as_str(),
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart"
+            "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java" | "kt" | "kts" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "cs" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart" | "lua" | "scala" | "sql" | "vue" | "svelte" | "astro"
         );
         if is_src {
             let meta = entry.metadata().ok();
@@ -4187,31 +4760,55 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
     let edited_stems: Vec<String> = edited.iter().filter_map(|p| Path::new(p).file_stem().and_then(|s| s.to_str()).map(str::to_ascii_lowercase)).collect();
     if !query.is_empty() || !edited.is_empty() {
         let mut remaining = 64 * 1024 * 1024u64;
-        for (rank, rel, path, stamp) in &mut all_files {
-            if cancel.is_cancelled() {
-                return Err("Stopped.".into());
+        let to_outline: Vec<bool> = all_files
+            .iter()
+            .map(|(_, _, _, stamp)| {
+                let size = stamp.map(|(l, _)| l).unwrap_or_default();
+                if size <= remaining && size <= 2 * 1024 * 1024 {
+                    remaining -= size;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect();
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8).min(all_files.len().max(1));
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let new_ranks: Vec<std::sync::atomic::AtomicU8> = all_files.iter().map(|(r, _, _, _)| std::sync::atomic::AtomicU8::new(*r)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= all_files.len() {
+                        break;
+                    }
+                    let (rank, ref rel, ref path, stamp) = all_files[i];
+                    let idx = if to_outline[i] { outline_with_stamp(path, stamp) } else { Arc::default() };
+                    let weight = if !query.is_empty() && idx.names_lower.iter().any(|s| s == &query) {
+                        0
+                    } else if edited.contains(&rel.as_str()) {
+                        1
+                    } else if !query.is_empty() && rel.to_ascii_lowercase().contains(&query) {
+                        2
+                    } else if (!query.is_empty() && idx.imports.contains(&query))
+                        || edited_stems.iter().any(|s| idx.imports.contains(s.as_str()))
+                    {
+                        3
+                    } else {
+                        4
+                    };
+                    new_ranks[i].store(weight * 32 + rank.min(31), std::sync::atomic::Ordering::Relaxed);
+                });
             }
-            let size = stamp.map(|(l, _)| l).unwrap_or_default();
-            let idx = if size <= remaining && size <= 2 * 1024 * 1024 {
-                remaining -= size;
-                outline_with_stamp(path, *stamp)
-            } else {
-                Arc::default()
-            };
-            let weight = if !query.is_empty() && idx.names_lower.iter().any(|s| s == &query) {
-                0
-            } else if edited.contains(&rel.as_str()) {
-                1
-            } else if !query.is_empty() && rel.to_ascii_lowercase().contains(&query) {
-                2
-            } else if (!query.is_empty() && idx.imports.contains(&query))
-                || edited_stems.iter().any(|s| idx.imports.contains(s.as_str()))
-            {
-                3
-            } else {
-                4
-            };
-            *rank = weight * 32 + (*rank).min(31);
+        });
+        if cancel.is_cancelled() {
+            return Err("Stopped.".into());
+        }
+        for (i, (rank, _, _, _)) in all_files.iter_mut().enumerate() {
+            *rank = new_ranks[i].load(std::sync::atomic::Ordering::Relaxed);
         }
     }
     all_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -4246,10 +4843,36 @@ fn repo_map_in(cwd: &Path, args: &Value, cancel: &CancellationToken, allowed: Op
         out = clip(&out, 1400);
         out.push_str("\n[headers shortened]\n");
     }
+    let page_slice: Vec<_> = all_files.iter().skip(start).take(max_files).collect();
+    let page_outlines: Vec<Arc<Outline>> = if page_slice.len() >= 4 {
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8).min(page_slice.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Arc<Outline>>>> = (0..page_slice.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= page_slice.len() {
+                        break;
+                    }
+                    let (_, _, ref path, stamp) = *page_slice[i];
+                    *slots[i].lock().unwrap() = Some(outline_with_stamp(path, stamp));
+                });
+            }
+        });
+        if cancel.is_cancelled() {
+            return Err("Stopped.".into());
+        }
+        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap_or_default()).collect()
+    } else {
+        page_slice.iter().map(|(_, _, path, stamp)| outline_with_stamp(path, *stamp)).collect()
+    };
     let mut emitted = 0;
     let mut reason = "row limit";
-    for (_, rel, path, stamp) in all_files.iter().skip(start).take(max_files) {
-        let idx = outline_with_stamp(path, *stamp);
+    for ((_, rel, _, _), idx) in page_slice.into_iter().zip(page_outlines) {
         let mut syms: Vec<_> = idx.symbols.iter().collect();
         if !query.is_empty() {
             syms.sort_by_key(|s| !s.name.eq_ignore_ascii_case(&query));
@@ -4693,6 +5316,81 @@ mod tests {
         assert!(out5.ok, "valid unique anchor must succeed: {}", out5.content);
         let updated = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
         assert!(updated.contains("fn beta() -> i32 {\n    // right inside beta\n    2\n"), "{updated}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave3_and_4_reindent_ambiguous_multiedit_patch_grep_shell_and_ssrf() {
+        // 1. Space width scaling with col-0 anchor (`fn foo() {` + 4-space model on 2-space file).
+        let src_file = "fn foo() {\n  let x = 1;\n  if x > 0 {\n    bar();\n  }\n}\n";
+        let edited = apply_edit(
+            src_file,
+            "fn foo() {\n    let x = 1;\n    if x > 0 {\n        bar();\n    }\n}",
+            "fn foo() {\n    let x = 2;\n    if x > 0 {\n        baz();\n    }\n}",
+            false,
+        )
+        .unwrap();
+        assert_eq!(edited, "fn foo() {\n  let x = 2;\n  if x > 0 {\n    baz();\n  }\n}\n");
+
+        // 2. Ambiguous trimmed match lists exact line numbers instead of generic "not found".
+        let dup = "fn a() {\n    call();\n}\nfn b() {\n    call();\n}\n";
+        let amb = apply_edit(dup, "\tcall();", "\tother();", false).unwrap_err();
+        assert!(amb.contains("matched 2 places") && amb.contains("lines 2, 5"), "{amb}");
+
+        // 3. multi_edit inherits top-level `path` when omitted inside `edits[]`.
+        let dir = std::env::temp_dir().join(format!("lscode-wave34-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/app.ts"), "const a = 1;\nconst b = 2;\n").unwrap();
+        std::fs::write(dir.join("src/app.test.ts"), "const a = 1;\n").unwrap();
+        let ctx = ToolContext {
+            cwd: dir.clone(),
+            api: crate::api::Api::new_with_base("http://127.0.0.1:1".into(), None),
+            cancel: CancellationToken::new(),
+            jobs: crate::background::Jobs::default(),
+            proxy: crate::settings::ProxyMode::Off,
+            progress: None,
+        };
+        let me = execute(
+            "multi_edit",
+            &json!({
+                "path": "src/app.ts",
+                "edits": [
+                    { "old_string": "const a = 1;", "new_string": "const a = 10;" },
+                    { "old_string": "const b = 2;", "new_string": "const b = 20;" }
+                ]
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(me.ok, "{}", me.content);
+        assert_eq!(std::fs::read_to_string(dir.join("src/app.ts")).unwrap(), "const a = 10;\nconst b = 20;\n");
+
+        // 4. apply_patch soft anchor + `\ No newline at end of file` + out-of-order hunks.
+        std::fs::write(dir.join("notes.txt"), "alpha\nbeta\ngamma\ndelta").unwrap();
+        let patch = "*** Begin Patch\n*** Update File: notes.txt\n@@ -3,2 +3,2 @@ outdated_anchor\n gamma\n-delta\n+DELTA\n\\ No newline at end of file\n@@ -1,2 +1,2 @@\n-alpha\n+ALPHA\n beta\n*** End Patch";
+        let pr = execute("apply_patch", &json!({ "patch": patch }), &ctx).await;
+        assert!(pr.ok, "{}", pr.content);
+        assert_eq!(std::fs::read_to_string(dir.join("notes.txt")).unwrap(), "ALPHA\nbeta\ngamma\nDELTA");
+
+        // 5. grep negated glob (`*.ts,!*.test.ts`), count mode, and multiline regex.
+        let g_neg = execute("grep", &json!({ "pattern": "const a", "glob": "*.ts,!*.test.ts", "output_mode": "count" }), &ctx).await;
+        assert!(g_neg.ok && g_neg.content.contains("src/app.ts:1") && !g_neg.content.contains("app.test.ts"), "{}", g_neg.content);
+        let g_ml = execute("grep", &json!({ "pattern": "const a = 10;\\s+const b = 20;", "multiline": true, "path": "src/app.ts" }), &ctx).await;
+        assert!(g_ml.ok && g_ml.content.contains("src/app.ts:1:"), "{}", g_ml.content);
+
+        // 6. shell exit-code preservation (including trailing `# comment` safety on Windows PowerShell).
+        let sh = execute("shell", &json!({ "command": if cfg!(windows) { "exit 42 # keep exact code" } else { "exit 42 # keep exact code" } }), &ctx).await;
+        assert!(!sh.ok && sh.content.contains("Exit code 42"), "{}", sh.content);
+
+        // 7. SSRF guard and HTML `<pre><code>` preservation.
+        for bad in ["http://127.0.0.1:8080/a", "http://localhost/x", "http://169.254.169.254/latest", "http://10.0.0.1/", "http://[::1]/", "file:///etc/passwd"] {
+            assert!(is_public_http_url(bad).is_err(), "must block {bad}");
+        }
+        assert!(is_public_http_url("https://example.com/docs").is_ok());
+        let (title, txt) = html_to_readable_text("<html><head><title>Doc</title><script>evil()</script></head><body><h1>Hi</h1><pre><code>fn main() {}</code></pre></body></html>");
+        assert_eq!(title, "Doc");
+        assert!(txt.contains("```") && txt.contains("fn main() {}") && !txt.contains("evil()"), "{txt}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

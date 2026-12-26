@@ -161,11 +161,14 @@ pub enum Kind {
 }
 
 /// Incremental Markdown render state for an actively streaming `Kind::Assistant` item.
+/// Keeps `stable_lines` and `tail_lines` separate so streaming frames never clone `stable_lines` (`O(1)`/token).
 pub(super) struct StreamCache {
     pub width: u16,
     pub stable_bytes: usize,
     pub(in crate::tui) stable_fence: markdown::CodeFenceState,
     pub stable_lines: Vec<Line<'static>>,
+    pub tail_lines: Vec<Line<'static>>,
+    pub rendered_len: usize,
 }
 
 pub struct Item {
@@ -663,6 +666,11 @@ impl App {
 
     /// Calls for the user, and remembers to call again while they have not answered.
     fn call_user(&mut self, cue: crate::sound::Cue) {
+        // Reconstructing a prompt on attach must not start a new reminder cycle.
+        if self.replaying || self.settings.sounds_off {
+            self.waiting = None;
+            return;
+        }
         self.cue(cue);
         self.waiting = Some((cue, Instant::now(), 1));
     }
@@ -673,7 +681,7 @@ impl App {
     pub fn remind(&mut self) {
         let Some((cue, last, times)) = self.waiting else { return };
         let open = self.question.is_some() || matches!(self.overlay, Some(Overlay::Permission { .. }));
-        if !open || times >= 6 {
+        if !open || self.replaying || self.settings.sounds_off || times >= 6 {
             self.waiting = None;
         } else if last.elapsed() >= Duration::from_secs(20 * times as u64) {
             self.cue(cue);
@@ -869,6 +877,7 @@ impl App {
         let mut mark_dirty = true;
         match ev {
             Event::TurnStarted => {
+                self.waiting = None;
                 self.busy = true;
                 self.thinking = false;
                 self.turn_started = Instant::now();
@@ -960,15 +969,16 @@ impl App {
                     }
                 }
             }
-            Event::PermissionNeeded { id, summary, detail, access, .. } => {
+            Event::PermissionNeeded { id, summary, detail, access, guarded, .. } => {
                 self.call_user(crate::sound::Cue::Attention);
                 let always = match &access {
                     // A step the guard holds is asked about every time.
-                    _ if summary.contains("  ·  Careful: ") => None,
+                    _ if guarded || summary.contains("  ·  Careful: ") => None,
                     Access::Write { inside_project: true } => Some("don't ask again for edits in this project".to_string()),
                     Access::Shell => detail.as_deref().map(crate::tools::command_of).and_then(command_key).map(|k| format!("don't ask again for \"{k}\" commands")),
                     Access::Mcp => Some("don't ask again for this tool".to_string()),
                     Access::Server => Some("don't ask again for this server until I quit".to_string()),
+                    Access::Channel => Some("don't ask again for this recipient".to_string()),
                     Access::Browser if summary.starts_with("Let the AI work in your browser") => Some("don't ask again for browser work in this session".to_string()),
                     Access::Browser if summary.contains("run a script") => Some("don't ask again for scripts in this session".to_string()),
                     _ => None,
@@ -995,12 +1005,10 @@ impl App {
             Event::Error(e) => self.push(Kind::Error(e)),
             Event::TurnFinished(end) => {
                 self.waiting = None;
-                match end {
-                    // Work short enough to have been watched needs no announcement.
-                    TurnEnd::Done if self.busy && self.turn_started.elapsed() >= Duration::from_secs(5) => self.cue(crate::sound::Cue::Done),
-                    TurnEnd::Failed => self.cue(crate::sound::Cue::Failed),
-                    TurnEnd::BudgetReached => self.cue(crate::sound::Cue::Attention),
-                    _ => {}
+                if self.busy {
+                    if let Some(cue) = crate::sound::Cue::turn_end(end, self.turn_started.elapsed()) {
+                        self.cue(cue);
+                    }
                 }
                 self.busy = false;
                 self.end_thinking();
@@ -1133,17 +1141,30 @@ impl App {
             // Answered (here or on another screen) or not needed any more: whatever still shows it goes.
             Event::PermissionOver { id: over } => {
                 if matches!(&self.overlay, Some(Overlay::Permission { id, .. }) if *id == over) {
+                    self.waiting = None;
                     self.overlay = None;
                 }
                 if self.question.as_ref().is_some_and(|(id, _)| *id == over) {
+                    self.waiting = None;
                     self.question = None;
                     if matches!(self.overlay, Some(Overlay::Picker { kind: PickKind::Answer, .. })) {
                         self.overlay = None;
                     }
                 }
             }
-            Event::Replayed { pending } => {
+            Event::MessageQueued(_) => {}
+            Event::Replayed { pending, queued, busy_since_ms } => {
                 self.replaying = false;
+                self.waiting = None;
+                if self.busy {
+                    if let Some(start) = busy_since_ms.and_then(crate::sound::turn_start) {
+                        self.turn_started = start;
+                    }
+                }
+                for q in queued {
+                    self.push(Kind::User(q.clone()));
+                    self.own_messages.push_back(q);
+                }
                 // A question answered before we attached must not come back either.
                 if self.question.as_ref().map(|(id, _)| Some(*id) != pending).unwrap_or(false) {
                     self.question = None;
@@ -1159,6 +1180,7 @@ impl App {
                 }
             }
             Event::Cleared => {
+                self.waiting = None;
                 self.items.clear();
                 self.user_turns.clear();
                 // The message being edited may be gone or have another number now, so the edit stops.
@@ -1219,6 +1241,7 @@ impl App {
         }
         // While the AI waits on a question, what is typed is the answer to it.
         if let Some((id, _)) = self.question.take() {
+            self.waiting = None;
             self.overlay = None;
             self.push(Kind::User(text.clone()));
             self.handle.send(Command::Answer { id, text });
@@ -5453,6 +5476,7 @@ impl App {
                     return self.flash("Type your answer below and press enter");
                 }
                 if let Some((id, _)) = self.question.take() {
+                    self.waiting = None;
                     self.push(Kind::User(value.clone()));
                     self.handle.send(Command::Answer { id, text: value });
                 }
@@ -6218,6 +6242,7 @@ impl App {
             Act::None => {}
             Act::Close => self.overlay = None,
             Act::Decide(id, decision) => {
+                self.waiting = None;
                 self.overlay = None;
                 self.handle.send(Command::Permission { id, decision });
             }

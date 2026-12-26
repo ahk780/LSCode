@@ -868,8 +868,18 @@ impl Api {
         struct Res {
             results: Vec<SearchResult>,
         }
-        let res: Res = self.send_json(self.request(reqwest::Method::POST, "/v1/search").json(&json!({ "query": query }))).await?;
-        Ok(res.results)
+        let mut last_err = None;
+        for attempt in 0..3u64 {
+            match self.send_json::<Res>(self.request(reqwest::Method::POST, "/v1/search").json(&json!({ "query": query }))).await {
+                Ok(res) => return Ok(res.results),
+                Err(e @ ApiError::Server { status: 429 | 502 | 503 | 504, .. }) if attempt < 2 => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt + 1))).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ApiError::Network("search failed".into())))
     }
 
     /// Starts making a picture or a clip. The server picks the model this account can use.
@@ -898,7 +908,22 @@ impl Api {
     }
 
     pub async fn fetch_page(&self, url: &str, max_chars: u32) -> Result<WebPage, ApiError> {
-        self.send_json(self.request(reqwest::Method::POST, "/v1/fetch").json(&json!({ "url": url, "max_chars": max_chars }))).await
+        let mut last_err = None;
+        for attempt in 0..3u64 {
+            match self.send_json::<WebPage>(self.request(reqwest::Method::POST, "/v1/fetch").json(&json!({ "url": url, "max_chars": max_chars }))).await {
+                Ok(page) => return Ok(page),
+                Err(e @ ApiError::Server { status: 429 | 502 | 503 | 504, .. }) if attempt < 2 => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt + 1))).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ApiError::Network("fetch failed".into())))
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
     }
 
     /// Runs one model turn, streaming pieces to `events` as they arrive, and returns the whole reply.
@@ -1014,10 +1039,14 @@ impl Api {
             apply_chunk(&v, out, events);
             Ok(())
         };
+        let stall_timeout = Duration::from_secs(120);
+        let stall_timer = tokio::time::sleep(stall_timeout);
+        tokio::pin!(stall_timer);
         loop {
+            stall_timer.as_mut().reset(tokio::time::Instant::now() + stall_timeout);
             let chunk = tokio::select! {
                 _ = cancel.cancelled() => return Err(ApiError::Cancelled),
-                _ = tokio::time::sleep(Duration::from_secs(120)) => return Err(ApiError::Network("the stream stalled with no data for 120s".to_string())),
+                _ = &mut stall_timer => return Err(ApiError::Network("the stream stalled with no data for 120s".to_string())),
                 c = stream.next() => c,
             };
             let Some(chunk) = chunk else { break };
@@ -1090,10 +1119,22 @@ fn apply_chunk(v: &Value, out: &mut Completion, events: &mpsc::UnboundedSender<S
     if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
         let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
         let d = |k: &str| u.get("prompt_tokens_details").and_then(|d| d.get(k)).and_then(Value::as_u64).unwrap_or(0);
-        out.usage.input_tokens = n("prompt_tokens");
-        out.usage.output_tokens = n("completion_tokens");
-        out.usage.cached_tokens = d("cached_tokens");
-        out.usage.cache_write_tokens = d("cache_write_tokens");
+        let inp = n("prompt_tokens").max(n("input_tokens"));
+        let out_t = n("completion_tokens").max(n("output_tokens"));
+        let cached = d("cached_tokens").max(n("prompt_cache_hit_tokens")).max(n("cache_read_input_tokens"));
+        let write = d("cache_write_tokens").max(n("cache_creation_input_tokens"));
+        if inp > 0 {
+            out.usage.input_tokens = inp;
+        }
+        if out_t > 0 {
+            out.usage.output_tokens = out_t;
+        }
+        if cached > 0 {
+            out.usage.cached_tokens = cached;
+        }
+        if write > 0 {
+            out.usage.cache_write_tokens = write;
+        }
     }
     if let Some(m) = v.get("lessstrict").filter(|m| m.is_object()) {
         out.usage.charge_usd = m.get("charge_usd").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1167,8 +1208,17 @@ fn build_body(req: &ChatRequest<'_>) -> Value {
         });
     }
     let mut body = json!({ "model": req.model, "stream": true, "messages": messages });
+    if req.cache && !req.session.is_empty() {
+        body["prompt_cache_key"] = Value::String(req.session.to_string());
+    }
     if !req.tools.is_empty() {
-        body["tools"] = Value::Array(req.tools.iter().map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } })).collect());
+        let mut tool_list: Vec<Value> = req.tools.iter().map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } })).collect();
+        if req.cache {
+            if let Some(last_tool) = tool_list.last_mut().and_then(Value::as_object_mut) {
+                last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+            }
+        }
+        body["tools"] = Value::Array(tool_list);
     }
     if let Some(e) = req.effort {
         body["reasoning_effort"] = Value::String(e.to_string());

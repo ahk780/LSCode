@@ -552,6 +552,9 @@ impl Engine {
         if cancel.is_cancelled() {
             return Err("Stopped before applying the worker's changes.".into());
         }
+        // Snapshot pre-edit LSP diagnostics before modifying project files so new errors introduced
+        // by this worker patch can be separated from pre-existing ones.
+        self.lsp.baseline(&self.cwd, paths.iter().cloned()).await;
         if let Err(reason) = tree.apply(&changes).await {
             return Err(conflict(&changes, reason).await);
         }
@@ -566,16 +569,26 @@ impl Engine {
         }
         self.persist_journal();
         self.emit_checkpoints();
+        let mut diag_notes = Vec::new();
         for (file, path) in changed.iter().zip(&paths) {
             self.invalidate_read_cache_path(path);
+            self.ledger.note("edit_file", &json!({"path": file}), true);
             if !self.turn_edited_files.contains(file) {
                 self.turn_edited_files.push(file.clone());
             }
             if let Some(problem) = crate::hooks::after_edit(&hooks, &self.cwd, path, cancel).await {
                 self.emit(Event::Notice(problem));
             }
+            if diag_notes.len() < 4 {
+                if let Some(diag) = self.lsp.post_edit_diagnostics(&self.cwd, path).await {
+                    diag_notes.push(diag);
+                }
+            }
         }
-        let result = format!("Applied {} (+{} -{}). The lead must check the combined changes.", changed.join(", "), changes.added, changes.removed);
+        let mut result = format!("Applied {} (+{} -{}). The lead must check the combined changes.", changed.join(", "), changes.added, changes.removed);
+        for d in diag_notes {
+            result.push_str(&d);
+        }
         if self.plugins.active_count() > 0 {
             self.plugins.run_on_file_edit(&self.cwd, "apply_patch", &paths, cancel).await;
             if let Some(note) = self.plugins.run_after_tool(&self.cwd, "apply_patch", &args, true, &result, cancel).await {

@@ -1715,7 +1715,7 @@ impl PeerBridge {
                 }
             }
             Event::PermissionNeeded { id, summary, detail, access, guarded, .. } => {
-                let allow_always = !guarded && !summary.contains("  ·  Careful: ") && !matches!(access, Access::Channel | Access::Schedule);
+                let allow_always = !guarded && !summary.contains("  ·  Careful: ") && !matches!(access, Access::Schedule);
                 st.pending_perm = Some((sid.to_string(), id, allow_always));
                 out.push(OutMsg::Permission {
                     peer: peer_s,

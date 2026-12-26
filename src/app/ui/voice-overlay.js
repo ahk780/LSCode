@@ -465,6 +465,11 @@
   function render(now) {
     rafId = 0;
     if (!R.visible) return;
+    // Cap 3D hologram rendering at ~60fps so 240Hz displays don't waste 4x GPU/CPU on transparent shadowBlur canvas passes.
+    if (now - lastFrame < 15.5) {
+      rafId = requestAnimationFrame(render);
+      return;
+    }
     const dt = Math.min(0.05, (now - lastFrame) / 1000);
     lastFrame = now;
     const t = now / 1000;

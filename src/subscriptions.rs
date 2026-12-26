@@ -384,6 +384,7 @@ pub struct SubRoute {
 /// Live events emitted while a subscription CLI executes a turn.
 #[derive(Debug, Clone)]
 pub enum SubEvent {
+    SessionId(String),
     Text(String),
     Reasoning(String),
     ToolStarted { id: String, summary: String, detail: Option<String>, access: Access },
@@ -4488,6 +4489,14 @@ where
                 }
             }
         }
+        // Tell every subscription CLI (outside Claude's cached `--system-prompt`) when Full access is
+        // active so it proceeds autonomously instead of asking routine permission or printing bulleted
+        // chat questions while continuing to run commands.
+        if mode == PermissionMode::Full {
+            effective_prompt.push_str(
+                "(LS Code Full access mode is ON: routine edits, commands, installations, and creating voices/assets/resources needed for the task are pre-authorized — proceed directly without asking routine permission, even if a skill suggests asking first. Only pause if a genuinely blocking ambiguity, missing credential, or high-impact irreversible choice cannot be decided autonomously, and when you do ask, ALWAYS call the `ask_user` tool with 2-5 short options so LS Code shows an interactive popup — NEVER write a question or option bullets in plain chat text.)\n\n",
+            );
+        }
     }
 
     // For CLIs that don't accept `--plan` in prompt mode (like Kimi) or lack a read-only flag, prepend a clear directive.
@@ -5139,6 +5148,13 @@ impl StreamParser {
         }
     }
 
+    fn note_session_id<F: FnMut(SubEvent)>(&mut self, sid: &str, emit: &mut F) {
+        if !sid.is_empty() && self.session_id.as_deref() != Some(sid) {
+            self.session_id = Some(sid.to_string());
+            emit(SubEvent::SessionId(sid.to_string()));
+        }
+    }
+
     fn note_edit(&mut self, access: &Access, detail: Option<&str>) {
         if matches!(access, Access::Write { .. }) {
             self.saw_file_edit = true;
@@ -5169,7 +5185,7 @@ impl StreamParser {
         // Capture session / conversation / thread ID across all CLI schemas.
         for key in ["session_id", "sessionID", "conversation_id", "thread_id"] {
             if let Some(sid) = v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                self.session_id = Some(sid.to_string());
+                self.note_session_id(sid, &mut emit);
             }
         }
 
@@ -5263,7 +5279,7 @@ impl StreamParser {
             // --- OpenAI Codex (`codex exec --json`) events ---
             "thread.started" => {
                 if let Some(tid) = v.get("thread_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.session_id = Some(tid.to_string());
+                    self.note_session_id(tid, &mut emit);
                 }
             }
             "item.started" | "item.updated" | "item.completed" => {
@@ -5446,7 +5462,7 @@ impl StreamParser {
             "step_update" => {
                 let su = v.get("step_update").unwrap_or(&Value::Null);
                 if let Some(cid) = su.get("conversation_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.session_id = Some(cid.to_string());
+                    self.note_session_id(cid, emit);
                 }
                 let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
                 let state = su.get("state").and_then(Value::as_str).unwrap_or("");
@@ -5498,7 +5514,7 @@ impl StreamParser {
                 self.terminal = self.kind == SubKind::Antigravity;
                 let res = v.get("result").unwrap_or(&Value::Null);
                 if let Some(cid) = res.get("conversation_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.session_id = Some(cid.to_string());
+                    self.note_session_id(cid, emit);
                 }
                 let st = res.get("status").and_then(Value::as_str).unwrap_or("SUCCESS");
                 if st.eq_ignore_ascii_case("ERROR") || st.eq_ignore_ascii_case("FAILED") {
@@ -5580,7 +5596,7 @@ impl StreamParser {
             }
             "meta" => {
                 if let Some(sid) = v.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.session_id = Some(sid.to_string());
+                    self.note_session_id(sid, emit);
                 }
             }
             _ => {}
@@ -6274,5 +6290,21 @@ mod tests {
         // Fallback when no catalog exists still picks up `fable` alias from `--help`.
         let fallback = build_claude_models_list(&caps, &[], Vec::new());
         assert!(fallback.iter().any(|m| m.id == "sub:claude/fable"), "{fallback:?}");
+    }
+
+    #[test]
+    fn stream_parser_emits_live_session_id_for_mid_turn_steer_resume() {
+        let mut codex = StreamParser::new(SubKind::Codex, 272_000, true);
+        let mut evs = Vec::new();
+        codex.feed_line(r#"{"type":"thread.started","thread_id":"thr_live_123"}"#, |e| evs.push(e));
+        assert!(evs.iter().any(|e| matches!(e, SubEvent::SessionId(s) if s == "thr_live_123")), "{evs:?}");
+        // Duplicate thread_id does not re-emit noise.
+        codex.feed_line(r#"{"type":"thread.started","thread_id":"thr_live_123"}"#, |e| evs.push(e));
+        assert_eq!(evs.iter().filter(|e| matches!(e, SubEvent::SessionId(_))).count(), 1);
+
+        let mut agy = StreamParser::new(SubKind::Antigravity, 1_000_000, true);
+        let mut aevs = Vec::new();
+        agy.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"conv_99","step_type":"agent_response","text_delta":"hi"}}"#, |e| aevs.push(e));
+        assert!(aevs.iter().any(|e| matches!(e, SubEvent::SessionId(s) if s == "conv_99")), "{aevs:?}");
     }
 }

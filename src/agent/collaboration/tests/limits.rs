@@ -159,6 +159,7 @@ fn tracking_many_fractional_charges_stays_close_to_the_exact_amount() {
         budget: Some(1.),
         effort: None,
         notes: String::new(),
+        late_notes: String::new(),
         review: None,
     };
     let mut total = 0.;

@@ -12,9 +12,11 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const S = {
   boot: null, models: [], settings: {}, state: null, totals: null, cwd: "",
   busy: false, started: 0, streaming: null, thinking: null, tools: new Map(),
-  own: [], question: null, permission: null, replaying: false, sessions: [], running: [], mcp: [], attached: [],
+  own: [], localQueued: [], question: null, permission: null, replaying: false, sessions: [], running: [], mcp: [], attached: [],
   // A short id (the background service's) → the saved conversation it is. Both name the same thing.
   sessionsById: new Map(),
+  // Remembers when each active session's current turn started so switching tabs never resets the thinking clock to 0s.
+  startedBySession: new Map(), liveSession: "",
   // The two-press stop: lastEsc is when a first Esc that closed nothing was pressed; escArmed is that time handed on to
   // the very next Esc press, and 0 if a press in between was taken by something else.
   lastEsc: 0, escArmed: 0, stick: true, asked: "", scopes: new Map(),
@@ -409,7 +411,10 @@ function renderStream(st, final) {
       if (st.tail) st.node.insertBefore(b, st.tail);
       else st.node.appendChild(b);
       // Upgrade finalized code blocks & file refs immediately so they never jump/collapse at turn end.
-      if (!S.loading && window.enhanceElement) window.enhanceElement(b);
+      if (!S.loading && window.enhanceElement) {
+        window.enhanceElement(b);
+        b.dataset.enhanced = "1";
+      }
     }
     st.tailText = "";
   }
@@ -746,11 +751,44 @@ function toolDone(e) {
 }
 
 function setStatus(text) { $("status-text").textContent = text; }
-function setBusy(on) {
+function busyClockKeys() {
+  const keys = [];
+  if (S.liveSession) keys.push(S.liveSession);
+  if (S.state && S.state.session) keys.push(S.state.session);
+  if (S.opening && S.opening.id) keys.push(S.opening.id);
+  return [...new Set(keys)];
+}
+function getRememberedStart() {
+  for (const k of busyClockKeys()) {
+    const v = S.startedBySession.get(k);
+    if (typeof v === "number" && v > 0) return v;
+  }
+  return null;
+}
+function rememberStart(ts) {
+  if (!(typeof ts === "number" && ts > 0)) return;
+  for (const k of busyClockKeys()) S.startedBySession.set(k, ts);
+}
+function clearRememberedStart() {
+  for (const k of busyClockKeys()) S.startedBySession.delete(k);
+}
+function setBusy(on, sinceMs) {
   S.busy = on;
   $("status").hidden = !on;
   drawPlaceholder();
-  if (on) { S.started = Date.now(); setStatus("Thinking"); tick(); }
+  if (on) {
+    const remembered = getRememberedStart();
+    if (typeof sinceMs === "number" && sinceMs > 0) {
+      S.started = Math.min(Date.now(), sinceMs);
+    } else if (S.replaying && remembered) {
+      S.started = remembered;
+    } else {
+      S.started = Date.now();
+    }
+    rememberStart(S.started);
+    setStatus("Thinking");
+    tick();
+  }
   drawSend();
 }
 function drawPlaceholder() {
@@ -895,14 +933,41 @@ function onEvent(ev) {
     // conversation opened while it works says it has started before it says which one it is.
     case "TurnStarted": window.collaboration?.dismissRecovery(); setBusy(true); break;
     case "Collaboration": window.collaboration.event(v); break;
-    case "UserMessage":
+    case "MessageQueued": {
+      if (S.replaying) break;
+      const lqIdx = S.localQueued.indexOf(v);
+      if (lqIdx !== -1) {
+        S.localQueued.splice(lqIdx, 1);
+        break;
+      }
+      endStream();
+      userMessage(v, true);
+      S.own.push(v);
+      break;
+    }
+    case "UserMessage": {
       if (!S.replaying) window.collaboration?.accepted(v);
-      if (!S.replaying && S.own[0] === v) { S.own.shift(); document.querySelectorAll(".msg-user.queued").forEach((m) => { if ((m.dataset.raw ?? m.firstChild?.textContent) === v) { m.classList.remove("queued"); m.querySelector(".when")?.remove(); } }); }
-      else { endStream(); userMessage(v, false); }
+      const ownIdx = !S.replaying ? S.own.indexOf(v) : -1;
+      if (ownIdx !== -1) {
+        S.own.splice(ownIdx, 1);
+        const lqIdx = S.localQueued.indexOf(v);
+        if (lqIdx !== -1) S.localQueued.splice(lqIdx, 1);
+        const qEl = [...document.querySelectorAll(".msg-user.queued")].find(
+          (m) => (m.dataset.raw ?? m.firstChild?.textContent) === v
+        );
+        if (qEl) {
+          qEl.classList.remove("queued");
+          qEl.querySelector(".when")?.remove();
+        }
+      } else {
+        endStream();
+        userMessage(v, false);
+      }
       if (v && !String(v).trim().startsWith("/")) S.lastUserPrompt = String(v).trim();
       // The conversation is called after the first thing that was asked in it, until the user names it.
       if (!S.asked) { S.asked = v.split(/\r?\n/)[0].slice(0, 80); drawTop(); }
       break;
+    }
     case "Text": {
       endThinking();
       if (!S.streaming) { S.streaming = { node: add(el("div", "msg-ai streaming")), text: "", tail: null, tailText: "", stablePos: 0, openCode: null, pendingCr: false, lastRenderAt: 0, throttleTimer: 0, dirty: false }; setStatus("Writing"); }
@@ -976,12 +1041,13 @@ function onEvent(ev) {
     case "TurnFinished":
       window.collaboration?.turnFinished(v);
       if ($("attention").classList.contains("calm")) $("attention").hidden = true;
+      clearRememberedStart();
       setBusy(false); endStream(); endThinking();
       S.question = null; S.permission = null; drawSheet();
       $("attention").hidden = true;
       for (const t of S.tools.values()) { t.card.classList.remove("running"); t.card.classList.add("failed"); t.meta.textContent = "stopped"; }
       S.tools.clear();
-      if (v === "Cancelled") { S.own = []; document.querySelectorAll(".msg-user.queued").forEach((m) => m.remove()); note("Stopped."); }
+      if (v === "Cancelled") { S.own = []; S.localQueued = []; document.querySelectorAll(".msg-user.queued").forEach((m) => m.remove()); note("Stopped."); }
       // A conversation being read back has ended many tasks; the list is asked for once, when it is all here.
       if (!S.loading) post({ t: "sessions" });
       break;
@@ -1015,12 +1081,35 @@ function onEvent(ev) {
       // Its task list is its own: the one on screen goes, and comes back when its conversation does.
       if (window.clearStudioFind) window.clearStudioFind(true);
       beginLoad(null, true);
-      $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); endStream(); S.thinking = null; S.lastThink = null; S.asked = ""; S.lastUserPrompt = ""; if (S.state) { S.state.repeat = null; S.state.goal = null; } forgetPlan(); drawTop(); if (window.drawGoalPanel) window.drawGoalPanel(true); if (window.drawRepeatBar) window.drawRepeatBar();
+      $("feed").textContent = ""; S.group = null; S.own = []; S.localQueued = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); endStream(); S.thinking = null; S.lastThink = null; S.asked = ""; S.lastUserPrompt = ""; if (S.state) { S.state.repeat = null; S.state.goal = null; } forgetPlan(); drawTop(); if (window.drawGoalPanel) window.drawGoalPanel(true); if (window.drawRepeatBar) window.drawRepeatBar();
       break;
     case "Replayed":
       S.replaying = false;
       // Everything the session had done is here now: nothing that follows is part of the past.
       if (S.loading) Load.sure = true;
+      // Restore exact elapsed thinking time when re-attaching to a busy session so the clock never resets to 0s.
+      if (S.busy) {
+        if (typeof v.busy_since_ms === "number" && v.busy_since_ms > 0) {
+          S.started = Math.min(Date.now(), v.busy_since_ms);
+          rememberStart(S.started);
+          tick();
+        } else {
+          const remembered = getRememberedStart();
+          if (remembered) {
+            S.started = remembered;
+            rememberStart(S.started);
+            tick();
+          }
+        }
+      }
+      // Restore any mid-turn user messages still queued in the daemon so switching tabs never hides them.
+      if (Array.isArray(v.queued) && v.queued.length) {
+        endStream();
+        for (const q of v.queued) {
+          userMessage(q, true);
+          S.own.push(q);
+        }
+      }
       // A request or question that was answered before this window looked must not come back.
       if (S.permission && S.permission.id !== v.pending) S.permission = null;
       if (S.question && S.question.id !== v.pending) S.question = null;
@@ -1058,15 +1147,16 @@ function drawSheet() {
     h.append(el("i", "dot"), document.createTextNode(p.title || titles[kind] || (kind === "Write" && p.access.Write && !p.access.Write.inside_project ? "Change a file outside this project?" : "Make this change?")));
     // What the guard says stands on a line of its own, which nothing else is ever written into.
     const mark = "  ·  Careful: ", summary = String(p.summary || ""), cut = summary.lastIndexOf(mark);
-    const guarded = cut >= 0;
-    sheet.append(h, el("div", "what", guarded ? summary.slice(0, cut) : summary));
-    if (guarded) { const c = el("div", "careful", `Careful: ${summary.slice(cut + mark.length)}`); c.setAttribute("role", "alert"); sheet.append(c, el("div", "why", "Asked by the Guard. Full access asks nothing · Settings › Guard")); }
+    const hasMark = cut >= 0;
+    const guarded = hasMark || !!p.guarded;
+    sheet.append(h, el("div", "what", hasMark ? summary.slice(0, cut) : summary));
+    if (hasMark) { const c = el("div", "careful", `Careful: ${summary.slice(cut + mark.length)}`); c.setAttribute("role", "alert"); sheet.append(c, el("div", "why", "Asked by the Guard. Full access asks nothing · Settings › Guard")); }
     if (p.detail) { const pre = el("pre"); if (kind === "Write") colourDiff(pre, p.detail); else pre.textContent = p.detail; sheet.appendChild(pre); }
     // A step the guard holds is asked about every time, so there is no "don't ask again" for it.
     // For a command, the button says what it would cover, as the terminal does; a command nothing can be remembered for has no such button.
     const scope = S.scopes.get(p.id);
     const likeThis = S.scopes.has(p.id) ? (scope ? `don't ask again for "${scope}" commands` : null) : "don't ask again for commands like this";
-    const always = p.title || guarded ? null : kind === "Write" && p.access.Write?.inside_project ? "don't ask again for edits in this project" : kind === "Shell" ? likeThis : kind === "Mcp" ? "don't ask again for this tool" : kind === "Server" ? "don't ask again for this server" : kind === "Browser" && p.summary.startsWith("Let the AI work in your browser") ? "don't ask again for browser work in this session" : kind === "Browser" && p.summary.includes("run a script") ? "don't ask again for scripts in this session" : null;
+    const always = p.title || guarded ? null : kind === "Write" && p.access.Write?.inside_project ? "don't ask again for edits in this project" : kind === "Shell" ? likeThis : kind === "Mcp" ? "don't ask again for this tool" : kind === "Server" ? "don't ask again for this server" : kind === "Channel" ? "don't ask again for this recipient" : kind === "Browser" && p.summary.startsWith("Let the AI work in your browser") ? "don't ask again for browser work in this session" : kind === "Browser" && p.summary.includes("run a script") ? "don't ask again for scripts in this session" : null;
     const acts = el("div", "sheet-actions");
     const btn = (label, key, cls, decision) => { const b = el("button", "btn " + cls); b.append(document.createTextNode(label), el("kbd", "", key)); b.addEventListener("click", () => decide(decision)); return b; };
     acts.appendChild(btn("Yes", "Y", "primary", "Once"));
@@ -2361,7 +2451,7 @@ function submit() {
     }
     // A review is a task of its own: sent while another runs, it would reach the AI as the bare word.
     if (name === "review" && S.busy) { input.value = text; grow(); return toast("Wait for the current task to finish first"); }
-    if (name === "review") { const typed = `/review${rest.trim() ? " " + rest.trim() : ""}`; userMessage(typed, S.busy); S.own.push(typed); return post({ t: "cmd", cmd: { Submit: typed } }); }
+    if (name === "review") { const typed = `/review${rest.trim() ? " " + rest.trim() : ""}`; userMessage(typed, S.busy); S.own.push(typed); if (S.busy) S.localQueued.push(typed); return post({ t: "cmd", cmd: { Submit: typed } }); }
     if (name === "export") return post({ t: "cmd", cmd: { Export: rest.trim() } });
     if (name === "goal") {
       const arg = rest.trim();
@@ -2429,6 +2519,7 @@ function submit() {
   }
   userMessage(text, S.busy);
   S.own.push(text);
+  if (S.busy) S.localQueued.push(text);
   post({ t: "cmd", cmd: { Submit: text } });
 }
 function grow() {
@@ -2544,6 +2635,7 @@ window.ls = {
           drawWelcomeSetup();
           if (window.syncToolsIndicator) window.syncToolsIndicator();
           if (window.syncUpdateChrome) window.syncUpdateChrome();
+          if (window.onStudioBoot) window.onStudioBoot();
           post({ t: "sessions" });
           $("input").focus();
           // A session of this window's own has nothing to replay: it is here already.
@@ -2553,6 +2645,7 @@ window.ls = {
         break;
       }
       case "events":
+        if (m.session) S.liveSession = m.session;
         // The events are the conversation on screen's own: the program sends no other. They are not
         // marked with it: many are plain strings ("TurnStarted", "Cleared"), and in strict mode
         // giving a string a property throws, which lost every one of them.
@@ -2648,9 +2741,11 @@ window.ls = {
       case "reset":
         window.collaboration?.reset();
         // Another session takes the screen. What it holds follows, and is shown when it is all here.
+        // Skip the fade-out/fade-in load transition during cold initial boot (before #shell is revealed)
+        // so opening the window never flashes opacity 0 -> 1 right after uncloaking.
         if (window.clearStudioFind) window.clearStudioFind(true);
-        beginLoad(null, true);
-        S.asked = ""; S.lastUserPrompt = ""; $("feed").textContent = ""; S.group = null; S.own = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); S.streaming = null; S.thinking = null; S.lastThink = null; S.question = null; S.permission = null; S.state = null; S.totals = null; drawUsage(); setBusy(false); forgetPlan(); drawSheet(); if (window.drawGoalPanel) window.drawGoalPanel(true); if (window.drawRepeatBar) window.drawRepeatBar();
+        if (S.boot) beginLoad(null, true);
+        S.asked = ""; S.lastUserPrompt = ""; S.liveSession = ""; $("feed").textContent = ""; S.group = null; S.own = []; S.localQueued = []; S.tools.clear(); S.unseen.clear(); S.unseenThink.clear(); S.streaming = null; S.thinking = null; S.lastThink = null; S.question = null; S.permission = null; S.state = null; S.totals = null; drawUsage(); setBusy(false); forgetPlan(); drawSheet(); if (window.drawGoalPanel) window.drawGoalPanel(true); if (window.drawRepeatBar) window.drawRepeatBar();
         break;
       default: if (window.onStudioMsg) window.onStudioMsg(m); break;
     }
@@ -2910,9 +3005,9 @@ function scheduleReveal() {
 }
 function bootReady() {
   post({ t: "ready" });
-  // If boot arrives within 260ms (normal cached launch), we uncloak straight into the full workbench;
-  // otherwise we uncloak cleanly onto the dark splash screen with zero white flash.
-  _revealTimer = setTimeout(scheduleReveal, 260);
+  // If boot arrives within 420ms (normal cached launch), we uncloak straight into the full workbench;
+  // otherwise we uncloak cleanly onto the theme-matched splash screen with zero white flash.
+  _revealTimer = setTimeout(scheduleReveal, 420);
 }
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", bootReady, { once: true });

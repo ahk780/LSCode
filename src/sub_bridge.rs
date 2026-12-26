@@ -490,6 +490,7 @@ pub struct SubscriptionContextInput<'a> {
     pub plugin_summary: &'a [String],
     pub skills_summary: &'a [(String, String)],
     pub project_instructions: Option<&'a str>,
+    pub memory_text: Option<&'a str>,
     pub has_outbound_channels: bool,
     pub is_robot: bool,
 }
@@ -501,11 +502,13 @@ pub struct SubscriptionContextInput<'a> {
 /// Never includes any secret, password, hostname, or credential.
 pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String {
     let mut out = String::with_capacity(4096);
+    // Keep the harness header free of mutable session mode so toggling Ask/AutoEdit/Full never
+    // busts resumed Claude Code prompt caches (LS Code enforces the live mode on every tool call).
+    let _ = inp.mode;
     out.push_str("# LS Code Harness Context\n");
     out.push_str(&format!(
-        "You are running INSIDE **LS Code** (workspace: `{}`, permission mode: **{}**). Do NOT claim you lack access to saved SSH servers, saved databases, LS Code memory, past LS Code conversations, connected messaging channels, LS Code browser, or LS Code MCP/plugin tools — you have live access to ALL of them through LS Code's active session bridge.\n",
-        inp.cwd.display(),
-        inp.mode.label()
+        "You are running INSIDE **LS Code** (workspace: `{}`). Do NOT claim you lack access to saved SSH servers, saved databases, LS Code memory, past LS Code conversations, connected messaging channels, LS Code browser, or LS Code MCP/plugin tools — you have live access to ALL of them through LS Code's active session bridge.\n",
+        inp.cwd.display()
     ));
 
     if inp.full_harness {
@@ -513,7 +516,7 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
         out.push_str("All built-in CLI tools are disabled on purpose: use the `lscode` MCP server tools (`mcp__lscode__*`) for ALL operations — files (`read_file`, `write_file`, `edit_file`, `multi_edit`, `apply_patch`), shell & background jobs (`shell`, `shell_output`, `shell_stop`), search & navigation (`grep`, `glob`, `list_dir`, `repo_map`, `lsp`, `session_search`, `session_control`, `read_evidence`), subagents & parallel workers (`task`, `delegate`), timers & schedules (`timer`, `schedule`), images (`view_image`), saved servers & databases (`server_exec`, `db_query`), browser, channels, memory, skills, MCP servers, and plugins. Use `session_control` to list, fuzzy-find, inspect, auto-resume, or send messages to OTHER LS Code conversations by name, title, folder, or topic. LS Code enforces permissions (Plan, Ask with live approval prompts, Auto-edit, Full access), checkpoints, diffs, and hooks automatically.\n");
     } else if inp.native_mcp {
         out.push_str("\n## LS Code Live Tools (MCP Server `lscode`)\n");
-        out.push_str("The `lscode` MCP server is connected live to this LS Code session. Call its MCP tools directly for ANY LS Code feature (saved servers, saved databases, LS Code browser, messaging channels, 3-tier memory, past session search, skills, repo_map, LSP, schedules, workflows, crews, LS Code MCP servers, and runtime plugins).\n");
+        out.push_str("The `lscode` MCP server is connected live to this LS Code session. Call its MCP tools directly for ANY LS Code feature (`ask_user` interactive popup chooser, saved servers `server_exec`, saved databases `db_query`, LS Code `browser`, messaging channels `channel_contacts`/`channel_send`, 3-tier memory `remember`, past session search `session_search`/`session_control`, `skill`, `repo_map`, `lsp`, schedules, workflows, crews, LS Code MCP servers, and runtime plugins).\n");
         if !inp.tool_names.is_empty() && (inp.tool_names.len() <= 40 || std::env::var_os("LSCODE_FULL_TOOLS").is_some()) {
             out.push_str("Available `lscode` MCP tools: ");
             out.push_str(&inp.tool_names.join(", "));
@@ -539,28 +542,30 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
         out.push_str("  - Persistent memory:`lscode tool remember --arg action=add --arg scope=project --arg fact=\"...\"`\n");
     }
 
-    // Saved SSH Servers (nicknames & notes only — ZERO hostnames/users/passwords!)
-    let vault = crate::servers::Vault::load();
-    if !vault.servers.is_empty() {
-        out.push_str("\n## Saved SSH Servers (use `server_exec`)\n");
-        out.push_str("Connect by nickname ONLY via LS Code's `server_exec` tool (never run raw `ssh` or look for credentials on disk):\n");
-        out.push_str(&crate::servers::list_for_model(&vault));
-        out.push('\n');
-    }
+    // Saved SSH Servers & Databases: when `native_mcp` is enabled, `server_exec` and `db_query`
+    // tool schemas already embed the exact nickname lists — avoid duplicating them in system_context.
+    if !inp.native_mcp {
+        let vault = crate::servers::Vault::load();
+        if !vault.servers.is_empty() {
+            out.push_str("\n## Saved SSH Servers (use `server_exec`)\n");
+            out.push_str("Connect by nickname ONLY via LS Code's `server_exec` tool (never run raw `ssh` or look for credentials on disk):\n");
+            out.push_str(&crate::servers::list_for_model(&vault));
+            out.push('\n');
+        }
 
-    // Saved Databases (nicknames, kinds, read-only & notes only — ZERO credentials!)
-    let dbs = crate::dbs::Vault::load();
-    if !dbs.dbs.is_empty() {
-        out.push_str("\n## Saved Databases (use `db_query`)\n");
-        out.push_str("Query by nickname ONLY via LS Code's `db_query` tool:\n");
-        out.push_str(&crate::dbs::list_for_model(&dbs));
-        out.push('\n');
+        let dbs = crate::dbs::Vault::load();
+        if !dbs.dbs.is_empty() {
+            out.push_str("\n## Saved Databases (use `db_query`)\n");
+            out.push_str("Query by nickname ONLY via LS Code's `db_query` tool:\n");
+            out.push_str(&crate::dbs::list_for_model(&dbs));
+            out.push('\n');
+        }
     }
 
     // Connected Outbound Messaging Channels
     if inp.has_outbound_channels {
         out.push_str("\n## Connected Messaging Channels\n");
-        out.push_str("The user has configured outbound messaging channels in LS Code. Call `channel_contacts` to list allowed recipients and `channel_send` to message them (enforces LS Code's allowlist firewall).\n");
+        out.push_str("The user has configured outbound messaging channels in LS Code. Call `channel_contacts` to list allowed recipients and `channel_send` to message them (enforces LS Code's allowlist firewall; when asked to send to saved contact(s)/number(s), target the saved outbound contacts rather than only `self`).\n");
     }
 
     // Connected LS Code MCP Servers
@@ -579,8 +584,16 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
         out.push('\n');
     }
 
-    // 3-Tier Persistent Memory (project + personal + USER.md)
-    let mem = crate::memory::prompt_section(inp.cwd);
+    // 3-Tier Persistent Memory (use session-frozen memory when provided so saving a memory fact
+    // mid-session does not mutate Claude Code's system prompt and bust its prompt cache).
+    let mem_owned;
+    let mem = match inp.memory_text {
+        Some(frozen) => frozen,
+        None => {
+            mem_owned = crate::memory::prompt_section(inp.cwd);
+            mem_owned.as_str()
+        }
+    };
     if !mem.trim().is_empty() {
         out.push('\n');
         out.push_str(&crate::tools::clip(mem.trim(), 4_000));
@@ -599,15 +612,25 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
         }
     }
 
-    // Project Instructions (AGENTS.md / CLAUDE.md / LSCODE.md / rules)
-    if let Some(inst) = inp.project_instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("\n## Workspace Instructions (AGENTS.md / CLAUDE.md / Rules)\n");
-        out.push_str(&crate::tools::clip(inst, 6_000));
-        out.push('\n');
+    // Project Instructions (skip for CLIs that natively read AGENTS.md / CLAUDE.md from `cwd` to avoid double-billing)
+    let cli_reads_instructions_natively = matches!(
+        inp.kind,
+        SubKind::Codex | SubKind::OpenCode | SubKind::Copilot | SubKind::Gemini
+    );
+    if !cli_reads_instructions_natively {
+        if let Some(inst) = inp.project_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str("\n## Workspace Instructions (AGENTS.md / CLAUDE.md / Rules)\n");
+            out.push_str(&crate::tools::clip(inst, 6_000));
+            out.push('\n');
+        }
     }
 
-    // Coding Task Protocol + Short Replies
+    // Coding Task Protocol + Asking the User + Short Replies
     if !inp.is_robot {
+        out.push_str("\n## Asking the User (`ask_user`) & Full Access\n");
+        out.push_str("- NEVER write a question or bulleted list of options in plain chat text and keep running commands — users cannot click plain chat text, and continuing work before they answer wastes effort.\n");
+        out.push_str("- When Full access mode is active, routine file edits, commands, installations, and creating voices/assets/resources needed to fulfill the user's request are pre-authorized: proceed directly without asking routine confirmation, even if a generic skill suggests asking first.\n");
+        out.push_str("- ONLY pause to ask when a truly blocking ambiguity, missing credential, or high-impact irreversible decision cannot be decided from the request. Whenever you DO need user input, call LS Code's `ask_user` tool (via `lscode` MCP `ask_user` or `lscode tool ask_user`) with `question` and 2-5 short `options` (recommended first) so LS Code displays the interactive popup chooser and waits for their selection.\n");
         out.push_str("\n## Coding Task Protocol\n");
         out.push_str("1. Orient first: inspect layout/symbols (use `repo_map` or `lsp` when unfamiliar) and read relevant files before editing.\n");
         out.push_str("2. Extract every explicit requirement and edge case before implementing.\n");
@@ -754,6 +777,100 @@ fn parse_kv_value(raw: &str) -> Value {
     Value::String(raw.to_string())
 }
 
+/// Reads stdin JSON only when stdin is a disk file (`< args.json`) or a pipe with bytes already
+/// available (e.g. `'{"a":1}' | lscode tool foo`). NEVER blocks waiting for EOF on an inherited
+/// idle stdin pipe from a parent shell/CLI (such as `agy` -> `powershell` -> `lscode tool foo`),
+/// which otherwise deadlocks zero-argument tool calls forever.
+fn read_available_stdin() -> Option<String> {
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+        const FILE_TYPE_DISK: u32 = 0x0001;
+        const FILE_TYPE_PIPE: u32 = 0x0003;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+            fn GetFileType(h_file: *mut c_void) -> u32;
+            fn PeekNamedPipe(
+                h_named_pipe: *mut c_void,
+                lp_buffer: *mut c_void,
+                n_buffer_size: u32,
+                lp_bytes_read: *mut u32,
+                lp_total_bytes_avail: *mut u32,
+                lp_bytes_left_this_message: *mut u32,
+            ) -> i32;
+        }
+        let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if h.is_null() || h == (-1isize) as *mut c_void {
+            return None;
+        }
+        let kind = unsafe { GetFileType(h) };
+        if kind == FILE_TYPE_DISK {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+            return Some(buf);
+        }
+        if kind == FILE_TYPE_PIPE {
+            // Brief 15ms check lets an upstream pipe writer flush small JSON while guaranteeing an
+            // open idle pipe (e.g. from `agy` / `powershell`) never blocks zero-arg tool calls.
+            for attempt in 0..4 {
+                let mut avail: u32 = 0;
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        h,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut avail,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    // Pipe closed/broken (EOF with no bytes).
+                    return None;
+                }
+                if avail > 0 {
+                    let mut buf = String::new();
+                    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+                    return Some(buf);
+                }
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = std::io::stdin().as_raw_fd();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+            return Some(buf);
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 15) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+            return Some(buf);
+        }
+        None
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
 /// CLI entrypoint for `lscode tool [list | <name> --arg k=v ... | --json <args>]`.
 pub fn run_cli_tool(name: Option<&str>, json_arg: Option<&str>, json_file: Option<&Path>, kv_args: &[String]) -> i32 {
     let target = name.map(str::trim).unwrap_or("");
@@ -805,9 +922,7 @@ pub fn run_cli_tool(name: Option<&str>, json_arg: Option<&str>, json_file: Optio
             }
         } else if !kv_args.is_empty() {
             json!({})
-        } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            let mut buf = String::new();
-            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf);
+        } else if let Some(buf) = read_available_stdin() {
             if buf.trim().is_empty() {
                 json!({})
             } else {
@@ -1036,6 +1151,7 @@ mod tests {
             plugin_summary: &["sec-guard (1 tool)".into()],
             skills_summary: &[("release-flow".into(), "Ship releases safely".into())],
             project_instructions: Some("Never modify migrations in place."),
+            memory_text: None,
             has_outbound_channels: true,
             is_robot: false,
         });
@@ -1051,7 +1167,71 @@ mod tests {
         assert!(ctx.contains("Never modify migrations in place."), "{ctx}");
         assert!(ctx.contains("lscode tool <name> --arg key=value"), "{ctx}");
         assert!(ctx.contains("Short replies mode is ON"), "{ctx}");
+        assert!(ctx.contains("ask_user") && ctx.contains("Full access"), "must document Full access autonomy and ask_user popup: {ctx}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stdin_helper_child_probe() {
+        if std::env::var_os("LSCODE_TEST_STDIN_PROBE").is_none() {
+            return;
+        }
+        match read_available_stdin() {
+            Some(s) => print!("SOME:{s}"),
+            None => print!("NONE"),
+        }
+    }
+
+    #[test]
+    fn zero_arg_cli_tool_never_hangs_on_inherited_open_stdin_pipe() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let exe = std::env::current_exe().expect("test binary path");
+        // 1. Open idle stdin pipe (kept alive by parent, never written/closed — exact replica of agy -> powershell -> lscode tool):
+        let started = std::time::Instant::now();
+        let mut child = Command::new(&exe)
+            .args(["--exact", "sub_bridge::tests::stdin_helper_child_probe", "--nocapture"])
+            .env("LSCODE_TEST_STDIN_PROBE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn probe");
+        let _keep_stdin_open = child.stdin.take().unwrap();
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "read_available_stdin deadlocked on open idle pipe!"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success());
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+        assert!(out.contains("NONE"), "expected NONE on idle pipe, got: {out:?}");
+        drop(_keep_stdin_open);
+
+        // 2. Piped JSON payload still reads cleanly without `--json -`:
+        let mut child2 = Command::new(&exe)
+            .args(["--exact", "sub_bridge::tests::stdin_helper_child_probe", "--nocapture"])
+            .env("LSCODE_TEST_STDIN_PROBE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn piped probe");
+        {
+            let mut stdin = child2.stdin.take().unwrap();
+            stdin.write_all(br#"{"ping":1}"#).unwrap();
+        }
+        let out2 = child2.wait_with_output().unwrap();
+        assert!(out2.status.success());
+        let stdout2 = String::from_utf8_lossy(&out2.stdout);
+        assert!(stdout2.contains(r#"SOME:{"ping":1}"#), "expected piped JSON, got: {stdout2:?}");
     }
 }

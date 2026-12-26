@@ -5,7 +5,7 @@
 //! which is what lets a session keep running when no screen is attached to it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -33,8 +33,8 @@ pub use collaboration::Collaboration;
 
 /// Tools a research subagent may use: looking only, so several can run at once without asking.
 const RESEARCH_TOOLS: [&str; 8] = ["read_file", "list_dir", "glob", "grep", "repo_map", "lsp", "web_search", "web_fetch"];
-/// The judge may also run commands (tests, builds), which go through the normal permission check.
-const JUDGE_TOOLS: [&str; 10] = ["read_file", "list_dir", "glob", "grep", "repo_map", "shell", "shell_output", "shell_stop", "web_search", "web_fetch"];
+/// The judge may also run commands (tests, builds), LSP lookups, and read-only evidence inspection.
+const JUDGE_TOOLS: [&str; 12] = ["read_file", "list_dir", "glob", "grep", "repo_map", "lsp", "read_evidence", "shell", "shell_output", "shell_stop", "web_search", "web_fetch"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
@@ -206,8 +206,8 @@ const ALONE_NOTE: &str = "\n\n# Nobody is with you\nYou are working by yourself:
 pub fn record(log: &mut Vec<Event>, ev: &Event) {
     match (log.last_mut(), ev) {
         (Some(Event::Text(prev)), Event::Text(t)) => prev.push_str(t),
-        // Thinking is not shown again later, Replayed is a live boundary marker, and usage only matters as its latest value.
-        (_, Event::Reasoning(_) | Event::Replayed { .. }) => {}
+        // Thinking is not shown again later, Replayed/MessageQueued are live state markers, and usage only matters as its latest value.
+        (_, Event::Reasoning(_) | Event::Replayed { .. } | Event::MessageQueued(_)) => {}
         (Some(Event::Usage(prev)), Event::Usage(u)) => *prev = u.clone(),
         // The checks are a state, sent again at every edit and every run: a turn keeps how they stood last.
         (_, Event::Verification(_)) => {
@@ -273,6 +273,7 @@ const BOARD_TAG: &str = "<lscode_board>";
 fn forward_sub_event(ev: crate::subscriptions::SubEvent, seat_active: bool, buffered_text: &mut String, flushed: &mut Vec<String>, events: &mpsc::UnboundedSender<Event>, transcript: &Mutex<Vec<Event>>) {
     use crate::subscriptions::SubEvent;
     match ev {
+        SubEvent::SessionId(_) => {}
         SubEvent::Text(t) if seat_active => buffered_text.push_str(&t),
         SubEvent::Text(t) => tell(events, transcript, Event::Text(t)),
         SubEvent::Reasoning(r) => {
@@ -431,9 +432,21 @@ pub enum Event {
     TurnStarted,
     /// A task the user gave is starting. A screen that sent it already shows it; one attaching later needs it.
     UserMessage(String),
+    /// A plain message typed while the AI is working and queued for the next step. Kept only in live
+    /// daemon state (never written to persistent transcripts) so switching tabs or attaching never hides it.
+    MessageQueued(String),
     /// Sent by the background service after it has replayed a session's history to a newly attached
-    /// screen. `pending` is the question still waiting for an answer, if any.
-    Replayed { pending: Option<u64> },
+    /// screen. `pending` is the question still waiting for an answer, if any, `queued` lists
+    /// mid-turn user messages waiting to be taken in at the next step, and `busy_since_ms` is the
+    /// Unix epoch millisecond timestamp when the active turn started (so switching tabs preserves
+    /// the real elapsed thinking timer instead of resetting to 0s).
+    Replayed {
+        pending: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        busy_since_ms: Option<u64>,
+    },
     Text(String),
     /// The model's thinking as it arrives. The terminal only shows that it is thinking; a remote viewer can show the text.
     #[allow(dead_code)]
@@ -516,6 +529,9 @@ pub struct CheckpointInfo {
 #[derive(Serialize, Deserialize)]
 struct Checkpoint {
     after: tools::Snapshot,
+    /// In-memory `(mtime, len)` stamps for `after` so `take_in_task_changes()` skips reading unchanged files (`O(1)` vs `O(K²)`).
+    #[serde(skip)]
+    after_stamps: HashMap<PathBuf, Option<(Option<std::time::SystemTime>, u64)>>,
     id: u64,
     label: String,
     /// Length of the conversation before the task's message was added.
@@ -1100,28 +1116,100 @@ pub struct Extras {
     pub edits: Option<mpsc::UnboundedSender<(String, tools::FileEdit)>>,
 }
 
-/// Session-scoped unchanged-file read cache key & metadata so redundant `read_file` calls
-/// on unchanged slices already active in `messages` return a crisp ~30-token stub instead of
+/// Session-scoped unchanged-file read cache slice so redundant `read_file` calls on exact OR
+/// covered sub-ranges already active in `messages` return a crisp ~30-token stub instead of
 /// burning thousands of tokens. Automatically invalidated on edits, pruning, compaction, and rewinds.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ReadCacheKey {
-    path: PathBuf,
-    offset: usize,
-    limit: usize,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReadCacheEntry {
+struct ReadCacheSlice {
+    start_line: usize,
+    end_line: usize,
+    reached_eof: bool,
     mtime: Option<std::time::SystemTime>,
     size: u64,
     lines: usize,
     chars: usize,
 }
 
-/// Tracks canonical instruction paths already injected (startup + JIT) and JIT sources for `/instructions`.
+fn lookup_read_cache(cache: &HashMap<PathBuf, Vec<ReadCacheSlice>>, cwd: &Path, args: &Value) -> Option<String> {
+    if args.get("force").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let raw_path = args.get("path").and_then(Value::as_str)?;
+    let resolved = tools::resolve(cwd, raw_path);
+    let meta = std::fs::metadata(&resolved).ok()?;
+    let mtime = meta.modified().ok();
+    let size = meta.len();
+    let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000).clamp(1, 2000) as usize;
+    let req_end = offset.saturating_add(limit).saturating_sub(1);
+    let slices = cache.get(&canon)?;
+    let entry = slices.iter().find(|s| {
+        s.mtime == mtime
+            && s.size == size
+            && s.start_line <= offset
+            && (s.end_line >= req_end || s.reached_eof)
+    })?;
+    let shown = tools::display_path(cwd, &resolved);
+    let range = if offset == 1 && limit == 2000 {
+        format!("{} lines", entry.lines)
+    } else {
+        format!("lines {}-{} covered by prior read ({}–{})", offset, req_end.min(entry.end_line.max(offset)), entry.start_line, entry.end_line)
+    };
+    Some(format!(
+        "[Unchanged since earlier read in this session: {shown} ({range}, {} chars). The content is already in your context above — pass force: true if you need to re-read it.]",
+        tools::thousands(entry.chars as u64)
+    ))
+}
+
+fn store_read_cache(cache: &mut HashMap<PathBuf, Vec<ReadCacheSlice>>, cwd: &Path, args: &Value, content: &str) {
+    if content.len() < 300 {
+        return;
+    }
+    let Some(raw_path) = args.get("path").and_then(Value::as_str) else { return };
+    let resolved = tools::resolve(cwd, raw_path);
+    let Ok(meta) = std::fs::metadata(&resolved) else { return };
+    let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000).clamp(1, 2000) as usize;
+    let lines = content.lines().count();
+    // `read_file` appends a truncation notice (`... (showing lines` or `... (truncated`) when more lines remain.
+    let truncated = content.contains("showing lines ") || content.contains("more lines; call read_file") || content.contains("truncated at ");
+    let reached_eof = !truncated && lines < limit;
+    let end_line = offset.saturating_add(lines.max(1)).saturating_sub(1);
+    if cache.len() >= 256 && !cache.contains_key(&canon) {
+        cache.clear();
+    }
+    let mtime = meta.modified().ok();
+    let size = meta.len();
+    let entry = cache.entry(canon).or_default();
+    // Drop stale mtime/size slices or slices strictly subsumed by the new slice.
+    entry.retain(|s| {
+        s.mtime == mtime
+            && s.size == size
+            && !(offset <= s.start_line && (end_line >= s.end_line || reached_eof))
+    });
+    if entry.len() >= 8 {
+        entry.remove(0);
+    }
+    entry.push(ReadCacheSlice {
+        start_line: offset,
+        end_line,
+        reached_eof,
+        mtime,
+        size,
+        lines,
+        chars: content.len(),
+    });
+}
+
+/// Tracks canonical instruction paths already injected (startup + JIT), scanned directories,
+/// and JIT sources for `/instructions`.
 #[derive(Default)]
 struct JitInstrState {
+    cwd_canon: PathBuf,
     loaded_paths: HashSet<PathBuf>,
+    checked_dirs: HashSet<PathBuf>,
     loaded_sources: Vec<crate::prompt::InstructionSource>,
 }
 
@@ -1247,8 +1335,10 @@ struct Engine {
     has_ui_files: bool,
     /// Tracks JIT nested/scoped instruction files loaded during this session without mutating the system prompt.
     jit_instr: Mutex<JitInstrState>,
-    /// Unchanged-file `read_file` deduplication cache for the active conversation context.
-    read_cache: Mutex<HashMap<ReadCacheKey, ReadCacheEntry>>,
+    /// Unchanged-file `read_file` deduplication cache (interval slices per canonical path).
+    read_cache: Mutex<HashMap<PathBuf, Vec<ReadCacheSlice>>>,
+    /// Timestamp of the last completed main-conversation LLM request (for hot-cache pruning decisions).
+    last_llm_request_at: Option<std::time::Instant>,
     /// When the user was last told that a request on a free model was billed (see `add_usage`).
     not_free_told: Option<std::time::Instant>,
     /// The user was told, this session, that a model of their own is billed by its provider.
@@ -1265,6 +1355,7 @@ struct Engine {
     allowed_commands: HashSet<String>,
     allowed_mcp: HashSet<String>,
     allowed_servers: HashSet<String>,
+    allowed_channel_targets: HashSet<String>,
     /// The browser this session works in, once it has connected. The connection is kept for the
     /// whole session: connecting again would make Chrome ask the user again.
     browser: Option<crate::browser::Browser>,
@@ -1347,6 +1438,7 @@ struct Engine {
     turn_edited_files: Vec<String>,
     last_checks: Vec<PathBuf>,
     unverified: bool,
+    unverified_blocking: bool,
     unverified_detail: Option<String>,
     turn_verify_cmds: Vec<String>,
     turn_last_error: Option<String>,
@@ -1468,6 +1560,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
     };
     let project_instr = instruction_bundle.as_pair();
     let jit_loaded = instruction_bundle.loaded_paths.clone();
+    let jit_cwd_canon = crate::prompt::canonical_root(&cfg.cwd);
     let has_outbound_channels = if cfg.settings.safe_mode { false } else { crate::channels::has_ai_outbound_configured() };
     let has_ui_files = workspace_has_ui_files(&cfg.cwd);
     let rules = if cfg.settings.safe_mode { crate::rules::RuleSet::default() } else { crate::rules::RuleSet::load(&cfg.cwd) };
@@ -1506,8 +1599,14 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         prompt_in_repo,
         has_outbound_channels,
         has_ui_files,
-        jit_instr: Mutex::new(JitInstrState { loaded_paths: jit_loaded, loaded_sources: Vec::new() }),
+        jit_instr: Mutex::new(JitInstrState {
+            cwd_canon: jit_cwd_canon,
+            loaded_paths: jit_loaded,
+            checked_dirs: HashSet::new(),
+            loaded_sources: Vec::new(),
+        }),
         read_cache: Mutex::new(HashMap::new()),
+        last_llm_request_at: None,
         not_free_told: None,
         own_told: false,
         in_task: false,
@@ -1519,6 +1618,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         allowed_commands: HashSet::new(),
         allowed_mcp: HashSet::new(),
         allowed_servers: HashSet::new(),
+        allowed_channel_targets: HashSet::new(),
         browser: None,
         allowed_browser: false,
         allowed_tabs: HashSet::new(),
@@ -1570,6 +1670,7 @@ pub fn spawn_with(cfg: EngineConfig, extras: Extras) -> Result<(EngineHandle, mp
         turn_edited_files: Vec::new(),
         last_checks: Vec::new(),
         unverified: false,
+        unverified_blocking: false,
         unverified_detail: None,
         turn_verify_cmds: Vec::new(),
         turn_last_error: None,
@@ -1880,7 +1981,8 @@ fn detect_python_test_cmd(cwd: &std::path::Path) -> (String, &'static str) {
         || std::fs::read_to_string(cwd.join("pyproject.toml"))
             .map(|s| s.contains("pytest"))
             .unwrap_or(false);
-    if has_pytest_cfg || cwd.join("pyproject.toml").is_file() || cwd.join("setup.py").is_file() {
+    let has_py_manifest = cwd.join("pyproject.toml").is_file() || cwd.join("setup.py").is_file();
+    if has_pytest_cfg || has_py_manifest {
         if crate::lsp::find_on_path("pytest").is_some() {
             return ("pytest".to_string(), "Python pytest");
         }
@@ -1892,8 +1994,6 @@ fn detect_python_test_cmd(cwd: &std::path::Path) -> (String, &'static str) {
         if venv_py.is_file() {
             return (format!("\"{}\" -m pytest", venv_py.display()), "Python pytest");
         }
-        // Prefer `python -m pytest` when bare `pytest` is not on PATH (common on Windows when
-        // Python's user Scripts folder is omitted from PATH).
         let py = if crate::lsp::find_on_path("python").is_some() {
             "python"
         } else if crate::lsp::find_on_path("python3").is_some() {
@@ -1944,13 +2044,16 @@ fn detect_verification_plan_single(cwd: &std::path::Path) -> VerificationPlan {
                         }
                     }
                 }
-                if plan.static_check.is_none()
-                    && cwd.join("tsconfig.json").is_file()
-                    && (cwd.join("node_modules/.bin/tsc").is_file()
-                        || cwd.join("node_modules/.bin/tsc.cmd").is_file()
-                        || cwd.join("node_modules/typescript/package.json").is_file())
-                {
-                    plan.static_check = Some(("npx --no-install tsc --noEmit".to_string(), "TypeScript check"));
+                if plan.static_check.is_none() && cwd.join("tsconfig.json").is_file() {
+                    // Check local and hoisted monorepo `node_modules` (up to 4 ancestor directories).
+                    let has_tsc = cwd.ancestors().take(5).any(|dir| {
+                        dir.join("node_modules/.bin/tsc").is_file()
+                            || dir.join("node_modules/.bin/tsc.cmd").is_file()
+                            || dir.join("node_modules/typescript/package.json").is_file()
+                    });
+                    if has_tsc {
+                        plan.static_check = Some(("npx --no-install tsc --noEmit".to_string(), "TypeScript check"));
+                    }
                 }
                 if plan.static_check.is_some() || plan.test_cmd.is_some() {
                     return plan;
@@ -1978,8 +2081,24 @@ fn detect_verification_plan_single(cwd: &std::path::Path) -> VerificationPlan {
     if cwd.join("pom.xml").is_file() {
         return VerificationPlan {
             static_check: None,
-            test_cmd: Some(("mvn -q test".to_string(), "Maven test")),
+            test_cmd: Some(("mvn -B test".to_string(), "Maven test")),
         };
+    }
+    if cwd.join("deno.json").is_file() || cwd.join("deno.jsonc").is_file() {
+        return VerificationPlan {
+            static_check: None,
+            test_cmd: Some(("deno test".to_string(), "Deno test")),
+        };
+    }
+    if cwd.join("CMakeLists.txt").is_file() {
+        for bdir in ["build", "out/build"] {
+            if cwd.join(bdir).join("CTestTestfile.cmake").is_file() {
+                return VerificationPlan {
+                    static_check: None,
+                    test_cmd: Some((format!("ctest --test-dir {bdir} --output-on-failure"), "CTest test")),
+                };
+            }
+        }
     }
     if cwd.join("gradlew").is_file() || cwd.join("gradlew.bat").is_file() || cwd.join("build.gradle").is_file() || cwd.join("build.gradle.kts").is_file() {
         let cmd = if cwd.join("gradlew.bat").is_file() && cfg!(windows) {
@@ -2103,7 +2222,7 @@ pub fn detect_verification_plan(cwd: &std::path::Path) -> VerificationPlan {
         let (dir, sp) = sub_hits.remove(0);
         let wrap = |c: (String, &'static str)| {
             if cfg!(windows) {
-                (format!("Push-Location \"{dir}\"; try {{ {} }} finally {{ Pop-Location }}", c.0), c.1)
+                (format!("Push-Location \"{dir}\"; try {{ {}; $lscode_ec = $LASTEXITCODE }} finally {{ Pop-Location }}; exit $lscode_ec", c.0), c.1)
             } else {
                 (format!("cd \"{dir}\" && {}", c.0), c.1)
             }
@@ -2486,18 +2605,74 @@ enum LoopAction {
     Abort(String),
 }
 
-/// Detects tool-call doom loops (identical repeated calls or repeated failing loops) and returns a
-/// deterministic steering hint first — or a hard abort if the model ignores the warning and keeps looping.
+/// Serializes a JSON value with canonically sorted object keys so argument key reordering
+/// never bypasses loop detection.
+fn canonical_json_str(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = serde_json::to_string(k).map(|s| out.push_str(&s));
+                out.push(':');
+                out.push_str(&canonical_json_str(&map[k]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_str(item));
+            }
+            out.push(']');
+            out
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// Detects tool-call doom loops (identical repeated calls, 2-cycle oscillations, repeated per-file
+/// edit failures, or consecutive tool errors) and returns a deterministic steering hint first — or
+/// a hard abort if the model ignores the warning and keeps looping.
 #[derive(Default)]
 struct DoomLoopGuard {
     recent: VecDeque<(String, bool)>,
     interventions: HashMap<String, u32>,
+    consecutive_errors: u32,
+    error_nudged: bool,
+    path_edit_fails: HashMap<String, Vec<String>>,
 }
 
 impl DoomLoopGuard {
     fn sig(name: &str, args: &str) -> String {
+        if let Ok(v) = serde_json::from_str::<Value>(args) {
+            if name == "shell" {
+                if let Some(cmd) = v.get("command").and_then(Value::as_str) {
+                    let norm = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                    return format!("shell::{}", norm.trim_end_matches(';').trim());
+                }
+            }
+            return format!("{name}::{}", canonical_json_str(&v));
+        }
         let norm: String = args.split_whitespace().collect::<Vec<_>>().join(" ");
         format!("{name}::{norm}")
+    }
+
+    /// Resets transient loop history after a successful content-changing edit so valid
+    /// edit → test → edit → test debugging cycles never falsely trip the failing-command window.
+    fn reset_after_edit(&mut self) {
+        self.recent.clear();
+        self.consecutive_errors = 0;
+        self.error_nudged = false;
+        self.path_edit_fails.clear();
     }
 
     fn record(&mut self, name: &str, args: &str, ok: bool) -> Option<String> {
@@ -2509,13 +2684,63 @@ impl DoomLoopGuard {
 
     fn record_action(&mut self, name: &str, args: &str, ok: bool) -> LoopAction {
         let s = Self::sig(name, args);
+        if ok {
+            self.consecutive_errors = 0;
+            self.error_nudged = false;
+            if matches!(name, "edit_file" | "multi_edit" | "apply_patch" | "write_file") {
+                self.path_edit_fails.clear();
+            } else if name == "read_file" {
+                if let Some(p) = serde_json::from_str::<Value>(args).ok().and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string)) {
+                    self.path_edit_fails.remove(&p);
+                }
+            }
+        } else {
+            self.consecutive_errors += 1;
+            if matches!(name, "edit_file" | "multi_edit" | "apply_patch") {
+                let target_path = serde_json::from_str::<Value>(args)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("path")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| {
+                                v.get("edits")
+                                    .and_then(Value::as_array)
+                                    .and_then(|a| a.first())
+                                    .and_then(|e| e.get("path"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                    })
+                    .unwrap_or_else(|| name.to_string());
+                let distinct = self.path_edit_fails.entry(target_path.clone()).or_default();
+                if !distinct.contains(&s) {
+                    distinct.push(s.clone());
+                }
+                // Trigger when the model keeps guessing DIFFERENT broken edits on the same file 3+ times
+                // without calling `read_file` (identical retries are caught by the exact-signature rule below).
+                if distinct.len() >= 3 {
+                    distinct.clear();
+                    let key = format!("edit_fail::{target_path}");
+                    let n = self.interventions.entry(key).or_insert(0);
+                    *n += 1;
+                    if *n >= 2 {
+                        return LoopAction::Abort(format!(
+                            "Stopped after repeated failed edits on `{target_path}` despite loop-guard warning."
+                        ));
+                    }
+                    return LoopAction::Steer(format!(
+                        "[Loop guard] Editing `{target_path}` failed 3 times with different arguments. Stop guessing `old_string` — call `read_file` on the target line range first to inspect the exact current file text before editing again."
+                    ));
+                }
+            }
+        }
         self.recent.push_back((s.clone(), ok));
-        while self.recent.len() > 10 {
+        while self.recent.len() > 12 {
             self.recent.pop_front();
         }
         // Looking at a background job again is the same call each time and is no loop: the job moves
-        // on between the looks, and each look waits a moment by itself. It was counted like any
-        // other call before, so a model watching a long build had its task ended after six looks.
+        // on between the looks, and each look waits a moment by itself.
         if name == "shell_output" && ok {
             return LoopAction::None;
         }
@@ -2534,6 +2759,31 @@ impl DoomLoopGuard {
                 "[Loop guard] You called `{name}` with identical arguments {consec} times in a row. Stop repeating the same call — inspect the output you already received, try a different tool/strategy, or ask the user for clarification."
             ));
         }
+        // 2-cycle oscillation (A, B, A, B, A, B with A != B)
+        if self.recent.len() >= 6 {
+            let n_len = self.recent.len();
+            let a = &self.recent[n_len - 2].0;
+            let b = &self.recent[n_len - 1].0;
+            if a != b
+                && self.recent[n_len - 4].0 == *a
+                && self.recent[n_len - 3].0 == *b
+                && self.recent[n_len - 6].0 == *a
+                && self.recent[n_len - 5].0 == *b
+            {
+                let pair_key = format!("cycle::{a}||{b}");
+                self.recent.clear();
+                let n = self.interventions.entry(pair_key).or_insert(0);
+                *n += 1;
+                if *n >= 2 {
+                    return LoopAction::Abort(format!(
+                        "Stopped after oscillating between two repeated tool calls (`{name}`) despite loop-guard warning."
+                    ));
+                }
+                return LoopAction::Steer(format!(
+                    "[Loop guard] You are oscillating in a 2-step loop repeating the same two tool calls 3 times in a row. Step back, examine why neither call advances the task, and change strategy."
+                ));
+            }
+        }
         // 4 identical failing calls within the recent window (even interleaved with other calls)
         let fail_count = self.recent.iter().filter(|(k, passed)| k == &s && !*passed).count();
         if fail_count >= 4 {
@@ -2548,6 +2798,14 @@ impl DoomLoopGuard {
             return LoopAction::Steer(format!(
                 "[Loop guard] `{name}` has failed {fail_count} times with the same arguments. Do not retry the exact same call — diagnose the root error or change approach."
             ));
+        }
+        // 4 consecutive tool errors across different calls -> one reflection nudge
+        if self.consecutive_errors >= 4 && !self.error_nudged {
+            self.error_nudged = true;
+            return LoopAction::Steer(
+                "[Loop guard] Your last 4 tool calls all failed. Pause, read the exact error messages carefully, inspect the real state with read_file/list_dir, and try a genuinely different approach."
+                    .to_string(),
+            );
         }
         LoopAction::None
     }
@@ -2758,6 +3016,11 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
     let mut usages = Vec::new();
     let mut spent = 0.0;
     let mut loop_guard = DoomLoopGuard::default();
+    let sub_session = format!("{}:sub:{}", job.session, job.model);
+    let mut sub_read_cache: HashMap<PathBuf, Vec<ReadCacheSlice>> = HashMap::new();
+    let sub_cwd_canon = crate::prompt::canonical_root(&job.cwd);
+    let mut sub_jit_loaded: HashSet<PathBuf> = HashSet::new();
+    let mut sub_jit_dirs: HashSet<PathBuf> = HashSet::new();
     let stopped_early = |why: &str, messages: &[Msg]| {
         let last = messages.iter().rev().find_map(|m| match m {
             Msg::Assistant { content, .. } if !content.trim().is_empty() => Some(content.clone()),
@@ -2774,7 +3037,7 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
         } else {
             job.max_tokens
         };
-        let done = match chat_retry(&job.api, &job.model, &system, &messages, &defs, job.effort.as_deref(), max_output, job.temperature, &job.session, &job.task, true, &job.cancel, |_| {}, |_| {}).await {
+        let done = match chat_retry(&job.api, &job.model, &system, &messages, &defs, job.effort.as_deref(), max_output, job.temperature, &sub_session, &job.task, true, &job.cancel, |_| {}, |_| {}).await {
             Ok(c) => c,
             Err(ApiError::Cancelled) => return Research { ok: false, text: "Stopped by the user.".into(), usages },
             Err(e) => return Research { ok: false, text: stopped_early(&format!("The subagent failed: {e}"), &messages), usages },
@@ -2909,13 +3172,56 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                             let (ok, content) = lsp.run_tool(&job.cwd, &args).await;
                             ToolOutput { ok, content }
                         }
+                        Ok((name, args)) if name == "read_file" => {
+                            if let Some(stub) = lookup_read_cache(&sub_read_cache, &job.cwd, &args) {
+                                ToolOutput { ok: true, content: stub }
+                            } else {
+                                let mut out = tools::execute(&name, &args, &ctx).await;
+                                if out.ok {
+                                    store_read_cache(&mut sub_read_cache, &job.cwd, &args, &out.content);
+                                    if let Some(raw_p) = args.get("path").and_then(Value::as_str) {
+                                        let target = tools::resolve(&job.cwd, raw_p);
+                                        if let Some((_, block)) = crate::prompt::nested_instructions_for_cached(
+                                            &sub_cwd_canon,
+                                            &target,
+                                            &mut sub_jit_loaded,
+                                            &mut sub_jit_dirs,
+                                            &[],
+                                        ) {
+                                            out.content.push_str(&block);
+                                        }
+                                    }
+                                }
+                                out
+                            }
+                        }
                         Ok((name, args)) => tools::execute(&name, &args, &ctx).await,
                         Err(err) => err,
                     });
                 }
                 single
             } else {
-                join_all(prepared.into_iter().map(|item| {
+                // Pre-check subagent read_cache for read_file calls before fanning out in parallel.
+                let cached_hits: Vec<Option<String>> = prepared
+                    .iter()
+                    .map(|item| match item {
+                        Ok((name, args)) if name == "read_file" => lookup_read_cache(&sub_read_cache, &job.cwd, args),
+                        _ => None,
+                    })
+                    .collect();
+                let mut read_meta: Vec<Option<Value>> = Vec::with_capacity(prepared.len());
+                for (item, hit) in prepared.iter().zip(&cached_hits) {
+                    if hit.is_none() {
+                        if let Ok((name, args)) = item {
+                            if name == "read_file" {
+                                read_meta.push(Some(args.clone()));
+                                continue;
+                            }
+                        }
+                    }
+                    read_meta.push(None);
+                }
+                let raw_out = join_all(prepared.into_iter().zip(cached_hits).map(|(item, hit)| {
                     let ctx = &ctx;
                     let lsp = &lsp;
                     let cwd = &job.cwd;
@@ -2925,6 +3231,9 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                         _ => None,
                     };
                     async move {
+                        if let Some(stub) = hit {
+                            return ToolOutput { ok: true, content: stub };
+                        }
                         if let Some(child_res) = built {
                             return match child_res {
                                 Ok(cj) => {
@@ -2945,7 +3254,28 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
                         }
                     }
                 }))
-                .await
+                .await;
+                let mut raw_out = raw_out;
+                for (args_opt, out) in read_meta.iter().zip(&mut raw_out) {
+                    if let Some(args) = args_opt {
+                        if out.ok {
+                            store_read_cache(&mut sub_read_cache, &job.cwd, args, &out.content);
+                            if let Some(raw_p) = args.get("path").and_then(Value::as_str) {
+                                let target = tools::resolve(&job.cwd, raw_p);
+                                if let Some((_, block)) = crate::prompt::nested_instructions_for_cached(
+                                    &sub_cwd_canon,
+                                    &target,
+                                    &mut sub_jit_loaded,
+                                    &mut sub_jit_dirs,
+                                    &[],
+                                ) {
+                                    out.content.push_str(&block);
+                                }
+                            }
+                        }
+                    }
+                }
+                raw_out
             };
             for u in child_usages.lock().unwrap().drain(..) {
                 spent += u.value_usd();
@@ -2970,6 +3300,19 @@ async fn research(job: ResearchJob, progress: impl Fn(String)) -> Research {
             return Research { ok: false, text: stopped_early("The subagent stopped because the task's budget ran out.", &messages), usages };
         }
         if job.context_window > 0 && context as f64 > job.context_window as f64 * 0.85 {
+            // Reclaim stale tool outputs inside the subagent before aborting so deep research can finish.
+            let keep_recent = (job.context_window / 4).clamp(12_000, 28_000);
+            let cleared = compact::clear_old_output(&mut messages, keep_recent);
+            if cleared.count > 0 {
+                for raw in &cleared.cleared_read_paths {
+                    let p = tools::resolve(&job.cwd, raw);
+                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                    sub_read_cache.remove(&canon);
+                }
+                if context.saturating_sub(cleared.freed_tokens) as f64 <= job.context_window as f64 * 0.85 {
+                    continue;
+                }
+            }
             return Research { ok: false, text: stopped_early("The subagent stopped because it read more than fits in its context. Give it a narrower question.", &messages), usages };
         }
     }
@@ -3128,8 +3471,74 @@ fn verdict_report(goal: &str, v: &Verdict, next: &str) -> String {
     out.join("\n")
 }
 
-/// The outermost JSON object or array in a reply that may have prose or a code fence around it.
+/// Extracts the target JSON object or array from a reply that may contain prose, stray braces, or
+/// markdown code fences. Prefers fenced ```` ```json ```` blocks first, then scans balanced
+/// `{...}` / `[...]` spans (respecting JSON strings/escapes) from the end backwards and returns
+/// the last valid JSON slice.
 fn json_slice(text: &str, open: char, close: char) -> Option<&str> {
+    // 1. Prefer the last fenced block whose trimmed body starts with `open` and parses as JSON.
+    let mut best_fenced: Option<&str> = None;
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("```") {
+        let fence_start = search + rel;
+        let after_ticks = fence_start + 3;
+        let Some(nl) = text[after_ticks..].find('\n') else { break };
+        let body_start = after_ticks + nl + 1;
+        let Some(end_rel) = text[body_start..].find("```") else { break };
+        let body = text[body_start..body_start + end_rel].trim();
+        if body.starts_with(open) && body.ends_with(close) && serde_json::from_str::<Value>(body).is_ok() {
+            best_fenced = Some(body);
+        }
+        search = body_start + end_rel + 3;
+    }
+    if best_fenced.is_some() {
+        return best_fenced;
+    }
+    // 2. Scan all top-level balanced `open..=close` spans respecting JSON string literals, and
+    // return the last one that parses as valid JSON (falling back to the last balanced span).
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut span_start: Option<usize> = None;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in text.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == '"' && depth > 0 {
+            in_str = true;
+            continue;
+        }
+        if ch == open {
+            if depth == 0 {
+                span_start = Some(idx);
+            }
+            depth += 1;
+        } else if ch == close && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(s) = span_start.take() {
+                    spans.push((s, idx));
+                }
+            }
+        }
+    }
+    for &(s, e) in spans.iter().rev() {
+        let cand = &text[s..=e];
+        if serde_json::from_str::<Value>(cand).is_ok() {
+            return Some(cand);
+        }
+    }
+    if let Some(&(s, e)) = spans.last() {
+        return Some(&text[s..=e]);
+    }
     let start = text.find(open)?;
     let end = text.rfind(close)?;
     (end > start).then(|| &text[start..=end])
@@ -3192,6 +3601,16 @@ fn extract_http_status_codes(text: &str, is_evidence: bool) -> (Vec<u16>, Vec<u1
     static OR_CHAIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^\s*(?:or|/|,)\s*(?:http(?:/\d(?:\.\d)?)?\s+)?([1-5]\d{2})\b").unwrap()
     });
+    static NON_HTTP_UNIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:ms|s|sec|secs|seconds?|bytes?|kb|mb|gb|items?|rows?|lines?|files?|chars?|characters?|tokens?|tests?|checks?|px|%|rpm|mbps|kbps|records?|entries|results?|matches|errors?|warnings?)\b").unwrap()
+    });
+    static HTTP_CTX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s*code)?|response|endpoint|api|route|request|curl|fetch|bad\s+request|unauthorized|forbidden|not\s+found|conflict|unprocessable|too\s+many|internal\s+server|service\s+unavailable|method\s+not\s+allowed|created|no\s+content|2xx|3xx|4xx|5xx|get|post|put|patch|delete)\b").unwrap()
+    });
+    static EXPLICIT_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s*code)?)\b").unwrap()
+    });
+    let has_http_ctx = HTTP_CTX.is_match(text);
     let mut pos = Vec::new();
     let mut neg = Vec::new();
     let push_unique = |list: &mut Vec<u16>, code: u16| {
@@ -3203,6 +3622,13 @@ fn extract_http_status_codes(text: &str, is_evidence: bool) -> (Vec<u16>, Vec<u1
         let Some(full) = cap.get(0) else { continue };
         let Some(num) = cap.get(1) else { continue };
         let Ok(code) = num.as_str().parse::<u16>() else { continue };
+        let after_num = &text[num.end()..];
+        if NON_HTTP_UNIT.is_match(after_num) {
+            continue;
+        }
+        if !has_http_ctx && !EXPLICIT_PREFIX.is_match(full.as_str()) {
+            continue;
+        }
         let before = &text[..full.start()];
         let prefix_words = &text[..num.start()];
         let is_neg = NEG_PREFIX.is_match(before)
@@ -3214,10 +3640,13 @@ fn extract_http_status_codes(text: &str, is_evidence: bool) -> (Vec<u16>, Vec<u1
             push_unique(&mut pos, code);
         }
         // Also capture chained alternatives like "HTTP 400 or 422" or "status 200/201".
-        let mut tail = &text[num.end()..];
+        let mut tail = after_num;
         while let Some(c2) = OR_CHAIN.captures(tail) {
             let Some(m0) = c2.get(0) else { break };
             let Some(m1) = c2.get(1) else { break };
+            if NON_HTTP_UNIT.is_match(&tail[m0.end()..]) {
+                break;
+            }
             if let Ok(code2) = m1.as_str().parse::<u16>() {
                 if is_neg {
                     push_unique(&mut neg, code2);
@@ -3277,7 +3706,10 @@ fn criterion_match_score(expected: &str, judged: &str) -> f64 {
     }
     let (exp_req, _) = extract_http_status_codes(expected, false);
     let (jud_req, _) = extract_http_status_codes(judged, false);
-    if !exp_req.is_empty() && !jud_req.is_empty() && exp_req.iter().any(|c| !jud_req.contains(c)) {
+    if !exp_req.is_empty()
+        && !jud_req.is_empty()
+        && !jud_req.iter().all(|c| exp_req.contains(c))
+    {
         return 0.0;
     }
     let shorter = ne.len().min(nj.len());
@@ -3576,6 +4008,55 @@ fn mode_gate(mode: PermissionMode, access: &Access) -> Gate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelSendGate {
+    needs_ask: bool,
+    guarded: bool,
+}
+
+/// Decides whether an already-allowlisted `channel_send` call needs interactive confirmation.
+///
+/// Hard firewall checks (`OutboundDecision::Denied`, `PermissionMode::Plan`, explicit `deny` rules)
+/// are ALWAYS enforced before this function is called — even in `PermissionMode::Full`.
+#[allow(clippy::too_many_arguments)]
+fn channel_send_gate(
+    mode: PermissionMode,
+    guard_off: bool,
+    policy_ask: bool,
+    rule_asks: bool,
+    rule_allows: bool,
+    session_allowed: bool,
+    has_files: bool,
+    any_sensitive_file: bool,
+    all_files_safe_in_workspace: bool,
+) -> ChannelSendGate {
+    let guarded = any_sensitive_file && guard_holds(guard_off, mode);
+    if rule_asks {
+        return ChannelSendGate { needs_ask: true, guarded };
+    }
+    // Full access asks about nothing for allowlisted recipients/webhooks (matching shell, write,
+    // server_exec, db_query, browser, deploy_site, schedule, and MCP tools).
+    if mode == PermissionMode::Full {
+        return ChannelSendGate { needs_ask: false, guarded: false };
+    }
+    // Sensitive credential/key files (.env, *.pem, *.key, id_rsa, ...) always ask in non-Full modes
+    // while the Guard is on, and never accept "Always".
+    if guarded {
+        return ChannelSendGate { needs_ask: true, guarded: true };
+    }
+    if rule_allows || session_allowed {
+        return ChannelSendGate { needs_ask: false, guarded: false };
+    }
+    if !policy_ask {
+        // Channel & recipient are explicitly configured for Auto-send: text, voice notes, and safe
+        // workspace/uploads/sessions/channels-media/temp files send automatically without friction.
+        // Non-sensitive files from outside those roots ask once (and can be remembered via "Always").
+        let needs_ask = has_files && !all_files_safe_in_workspace;
+        return ChannelSendGate { needs_ask, guarded: false };
+    }
+    ChannelSendGate { needs_ask: true, guarded: false }
+}
+
 impl Engine {
     fn emit(&self, e: Event) {
         tell(&self.events, &self.transcript, e);
@@ -3593,7 +4074,7 @@ impl Engine {
         self.prompt_in_repo = self.prompt_git || crate::worktree::in_repo(&self.cwd);
         self.instruction_bundle = crate::prompt::discover_instructions(&self.cwd);
         self.project_instr = self.instruction_bundle.as_pair();
-        self.has_outbound_channels = crate::channels::has_ai_outbound_configured();
+        self.has_outbound_channels = !self.settings.safe_mode && crate::channels::has_ai_outbound_configured();
         self.reset_jit_and_read_cache();
     }
 
@@ -3601,7 +4082,9 @@ impl Engine {
     fn reset_jit_and_read_cache(&self) {
         self.read_cache.lock().unwrap().clear();
         let mut jit = self.jit_instr.lock().unwrap();
+        jit.cwd_canon = crate::prompt::canonical_root(&self.cwd);
         jit.loaded_paths = self.instruction_bundle.loaded_paths.clone();
+        jit.checked_dirs.clear();
         jit.loaded_sources.clear();
     }
 
@@ -3611,65 +4094,32 @@ impl Engine {
 
     fn invalidate_read_cache_path(&self, path: &std::path::Path) {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.read_cache.lock().unwrap().retain(|k, _| k.path != canon && k.path != path);
+        self.read_cache.lock().unwrap().retain(|k, _| k != &canon && k != path);
+    }
+
+    fn invalidate_read_cache_paths(&self, raw_paths: &[String]) {
+        if raw_paths.is_empty() {
+            return;
+        }
+        let mut cache = self.read_cache.lock().unwrap();
+        for raw in raw_paths {
+            let resolved = tools::resolve(&self.cwd, raw);
+            let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+            cache.retain(|k, _| k != &canon && k != &resolved);
+        }
     }
 
     /// Parses `(canonical_path, offset, limit)` for a `read_file` call and returns a cached stub if
-    /// the exact slice is already active in context and unchanged on disk (unless `force: true`).
+    /// the requested range is fully covered by an unchanged slice already active in context.
     fn check_read_cache(&self, args: &Value) -> Option<String> {
-        if args.get("force").and_then(Value::as_bool).unwrap_or(false) {
-            return None;
-        }
-        let raw_path = args.get("path").and_then(Value::as_str)?;
-        let resolved = tools::resolve(&self.cwd, raw_path);
-        let meta = std::fs::metadata(&resolved).ok()?;
-        let mtime = meta.modified().ok();
-        let size = meta.len();
-        let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000).clamp(1, 2000) as usize;
-        let key = ReadCacheKey { path: canon, offset, limit };
-        let entry = self.read_cache.lock().unwrap().get(&key).copied()?;
-        if entry.mtime == mtime && entry.size == size {
-            let shown = tools::display_path(&self.cwd, &resolved);
-            let range = if offset == 1 && limit == 2000 {
-                format!("{} lines", entry.lines)
-            } else {
-                format!("offset {offset}, limit {limit}")
-            };
-            return Some(format!(
-                "[Unchanged since earlier read in this session: {shown} ({range}, {} chars). The content is already in your context above — pass force: true if you need to re-read it.]",
-                tools::thousands(entry.chars as u64)
-            ));
-        }
-        None
+        let cache = self.read_cache.lock().unwrap();
+        lookup_read_cache(&cache, &self.cwd, args)
     }
 
     /// Records a successful `read_file` call in the session read-dedup cache.
     fn record_read_cache(&self, args: &Value, content: &str) {
-        if content.len() < 300 {
-            return;
-        }
-        let Some(raw_path) = args.get("path").and_then(Value::as_str) else { return };
-        let resolved = tools::resolve(&self.cwd, raw_path);
-        let Ok(meta) = std::fs::metadata(&resolved) else { return };
-        let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2000).clamp(1, 2000) as usize;
-        let key = ReadCacheKey { path: canon, offset, limit };
         let mut cache = self.read_cache.lock().unwrap();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(
-            key,
-            ReadCacheEntry {
-                mtime: meta.modified().ok(),
-                size: meta.len(),
-                lines: content.lines().count(),
-                chars: content.len(),
-            },
-        );
+        store_read_cache(&mut cache, &self.cwd, args, content);
     }
 
     /// Appends any newly discovered nested subdirectory `AGENTS.md`/`CLAUDE.md`/`LSCODE.md` or
@@ -3677,13 +4127,15 @@ impl Engine {
     /// once per session, without mutating the cached system prompt.
     fn maybe_append_nested_instructions(&self, target_file: &std::path::Path, content: &mut String) {
         let mut jit = self.jit_instr.lock().unwrap();
-        if let Some((sources, block)) = crate::prompt::nested_instructions_for(
-            &self.cwd,
+        let JitInstrState { cwd_canon, loaded_paths, checked_dirs, loaded_sources } = &mut *jit;
+        if let Some((sources, block)) = crate::prompt::nested_instructions_for_cached(
+            cwd_canon,
             target_file,
-            &mut jit.loaded_paths,
+            loaded_paths,
+            checked_dirs,
             &self.instruction_bundle.scoped_rules,
         ) {
-            jit.loaded_sources.extend(sources);
+            loaded_sources.extend(sources);
             content.push_str(&block);
         }
     }
@@ -3748,7 +4200,7 @@ impl Engine {
     /// Saves periodically in the background while a task is running, without blocking the Tokio
     /// loop or bumping `updated` mid-turn (which would otherwise thrash sidebar caches every few seconds).
     fn save_periodic(&mut self) {
-        if self.saved_at.elapsed() <= Duration::from_secs(15) {
+        if self.saved_at.elapsed() <= Duration::from_millis(300) {
             return;
         }
         if self.messages.is_empty() || self.settings.seat.is_some() || self.settings.no_persist {
@@ -3922,11 +4374,18 @@ impl Engine {
         }
     }
 
+    /// Whether at least one plain mid-turn user message is waiting before any conversation barrier.
+    fn has_pending_mid_turn_messages(&self) -> bool {
+        let barrier = |c: &Command| matches!(c, Command::Clear | Command::Rewind(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Resume(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Race { .. } | Command::Collaborate(_) | Command::Deploy { .. });
+        let end = self.queued.iter().position(barrier).unwrap_or(self.queued.len());
+        self.queued.iter().take(end).any(|c| matches!(c, Command::Submit(_)))
+    }
+
     /// Hands the AI what the user typed while it was working, at its next step, instead of leaving
     /// it to wait until the whole task has ended. Only plain messages are taken, and only those not
     /// waiting behind something that changes the conversation (a /clear, a goal, a rewind): what
-    /// was typed after one of those belongs after it. True when at least one message went in.
-    fn take_in_messages(&mut self) -> bool {
+    /// was typed after one of those belongs after it. Returns the raw message texts that went in.
+    pub(crate) fn take_in_messages_list(&mut self) -> Vec<String> {
         let barrier = |c: &Command| matches!(c, Command::Clear | Command::Rewind(_) | Command::DeleteMessage { .. } | Command::EditMessage { .. } | Command::Resume(_) | Command::Goal(_) | Command::GoalStart { .. } | Command::GoalResume | Command::Compact | Command::CompactWith(_) | Command::Race { .. } | Command::Collaborate(_) | Command::Deploy { .. });
         let end = self.queued.iter().position(barrier).unwrap_or(self.queued.len());
         let mut taken = Vec::new();
@@ -3954,7 +4413,14 @@ impl Engine {
             let message = self.with_images(mid_task_message(full.as_deref().unwrap_or(text)));
             self.messages.push(message);
         }
-        !taken.is_empty()
+        if !taken.is_empty() {
+            self.save();
+        }
+        taken
+    }
+
+    fn take_in_messages(&mut self) -> bool {
+        !self.take_in_messages_list().is_empty()
     }
 
     /// Names the session. The name is saved at once, and a session with nothing in it yet keeps
@@ -4041,6 +4507,7 @@ impl Engine {
         self.allowed_commands.clear();
         self.allowed_mcp.clear();
         self.allowed_servers.clear();
+        self.allowed_channel_targets.clear();
         self.allowed_browser = false;
         self.allowed_tabs.clear();
         self.allowed_js = false;
@@ -4978,20 +5445,23 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         self.models.iter().find(|m| m.id == id).filter(|m| !m.name.trim().is_empty()).map(|m| m.name.clone()).unwrap_or_else(|| id.to_string())
     }
 
-    /// The instructions for the main conversation: the base prompt plus the list of skills.
-    /// Kept stable across turns so provider prompt caches stay warm.
+    /// The instructions for the main conversation: stable core + project instructions + skills +
+    /// agents + memory + MCP come FIRST, followed by `# Environment` (`cwd`, `Today`) and mode/style
+    /// notes at the very tail so provider prompt caches stay maximally warm across `delegate`
+    /// worktrees, date rollovers, and mode toggles. Per-turn `self.recalled` memories are never placed
+    /// in `system()`; they attach to the user turn via `take_recalled_suffix()`.
     fn system(&self) -> String {
         let mut s = if let Some(ref custom) = self.settings.system_prompt_override {
             custom.clone()
         } else {
-            let mut base = system_prompt_with(&self.cwd, self.mode, &self.prompt_today, self.prompt_git, self.project_instr.as_ref());
+            let (mut base, env_tail) = crate::prompt::system_prompt_parts(&self.cwd, self.mode, &self.prompt_today, self.prompt_git, self.project_instr.as_ref());
             base.push_str(&skills::prompt_section(&self.skills));
             if !self.settings.worker && self.settings.seat.is_none() {
                 base.push_str(&crate::custom::prompt_section(&self.agents));
             }
             base.push_str(&self.memory_text);
             base.push_str(&self.mcp.prompt_section());
-            base.push_str(&self.recalled);
+            base.push_str(&env_tail);
             if self.settings.short_replies && !self.settings.worker && self.settings.seat.is_none() {
                 base.push_str(SHORT_REPLIES_NOTE);
             }
@@ -5007,6 +5477,16 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
         }
         s
+    }
+
+    /// Drains per-task recalled memories as a trailing `<memory>` block for the current user turn,
+    /// keeping `system()` 100% immutable across turns.
+    fn take_recalled_suffix(&mut self) -> String {
+        if self.recalled.is_empty() {
+            return String::new();
+        }
+        let recalled = std::mem::take(&mut self.recalled);
+        format!("\n\n<memory>{recalled}\n</memory>")
     }
 
     /// Tells the screen a task has ended. Stopping means stop: messages that were typed (or pasted) while it
@@ -5369,6 +5849,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     if !running.is_empty() {
                         wake_msg.push_str(&running);
                     }
+                    let mem_suffix = self.take_recalled_suffix();
+                    if !mem_suffix.is_empty() {
+                        wake_msg.push_str(&mem_suffix);
+                    }
                     wake_msg.push_str(ALONE_NOTE);
                     self.messages.push(Msg::User { content: wake_msg.clone() });
                     self.turn_prompt = tools::clip(&wake_msg, 500);
@@ -5378,6 +5862,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.turn_edited_files.clear();
                     self.turn_verify_cmds.clear();
                     self.unverified = false;
+                    self.unverified_blocking = false;
                     self.unverified_detail = None;
                     self.turn_last_error = None;
                     let began = std::time::Instant::now();
@@ -5491,7 +5976,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         _ => String::new(),
                     };
                     let expanded = crate::mentions::expand_with_agents(&self.cwd, &raw_user_prompt, &self.lsp, &self.agents, self.settings.secrets_hidden).await;
-                    let user_prompt = if !expanded.labels.is_empty() {
+                    let mut user_prompt = if !expanded.labels.is_empty() {
                         self.emit(Event::Notice(format!("Attached context: {}", expanded.labels.join(", "))));
                         match &mut message {
                             Msg::User { content } | Msg::Images { content, .. } => *content = expanded.prompt.clone(),
@@ -5502,17 +5987,14 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         raw_user_prompt
                     };
                     // What memory has on this task goes with the task's own message, not into the
-                    // system prompt. The system prompt is the start of every request and is what the
-                    // provider keeps ready between requests: with the recalled facts in it, each
-                    // task that recalled something else made the whole conversation be read, and
-                    // paid for, afresh.
-                    if !self.recalled.is_empty() {
-                        let recalled = std::mem::take(&mut self.recalled);
+                    // system prompt. Attach to both `message` and `user_prompt` so subscription CLI
+                    // turns receive it too without mutating their cached system prompt.
+                    let mem_suffix = self.take_recalled_suffix();
+                    if !mem_suffix.is_empty() {
                         if let Msg::User { content } | Msg::Images { content, .. } = &mut message {
-                            content.push_str("\n\n<memory>");
-                            content.push_str(&recalled);
-                            content.push_str("\n</memory>");
+                            content.push_str(&mem_suffix);
                         }
+                        user_prompt.push_str(&mem_suffix);
                     }
                     if self.model.trim().is_empty() {
                         self.emit(Event::Error("No AI model connected yet. Open Settings → Subscriptions (Claude Code, Antigravity, Kimi, Codex…), Local models, Your own models (API keys), or click Sign in to LessStrict.".to_string()));
@@ -5545,6 +6027,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     self.turn_edited_files.clear();
                     self.turn_verify_cmds.clear();
                     self.unverified = false;
+                    self.unverified_blocking = false;
                     self.unverified_detail = None;
                     self.turn_last_error = None;
                     self.messages.push(message);
@@ -5796,7 +6279,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             checks.edited(&self.cwd, p);
                         }
                         self.emit(Event::TurnStarted);
-                        let end=match self.verify_changes(&mut checks,1,&cancel).await {
+                        let end=match self.verify_changes(&mut checks,false,&cancel).await {
                             Some(VerifyOutcome::Passed(note))=>{self.emit(Event::Notice(note)); TurnEnd::Done},
                             Some(VerifyOutcome::Failed{summary,..})=>{self.emit(Event::Error(summary));TurnEnd::Failed},
                             _=>TurnEnd::Failed,
@@ -5846,7 +6329,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 
     fn start_task(&mut self, text: &str) -> CancellationToken {
         self.lsp.reset_baseline();
-        self.selected_connectors.clear();
+        // Keep `selected_connectors` monotonic across turns (only cleared on /clear, /resume, or
+        // reset_turn_cache) so enabling a deferred tool does not thrash & bust KV cache every turn.
         self.recalled = if self.settings.seat.is_none() && !self.settings.worker { crate::memory::recall_for_task(&self.cwd, text, &self.memory_text) } else { String::new() };
         self.collab_checkpoint = None;
         let cancel = self.fresh_cancel();
@@ -5859,6 +6343,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let label = tools::clip(text.lines().next().unwrap_or("").trim(), 70);
         self.checkpoints.push(Checkpoint {
             after: Default::default(),
+            after_stamps: HashMap::new(),
             id: self.task_no,
             label,
             messages_len: self.messages.len(),
@@ -5902,15 +6387,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if after[&p]==image {continue;}
             cp.files.entry(p.clone()).or_insert(image);
             cp.after.insert(p.clone(), after[&p].clone());
+            let stamp = std::fs::symlink_metadata(&p).ok().map(|m| (m.modified().ok(), m.len()));
+            cp.after_stamps.insert(p, stamp);
         }
         self.persist_journal();
         self.emit_checkpoints();
     }
 
     /// Brings the record of what this task did to files up to date with the disk, for the files the
-    /// task has already changed. A rewind puts those files back as they were before the task, and it
-    /// first checks that they still are as the task left them: so the record has to follow what the
-    /// task's own commands and hooks do to them.
+    /// task has already changed. Uses `(mtime, len)` stamps so unchanged files never trigger full disk reads.
     fn take_in_task_changes(&mut self) {
         let Some(cp) = self.checkpoints.last_mut() else {
             return;
@@ -5918,14 +6403,27 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if cp.after.is_empty() {
             return;
         }
-        let Ok(now) = tools::snapshot(cp.after.keys().cloned()) else {
+        let mut stale: Vec<(PathBuf, Option<(Option<std::time::SystemTime>, u64)>)> = Vec::new();
+        for p in cp.after.keys() {
+            let cur_stamp = std::fs::symlink_metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+            if cp.after_stamps.get(p) != Some(&cur_stamp) {
+                stale.push((p.clone(), cur_stamp));
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+        let Ok(now) = tools::snapshot(stale.iter().map(|(p, _)| p.clone())) else {
             return;
         };
         let mut changed = false;
-        for (p, image) in now {
-            if cp.after.get(&p) != Some(&image) {
-                cp.after.insert(p, image);
-                changed = true;
+        for (p, cur_stamp) in stale {
+            if let Some(image) = now.get(&p) {
+                cp.after_stamps.insert(p.clone(), cur_stamp);
+                if cp.after.get(&p) != Some(image) {
+                    cp.after.insert(p, image.clone());
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -6153,7 +6651,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         for ev in replay {
             self.emit(ev);
         }
-        self.emit(Event::Replayed { pending: None });
+        self.emit(Event::Replayed { pending: None, queued: Vec::new(), busy_since_ms: None });
         self.emit_checkpoints();
         self.emit(Event::Usage(self.totals.clone()));
         self.emit(Event::State(self.state()));
@@ -6520,7 +7018,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     async fn diff_cmd(&self, arg: &str) {
         use crate::proc::Quiet;
         let parts: Vec<&str> = arg.split_whitespace().collect();
-        let want_session = parts.iter().any(|p| *p == "--session");
+        let want_session = parts.contains(&"--session");
         let want_staged = parts.iter().any(|p| *p == "--staged" || *p == "--cached");
         let path_arg = parts.iter().copied().find(|p| !p.starts_with('-'));
 
@@ -6858,6 +7356,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 self.allowed_commands.clear();
                 self.allowed_mcp.clear();
                 self.allowed_servers.clear();
+                self.allowed_channel_targets.clear();
                 self.allowed_browser = false;
                 self.allowed_tabs.clear();
                 self.allowed_js = false;
@@ -7000,11 +7499,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         } else {
             self.totals.task_usd += u.value_usd();
         }
+        if main {
+            self.last_llm_request_at = Some(std::time::Instant::now());
+        }
         if main && !self.totals.cli_context_estimate {
             if u.input_tokens == 0 {
                 // Usage-less local or custom servers report 0 prompt tokens; estimate locally so
                 // the context meter and automatic compaction still trigger reliably.
                 self.totals.context_tokens = compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools()) + u.output_tokens;
+            } else if crate::local::is_local_id(&self.model) {
+                // Ollama's `prompt_eval_count` only counts newly evaluated (uncached) tokens when
+                // its KV cache hits, which would otherwise collapse `context_tokens` and blind compaction.
+                let est_prompt = compact::tokens_of_all(&self.messages) + compact::tokens_of(&self.system()) + compact::tokens_of_tools(&self.main_tools());
+                if u.input_tokens < est_prompt / 2 {
+                    self.totals.cached_tokens += est_prompt.saturating_sub(u.input_tokens);
+                    self.totals.context_tokens = est_prompt + u.output_tokens;
+                }
             }
             self.totals.breakdown = Some(self.context_breakdown());
         }
@@ -7203,10 +7713,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     fn main_tools_raw(&self) -> Vec<ToolDef> {
         let is_robot = self.settings.seat.is_some();
         let robot_full = is_robot && self.mode == PermissionMode::Full;
+        // Keep `shell_output` and `shell_stop` statically present whenever `shell` is offered so
+        // starting the first background job never mutates `tools` and busts the session KV cache.
         let mut defs = tools::definitions(&self.remote.features, self.settings.proxy_mode);
-        if !self.jobs.has_any() {
-            defs.retain(|t| !matches!(t.name.as_str(), "shell_output" | "shell_stop"));
-        }
         if is_robot {
             match self.mode {
                 // Crew robots in "look" mode use PermissionMode::Ask (or Plan).
@@ -7220,7 +7729,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if !self.settings.worker && !is_robot && !self.settings.one_shot {
             defs.push(ToolDef {
                 name: "ask_user".into(),
-                description: "Ask the user one question and wait for their answer. Use only when a wrong guess would waste real work (trade-offs, missing fact, explicit go-ahead). Offer 2-5 short options with your recommendation first. Never ask what the repo already answers.".into(),
+                description: "Show an interactive popup chooser to ask the user one blocking question and pause until they click an option or reply. Offer 2-5 short options with your recommendation first. In Full access mode, do NOT ask routine permission — proceed autonomously; only use ask_user for a genuinely blocking ambiguity, missing credential, or high-impact irreversible trade-off. NEVER write a bulleted question/option list in plain chat text instead of calling ask_user.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -7247,7 +7756,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             });
             defs.push(ToolDef {
                 name: "channel_send".into(),
-                description: "Send rich messages through the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, Microsoft Teams, Google Chat, IRC, Zulip, or Webhooks). Supports ANY combination in one or multiple calls: single text, multiple sequential chat bubbles (`messages`), single or multiple images/videos/PDFs/files (`file` / `files`, up to 15 MB each), image + text caption, spoken native PTT voice notes (`voice_text` in any language including Urdu & English), or image + voice note together. Only recipients listed in Allowed Outbound Contacts are accepted.".into(),
+                description: "Send rich messages through the user's connected messaging channels (WhatsApp, Telegram, Discord, Slack, Matrix, Mattermost, Signal, Microsoft Teams, Google Chat, IRC, Zulip, or Webhooks). Supports ANY combination in one or multiple calls: single text, multiple sequential chat bubbles (`messages`), single or multiple images/videos/PDFs/files (`file` / `files`, up to 15 MB each), image + text caption, spoken native PTT voice notes (`voice_text` in any language including Urdu & English), or image + voice note together. Only recipients listed in Allowed Outbound Contacts are accepted. When asked to send to saved contact(s) or saved number(s), target the saved outbound contacts returned by `channel_contacts` (rather than only `self`; use `self` when asked to message themselves or when no separate saved contact exists).".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -7322,25 +7831,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if self.allow_remember() {
             defs.push(ToolDef {
                 name: "remember".into(),
-                // Says when to save, not only how. With an empty memory the prompt has no memory
-                // section at all, and this description was then all the model knew about it: a
-                // list of mechanics, so nothing was ever saved unless the user asked.
-                description: "Memory that lasts across conversations. Save a fact (action add) when the user states a lasting preference or corrects how you work (\"always\", \"never\", \"we use\"), or when you learn something about this project that was costly to find out and will matter again: how to build, test or run it, where things live, a decision and its reason, a trap. One short sentence per fact. When a fact has changed, replace it instead of adding another. Do not save what the code or git history already says, what only matters to the current task, or secrets. Scopes: `project` (.lscode/memory.md, the default), `personal` (~/.lscode/memory.md: this user, in every project), `user` (~/.lscode/USER.md: who the user is). Importance 1-5 (default 3); 5 pins a fact into every conversation. Also searches (action search), lists and forgets.".into(),
+                // Says when to save, not only how, so facts are captured even when memory starts empty.
+                description: "Persistent cross-session memory. Save (action=add) lasting user preferences/corrections or costly project knowledge (build/test commands, architecture decisions, traps) as one short sentence; replace changed facts instead of duplicating. Skip git/code-obvious facts, one-off task notes, and secrets. Scopes: project (default), personal (all projects), user (USER.md). Importance 1-5 (default 3; 5 pins). Also search/list/forget/curate.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["add", "replace", "forget", "list", "search", "stats", "reindex", "curate"], "description": "Default add. curate merges near-duplicates and optionally prunes stale low-importance facts." },
-                        "dry_run": { "type": "boolean", "description": "For action=curate: report changes without modifying disk." },
-                        "stale_days": { "type": "integer", "minimum": 1, "description": "For action=curate: also prune unaccessed low-importance facts older than this many days." },
-                        "fact": { "type": "string", "description": "Concise sentence (add/replace). Inline #tags are indexed automatically." },
-                        "old_text": { "type": "string", "description": "Substring to match (replace/forget)." },
-                        "query": { "type": "string", "description": "Full-text BM25 search query." },
-                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional topic tags for add/replace (e.g. [\"build\", \"architecture\"])." },
-                        "tag": { "type": "string", "description": "Optional tag filter for action=search." },
-                        "importance": { "type": "integer", "minimum": 1, "maximum": 5, "description": "Priority 1..5 (default 3; higher ranks first and is kept first in prompts)." },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results for action=search (default 10)." },
-                        "scope": { "type": "string", "enum": ["project", "personal", "user"], "description": "project (default), personal, or user (USER.md). Omit on search to query all 3 tiers." },
-                        "about": { "type": "string", "enum": ["project", "user"] }
+                        "action": { "type": "string", "enum": ["add", "replace", "forget", "list", "search", "stats", "reindex", "curate"] },
+                        "fact": { "type": "string", "description": "Short sentence (supports #tags)." },
+                        "old_text": { "type": "string", "description": "Match substring (replace/forget)." },
+                        "query": { "type": "string" },
+                        "tags": { "type": "array", "items": { "type": "string" } },
+                        "tag": { "type": "string" },
+                        "importance": { "type": "integer", "minimum": 1, "maximum": 5 },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                        "scope": { "type": "string", "enum": ["project", "personal", "user"] },
+                        "dry_run": { "type": "boolean" },
+                        "stale_days": { "type": "integer", "minimum": 1 }
                     }
                 }),
             });
@@ -7535,11 +8041,13 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                   "path":{"type":"string"},"pattern":{"type":"string"},"query":{"type":"string"},"cursor":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}})
             });
         }
-        if !is_robot && (self.jobs.has_evidence() || self.has_team_evidence()) {
+        // Keep `read_evidence` statically present (rather than toggling on runtime evidence creation
+        // or 30-min TTL expiry) so `tools` stays immutable across turns and preserves KV cache.
+        if !is_robot && defs.iter().any(|d| d.name == "shell") {
             defs.push(ToolDef{
                 name:"read_evidence".into(),
-                description:"Read a retained log or source report by id, byte offset or literal search. Local only. Expires in 30 minutes or when its scope ends.".into(),
-                parameters:json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"},"search":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer"},"delete":{"type":"boolean"}}})
+                description:"Read a retained large shell/web log by id (byte offset, tail, case-insensitive or regex search, all_matches). Local only.".into(),
+                parameters:json!({"type":"object","required":["id"],"properties":{"id":{"type":"string"},"search":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer"},"tail":{"type":"boolean"},"case_insensitive":{"type":"boolean"},"regex":{"type":"boolean"},"all_matches":{"type":"boolean"},"delete":{"type":"boolean"}}})
             });
         }
         if self.collab_active.is_some() {
@@ -7590,7 +8098,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         // Persist immediately at turn start just like run_loop so the prompt survives an abrupt close.
         self.save();
 
-        // Keep configured LS Code MCP servers fresh before building the live bridge tool catalog.
+        // Keep configured LS Code MCP servers and outbound channels fresh before building the live bridge tool catalog.
+        self.has_outbound_channels = !self.settings.safe_mode && crate::channels::has_ai_outbound_configured();
         if self.mcp.refresh().await {
             self.emit(Event::Mcp(self.mcp.info()));
         }
@@ -7636,23 +8145,35 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             .map(|s| (s.name.clone(), s.description.clone()))
             .collect();
         let tool_names: Vec<String> = bridge_tools.iter().map(|t| t.name.clone()).collect();
-        let mut system_context = crate::sub_bridge::build_subscription_context(&crate::sub_bridge::SubscriptionContextInput {
-            kind,
-            cwd: &self.cwd,
-            mode: self.mode,
-            full_harness,
-            native_mcp,
-            short_replies: self.settings.short_replies,
-            tool_names: &tool_names,
-            mcp_summary: &mcp_summary,
-            plugin_summary: &plugin_summary,
-            skills_summary: &skills_summary,
-            project_instructions: (!self.instruction_bundle.combined.is_empty()).then_some(self.instruction_bundle.combined.as_str()),
-            has_outbound_channels: self.has_outbound_channels,
-            is_robot: self.settings.seat.is_some(),
-        });
-
-        system_context.push_str(&self.recalled);
+        // A native collaboration has its own temporary conversation. Its reports
+        // and drafts must not be reloaded by the next ordinary turn or a checkpoint.
+        let private_turn = self.collab_active.is_some();
+        if private_turn {
+            self.external_sessions.remove(kind.id());
+        }
+        let existing_resume_id = self.external_sessions.get(kind.id()).cloned();
+        // Skip rebuilding subscription system_context on non-Claude resumed turns where the CLI ignores it.
+        let needs_sys_ctx = existing_resume_id.is_none() || kind == crate::subscriptions::SubKind::Claude;
+        let system_context = if needs_sys_ctx {
+            crate::sub_bridge::build_subscription_context(&crate::sub_bridge::SubscriptionContextInput {
+                kind,
+                cwd: &self.cwd,
+                mode: self.mode,
+                full_harness,
+                native_mcp,
+                short_replies: self.settings.short_replies,
+                tool_names: &tool_names,
+                mcp_summary: &mcp_summary,
+                plugin_summary: &plugin_summary,
+                skills_summary: &skills_summary,
+                project_instructions: (!self.instruction_bundle.combined.is_empty()).then_some(self.instruction_bundle.combined.as_str()),
+                memory_text: Some(self.memory_text.as_str()),
+                has_outbound_channels: self.has_outbound_channels,
+                is_robot: self.settings.seat.is_some(),
+            })
+        } else {
+            String::new()
+        };
         let mut bridge = match crate::sub_bridge::start_bridge(bridge_tools, cancel.clone()).await {
             Ok(b) => Some(b),
             Err(e) => {
@@ -7669,22 +8190,17 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             system_context,
         });
 
-        // A native collaboration has its own temporary conversation. Its reports
-        // and drafts must not be reloaded by the next ordinary turn or a checkpoint.
-        let private_turn = self.collab_active.is_some();
-        if private_turn {
-            self.external_sessions.remove(kind.id());
-        }
         let mut temporary_session = None;
         let mut next_prompt = {
-            let resume_id = self.external_sessions.get(kind.id()).cloned();
+            let resume_id = existing_resume_id;
             let mut p = if resume_id.is_none() && self.messages.len() > 1 {
                 crate::subscriptions::prior_context_prompt(&self.messages[..self.messages.len() - 1], prompt)
             } else {
                 prompt.to_string()
             };
-            if self.settings.short_replies && self.settings.seat.is_none() {
-                p.push_str("\n\n[Reply style: Short replies enabled. Do the work thoroughly, then keep your final reply as short and easy for a human to scan as possible (1-4 brief lines or tight bullets; plain language, no long recap unless asked).]");
+            // On resumed non-Claude turns where `system_context` is not re-sent, keep short_replies active.
+            if !needs_sys_ctx && self.settings.short_replies && self.settings.seat.is_none() {
+                p.push_str("\n\n[Reply style: Short replies enabled. Keep final reply to 1-4 brief lines or tight bullets.]");
             }
             if let Some(seat) = &self.settings.seat {
                 p.push_str(&crate::crew::cli_board_bridge_prompt(seat, self.mode));
@@ -7698,7 +8214,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         for file in self.collab_files() {
             checks.edited(&self.cwd, file);
         }
-        let mut verify_retries: u32 = 0;
+        let mut verify_nudges: u32 = 0;
+        let mut verify_fail_retries: u32 = 0;
+        let mut last_verify_sig: Option<String> = None;
+        let mut stagnant_verify_fails: u32 = 0;
 
         loop {
             if self.collab_active.is_some() && self.over_budget() {return TurnEnd::BudgetReached;}
@@ -7713,7 +8232,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let mode_c = self.mode;
             let effort_c = self.turn_effort();
             let bridge_env_c = bridge_env.clone();
-            let cancel_c = cancel.clone();
+            // Child token lets us cleanly steer-resume a native-tool CLI at a safe step boundary
+            // when the user sends a mid-turn message, without tripping the outer user `cancel`.
+            let step_cancel = cancel.child_token();
+            let cancel_c = step_cancel.clone();
 
             let mut cli_handle = tokio::spawn(async move {
                 crate::subscriptions::run_turn_bridged(
@@ -7733,9 +8255,61 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 .await
             });
 
-            let mut under_way = bridge_calls::UnderWay::new(self.subagent_slots(), cancel);
+            let mut under_way = bridge_calls::UnderWay::new(self.subagent_slots(), &step_cancel);
+            let mut active_native_tools: HashSet<String> = HashSet::new();
+            let mut streamed_partial = String::new();
+            let mut steer_deadline: Option<tokio::time::Instant> = None;
+            let mut steered_mid_turn = false;
             let outcome: Result<crate::subscriptions::SubTurnResult, ApiError> = loop {
+                let has_resume_id = if private_turn {
+                    temporary_session.is_some()
+                } else {
+                    self.external_sessions.get(kind.id()).is_some_and(|s| !s.is_empty())
+                };
+                let ready_to_steer_resume = caps.supports_resume
+                    && has_resume_id
+                    && !private_turn
+                    && !seat_active
+                    && !reviewing_draft
+                    && under_way.helpers.is_empty()
+                    && active_native_tools.is_empty()
+                    && !steered_mid_turn
+                    && !cancel.is_cancelled()
+                    && self.has_pending_mid_turn_messages();
+                if ready_to_steer_resume {
+                    if steer_deadline.is_none() {
+                        // Brief settle window: gives full-harness CLIs (Claude) a chance to pick up
+                        // the message inline on an imminent bridge call without restarting, and gives
+                        // native-tool CLIs (Codex) time to flush the just-finished item to rollout JSONL.
+                        let wait_ms = if full_harness { 900 } else { 300 };
+                        steer_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+                    }
+                } else {
+                    steer_deadline = None;
+                }
+                let steer_sleep = async {
+                    match steer_deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
+                    Some(cmd) = self.commands.recv() => {
+                        self.apply(cmd);
+                        self.pump();
+                    }
+                    _ = steer_sleep => {
+                        steer_deadline = None;
+                        self.pump();
+                        if !cancel.is_cancelled()
+                            && active_native_tools.is_empty()
+                            && under_way.helpers.is_empty()
+                            && self.has_pending_mid_turn_messages()
+                        {
+                            steered_mid_turn = true;
+                            step_cancel.cancel();
+                        }
+                    }
                     Some(done) = under_way.helpers.join_next(), if !under_way.helpers.is_empty() => {
                         if let Ok(done) = done {
                             self.answer_helper(done);
@@ -7743,12 +8317,33 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     }
                     Some((id, text)) = under_way.news.recv() => self.emit(Event::ToolProgress { id, text }),
                     Some(ev) = sub_ev_rx.recv() => {
+                        match &ev {
+                            crate::subscriptions::SubEvent::SessionId(sid) if !sid.is_empty() => {
+                                if private_turn {
+                                    temporary_session = Some(sid.clone());
+                                } else {
+                                    self.external_sessions.insert(kind.id().to_string(), sid.clone());
+                                }
+                            }
+                            crate::subscriptions::SubEvent::ToolStarted { id, .. } => {
+                                active_native_tools.insert(id.clone());
+                                steer_deadline = None;
+                            }
+                            crate::subscriptions::SubEvent::ToolFinished { id, .. } => {
+                                active_native_tools.remove(id);
+                            }
+                            crate::subscriptions::SubEvent::Text(t) if !(seat_active || reviewing_draft) => {
+                                streamed_partial.push_str(t);
+                            }
+                            _ => {}
+                        }
                         forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
                         // Native tools and streamed answers can run for a long
                         // time without making another LS Code bridge call.
                         self.save_periodic();
                     }
                     Some(mut call) = bridge_calls::next(&mut under_way.waiting, bridge.as_mut()), if under_way.can_receive() => {
+                            steer_deadline = None;
                             self.pump();
                             self.save_periodic();
                             tools::usual_argument_names(&call.name, &mut call.arguments);
@@ -7767,8 +8362,38 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     continue;
                                 }
                                 if read {
-                                    let mut show = |ev| forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
-                                    let went = self.run_beside(call, &mut b.calls_rx, &mut under_way, &mut bridge_seq, &mut sub_ev_rx, &mut show, cancel).await;
+                                    let steer_note = if !private_turn {
+                                        bridge_calls::format_mid_turn_bridge_note(&self.take_in_messages_list())
+                                    } else {
+                                        None
+                                    };
+                                    let mut seen_sid: Option<String> = None;
+                                    let mut show = |ev| {
+                                        match &ev {
+                                            crate::subscriptions::SubEvent::SessionId(sid) if !sid.is_empty() => {
+                                                seen_sid = Some(sid.clone());
+                                            }
+                                            crate::subscriptions::SubEvent::ToolStarted { id, .. } => {
+                                                active_native_tools.insert(id.clone());
+                                            }
+                                            crate::subscriptions::SubEvent::ToolFinished { id, .. } => {
+                                                active_native_tools.remove(id);
+                                            }
+                                            crate::subscriptions::SubEvent::Text(t) if !(seat_active || reviewing_draft) => {
+                                                streamed_partial.push_str(t);
+                                            }
+                                            _ => {}
+                                        }
+                                        forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
+                                    };
+                                    let went = self.run_beside(call, &mut b.calls_rx, &mut under_way, &mut bridge_seq, &mut sub_ev_rx, &mut show, &step_cancel, steer_note).await;
+                                    if let Some(sid) = seen_sid {
+                                        if private_turn {
+                                            temporary_session = Some(sid);
+                                        } else {
+                                            self.external_sessions.insert(kind.id().to_string(), sid);
+                                        }
+                                    }
                                     for receipt in went {
                                         self.record_bridge_result(receipt);
                                     }
@@ -7784,20 +8409,20 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             let ctx = ToolContext {
                                 cwd: self.cwd.clone(),
                                 api: self.api.clone(),
-                                cancel: cancel.clone(),
+                                cancel: step_cancel.clone(),
                                 jobs: self.jobs.clone(),
                                 proxy: self.settings.proxy_mode,
                                 progress: None,
                             };
                             let out = if self.collab_active.is_none() && tc.name == "delegate" && self.tool_exclusion(&tc.name).is_none() {
-                                self.run_delegates(std::slice::from_ref(&tc), cancel)
+                                self.run_delegates(std::slice::from_ref(&tc), Some(&mut checks), &step_cancel)
                                     .await
                                     .into_iter()
                                     .flatten()
                                     .next()
                                     .unwrap_or_else(|| ToolOutput::err("Worker returned no result."))
                             } else {
-                                self.run_tool(&tc, &ctx, cancel, None).await
+                                self.run_tool(&tc, &ctx, &step_cancel, None).await
                             };
                             self.count_call(out.ok, &out.content);
                             if matches!(tc.name.as_str(), "write_file" | "edit_file" | "multi_edit" | "apply_patch" | "shell") {
@@ -7834,11 +8459,32 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 .drain(..)
                                 .filter_map(|(_, data)| crate::sub_bridge::BridgeImage::from_data_url(&data))
                                 .collect();
-                            let guarded = crate::secrets::guard(out.content, !self.settings.secrets_hidden);
+                            let mut guarded = crate::secrets::guard(out.content, !self.settings.secrets_hidden);
+                            // Deliver any mid-turn user messages directly inline with this tool result (zero restart!).
+                            if !private_turn {
+                                self.pump();
+                                if let Some(note) = bridge_calls::format_mid_turn_bridge_note(&self.take_in_messages_list()) {
+                                    guarded.push_str(&note);
+                                }
+                            }
                             let _ = call.reply.send(crate::sub_bridge::BridgeReply { ok: out.ok, content: guarded, images });
                     }
                     joined = &mut cli_handle => {
                         while let Ok(ev) = sub_ev_rx.try_recv() {
+                            if let crate::subscriptions::SubEvent::SessionId(sid) = &ev {
+                                if !sid.is_empty() {
+                                    if private_turn {
+                                        temporary_session = Some(sid.clone());
+                                    } else {
+                                        self.external_sessions.insert(kind.id().to_string(), sid.clone());
+                                    }
+                                }
+                            }
+                            if let crate::subscriptions::SubEvent::Text(t) = &ev {
+                                if !(seat_active || reviewing_draft) {
+                                    streamed_partial.push_str(t);
+                                }
+                            }
                             forward_sub_event(ev, seat_active || reviewing_draft, &mut buffered_text, &mut flushed, &self.events, &self.transcript);
                         }
                         break match joined {
@@ -7849,6 +8495,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 }
             };
             self.stop_helpers(under_way).await;
+
+            // Internal steer-resume: the user sent a mid-turn message while a native-tool CLI was
+            // running, we waited for any active native tool to finish, cleanly stopped the stale step,
+            // and now resume the CLI's session immediately with the user's message.
+            if matches!(outcome, Err(ApiError::Cancelled)) && steered_mid_turn && !cancel.is_cancelled() {
+                if !streamed_partial.trim().is_empty() {
+                    self.messages.push(Msg::Assistant {
+                        content: streamed_partial,
+                        tool_calls: Vec::new(),
+                        reasoning_details: Vec::new(),
+                    });
+                }
+                self.pump();
+                let mid = self.take_in_messages_list();
+                if !mid.is_empty() {
+                    next_prompt = format!(
+                        "(The user sent this message while you were working; incorporate it right now and continue your task from where you left off without redoing completed work:)\n\n{}",
+                        mid.join("\n\n")
+                    );
+                    continue;
+                }
+                return TurnEnd::Done;
+            }
 
             // A turn that did not end well runs no board block, as before: what a robot said and was
             // not shown yet is shown as it was said.
@@ -7901,32 +8570,56 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         self.messages.push(Msg::Assistant { content: res.text.clone(), tool_calls: Vec::new(), reasoning_details: Vec::new() });
                     }
                     self.add_usage(&res.usage, true);
+                    // A message that arrived while the CLI was finishing its reply is taken in right
+                    // here (mirroring `run_loop`) before verification or ending the turn. Private
+                    // collaboration turns leave follow-ups to the outer collaboration redirect logic.
+                    if !reviewing_draft && !private_turn {
+                        self.pump();
+                        let mid = self.take_in_messages_list();
+                        if !mid.is_empty() {
+                            next_prompt = format!(
+                                "(The user sent this message while you were working; incorporate it right now and continue:)\n\n{}",
+                                mid.join("\n\n")
+                            );
+                            continue;
+                        }
+                    }
                     // Mandatory completion check parity with `run_loop`: verify build & executable tests
                     // whenever code files were edited in this subscription turn.
                     if self.mode != PermissionMode::Plan && !self.reviewing && self.settings.seat.is_none() {
-                        let outcome = self.verify_changes(&mut checks, verify_retries, cancel).await;
+                        let outcome = self.verify_changes(&mut checks, verify_nudges == 0, cancel).await;
                         if cancel.is_cancelled() {
                             return TurnEnd::Cancelled;
                         }
                         if let Some(v_outcome) = outcome {
                             match v_outcome {
                                 VerifyOutcome::Passed(pass_note) => {
+                                    verify_fail_retries = 0;
+                                    stagnant_verify_fails = 0;
+                                    last_verify_sig = None;
                                     if !pass_note.is_empty() {
                                         self.emit(Event::Notice(pass_note));
                                     }
                                 }
                                 VerifyOutcome::NudgeModel(feedback) => {
-                                    verify_retries += 1;
+                                    verify_nudges += 1;
                                     self.turn_verify_retries += 1;
                                     next_prompt = feedback;
                                     continue;
                                 }
                                 VerifyOutcome::Failed { summary, feedback } => {
-                                    verify_retries += 1;
+                                    let sig: String = summary.lines().take(3).collect::<Vec<_>>().join("\n");
+                                    if last_verify_sig.as_deref() == Some(sig.as_str()) {
+                                        stagnant_verify_fails += 1;
+                                    } else {
+                                        stagnant_verify_fails = 1;
+                                        last_verify_sig = Some(sig);
+                                    }
+                                    verify_fail_retries += 1;
                                     self.turn_verify_retries += 1;
                                     self.turn_last_error = Some(summary.clone());
-                                    if verify_retries >= 2 {
-                                        self.emit(Event::Error(format!("Mandatory verification failed {verify_retries} times after code edits: {summary}")));
+                                    if stagnant_verify_fails >= 2 || verify_fail_retries >= 4 {
+                                        self.emit(Event::Error(format!("Mandatory verification failed {verify_fail_retries} times after code edits: {summary}")));
                                         return TurnEnd::Failed;
                                     }
                                     next_prompt = feedback;
@@ -7988,7 +8681,12 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         for file in self.collab_files() {
             checks.edited(&self.cwd, file);
         }
-        let mut verify_retries = 0u32;
+        let mut verify_nudges = 0u32;
+        let mut verify_fail_retries = 0u32;
+        let mut last_verify_sig: Option<String> = None;
+        let mut stagnant_verify_fails = 0u32;
+        // Pick up newly connected channels / outbound contacts at the start of each turn.
+        self.has_outbound_channels = !self.settings.safe_mode && crate::channels::has_ai_outbound_configured();
         // The conversation is on disk from its first message, before the first reply has come.
         self.save();
         loop {
@@ -8020,17 +8718,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if let Some(tok_cap) = self.settings.compact_at_tokens.filter(|&t| t > 0 && window > 0) {
                 at = ((tok_cap.saturating_mul(100)) / window).clamp(10, 95);
             }
-            // Proactively prune stale tool outputs/images once context reaches 65% of the window (or 200k+
-            // on 1M models) and clearing reclaims a major share, keeping 128k–1M sessions lean without
-            // thrashing warm provider prompt caches or triggering unnecessary LLM compaction.
+            // Proactively prune stale tool outputs/images at 65% ONLY when the provider prompt
+            // cache is already cold (idle > ~5m TTL) or on local models; mutating early messages
+            // mid-turn while a cloud KV cache is hot triggers a ~12.5x cache-write rewrite penalty.
+            let cache_cold_or_local = crate::local::is_local_id(&self.model)
+                || self.last_llm_request_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(295));
             let prune_floor = if window > 250_000 { 200_000 } else { window.saturating_mul(65) / 100 };
-            if window >= 64_000 && !self.settings.compact_off && used >= prune_floor && used * 100 < window * at {
+            if cache_cold_or_local && window >= 64_000 && !self.settings.compact_off && used >= prune_floor && used * 100 < window * at {
                 let keep_recent = if window > 250_000 { 40_000 } else { (window / 6).clamp(16_000, 32_000) };
                 let min_gain = if window > 250_000 { (used / 3).max(80_000) } else { (used / 4).max(24_000) };
                 if compact::estimate_clearable(&self.messages, keep_recent) >= min_gain {
                     let cleared = compact::clear_old_output(&mut self.messages, keep_recent);
                     if cleared.count > 0 {
-                        self.clear_read_cache();
+                        self.invalidate_read_cache_paths(&cleared.cleared_read_paths);
                         self.totals.context_tokens = used.saturating_sub(cleared.freed_tokens);
                         self.totals.breakdown = Some(self.context_breakdown());
                         self.emit(Event::Usage(self.totals.clone()));
@@ -8336,19 +9036,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 // a subsequent passing check (both static/compile AND executable test suite when present),
                 // verify via live LSP diagnostics + project checks before accepting completion.
                 if self.mode != PermissionMode::Plan && !self.reviewing && self.settings.seat.is_none() {
-                    let outcome = self.verify_changes(&mut checks, verify_retries, cancel).await;
+                    let outcome = self.verify_changes(&mut checks, verify_nudges == 0, cancel).await;
                     if cancel.is_cancelled() {
                         return TurnEnd::Cancelled;
                     }
                     if let Some(outcome) = outcome {
                         match outcome {
                             VerifyOutcome::Passed(pass_note) => {
+                                verify_fail_retries = 0;
+                                stagnant_verify_fails = 0;
+                                last_verify_sig = None;
                                 if !pass_note.is_empty() {
                                     self.emit(Event::Notice(pass_note));
                                 }
                             }
                             VerifyOutcome::NudgeModel(feedback) => {
-                                verify_retries += 1;
+                                verify_nudges += 1;
                                 self.turn_verify_retries += 1;
                                 let msg = Msg::User { content: feedback };
                                 self.totals.context_tokens = self.totals.context_tokens.saturating_add(compact::tokens_of_msg(&msg));
@@ -8356,11 +9059,18 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 continue;
                             }
                             VerifyOutcome::Failed { summary, feedback } => {
-                                verify_retries += 1;
+                                let sig: String = summary.lines().take(3).collect::<Vec<_>>().join("\n");
+                                if last_verify_sig.as_deref() == Some(sig.as_str()) {
+                                    stagnant_verify_fails += 1;
+                                } else {
+                                    stagnant_verify_fails = 1;
+                                    last_verify_sig = Some(sig);
+                                }
+                                verify_fail_retries += 1;
                                 self.turn_verify_retries += 1;
                                 self.turn_last_error = Some(summary.clone());
-                                if verify_retries >= 2 {
-                                    self.emit(Event::Error(format!("Mandatory verification failed {verify_retries} times after code edits: {summary}")));
+                                if stagnant_verify_fails >= 2 || verify_fail_retries >= 4 {
+                                    self.emit(Event::Error(format!("Mandatory verification failed {verify_fail_retries} times after code edits: {summary}")));
                                     return TurnEnd::Failed;
                                 }
                                 let msg = Msg::User { content: feedback };
@@ -8392,7 +9102,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 (0..calls.len()).map(|_| None).collect()
             } else {
                 let mut outputs = self.run_subagents(&calls, cancel).await;
-                for (i, out) in self.run_delegates(&calls, cancel).await.into_iter().enumerate() {
+                for (i, out) in self.run_delegates(&calls, Some(&mut checks), cancel).await.into_iter().enumerate() {
                     if out.is_some() {
                         outputs[i] = out;
                     }
@@ -8433,7 +9143,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     Ok(args) => self.reads_without_asking(&c.name, &args),
                     Err(_) => RESEARCH_TOOLS.contains(&c.name.as_str()),
                 };
-                if !stopped && !cancel.is_cancelled() && research[i].is_none() && can_batch(&calls[i]) {
+                if !stopped && !cancel.is_cancelled() && self.plugins.active_count() == 0 && research[i].is_none() && can_batch(&calls[i]) {
                     let mut j = i + 1;
                     while j < calls.len() && j - i < crate::sub_bridge::MAX_CONCURRENT_READS && research[j].is_none() && can_batch(&calls[j]) {
                         j += 1;
@@ -8448,6 +9158,11 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             stopped = true;
                         }
                         for (call, output) in calls[i..j].iter().zip(outputs) {
+                            self.turn_tool_calls += 1;
+                            if !output.ok {
+                                self.turn_tool_errors += 1;
+                                self.turn_last_error = Some(tools::clip(&output.content, 200));
+                            }
                             match loop_guard.record_action(&call.name, &call.arguments, output.ok) {
                                 LoopAction::None => {}
                                 LoopAction::Steer(hint) => loop_alert = Some(hint),
@@ -8459,6 +9174,75 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                         }
                         i = j;
                         continue;
+                    }
+                }
+                // Parallel execution for consecutive pre-authorized independent `shell` calls requested
+                // in the same assistant turn (e.g., parallel tests/checks or independent build steps).
+                let can_batch_shell = |c: &ToolCall| -> Option<Value> {
+                    if c.name != "shell" {
+                        return None;
+                    }
+                    let mut args: Value = serde_json::from_str(if c.arguments.trim().is_empty() { "{}" } else { &c.arguments }).ok()?;
+                    tools::usual_argument_names("shell", &mut args);
+                    if self.shell_runs_without_asking(&args) { Some(args) } else { None }
+                };
+                if !stopped && !cancel.is_cancelled() && research[i].is_none() {
+                    if let Some(first_args) = can_batch_shell(&calls[i]) {
+                        let mut batch_args = vec![first_args];
+                        let mut j = i + 1;
+                        while j < calls.len() && j - i < crate::sub_bridge::MAX_CONCURRENT_READS && research[j].is_none() {
+                            if let Some(next_args) = can_batch_shell(&calls[j]) {
+                                batch_args.push(next_args);
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if batch_args.len() > 1 {
+                            self.pump();
+                            self.save_periodic();
+                            let ctx = ToolContext { cwd: self.cwd.clone(), api: self.api.clone(), cancel: cancel.clone(), jobs: self.jobs.clone(), proxy: self.settings.proxy_mode, progress: None };
+                            for (call, args) in calls[i..j].iter().zip(&batch_args) {
+                                let (summary, detail) = match tools::prepare("shell", args, &ctx) {
+                                    Ok(p) => (p.summary, p.detail),
+                                    Err(_) => (tools::rough_summary("shell", args, &self.cwd), None),
+                                };
+                                self.emit(Event::ToolStarted { id: call.id.clone(), summary, detail, access: Access::Shell });
+                            }
+                            let outputs = join_all(batch_args.iter().map(|args| {
+                                let ctx_c = ctx.clone();
+                                let args_c = args.clone();
+                                async move { tools::execute("shell", &args_c, &ctx_c).await }
+                            }))
+                            .await;
+                            if cancel.is_cancelled() {
+                                stopped = true;
+                            }
+                            for ((call, args), output) in calls[i..j].iter().zip(&batch_args).zip(outputs) {
+                                let display = if output.ok { tools::clip_middle(&output.content, 6_000) } else { tools::clip_tail_heavy(&output.content, 6_000) };
+                                self.emit(Event::ToolFinished { id: call.id.clone(), ok: output.ok, output: display });
+                                self.turn_tool_calls += 1;
+                                if !output.ok {
+                                    self.turn_tool_errors += 1;
+                                    self.turn_last_error = Some(tools::clip(&output.content, 200));
+                                }
+                                match loop_guard.record_action(&call.name, &call.arguments, output.ok) {
+                                    LoopAction::None => {}
+                                    LoopAction::Steer(hint) => loop_alert = Some(hint),
+                                    LoopAction::Abort(reason) => abort_error = Some(reason),
+                                }
+                                self.ledger.note("shell", args, output.ok);
+                                if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+                                    self.note_check(&mut checks, cmd, &output);
+                                }
+                                let msg = Msg::Tool { tool_call_id: call.id.clone(), name: call.name.clone(), content: crate::secrets::guard(output.content, !self.settings.secrets_hidden) };
+                                added_tokens += compact::tokens_of_msg(&msg);
+                                self.messages.push(msg);
+                            }
+                            self.take_in_task_changes();
+                            i = j;
+                            continue;
+                        }
                     }
                 }
                 let call = &calls[i];
@@ -8528,6 +9312,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 self.note_check(&mut checks, cmd, &output);
                             }
                         } else if output.ok {
+                            if !output.content.starts_with("No change:") {
+                                loop_guard.reset_after_edit();
+                            }
                             let touched: Vec<PathBuf> = match call.name.as_str() {
                                 "multi_edit" => tools::multi_edit_paths(&args, &self.cwd),
                                 "apply_patch" => tools::apply_patch_paths(&args, &self.cwd).0,
@@ -8575,6 +9362,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             if added_tokens > 0 {
                 self.totals.context_tokens = self.totals.context_tokens.saturating_add(added_tokens);
             }
+            // Persist completed tool rounds before the next LLM request so an abrupt crash/kill
+            // (including `-p --continue` headless recovery) preserves all work done so far.
+            if self.settings.one_shot
+                && (self.stamp.is_none() || self.saved_at.elapsed() >= Duration::from_secs(2) || stopped)
+            {
+                self.write_to_disk(false);
+            } else {
+                self.save_periodic();
+            }
             if stopped {
                 return TurnEnd::Cancelled;
             }
@@ -8614,10 +9410,15 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.emit(Event::ToolFinished { id: id.to_string(), ok: false, output: msg.clone() });
             return Err(ToolOutput::err(msg));
         }
-        let (system, model) = match chosen.ok().flatten() {
+        let (mut system, model) = match chosen.ok().flatten() {
             Some((agent, model)) => (format!("{SUBAGENT_PROMPT}{}", agent_brief(&agent)), model),
             None => (SUBAGENT_PROMPT.to_string(), usual),
         };
+        if let Some((ref label, ref text)) = self.project_instr {
+            if !text.trim().is_empty() {
+                system.push_str(&format!("\n\n# Project instructions ({label})\n{}", tools::clip(text.trim(), 6_000)));
+            }
+        }
         let effort = self.effort_for(&model, &self.settings.effort_subagent);
         let job = ResearchJob {
             collaboration: false,
@@ -8907,21 +9708,87 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         results
     }
 
-    /// Brings one worker's changes into the real project. Returns the sentence that says what happened.
-    async fn keep_changes(&mut self, r: &WorkerResult) -> Result<String, String> {
+    /// Brings one worker's changes into the real project with full permission-rule, secret/file
+    /// guard, edit-hook, LSP baseline/diagnostics, read-cache invalidation, and ledger parity.
+    /// Returns `(summary_sentence, applied_project_paths)`.
+    async fn keep_changes(&mut self, r: &WorkerResult, cancel: &CancellationToken) -> Result<(String, Vec<PathBuf>), String> {
         let (Some(tree), Some(changes)) = (&r.tree, &r.changes) else { return Err("The worker left nothing to apply.".to_string()) };
         if changes.files.is_empty() {
-            return Ok("It changed no files.".to_string());
+            return Ok(("It changed no files.".to_string(), Vec::new()));
         }
+        let paths = tree.project_paths(changes);
+        for p in &paths {
+            let rel = tools::display_path(&self.cwd, p);
+            if let Some(m) = self.rules.evaluate("edit_file", &rel).filter(|m| m.effect == crate::rules::Effect::Deny) {
+                return Err(format!("Blocked by {} permission rule ({}) on {rel}.", m.source, m.rule_summary));
+            }
+            if guard_holds(self.settings.guard_off, self.mode) {
+                if let Some(reason) = crate::guard::file(p) {
+                    let pid = self.next_permission_id;
+                    self.next_permission_id += 1;
+                    self.emit(Event::PermissionNeeded {
+                        id: pid,
+                        summary: format!("Allow worker \"{}\" to modify {rel}  ·  Careful: {reason}", r.label),
+                        detail: Some(tools::clip_middle(&String::from_utf8_lossy(&changes.patch), 12_000)),
+                        access: Access::Write { inside_project: true },
+                        call: None,
+                        guarded: true,
+                    });
+                    if self.wait_decision(pid, cancel).await == Decision::Deny {
+                        return Err(format!("User declined guarded edit to {rel}."));
+                    }
+                }
+            }
+        }
+        let hooks = crate::hooks::Hooks::load().ok();
+        if let Some(ref h) = hooks {
+            if !h.before_edit.is_empty() {
+                for p in &paths {
+                    crate::hooks::before_edit(h, &self.cwd, p, cancel).await?;
+                }
+            }
+        }
+        // Snapshot pre-edit LSP baseline before modifying project files so new diagnostics are exact.
+        self.lsp.baseline(&self.cwd, paths.iter().cloned()).await;
         // So /rewind can undo this like any other change.
-        let before = tools::snapshot(tree.project_paths(changes))?;
+        let before = tools::snapshot(paths.clone())?;
         tree.apply(changes).await?;
         self.record_patch(before);
-        Ok(format!("{} file{} changed (+{} -{}): {}", changes.files.len(), if changes.files.len() == 1 { "" } else { "s" }, changes.added, changes.removed, tools::clip(&changes.files.join(", "), 300)))
+        let mut diag_notes = Vec::new();
+        for p in &paths {
+            self.invalidate_read_cache_path(p);
+            let rel = tools::display_path(&self.cwd, p);
+            self.ledger.note("edit_file", &json!({"path": rel}), true);
+            if !self.turn_edited_files.contains(&rel) {
+                self.turn_edited_files.push(rel);
+            }
+            if let Some(ref h) = hooks {
+                if let Some(problem) = crate::hooks::after_edit(h, &self.cwd, p, cancel).await {
+                    self.emit(Event::Notice(problem));
+                }
+            }
+            if diag_notes.len() < 4 {
+                if let Some(diag) = self.lsp.post_edit_diagnostics(&self.cwd, p).await {
+                    diag_notes.push(diag);
+                }
+            }
+        }
+        let mut summary = format!(
+            "{} file{} changed (+{} -{}): {}",
+            changes.files.len(),
+            if changes.files.len() == 1 { "" } else { "s" },
+            changes.added,
+            changes.removed,
+            tools::clip(&changes.files.join(", "), 300)
+        );
+        for d in diag_notes {
+            summary.push_str(&d);
+        }
+        Ok((summary, paths))
     }
 
     /// The `delegate` calls of one reply: all workers run at once, then their changes are brought in one by one.
-    async fn run_delegates(&mut self, calls: &[ToolCall], cancel: &CancellationToken) -> Vec<Option<ToolOutput>> {
+    async fn run_delegates(&mut self, calls: &[ToolCall], mut checks: Option<&mut verification::Checks>, cancel: &CancellationToken) -> Vec<Option<ToolOutput>> {
         let mut out: Vec<Option<ToolOutput>> = calls.iter().map(|_| None).collect();
         let mut jobs: Vec<WorkerJob> = Vec::new();
         let mut index: Vec<usize> = Vec::new();
@@ -9008,8 +9875,22 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             } else if ask_failed {
                 (false, "The user did not want these changes brought in. They were discarded. Ask what they would like instead.".to_string())
             } else {
-                match self.keep_changes(r).await {
-                    Ok(what) => (true, format!("The worker finished and its changes are now in the project. {what}\n\nIts report:\n{}", r.answer)),
+                match self.keep_changes(r, cancel).await {
+                    Ok((what, paths)) => {
+                        if let Some(ref mut ch) = checks {
+                            let mut any_code = false;
+                            for p in paths {
+                                if is_code_file(&p) {
+                                    ch.edited(&self.cwd, p);
+                                    any_code = true;
+                                }
+                            }
+                            if any_code {
+                                self.report_checks(ch);
+                            }
+                        }
+                        (true, format!("The worker finished and its changes are now in the project. {what}\n\nIts report:\n{}", r.answer))
+                    }
                     Err(e) => (false, format!("The worker finished, but its changes could not be brought in: {e} Probably another worker changed the same lines. Its changes were discarded; do this part yourself now, on top of what is there. Its report, for reference:\n{}", tools::clip(&r.answer, 1500))),
                 }
             };
@@ -9064,8 +9945,8 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 if self.wait_decision(pid, cancel).await == Decision::Deny {
                     continue;
                 }
-                match self.keep_changes(r).await {
-                    Ok(what) => {
+                match self.keep_changes(r, cancel).await {
+                    Ok((what, _paths)) => {
                         self.emit(Event::Notice(format!("Kept the result from {}. {what}", r.label)));
                         self.messages.push(Msg::User { content: format!("(I ran a race between models for this task and kept the result from {}.)\n\nThe task was:\n{task}", r.label) });
                         self.messages.push(Msg::Assistant { content: format!("Done by {}; its changes are in the project. {what}\n\n{}", r.label, r.answer), tool_calls: Vec::new(), reasoning_details: Vec::new() });
@@ -9151,9 +10032,55 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         }
     }
 
+    /// Whether a `shell` call can safely execute inside a parallel batch without prompting,
+    /// tripping the Guard, or bypassing user plugins/hooks.
+    fn shell_runs_without_asking(&self, args: &Value) -> bool {
+        if self.plugins.active_count() > 0 || self.mode == PermissionMode::Plan || self.reviewing || self.tool_exclusion("shell").is_some() {
+            return false;
+        }
+        if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
+            return false;
+        }
+        if !self.settings.safe_mode {
+            if let Ok(h) = crate::hooks::Hooks::load() {
+                if !h.before_shell.is_empty() {
+                    return false;
+                }
+            }
+        }
+        let Some(cmd) = args.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let rule = self.rules.evaluate("shell", cmd).map(|m| m.effect);
+        if matches!(rule, Some(crate::rules::Effect::Deny | crate::rules::Effect::Ask)) {
+            return false;
+        }
+        if guard_holds(self.settings.guard_off, self.mode) && crate::guard::command(cmd, &self.cwd).is_some() {
+            return false;
+        }
+        if self.mode == PermissionMode::Full || rule == Some(crate::rules::Effect::Allow) {
+            return true;
+        }
+        if command_key(cmd).is_some_and(|k| self.allowed_commands.contains(&k)) {
+            return true;
+        }
+        !self.settings.tools_auto_allow.is_empty()
+            && self.settings.tools_auto_allow.iter().any(|spec| {
+                let s = spec.trim();
+                if let Some((tname, rest)) = s.split_once('(') {
+                    let pat = rest.trim_end_matches(')').trim();
+                    matches!(tname.trim().to_ascii_lowercase().as_str(), "bash" | "shell")
+                        && globset::GlobBuilder::new(pat).case_insensitive(cfg!(windows)).build().ok().is_some_and(|g| g.compile_matcher().is_match(cmd))
+                } else {
+                    matches!(s.to_ascii_lowercase().as_str(), "bash" | "shell")
+                }
+            })
+    }
+
     /// Whether a call only reads and would run without a question, so that it may run while others
-    /// like it do: the built-in `RESEARCH_TOOLS`, `lsp`, `session_search`, and `mcp__*` tools that say
-    /// they only read and are already allowed (a call the user is to be asked about never is).
+    /// like it do: the built-in `RESEARCH_TOOLS`, `lsp`, `session_search`, `view_image`,
+    /// `channel_contacts`, non-delete `read_evidence`, `reference_read`, read-only `remember`,
+    /// and allowed read-only `mcp__*` tools.
     fn reads_without_asking(&self, name: &str, args: &Value) -> bool {
         if self.tool_exclusion(name).is_some() {
             return false;
@@ -9162,14 +10089,21 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             .get("path")
             .and_then(Value::as_str)
             .map(|p| tools::display_path(&self.cwd, &tools::resolve(&self.cwd, p)))
-            .or_else(|| args.get("url").or_else(|| args.get("pattern")).or_else(|| args.get("query")).or_else(|| args.get("session_id")).and_then(Value::as_str).map(str::to_string))
+            .or_else(|| args.get("url").or_else(|| args.get("pattern")).or_else(|| args.get("query")).or_else(|| args.get("session_id")).or_else(|| args.get("name")).and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
         let rule = self.rules.evaluate(name, &target).map(|m| m.effect);
         if rule == Some(crate::rules::Effect::Ask) {
             return false;
         }
-        if RESEARCH_TOOLS.contains(&name) || name == "session_search" {
+        if RESEARCH_TOOLS.contains(&name) || matches!(name, "session_search" | "view_image" | "channel_contacts") {
             return true;
+        }
+        if name == "read_evidence" {
+            return !args.get("delete").and_then(Value::as_bool).unwrap_or(false) && !self.has_team_evidence();
+        }
+        if name == "remember" {
+            let act = args.get("action").and_then(Value::as_str).unwrap_or("list").trim().to_ascii_lowercase();
+            return matches!(act.as_str(), "list" | "search" | "stats");
         }
         name.starts_with("mcp__")
             && self.mcp.says_read_only(name)
@@ -9190,6 +10124,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             Builtin(String, Value),
             Lsp(Value),
             SessionSearch(Value),
+            ViewImage(Value),
+            ChannelContacts,
+            ReadEvidence(Value),
+            RememberRead(Value),
             Mcp(String, Value),
             Done(ToolOutput),
         }
@@ -9241,6 +10179,29 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 };
                 self.emit(Event::ToolStarted { id: call.id.clone(), summary: label(&summary), detail: None, access: Access::Read });
                 prepared.push(BatchTask::SessionSearch(args));
+                continue;
+            }
+            if call.name == "view_image" {
+                let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
+                self.emit(Event::ToolStarted { id: call.id.clone(), summary: label(&format!("View image {}", tools::clip(raw, 60))), detail: None, access: Access::Read });
+                prepared.push(BatchTask::ViewImage(args));
+                continue;
+            }
+            if call.name == "channel_contacts" {
+                self.emit(Event::ToolStarted { id: call.id.clone(), summary: label("Check allowed messaging contacts"), detail: None, access: Access::Read });
+                prepared.push(BatchTask::ChannelContacts);
+                continue;
+            }
+            if call.name == "read_evidence" {
+                let eid = args.get("id").and_then(Value::as_str).unwrap_or("");
+                self.emit(Event::ToolStarted { id: call.id.clone(), summary: label(&format!("Read evidence {}", tools::clip(eid, 24))), detail: None, access: Access::Read });
+                prepared.push(BatchTask::ReadEvidence(args));
+                continue;
+            }
+            if call.name == "remember" {
+                let act = args.get("action").and_then(Value::as_str).unwrap_or("list");
+                self.emit(Event::ToolStarted { id: call.id.clone(), summary: label(&format!("Memory {act}")), detail: None, access: Access::Read });
+                prepared.push(BatchTask::RememberRead(args));
                 continue;
             }
             if call.name.starts_with("mcp__") {
@@ -9314,7 +10275,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                 let mem_cwd = self.cwd.clone();
                                 let (hits, mem_hits) = tokio::task::spawn_blocking(move || {
                                     let sh = crate::history::search_sessions_advanced(&sr, &parsed);
-                                    let mh = if q2.is_empty() { Vec::new() } else { crate::memory::search_ranked(&mem_cwd, &q2, None, None, 4) };
+                                    let mh = if q2.is_empty() { Vec::new() } else { crate::memory::search_ranked_readonly(&mem_cwd, &q2, None, None, 4) };
                                     (sh, mh)
                                 })
                                 .await
@@ -9344,6 +10305,72 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                             }
                         };
                         (true, Some(("session_search".to_string(), args)), out, Vec::new())
+                    }
+                    BatchTask::ViewImage(args) => {
+                        let raw = args.get("path").and_then(Value::as_str).unwrap_or("");
+                        if raw.trim().is_empty() {
+                            (true, Some(("view_image".to_string(), args)), ToolOutput::err("Missing argument: path"), Vec::new())
+                        } else {
+                            let resolved = tools::resolve(&self.cwd, raw);
+                            let cap = self.active_image_budget().max_single_raw_bytes;
+                            match crate::images::load_with_limit(&resolved, cap) {
+                                Ok(data_url) => {
+                                    let shown = tools::display_path(&self.cwd, &resolved);
+                                    (true, Some(("view_image".to_string(), args)), ToolOutput::ok(format!("Loaded image {shown}.")), vec![(shown, data_url)])
+                                }
+                                Err(e) => (true, Some(("view_image".to_string(), args)), ToolOutput::err(e), Vec::new()),
+                            }
+                        }
+                    }
+                    BatchTask::ChannelContacts => {
+                        let txt = crate::channels::describe_outbound_contacts_for_ai();
+                        (true, None, ToolOutput::ok(txt), Vec::new())
+                    }
+                    BatchTask::ReadEvidence(args) => {
+                        let out = match self.jobs.evidence(&args) {
+                            Ok(body) => ToolOutput::ok(body),
+                            Err(e) => ToolOutput::err(e),
+                        };
+                        (true, Some(("read_evidence".to_string(), args)), out, Vec::new())
+                    }
+                    BatchTask::RememberRead(args) => {
+                        let cwd_c = self.cwd.clone();
+                        let act = args.get("action").and_then(Value::as_str).unwrap_or("list").trim().to_ascii_lowercase();
+                        let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let tag = args.get("tag").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                        let scope = args.get("scope").and_then(Value::as_str).and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                            "project" => Some(crate::memory::Scope::Project),
+                            "personal" | "global" => Some(crate::memory::Scope::Personal),
+                            "user" | "user_profile" | "profile" => Some(crate::memory::Scope::UserProfile),
+                            _ => None,
+                        });
+                        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10).clamp(1, 30) as usize;
+                        let out = tokio::task::spawn_blocking(move || match act.as_str() {
+                            "stats" => {
+                                let st = crate::memory::stats(&cwd_c);
+                                let top = if st.top_tags.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    st.top_tags.iter().map(|(t, c)| format!("#{t} ({c})")).collect::<Vec<_>>().join(", ")
+                                };
+                                ToolOutput::ok(format!(
+                                    "Memory index: {} total facts ({} project, {} personal, {} user profile) · {} indexed terms · {} tagged · top tags: {}",
+                                    st.total_facts, st.project_count, st.personal_count, st.user_count, st.indexed_terms, st.tagged_facts, top
+                                ))
+                            }
+                            "search" => {
+                                let hits = crate::memory::search_ranked(&cwd_c, &q, scope, tag.as_deref(), limit);
+                                if hits.is_empty() {
+                                    ToolOutput::ok(format!("No memories matched \"{q}\"."))
+                                } else {
+                                    ToolOutput::ok(crate::memory::format_hits(&hits))
+                                }
+                            }
+                            _ => ToolOutput::ok(crate::memory::format_all(&cwd_c)),
+                        })
+                        .await
+                        .unwrap_or_else(|e| ToolOutput::err(format!("Memory read failed: {e}")));
+                        (true, Some(("remember".to_string(), args)), out, Vec::new())
                     }
                     BatchTask::Mcp(name, args) => {
                         let (out, imgs) = self.mcp.call(&name, &args, &ctx.cancel, sees_images).await;
@@ -9465,7 +10492,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             }
             return ToolOutput::ok(serde_json::to_string(&results).unwrap_or_default());
         }
-        if who.is_none() && call.name == "read_evidence" {
+        if call.name == "read_evidence" && (who.is_none() || (who == Some("Judge") && !args.get("delete").and_then(Value::as_bool).unwrap_or(false))) {
             let reply = self.team_evidence(&args).or_else(|_| self.jobs.evidence(&args));
             return match reply {
                 Ok(body) => ToolOutput::ok(body),
@@ -9933,7 +10960,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let mem_cwd = self.cwd.clone();
             let (hits, mem_hits) = tokio::task::spawn_blocking(move || {
                 let sh = crate::history::search_sessions_advanced(&sessions_root, &parsed);
-                let mh = if q_owned.is_empty() { Vec::new() } else { crate::memory::search_ranked(&mem_cwd, &q_owned, None, None, 4) };
+                let mh = if q_owned.is_empty() { Vec::new() } else { crate::memory::search_ranked_readonly(&mem_cwd, &q_owned, None, None, 4) };
                 (sh, mh)
             })
             .await
@@ -11157,29 +12184,58 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 return refuse(self, &shown, ToolOutput::err(why));
             }
         };
-        // Security: sending sensitive files (keys, .env, credentials) or files outside workspace/uploads/temp
-        // ALWAYS requires explicit confirmation. In Full permission mode for an `auto` contact, safe deliverable
-        // files inside the active project workspace / LS Code uploads / temp can send smoothly without friction.
+        // Evaluate declarative permission rules for `channel_send` (e.g. `channel_send(whatsapp:...)` or `channel_send(whatsapp)`).
+        let rule_target = format!("{norm_channel}:{resolved_target}");
+        let rule_match = self.rules.evaluate("channel_send", &rule_target).or_else(|| self.rules.evaluate("channel_send", &norm_channel));
+        if let Some(m) = rule_match.as_ref().filter(|m| m.effect == crate::rules::Effect::Deny) {
+            self.last_tool_rejected = true;
+            let why = format!("Blocked by {} permission rule ({}){}.", m.source, m.rule_summary, m.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default());
+            let shown = why.clone();
+            return refuse(self, &shown, ToolOutput::err(why));
+        }
+        let rule_asks = rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Ask);
+        let rule_allows = rule_match.as_ref().is_some_and(|m| m.effect == crate::rules::Effect::Allow);
+
+        // Security: sensitive files (keys, .env, credentials) are Guard-protected in non-Full modes.
+        // Safe deliverables inside the active project workspace / LS Code uploads / sessions / channels-media / temp
+        // send automatically for Auto-send contacts (and in Full access mode for any allowlisted recipient/webhook).
         let safe_roots: Vec<PathBuf> = [
             Some(self.cwd.clone()),
             Some(crate::settings::home_dir().join("uploads")),
             Some(crate::settings::home_dir().join("sessions")),
+            Some(crate::settings::home_dir().join("channels-media")),
             Some(std::env::temp_dir()),
         ]
         .into_iter()
         .flatten()
         .filter_map(|r| std::fs::canonicalize(r).ok())
         .collect();
-        let all_files_safe_in_workspace = resolved_files.iter().all(|(p, _)| {
-            !crate::channels::media::is_sensitive_outbound_file(p)
-                && std::fs::canonicalize(p)
+        let sensitive_files: Vec<String> = resolved_files
+            .iter()
+            .filter(|(p, _)| crate::channels::media::is_sensitive_outbound_file(p))
+            .map(|(p, _)| p.file_name().and_then(|s| s.to_str()).unwrap_or("sensitive file").to_string())
+            .collect();
+        let any_sensitive_file = !sensitive_files.is_empty();
+        let all_files_safe_in_workspace = !any_sensitive_file
+            && resolved_files.iter().all(|(p, _)| {
+                std::fs::canonicalize(p)
                     .ok()
                     .is_some_and(|c| safe_roots.iter().any(|root| c.starts_with(root)))
-        });
-        let file_needs_ask = !resolved_files.is_empty()
-            && !(self.mode == PermissionMode::Full && !policy_ask && all_files_safe_in_workspace);
-        let needs_ask = policy_ask || file_needs_ask;
-        if needs_ask {
+            });
+        let target_key = format!("{norm_channel}\u{0}{resolved_target}");
+        let session_allowed = self.allowed_channel_targets.contains(&target_key);
+        let gate = channel_send_gate(
+            self.mode,
+            self.settings.guard_off,
+            policy_ask,
+            rule_asks,
+            rule_allows,
+            session_allowed,
+            !resolved_files.is_empty(),
+            any_sensitive_file,
+            all_files_safe_in_workspace,
+        );
+        if gate.needs_ask {
             let id = self.next_permission_id;
             self.next_permission_id += 1;
             let file_note = if resolved_files.is_empty() {
@@ -11201,20 +12257,36 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 messages.join("\n---\n")
             };
             let detail = format!("Channel: {norm_channel}\nTo: {label}{file_note}{voice_note}\n\n{text_preview}");
+            let careful = if gate.guarded {
+                format!("  ·  Careful: sensitive file ({})", sensitive_files.join(", "))
+            } else {
+                String::new()
+            };
             self.emit(Event::PermissionNeeded {
                 id,
                 summary: format!(
-                    "Send {norm_channel} {} to {label}",
+                    "Send {norm_channel} {} to {label}{careful}",
                     if !resolved_files.is_empty() { "file(s)" } else if voice_text.is_some() { "voice note" } else { "message" }
                 ),
                 detail: Some(detail),
                 access: Access::Channel,
                 call: Some(call.id.clone()).filter(|c| !c.is_empty()),
-                guarded: true,
+                guarded: gate.guarded,
             });
-            // Use `wait_decision` so switching session mode to Full mid-prompt never silently auto-approves an outbound send.
-            if let Decision::Deny = self.wait_decision(id, cancel).await {
-                return refuse(self, "You said no.", ToolOutput::err("The user refused to send this message. Do not retry sending it."));
+            // Switching session mode to Full mid-prompt answers the pending gate cleanly (unless an explicit `ask` rule holds it).
+            let decision = if rule_asks {
+                self.wait_decision(id, cancel).await
+            } else {
+                self.wait_gate(id, cancel).await
+            };
+            match decision {
+                Decision::Deny => {
+                    return refuse(self, "You said no.", ToolOutput::err("The user refused to send this message. Do not retry sending it."));
+                }
+                Decision::Always if !gate.guarded && !rule_asks => {
+                    self.allowed_channel_targets.insert(target_key);
+                }
+                Decision::Always | Decision::Once => {}
             }
             // Re-verify outbound policy after approval to eliminate TOCTOU (quiet hours, daily cap, removed contact).
             match crate::channels::check_outbound(&norm_channel, &target) {
@@ -11921,9 +12993,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
 
         let list = criteria.iter().enumerate().map(|(i, c)| format!("{}. {c}", i + 1)).collect::<Vec<_>>().join("\n");
         self.last_user_ask = Some(tools::clip_middle(&goal, 8_000));
+        let mem_suffix = self.take_recalled_suffix();
         self.messages.push(Msg::User {
             content: format!(
-                "{goal}\n\nThis task has a strict finish line. When you say you are done, an independent judge inspects the project and runs its own checks. You are finished only when the judge confirms every one of these:\n{list}\n\nKeep working until all of them are truly met, and every part of the task above is done: the judge also counts anything the task asks for that this list leaves out. Do each part the way the task asks for it: if that way fails, keep working at it instead of replacing it with something different, and remember that a script or instructions are not the thing done unless the task asked for exactly that. Do not skip a part, call it out of scope, or leave it for later; a part that is not done sends the whole task back. If a part truly cannot be done without the user, say exactly what you need from them. Check each one yourself before you stop, and never claim something works without having run it. When you finish, end with a short report the judge will read before it checks anything: for every point, what you did and the proof (the file and line, or the exact command you ran and what it printed). Say plainly if anything is not done; an honest gap costs far less time than one the judge has to find."
+                "{goal}{mem_suffix}\n\nThis task has a strict finish line. When you say you are done, an independent judge inspects the project and runs its own checks. You are finished only when the judge confirms every one of these:\n{list}\n\nKeep working until all of them are truly met, and every part of the task above is done: the judge also counts anything the task asks for that this list leaves out. Do each part the way the task asks for it: if that way fails, keep working at it instead of replacing it with something different, and remember that a script or instructions are not the thing done unless the task asked for exactly that. Do not skip a part, call it out of scope, or leave it for later; a part that is not done sends the whole task back. If a part truly cannot be done without the user, say exactly what you need from them. Check each one yourself before you stop, and never claim something works without having run it. When you finish, end with a short report the judge will read before it checks anything: for every point, what you did and the proof (the file and line, or the exact command you ran and what it printed). Say plainly if anything is not done; an honest gap costs far less time than one the judge has to find."
             ),
         });
         self.save();
@@ -11961,6 +13034,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
     /// did not finish (stopped, failed, out of budget); the goal is then paused, to be carried on later.
     async fn work(&mut self, cancel: &CancellationToken) -> Result<String, TurnEnd> {
         self.unverified = false;
+        self.unverified_blocking = false;
         self.unverified_detail = None;
         self.turn_last_error = None;
         if let Some(g) = &mut self.goal {
@@ -11982,7 +13056,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             self.run_loop(cancel).await
         };
         match outcome {
-            TurnEnd::Done if self.unverified => {
+            TurnEnd::Done if self.unverified_blocking => {
                 let reason = match self.unverified_detail.as_deref() {
                     Some(d) if !d.is_empty() => format!("Required check remained unverified: {d}"),
                     _ => "A required check remains unverified.".to_string(),
@@ -12354,7 +13428,6 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     self.pump();
                                     call_seq += 1;
                                     let tc = ToolCall { id: format!("judge-bridge-{call_seq}"), name: call.name.clone(), arguments: call.arguments.to_string() };
-                                    looked |= JUDGE_TOOLS.contains(&tc.name.as_str());
                                     if JUDGE_TOOLS.contains(&tc.name.as_str()) {
                                         judge_checks += 1;
                                         let now = std::time::Instant::now();
@@ -12368,6 +13441,9 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                                     } else {
                                         ToolOutput::err("The judge cannot change anything. It can read, search and run commands that check the work.")
                                     };
+                                    if JUDGE_TOOLS.contains(&tc.name.as_str()) && out.ok {
+                                        looked = true;
+                                    }
                                     let guarded = crate::secrets::guard(out.content, !self.settings.secrets_hidden);
                                     let _ = call.reply.send(crate::sub_bridge::BridgeReply::text(out.ok, guarded));
                                 }
@@ -12452,9 +13528,10 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         for _ in 0..max_steps {
             let done = self.request(&system, model, &messages, &defs, effort.as_deref(), false, true, cancel).await?;
             self.add_usage(&done.usage, false);
-            let calls = done.tool_calls.clone();
+            let (mut calls, bad_call_errs) = sanitize_tool_calls(&done.tool_calls, &done.finish_reason);
+            self.as_meant(&mut calls);
             let text = done.text.clone();
-            messages.push(Msg::Assistant { content: done.text, tool_calls: done.tool_calls, reasoning_details: done.reasoning_details });
+            messages.push(Msg::Assistant { content: done.text, tool_calls: calls.clone(), reasoning_details: done.reasoning_details });
             if calls.is_empty() {
                 if let Some(v) = parse_verdict_for_criteria(&text, criteria) {
                     if v.malformed_pass && !fixed_format {
@@ -12488,16 +13565,27 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                 messages.push(Msg::User { content: "Reply with only the JSON verdict object described in your instructions, nothing else.".to_string() });
                 continue;
             }
+            let judge_batchable: Vec<bool> = (0..calls.len())
+                .map(|idx| {
+                    bad_call_errs.get(idx).and_then(|e| e.as_ref()).is_none()
+                        && JUDGE_TOOLS.contains(&calls[idx].name.as_str())
+                        && serde_json::from_str::<Value>(&calls[idx].arguments)
+                            .ok()
+                            .is_some_and(|a| self.reads_without_asking(&calls[idx].name, &a))
+                })
+                .collect();
             let mut i = 0;
             while i < calls.len() {
-                if !cancel.is_cancelled() && RESEARCH_TOOLS.contains(&calls[i].name.as_str()) {
+                if !cancel.is_cancelled() && judge_batchable[i] {
                     let mut j = i + 1;
-                    while j < calls.len() && j - i < 12 && RESEARCH_TOOLS.contains(&calls[j].name.as_str()) {
+                    while j < calls.len() && j - i < 12 && judge_batchable[j] {
                         j += 1;
                     }
                     if j - i > 1 {
-                        looked = true;
                         let outputs = self.run_read_batch(&calls[i..j], &ctx, Some("Judge")).await;
+                        if outputs.iter().any(|o| o.ok) {
+                            looked = true;
+                        }
                         for (call, out) in calls[i..j].iter().zip(outputs) {
                             messages.push(Msg::Tool { tool_call_id: call.id.clone(), name: call.name.clone(), content: crate::secrets::guard(out.content, !self.settings.secrets_hidden) });
                         }
@@ -12506,8 +13594,25 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
                     }
                 }
                 let call = &calls[i];
-                looked |= JUDGE_TOOLS.contains(&call.name.as_str());
-                let out = if JUDGE_TOOLS.contains(&call.name.as_str()) { self.run_tool(call, &ctx, cancel, Some("Judge")).await } else { ToolOutput::err("The judge cannot change anything. It can read, search and run commands that check the work.") };
+                let out = if let Some(Some(err_msg)) = bad_call_errs.get(i) {
+                    ToolOutput::err(err_msg.clone())
+                } else if JUDGE_TOOLS.contains(&call.name.as_str()) {
+                    let is_delete_ev = call.name == "read_evidence"
+                        && serde_json::from_str::<Value>(&call.arguments)
+                            .ok()
+                            .and_then(|a| a.get("delete").and_then(Value::as_bool))
+                            .unwrap_or(false);
+                    if is_delete_ev {
+                        ToolOutput::err("The judge cannot delete evidence.")
+                    } else {
+                        self.run_tool(call, &ctx, cancel, Some("Judge")).await
+                    }
+                } else {
+                    ToolOutput::err("The judge cannot change anything. It can read, search and run commands that check the work.")
+                };
+                if JUDGE_TOOLS.contains(&call.name.as_str()) && out.ok {
+                    looked = true;
+                }
                 messages.push(Msg::Tool { tool_call_id: call.id.clone(), name: call.name.clone(), content: crate::secrets::guard(out.content, !self.settings.secrets_hidden) });
                 i += 1;
             }
@@ -12537,7 +13642,7 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             let cleared = compact::clear_old_output(&mut self.messages, keep_recent);
             let after = self.totals.context_tokens.saturating_sub(cleared.freed_tokens);
             if cleared.count > 0 {
-                self.clear_read_cache();
+                self.invalidate_read_cache_paths(&cleared.cleared_read_paths);
             }
             if cleared.count > 0 && after * 100 <= window * enough {
                 self.totals.context_tokens = after;
@@ -12598,12 +13703,19 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         if self.turn_budget().is_some() {
             return;
         }
+        // Skip speculation if free `clear_old_output` in `make_room()` will already reclaim enough room.
+        let enough = self.settings.limit("compact").saturating_sub(20) as u64;
+        let keep_recent = (window * enough / 200).min(40_000);
+        let est_clearable = compact::estimate_clearable(&self.messages, keep_recent);
+        if est_clearable > 0 && used.saturating_sub(est_clearable) * 100 <= window * enough {
+            return;
+        }
         let warm_by = if self.totals.summaries_discarded > self.totals.summaries_used {
-            5
+            4
         } else if self.bg_compact.lock().unwrap().latency_ms > 3000 {
-            15
+            10
         } else {
-            12
+            6
         };
         let warm_at = at.saturating_sub(warm_by);
         if used * 100 < window * warm_at || used * 100 >= window * at {
@@ -12615,13 +13727,28 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
             return;
         }
         let (prefix_hash, prev_summary_hash) = hash_msgs_prefix(&self.messages[..cut], self.summary.as_deref());
+        let max_usable_tail = tail_budget.saturating_mul(3) / 2;
         let (bg_cancel, request) = {
             let mut slot = self.bg_compact.lock().unwrap();
-            if slot.ready.as_ref().is_some_and(|r| r.cut == cut && r.prefix_hash == prefix_hash && r.prev_summary_hash == prev_summary_hash) {
-                return;
+            // Keep an existing valid ready or in-flight summary for a slightly earlier `cut` instead
+            // of cancelling/discarding it on every single tool step (`summarize()` splices any valid prefix!).
+            if let Some(ref r) = slot.ready {
+                if r.cut >= 4
+                    && r.cut <= self.messages.len()
+                    && hash_msgs_prefix(&self.messages[..r.cut], self.summary.as_deref()) == (r.prefix_hash, r.prev_summary_hash)
+                    && compact::tokens_of_all(&self.messages[r.cut..]) <= max_usable_tail
+                {
+                    return;
+                }
             }
-            if slot.in_flight.as_ref().is_some_and(|(c, ph, sh, _)| *c == cut && *ph == prefix_hash && *sh == prev_summary_hash) {
-                return;
+            if let Some((c, ph, sh, _)) = slot.in_flight.as_ref() {
+                if *c >= 4
+                    && *c <= self.messages.len()
+                    && hash_msgs_prefix(&self.messages[..*c], self.summary.as_deref()) == (*ph, *sh)
+                    && compact::tokens_of_all(&self.messages[*c..]) <= max_usable_tail
+                {
+                    return;
+                }
             }
             if slot.failed_key == Some((cut, prefix_hash)) {
                 return;
@@ -12825,8 +13952,56 @@ COMPLEX: work across several files, a new feature, a bug whose cause is not know
         let window_chars = if window > 0 { (window as usize).saturating_mul(4) } else { usize::MAX };
         let file_budget = 40_000usize.min(window_chars / 6);
         let skill_budget = 24_000usize.min(window_chars / 8);
-        let files = compact::file_attachments_with_budget(&self.ledger, &self.cwd, file_budget, |t| crate::secrets::guard(t, visible));
-        let (mut attached, left_out) = compact::skill_attachments_with_budget(&self.ledger, skill_budget, |name| skills::load(&self.skills, name).ok());
+        // Skip re-attaching skills or unmodified files whose verbatim contents are ALREADY in `tail`.
+        let mut tail_skills: HashSet<String> = HashSet::new();
+        let mut tail_read_ids: HashMap<String, PathBuf> = HashMap::new();
+        let mut tail_edited_files: HashSet<PathBuf> = HashSet::new();
+        let mut tail_valid_reads: HashSet<PathBuf> = HashSet::new();
+        for m in &tail {
+            match m {
+                Msg::Assistant { tool_calls, .. } => {
+                    for c in tool_calls {
+                        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&c.arguments) {
+                            if c.name == "skill" {
+                                if let Some(n) = map.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                                    tail_skills.insert(n.to_ascii_lowercase());
+                                }
+                            } else if c.name == "read_file" {
+                                let off = map.get("offset").and_then(Value::as_u64).unwrap_or(1);
+                                if off <= 1 {
+                                    if let Some(p) = map.get("path").and_then(Value::as_str) {
+                                        let full = tools::resolve(&self.cwd, p);
+                                        if let Ok(real) = full.canonicalize() {
+                                            tail_read_ids.insert(c.id.clone(), real);
+                                        }
+                                    }
+                                }
+                            } else if matches!(c.name.as_str(), "write_file" | "edit_file") {
+                                if let Some(p) = map.get("path").and_then(Value::as_str) {
+                                    let full = tools::resolve(&self.cwd, p);
+                                    if let Ok(real) = full.canonicalize() {
+                                        tail_edited_files.insert(real.clone());
+                                        tail_valid_reads.remove(&real);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::Tool { tool_call_id, name, content } => {
+                    if name == "read_file" && !content.starts_with("[Cleared to save space") && !content.starts_with("[Unchanged since earlier read") {
+                        if let Some(real) = tail_read_ids.get(tool_call_id) {
+                            if !tail_edited_files.contains(real) {
+                                tail_valid_reads.insert(real.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let files = compact::file_attachments_excluding(&self.ledger, &self.cwd, file_budget, &tail_valid_reads, |t| crate::secrets::guard(t, visible));
+        let (mut attached, left_out) = compact::skill_attachments_excluding(&self.ledger, skill_budget, &tail_skills, |name| skills::load(&self.skills, name).ok());
         let (n_files, n_skills) = (files.len(), attached.len());
         attached.extend(files);
         let criteria = self.goal.as_ref().map(|g| g.criteria.clone());
@@ -13312,6 +14487,24 @@ fn classify_segment_verification(seg: &str) -> VerifyKind {
             "build" => VerifyKind::StaticCheck,
             _ => VerifyKind::None,
         },
+        "uv" => {
+            if sub1 == "run" {
+                match sub2 {
+                    "pytest" => VerifyKind::TestRun,
+                    "mypy" | "ruff" | "pyright" => VerifyKind::StaticCheck,
+                    _ => VerifyKind::None,
+                }
+            } else {
+                VerifyKind::None
+            }
+        }
+        "deno" => match sub1 {
+            "test" => VerifyKind::TestRun,
+            "check" | "lint" => VerifyKind::StaticCheck,
+            _ => VerifyKind::None,
+        },
+        "ctest" => VerifyKind::TestRun,
+        "cmake" => if rest.iter().any(|t| t == "--build") { VerifyKind::StaticCheck } else { VerifyKind::None },
         "just" | "make" => match sub1 {
             "test" => VerifyKind::TestRun,
             "check" | "lint" | "build" => VerifyKind::StaticCheck,
@@ -15179,12 +16372,16 @@ mod tests {
         let mut g = DoomLoopGuard::default();
         assert!(g.record("read_file", r#"{"path":"a.rs"}"#, true).is_none());
         assert!(g.record("read_file", r#"{ "path": "a.rs" }"#, true).is_none());
-        // Different formatting, same normalized args -> triggers on 3rd consecutive call.
+        // Different JSON formatting / key ordering, same canonical args -> triggers on 3rd consecutive call.
         let alert = g.record("read_file", r#"{"path":"a.rs"}"#, true);
-        assert!(alert.is_none(), "spacing inside JSON string differs cleanly");
-        assert!(g.record("read_file", r#"{"path":"a.rs"}"#, true).is_none());
-        let alert2 = g.record("read_file", r#"{"path":"a.rs"}"#, true);
-        assert!(alert2.as_deref().is_some_and(|s| s.contains("Loop guard") && s.contains("3 times")), "{alert2:?}");
+        assert!(alert.as_deref().is_some_and(|s| s.contains("Loop guard") && s.contains("3 times")), "{alert:?}");
+
+        // Shell loop detection ignores metadata-only changes (`description` / `timeout_ms`).
+        let mut sg = DoomLoopGuard::default();
+        assert!(sg.record("shell", r#"{"command":"cargo test","description":"first"}"#, false).is_none());
+        assert!(sg.record("shell", r#"{"command":"cargo test","description":"second","timeout_ms":5000}"#, false).is_none());
+        let salert = sg.record("shell", r#"{"command":"cargo test","description":"third"}"#, false);
+        assert!(salert.as_deref().is_some_and(|s| s.contains("Loop guard")), "{salert:?}");
 
         // 4 interleaved failing identical calls also trip the guard.
         for i in 0..3 {
@@ -16509,5 +17706,82 @@ mod tests {
         let other = Verdict::plain(VerdictKind::Fail, "Different prose explanation.");
         g.apply_verdict(&other, 4);
         assert_eq!(g.stagnant_rounds, 0);
+    }
+
+    #[test]
+    fn channel_send_gate_respects_full_access_auto_send_always_and_sensitive_guard() {
+        use PermissionMode::*;
+        // Full access never prompts for allowlisted contacts/self/webhooks (including screenshots/files).
+        assert_eq!(channel_send_gate(Full, false, true, false, false, false, true, false, true), ChannelSendGate { needs_ask: false, guarded: false });
+        assert_eq!(channel_send_gate(Full, false, true, false, false, false, true, false, false), ChannelSendGate { needs_ask: false, guarded: false });
+        assert_eq!(channel_send_gate(Full, false, false, false, false, false, true, true, false), ChannelSendGate { needs_ask: false, guarded: false });
+
+        // Explicit declarative `ask` rule still asks even in Full mode.
+        assert_eq!(channel_send_gate(Full, false, false, true, false, false, false, false, true), ChannelSendGate { needs_ask: true, guarded: false });
+
+        // Ask/AutoEdit with Auto-send contact (`policy_ask == false`): text and safe workspace screenshots auto-send.
+        for m in [Ask, AutoEdit] {
+            assert_eq!(channel_send_gate(m, false, false, false, false, false, false, false, true), ChannelSendGate { needs_ask: false, guarded: false });
+            assert_eq!(channel_send_gate(m, false, false, false, false, false, true, false, true), ChannelSendGate { needs_ask: false, guarded: false });
+            // Out-of-workspace non-sensitive file asks once (unguarded -> supports Always), then skips when remembered.
+            assert_eq!(channel_send_gate(m, false, false, false, false, false, true, false, false), ChannelSendGate { needs_ask: true, guarded: false });
+            assert_eq!(channel_send_gate(m, false, false, false, false, true, true, false, false), ChannelSendGate { needs_ask: false, guarded: false });
+            // Sensitive credential file (.env, *.key) is guarded in non-Full modes even with session Always!
+            assert_eq!(channel_send_gate(m, false, false, false, false, true, true, true, false), ChannelSendGate { needs_ask: true, guarded: true });
+            // Ask-first contact or webhook asks once (unguarded -> supports Always), then skips once remembered.
+            assert_eq!(channel_send_gate(m, false, true, false, false, false, false, false, true), ChannelSendGate { needs_ask: true, guarded: false });
+            assert_eq!(channel_send_gate(m, false, true, false, false, true, true, false, true), ChannelSendGate { needs_ask: false, guarded: false });
+        }
+    }
+
+    #[test]
+    fn wave3_json_slice_http_status_units_and_doom_loop_oscillation() {
+        // 1. json_slice ignores stray prose braces and prefers fenced/last valid JSON object.
+        let messy = "Found error `{bad}` in log.\n```json\n{\"verdict\":\"pass\",\"achieved\":\"ok\"}\n```\nDone.";
+        let sl = json_slice(messy, '{', '}').unwrap();
+        assert_eq!(sl, "{\"verdict\":\"pass\",\"achieved\":\"ok\"}");
+
+        let unfenced = "Checked struct Foo { a: 1 } earlier.\nFinal verdict:\n{\"verdict\":\"fail\",\"note\":\"missing\"}";
+        let sl2 = json_slice(unfenced, '{', '}').unwrap();
+        assert_eq!(sl2, "{\"verdict\":\"fail\",\"note\":\"missing\"}");
+
+        // 2. Non-HTTP numeric units never trigger false HTTP status contradictions.
+        assert!(extract_http_status_codes("query returned 200 items in 404 ms", true).0.is_empty());
+        assert!(extract_http_status_codes("response size was 500 bytes", true).0.is_empty());
+        assert_eq!(extract_http_status_codes("GET /api/x returned HTTP 400 Bad Request", true).0, vec![400]);
+        // Subset match: criterion allows 400 or 422, judge verified 400 -> score > 0!
+        assert!(
+            criterion_match_score(
+                "POST /items with invalid body returns HTTP 400 or 422",
+                "POST /items with invalid body returns HTTP 400"
+            ) > 0.5
+        );
+        assert_eq!(
+            criterion_match_score(
+                "POST /items with invalid body returns HTTP 400 or 422",
+                "POST /items with invalid body returns HTTP 200"
+            ),
+            0.0
+        );
+
+        // 3. DoomLoopGuard: edit resets history, 2-cycle oscillation detected, 3 distinct failing edits on same file steered.
+        let mut g = DoomLoopGuard::default();
+        for _ in 0..3 {
+            assert!(g.record("shell", r#"{"command":"cargo test"}"#, false).is_none());
+            g.reset_after_edit();
+        }
+        let mut osc = DoomLoopGuard::default();
+        let mut hit = None;
+        for _ in 0..3 {
+            hit = hit.or_else(|| osc.record("read_file", r#"{"path":"a.rs"}"#, true));
+            hit = hit.or_else(|| osc.record("grep", r#"{"pattern":"foo"}"#, true));
+        }
+        assert!(hit.as_deref().is_some_and(|s| s.contains("2-step loop")), "{hit:?}");
+
+        let mut ef = DoomLoopGuard::default();
+        assert!(ef.record("edit_file", r#"{"path":"z.rs","old_string":"a"}"#, false).is_none());
+        assert!(ef.record("edit_file", r#"{"path":"z.rs","old_string":"b"}"#, false).is_none());
+        let ef_steer = ef.record("edit_file", r#"{"path":"z.rs","old_string":"c"}"#, false);
+        assert!(ef_steer.as_deref().is_some_and(|s| s.contains("read_file")), "{ef_steer:?}");
     }
 }

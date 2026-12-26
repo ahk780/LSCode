@@ -386,6 +386,7 @@ fn event_kind(ev: &Event) -> &'static str {
     match ev {
         Event::TurnStarted => "turn_started",
         Event::UserMessage(_) => "user_message",
+        Event::MessageQueued(_) => "message_queued",
         Event::Replayed { .. } => "replayed",
         Event::Text(_) => "text",
         Event::Reasoning(_) => "reasoning",
@@ -2886,7 +2887,9 @@ mod tests {
             subs: Vec::new(),
             seq: 0,
             busy: false,
+            busy_since_ms: None,
             pending: None,
+            queued: Vec::new(),
             title: String::new(),
             last_active: Instant::now(),
             ended: false,
@@ -2990,7 +2993,7 @@ mod tests {
 
     fn made_session(id: &str, cwd: &std::path::Path) -> (Arc<crate::daemon::Session>, mpsc::UnboundedReceiver<Command>) {
         let (handle, commands) = crate::agent::EngineHandle::detached();
-        let shared = Arc::new(std::sync::Mutex::new(crate::daemon::Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, pending: None, title: String::new(), last_active: Instant::now(), ended: false, cuts: Default::default(), current: Default::default() }));
+        let shared = Arc::new(std::sync::Mutex::new(crate::daemon::Shared { log: Vec::new(), subs: Vec::new(), seq: 0, busy: false, busy_since_ms: None, pending: None, queued: Vec::new(), title: String::new(), last_active: Instant::now(), ended: false, cuts: Default::default(), current: Default::default() }));
         let startup = Arc::new(std::sync::Mutex::new(crate::daemon::AttachedStartup { signed_in: false, remote: crate::api::RemoteConfig::guest(), models: Vec::new(), offline_note: None }));
         (Arc::new(crate::daemon::Session { id: id.into(), robot: false, cwd: cwd.to_path_buf(), handle, shared, startup }), commands)
     }
@@ -3223,7 +3226,9 @@ mod tests {
             subs: Vec::new(),
             seq: 3,
             busy: false,
+            busy_since_ms: None,
             pending: None,
+            queued: Vec::new(),
             title: "SSE Test".into(),
             last_active: Instant::now(),
             ended: false,

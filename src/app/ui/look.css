@@ -213,9 +213,8 @@
 /* Steps that follow each other sit close, as one run of work. */
 .tool + .tool { margin-top: -8px; }
 
-/* Working: subtle GPU-composited breath without harsh blinking. */
-#status-text { color: var(--ink-2); font-weight: 550; animation: status-breathe 2.4s ease-in-out infinite; }
-@keyframes status-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.76; } }
+/* Working: crisp steady label beside the spinner (avoids 240Hz text layer repaint flicker). */
+#status-text { color: var(--ink-2); font-weight: 550; }
 
 /* Notices appear at the top, where they never cover what is being read or typed. */
 .toast { top: 58px; bottom: auto; max-width: min(620px, 86%); border-radius: 14px; padding: 9px 15px; text-align: center; background: #2a2338; }

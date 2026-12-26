@@ -11,11 +11,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
@@ -311,6 +314,14 @@ fn fresh(before: &[Diagnostic], after: &[Diagnostic]) -> Vec<bool> {
     new
 }
 
+#[derive(Clone, Copy)]
+struct SyncedDoc {
+    version: i32,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    content_hash: [u8; 32],
+    last_sent_at: Instant,
+}
+
 struct LspClient {
     server_id: String,
     program_name: String,
@@ -319,12 +330,15 @@ struct LspClient {
     diagnostics: DiagMap,
     diag_notify: Arc<tokio::sync::Notify>,
     next_id: std::sync::atomic::AtomicU64,
-    /// Tracks `(document_version, last_synced_stamp)` per URI so repeated read-only LSP queries
-    /// on unchanged files skip disk reads and redundant `didChange`/`didSave` re-indexing storms.
-    versions: Mutex<HashMap<String, (i32, Option<(std::time::SystemTime, u64)>)>>,
+    /// Whether the server requested `"text"` inside `textDocument/didSave` (default false — saves
+    /// up to 4 MB of duplicate JSON IPC per edit!).
+    save_include_text: AtomicBool,
+    /// Tracks `(version, stamp, content_hash, last_sent_at)` per URI so unchanged read queries skip
+    /// I/O while same-tick same-size edits are ALWAYS detected by content hash.
+    versions: Mutex<HashMap<String, SyncedDoc>>,
     child: Mutex<Option<tokio::process::Child>>,
     /// Set when nothing more can come from the server: its output ended.
-    gone: Arc<std::sync::atomic::AtomicBool>,
+    gone: Arc<AtomicBool>,
 }
 
 /// One read from a language server.
@@ -460,6 +474,7 @@ impl LspClient {
             diagnostics,
             diag_notify,
             next_id: std::sync::atomic::AtomicU64::new(1),
+            save_include_text: AtomicBool::new(false),
             versions: Mutex::new(HashMap::new()),
             child: Mutex::new(Some(child)),
             gone,
@@ -483,7 +498,12 @@ impl LspClient {
                 }
             }
         });
-        client.request("initialize", init_params, Duration::from_secs(12)).await?;
+        let init_resp = client.request("initialize", init_params, Duration::from_secs(12)).await?;
+        let include_text = init_resp
+            .pointer("/capabilities/textDocumentSync/save/includeText")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        client.save_include_text.store(include_text, Ordering::Relaxed);
         client.notify("initialized", json!({}));
         Ok(client)
     }
@@ -513,12 +533,13 @@ impl LspClient {
     }
 
     fn sync_file(&self, path: &Path) -> Result<String, String> {
-        self.sync_file_sent(path).map(|(uri, _)| uri)
+        self.sync_file_sent(path, false).map(|(uri, _)| uri)
     }
 
-    /// Gives the server the file as it is on disk. The answer says whether anything was sent:
-    /// nothing is when the server already has this very content.
-    fn sync_file_sent(&self, path: &Path) -> Result<(String, bool), String> {
+    /// Gives the server the file as it is on disk. When `force_hash` is true (e.g. post-edit
+    /// diagnostics or verification), checks content SHA-256 even if `(mtime, len)` collided on the
+    /// same filesystem tick (same-length edits like `==` -> `!=`), and emits `didSave` on new files.
+    fn sync_file_sent(&self, path: &Path, force_hash: bool) -> Result<(String, bool), String> {
         const MAX_LSP_SYNC_BYTES: u64 = 4 * 1024 * 1024;
         let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         if meta.len() > MAX_LSP_SYNC_BYTES {
@@ -526,21 +547,45 @@ impl LspClient {
         }
         let stamp = meta.modified().ok().map(|m| (m, meta.len()));
         let uri = path_to_uri(path);
-        {
+        if !force_hash {
             let versions = self.versions.lock().unwrap();
-            if let Some((_, prev_stamp)) = versions.get(&uri) {
-                if stamp.is_some() && *prev_stamp == stamp {
+            if let Some(doc) = versions.get(&uri) {
+                if stamp.is_some() && doc.stamp == stamp {
                     return Ok((uri, false));
                 }
             }
         }
         // Read the way the file tools read: a file in another encoding is still a file the server can check.
-        let text = std::fs::read(path).ok().and_then(|bytes| crate::textenc::decode(&bytes)).map(|(text, _)| text).ok_or_else(|| format!("Could not read {} as text.", path.display()))?;
+        let raw_bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let content_hash: [u8; 32] = Sha256::digest(&raw_bytes).into();
+        {
+            let mut versions = self.versions.lock().unwrap();
+            if let Some(doc) = versions.get_mut(&uri) {
+                if doc.content_hash == content_hash {
+                    doc.stamp = stamp;
+                    return Ok((uri, false));
+                }
+            }
+        }
+        let text = crate::textenc::decode(&raw_bytes)
+            .map(|(text, _)| text)
+            .ok_or_else(|| format!("Could not read {} as text.", path.display()))?;
+        let now = Instant::now();
+        let include_text = self.save_include_text.load(Ordering::Relaxed);
+        let save_params = |u: &str, t: &str| {
+            if include_text {
+                json!({ "textDocument": { "uri": u }, "text": t })
+            } else {
+                json!({ "textDocument": { "uri": u } })
+            }
+        };
         let mut versions = self.versions.lock().unwrap();
-        if let Some((ver, prev_stamp)) = versions.get_mut(&uri) {
-            *ver += 1;
-            *prev_stamp = stamp;
-            let v = *ver;
+        if let Some(doc) = versions.get_mut(&uri) {
+            doc.version += 1;
+            doc.stamp = stamp;
+            doc.content_hash = content_hash;
+            doc.last_sent_at = now;
+            let v = doc.version;
             drop(versions);
             self.notify(
                 "textDocument/didChange",
@@ -549,9 +594,9 @@ impl LspClient {
                     "contentChanges": [{ "text": text }]
                 }),
             );
-            self.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri }, "text": text }));
+            self.notify("textDocument/didSave", save_params(&uri, &text));
         } else {
-            versions.insert(uri.clone(), (1, stamp));
+            versions.insert(uri.clone(), SyncedDoc { version: 1, stamp, content_hash, last_sent_at: now });
             drop(versions);
             self.notify(
                 "textDocument/didOpen",
@@ -564,18 +609,25 @@ impl LspClient {
                     }
                 }),
             );
+            if force_hash {
+                // Save-triggered servers (e.g. rust-analyzer checkOnSave) need didSave on newly created files too.
+                self.notify("textDocument/didSave", save_params(&uri, &text));
+            }
         }
         Ok((uri, true))
     }
 
+    fn close_uri(&self, uri: &str) {
+        let removed = self.versions.lock().unwrap().remove(uri).is_some();
+        self.diagnostics.lock().unwrap().remove(&canonical_uri_key(uri));
+        if removed {
+            self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
+        }
+    }
+
     /// The server's findings for the file as it was last given to it, waiting up to `wait` for them.
-    ///
-    /// `sent` says whether the content was given just now (at `since`). A server that names the
-    /// version of the text its findings are for is taken at its word. One that does not (several
-    /// do not) used to be ignored altogether: its findings count when they came after the content
-    /// was sent, or when nothing had to be sent.
     async fn wait_diagnostics(&self, uri: &str, since: Instant, sent: bool, wait: Duration) -> Option<Vec<Diagnostic>> {
-        let expected = self.versions.lock().unwrap().get(uri).map(|(v, _)| *v)?;
+        let expected = self.versions.lock().unwrap().get(uri).map(|d| d.version)?;
         let key = canonical_uri_key(uri);
         let deadline = Instant::now() + wait;
         loop {
@@ -787,19 +839,30 @@ impl LspManager {
     /// Notes what is wrong with each file now, before the task changes it for the first time, so
     /// that afterwards the task's own mistakes can be told from what was there already.
     ///
-    /// The file is given to its language server and the answer is waited for (briefly, once per
-    /// file and task). It used to take only what the server happened to have said already, and
-    /// "nothing" where it had never seen the file. Every old error in a file was then shown to the
-    /// model as "new" after its first edit, and failed the check at the end of the task: in a
-    /// project whose imports the server cannot resolve, that was every file, every time.
+    /// Captures pre-edit diagnostics concurrently across all target files (once per file per task).
     pub async fn baseline(&self, root: &Path, paths: impl Iterator<Item = PathBuf>) {
-        for file in paths {
-            let key = canonical_uri_key(&path_to_uri(&file));
-            if self.baseline.lock().unwrap().contains_key(&key) {
-                continue;
+        let mut todo: Vec<(String, PathBuf)> = Vec::new();
+        {
+            let map = self.baseline.lock().unwrap();
+            let mut seen = HashSet::new();
+            for file in paths {
+                let key = canonical_uri_key(&path_to_uri(&file));
+                if !map.contains_key(&key) && seen.insert(key.clone()) {
+                    todo.push((key, file));
+                }
             }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        let results = join_all(todo.into_iter().map(|(key, file)| async move {
             let before = self.problems_now(root, &file).await;
-            self.baseline.lock().unwrap().entry(key).or_insert(before);
+            (key, before)
+        }))
+        .await;
+        let mut map = self.baseline.lock().unwrap();
+        for (key, before) in results {
+            map.entry(key).or_insert(before);
         }
     }
 
@@ -810,7 +873,9 @@ impl LspManager {
         }
         let client = self.client_for_path(root, file).await.ok()?;
         let since = Instant::now();
-        let (uri, sent) = client.sync_file_sent(file).ok()?;
+        let file_owned = file.to_path_buf();
+        let client_c = client.clone();
+        let (uri, sent) = tokio::task::spawn_blocking(move || client_c.sync_file_sent(&file_owned, false)).await.ok()?.ok()?;
         client.wait_diagnostics(&uri, since, sent, Duration::from_millis(1500)).await
     }
 
@@ -818,28 +883,58 @@ impl LspManager {
         self.baseline.lock().unwrap().clear();
     }
 
-    /// The errors in `files` that the current task brought in. A file whose earlier state is not
-    /// known is left out: its errors cannot be laid at the task's door.
+    /// Notifies active language servers when files are deleted/moved so phantom diagnostics disappear.
+    #[allow(dead_code)]
+    pub async fn close_deleted(&self, paths: &[PathBuf]) {
+        let clients: Vec<Arc<LspClient>> = self.clients.lock().await.values().cloned().collect();
+        for p in paths {
+            if !p.exists() {
+                let uri = path_to_uri(p);
+                for c in &clients {
+                    c.close_uri(&uri);
+                }
+            }
+        }
+    }
+
+    /// The errors in `files` that the current task brought in. Skips deleted files, re-syncs files
+    /// changed externally (e.g. via formatters), and guards against stale diagnostics from versionless
+    /// servers (`rust-analyzer`, `gopls`, `pyright`, `clangd`) using `last_sent_at`.
     pub async fn new_errors(&self, files: &[PathBuf]) -> Vec<String> {
-        let clients = self.clients.lock().await;
+        let clients: Vec<Arc<LspClient>> = self.clients.lock().await.values().cloned().collect();
         let mut errors = Vec::new();
         for p in files {
             let uri = path_to_uri(p);
             let key = canonical_uri_key(&uri);
-            let Some(Some(before)) = self.baseline.lock().unwrap().get(&key).cloned() else {
-                continue;
-            };
-            for c in clients.values() {
-                let Some((version, _)) = c.versions.lock().unwrap().get(&uri).copied() else {
+            for c in &clients {
+                let Some(doc) = c.versions.lock().unwrap().get(&uri).copied() else {
+                    continue;
+                };
+                if doc.stamp.is_some() && !p.exists() {
+                    c.close_uri(&uri);
+                    continue;
+                }
+                let Some(before) = self.baseline.lock().unwrap().get(&key).cloned().flatten() else {
+                    continue;
+                };
+                if doc.stamp.is_some() {
+                    let p_owned = p.clone();
+                    let c_clone = c.clone();
+                    let _ = tokio::task::spawn_blocking(move || c_clone.sync_file_sent(&p_owned, true)).await;
+                }
+                let Some(doc) = c.versions.lock().unwrap().get(&uri).copied() else {
                     continue;
                 };
                 let map = c.diagnostics.lock().unwrap();
-                let Some((_, list, found)) = map.get(&key) else {
+                let Some((at, list, found)) = map.get(&key) else {
                     continue;
                 };
-                // Findings for an older text of the file say nothing about the file as it is.
-                if found.is_some_and(|v| v != version) {
-                    continue;
+                // Findings for an older text version — or published BEFORE our latest content sync
+                // on versionless servers — say nothing about the file as it stands now.
+                match found {
+                    Some(v) if *v != doc.version => continue,
+                    None if *at < doc.last_sent_at => continue,
+                    _ => {}
                 }
                 let new = fresh(&before, list);
                 for (d, _) in list.iter().zip(&new).filter(|(d, new)| d.severity == 1 && **new).take(15) {
@@ -855,7 +950,9 @@ impl LspManager {
             return None;
         };
         let since = Instant::now();
-        let (uri, sent) = client.sync_file_sent(file).ok()?;
+        let file_owned = file.to_path_buf();
+        let client_c = client.clone();
+        let (uri, sent) = tokio::task::spawn_blocking(move || client_c.sync_file_sent(&file_owned, true)).await.ok()?.ok()?;
         let Some(diags) = client.wait_diagnostics(&uri, since, sent, Duration::from_millis(1400)).await else {
             return Some("\n\n[LSP status unknown. No diagnostics for this edit version. Use package checks.]".into());
         };
@@ -927,7 +1024,7 @@ impl LspManager {
                     match self.client_for_path(root, &file).await {
                         Ok(c) => {
                             let since = Instant::now();
-                            if let Ok((uri, sent)) = c.sync_file_sent(&file) {
+                            if let Ok((uri, sent)) = c.sync_file_sent(&file, false) {
                                 let Some(diags) = c.wait_diagnostics(&uri, since, sent, Duration::from_secs(2)).await else {
                                     return (false, "Diagnostics unknown. Server timed out or omitted the current document version.".into());
                                 };
@@ -975,10 +1072,15 @@ impl LspManager {
                         }
                     }
                 }
-                // Zero-dependency structural fallback so outline ALWAYS works even without an LSP installed!
-                match extract_structural_symbols(&file) {
-                    Ok(syms) if !syms.is_empty() => (true, format_symbols(&crate::tools::display_path(root, &file), &syms, "built-in outline")),
-                    Ok(_) => (true, format!("No symbols found in {}.", crate::tools::display_path(root, &file))),
+                // Zero-dependency structural fallback offloaded to blocking pool so Tokio workers never stall.
+                let file_owned = file.clone();
+                let disp = crate::tools::display_path(root, &file);
+                match tokio::task::spawn_blocking(move || extract_structural_symbols(&file_owned))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Outline failed: {e}")))
+                {
+                    Ok(syms) if !syms.is_empty() => (true, format_symbols(&disp, &syms, "built-in outline")),
+                    Ok(_) => (true, format!("No symbols found in {disp}.")),
                     Err(e) => (false, e),
                 }
             }
@@ -1389,7 +1491,10 @@ pub fn extract_structural_symbols(path: &Path) -> Result<Vec<CodeSymbol>, String
     if meta.len() > FALLBACK_MAX_FILE_BYTES {
         return Err(format!("Skipped {} (file exceeds 4 MB outline cap).", path.display()));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let Some((text, _)) = crate::textenc::decode(&bytes) else {
+        return Ok(Vec::new());
+    };
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     Ok(extract_symbols_from_text(&ext, &text))
 }
@@ -1414,7 +1519,10 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
         Regex::new(r"^\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\b|^\s*module\.exports\s*=\s*(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)|^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
     });
     static TS_CONST_FN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)(?:\s*:\s*[^=;]+)?|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
+        Regex::new(r"^\s*(?:export\s+)?(const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?(?:<[^>]*>\s*)?(?:\([^)]*\)(?:\s*:\s*[^=;]+)?|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>").unwrap()
+    });
+    static SQL_DDL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+|materialized\s+|unique\s+)?(table|view|function|procedure|trigger|index|type|schema)\s+(?:if\s+not\s+exists\s+)?(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\.)?["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?"#).unwrap()
     });
     // Keep local values out of the outline. Check arrows first so they retain their function kind.
     static TS_EXPORT_BINDING_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1444,8 +1552,77 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
 
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
+    let is_c_style_comments = !matches!(ext, "py" | "pyi" | "md" | "markdown" | "rb" | "lua" | "ex" | "exs");
+    let mut in_block_comment = false;
+    let mut in_py_triple: Option<&'static str> = None;
+    let mut in_sfc_script = !matches!(ext, "vue" | "svelte" | "astro");
+    let mut astro_fence_open = false;
     for (idx, line) in lines.iter().copied().enumerate() {
         let line_no = (idx + 1) as u32;
+        let trimmed = line.trim();
+        // SFC handling: only extract TS/JS symbols from `<script>` in `.vue`/`.svelte` or `---` frontmatter in `.astro`.
+        if matches!(ext, "vue" | "svelte") {
+            let low = trimmed.to_ascii_lowercase();
+            if low.starts_with("<script") {
+                in_sfc_script = true;
+                continue;
+            }
+            if low.starts_with("</script") {
+                in_sfc_script = false;
+                continue;
+            }
+            if !in_sfc_script {
+                continue;
+            }
+        } else if ext == "astro" {
+            if trimmed == "---" {
+                astro_fence_open = !astro_fence_open;
+                in_sfc_script = astro_fence_open;
+                continue;
+            }
+            if !in_sfc_script {
+                continue;
+            }
+        }
+        // Skip multiline `/* ... */` comments and Python triple-quoted docstrings/strings so
+        // commented-out or string-embedded signatures never pollute the symbol outline.
+        if is_c_style_comments {
+            if in_block_comment {
+                if trimmed.contains("*/") {
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("/*") {
+                if !trimmed[2..].contains("*/") {
+                    in_block_comment = true;
+                }
+                continue;
+            }
+            if trimmed.starts_with("//") || (ext == "sql" && trimmed.starts_with("--")) {
+                continue;
+            }
+        } else if matches!(ext, "py" | "pyi") {
+            if let Some(delim) = in_py_triple {
+                if trimmed.contains(delim) {
+                    in_py_triple = None;
+                }
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            for delim in ["\"\"\"", "'''"] {
+                let count = trimmed.matches(delim).count();
+                if count % 2 == 1 {
+                    in_py_triple = Some(delim);
+                    break;
+                }
+            }
+            if in_py_triple.is_some() && (trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''")) {
+                continue;
+            }
+        }
         match ext {
             "rs" => {
                 if let Some(c) = RUST_FN_RE.captures(line) {
@@ -1461,7 +1638,7 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                     out.push(CodeSymbol { kind: "impl".to_string(), name, line: line_no, detail: String::new() });
                 }
             }
-            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" | "astro" => {
                 if let Some(c) = TS_RE.captures(line) {
                     out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 } else if let Some(c) = TS_CONST_FN_RE.captures(line) {
@@ -1489,6 +1666,16 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                     out.push(CodeSymbol { kind: kind.to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
                 }
             }
+            "sql" => {
+                if let Some(c) = SQL_DDL_RE.captures(line) {
+                    out.push(CodeSymbol {
+                        kind: c[1].to_ascii_lowercase(),
+                        name: c[2].to_string(),
+                        line: line_no,
+                        detail: String::new(),
+                    });
+                }
+            }
             "md" | "markdown" => {
                 if let Some(c) = MD_RE.captures(line) {
                     out.push(CodeSymbol { kind: format!("h{}", c[1].len()), name: c[2].trim().to_string(), line: line_no, detail: String::new() });
@@ -1507,7 +1694,16 @@ pub fn extract_symbols_from_text(ext: &str, text: &str) -> Vec<CodeSymbol> {
                 };
                 let start = line.trim_start();
                 if let Some(c) = C_JAVA_TYPE_RE.captures(line) {
-                    out.push(CodeSymbol { kind: c[1].to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
+                    // Reject C/C++ variable declarations like `struct Node *head = NULL;` or `enum Mode m;`.
+                    let kind = &c[1];
+                    let is_c_var = matches!(kind, "struct" | "enum" | "union")
+                        && !trimmed.contains('{')
+                        && (trimmed.contains('=')
+                            || (trimmed.ends_with(';')
+                                && c.get(2).is_some_and(|m| !trimmed[m.end()..].trim().trim_end_matches(';').trim().is_empty())));
+                    if !is_c_var {
+                        out.push(CodeSymbol { kind: kind.to_string(), name: c[2].to_string(), line: line_no, detail: String::new() });
+                    }
                 } else if let Some(c) = OTHER_FN_RE.captures(line) {
                     out.push(CodeSymbol { kind: "fn".to_string(), name: c[1].to_string(), line: line_no, detail: String::new() });
                 } else if ["else", "return", "throw", "new ", "case ", "do ", "}", "using ", "await ", "yield "].iter().any(|kw| start.starts_with(kw)) {
@@ -1614,38 +1810,70 @@ fn fallback_def_or_refs(root: &Path, file: &Path, line_1: u32, col_1: u32, actio
         }
         return Some(format!("Definitions of `{ident}` (built-in structural search):\n{}", defs.join("\n")));
     }
-    // `references`: fast word-boundary scan across .gitignore-filtered source files.
+    // `references`: parallel word-boundary scan across .gitignore-filtered text files with raw-byte prefilter.
     let re = Regex::new(&format!(r"\b{}\b", regex::escape(&ident))).ok()?;
+    let byte_re = regex::bytes::Regex::new(&format!(r"\b{}\b", regex::escape(&ident))).ok()?;
+    let hits_shared: Arc<Mutex<Vec<(String, usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let hit_count = Arc::new(AtomicUsize::new(0));
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
+        .require_git(false)
         .max_depth(Some(8))
+        .max_filesize(Some(FALLBACK_MAX_FILE_BYTES))
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
-            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | "__pycache__" | ".venv")
+            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | "__pycache__" | ".venv" | "venv" | "coverage" | ".cache")
         })
-        .build();
-    let mut hits = Vec::new();
-    for entry in walker.flatten() {
-        if hits.len() >= 40 {
-            break;
-        }
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        if entry.metadata().map(|m| m.len() > FALLBACK_MAX_FILE_BYTES).unwrap_or(true) {
-            continue;
-        }
-        let Ok(txt) = std::fs::read_to_string(entry.path()) else { continue };
-        let rel = crate::tools::display_path(root, entry.path());
-        for (idx, line) in txt.lines().enumerate() {
-            if re.is_match(line) {
-                hits.push(format!("{rel}:{}  {}", idx + 1, line.trim()));
-                if hits.len() >= 40 {
-                    break;
+        .build_parallel();
+    walker.run(|| {
+        let re = re.clone();
+        let byte_re = byte_re.clone();
+        let hits_shared = Arc::clone(&hits_shared);
+        let hit_count = Arc::clone(&hit_count);
+        let root_p = root.to_path_buf();
+        Box::new(move |entry| {
+            if hit_count.load(Ordering::Relaxed) >= 40 {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = entry else { return ignore::WalkState::Continue };
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let path = entry.path();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "pdf" | "zip" | "gz" | "tar" | "exe" | "dll" | "so" | "dylib" | "wasm" | "mp4" | "mp3" | "ogg" | "wav" | "woff" | "woff2" | "ttf" | "otf" | "lock") {
+                    return ignore::WalkState::Continue;
                 }
             }
-        }
-    }
+            let Ok(bytes) = std::fs::read(path) else { return ignore::WalkState::Continue };
+            if bytes.len() as u64 > FALLBACK_MAX_FILE_BYTES || !byte_re.is_match(&bytes) {
+                return ignore::WalkState::Continue;
+            }
+            let Some((txt, _)) = crate::textenc::decode(&bytes) else { return ignore::WalkState::Continue };
+            let rel = crate::tools::display_path(&root_p, path);
+            let mut local = Vec::new();
+            for (idx, line) in txt.lines().enumerate() {
+                if re.is_match(line) {
+                    local.push((rel.clone(), idx + 1, line.trim().to_string()));
+                    if local.len() >= 15 {
+                        break;
+                    }
+                }
+            }
+            if !local.is_empty() {
+                let added = local.len();
+                hits_shared.lock().unwrap().extend(local);
+                if hit_count.fetch_add(added, Ordering::Relaxed) + added >= 40 {
+                    return ignore::WalkState::Quit;
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let mut raw_hits = hits_shared.lock().unwrap().clone();
+    raw_hits.sort_by(|a, b| crate::tools::path_priority(&a.0).cmp(&crate::tools::path_priority(&b.0)).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
+    raw_hits.truncate(40);
+    let hits: Vec<String> = raw_hits.into_iter().map(|(rel, ln, text)| format!("{rel}:{ln}  {text}")).collect();
     if hits.is_empty() {
         Some(format!("No references found for `{ident}` (built-in search)."))
     } else {
@@ -1656,58 +1884,90 @@ fn fallback_def_or_refs(root: &Path, file: &Path, line_1: u32, col_1: u32, actio
 fn scan_workspace_symbols(root: &Path, query: &str, exact: bool, limit: usize) -> Vec<(String, CodeSymbol)> {
     let trimmed = query.trim();
     let q = trimmed.to_ascii_lowercase();
-    let mut hits: Vec<(u8, String, CodeSymbol)> = Vec::new();
+    let prefilter = (!q.is_empty()).then(|| {
+        regex::bytes::RegexBuilder::new(&regex::escape(&q))
+            .case_insensitive(true)
+            .build()
+            .ok()
+    }).flatten();
+    let hits_shared: Arc<Mutex<Vec<(u8, String, CodeSymbol)>>> = Arc::new(Mutex::new(Vec::new()));
+    let scanned = Arc::new(AtomicUsize::new(0));
+    let hit_count = Arc::new(AtomicUsize::new(0));
     let walker = ignore::WalkBuilder::new(root)
         .hidden(true)
+        .require_git(false)
         .max_filesize(Some(FALLBACK_MAX_FILE_BYTES))
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
-            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | "__pycache__" | ".venv")
+            !matches!(n.as_ref(), ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | "__pycache__" | ".venv" | "venv" | "coverage" | ".cache")
         })
-        .build();
-    let mut scanned = 0usize;
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if !matches!(
-            ext.as_str(),
-            "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java" | "cs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "kt" | "kts" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart" | "lua" | "scala" | "m" | "mm"
-        ) {
-            continue;
-        }
-        scanned += 1;
-        if scanned > 5000 || hits.len() >= 4000 || (exact && hits.len() >= limit) {
-            break;
-        }
-        let Ok(syms) = extract_structural_symbols(path) else { continue };
-        let rel = crate::tools::display_path(root, path);
-        for s in syms {
-            // How well the name fits what was asked for: the name itself, the same in another
-            // case, a name that starts with it, a name that has it somewhere.
-            let low = s.name.to_ascii_lowercase();
-            let fit = if s.name == trimmed {
-                0u8
-            } else if exact {
-                continue;
-            } else if low == q {
-                1
-            } else if low.starts_with(&q) {
-                2
-            } else if q.is_empty() || low.contains(&q) {
-                3
-            } else {
-                continue;
-            };
-            // All of them are kept (up to a bound, checked per file) and the best are chosen at the
-            // end. The search used to stop at the first `limit` names that had the text anywhere in
-            // them, in the order the files happened to be read: a search for `parse` gave ten
-            // `parse_x` helpers and not the function called `parse`.
-            hits.push((fit, rel.clone(), s));
-        }
-    }
+        .build_parallel();
+    walker.run(|| {
+        let prefilter = prefilter.clone();
+        let hits_shared = Arc::clone(&hits_shared);
+        let scanned = Arc::clone(&scanned);
+        let hit_count = Arc::clone(&hit_count);
+        let root_p = root.to_path_buf();
+        let trimmed = trimmed.to_string();
+        let q = q.clone();
+        Box::new(move |entry| {
+            if scanned.load(Ordering::Relaxed) >= 5000 || hit_count.load(Ordering::Relaxed) >= 4000 || (exact && hit_count.load(Ordering::Relaxed) >= limit) {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(entry) = entry else { return ignore::WalkState::Continue };
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java" | "cs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "kt" | "kts" | "rb" | "php" | "swift" | "zig" | "ex" | "exs" | "dart" | "lua" | "scala" | "m" | "mm" | "sql" | "vue" | "svelte" | "astro"
+            ) {
+                return ignore::WalkState::Continue;
+            }
+            if scanned.fetch_add(1, Ordering::Relaxed) >= 5000 {
+                return ignore::WalkState::Quit;
+            }
+            let Ok(bytes) = std::fs::read(path) else { return ignore::WalkState::Continue };
+            if bytes.len() as u64 > FALLBACK_MAX_FILE_BYTES {
+                return ignore::WalkState::Continue;
+            }
+            if let Some(ref pre) = prefilter {
+                if !pre.is_match(&bytes) {
+                    return ignore::WalkState::Continue;
+                }
+            }
+            let Some((text, _)) = crate::textenc::decode(&bytes) else { return ignore::WalkState::Continue };
+            let syms = extract_symbols_from_text(&ext, &text);
+            let rel = crate::tools::display_path(&root_p, path);
+            let mut local = Vec::new();
+            for s in syms {
+                let low = s.name.to_ascii_lowercase();
+                let fit = if s.name == trimmed {
+                    0u8
+                } else if exact {
+                    continue;
+                } else if low == q {
+                    1
+                } else if low.starts_with(&q) {
+                    2
+                } else if q.is_empty() || low.contains(&q) {
+                    3
+                } else {
+                    continue;
+                };
+                local.push((fit, rel.clone(), s));
+            }
+            if !local.is_empty() {
+                let added = local.len();
+                hits_shared.lock().unwrap().extend(local);
+                hit_count.fetch_add(added, Ordering::Relaxed);
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    let mut hits = hits_shared.lock().unwrap().clone();
     hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| crate::tools::path_priority(&a.1).cmp(&crate::tools::path_priority(&b.1))).then_with(|| a.2.name.len().cmp(&b.2.name.len())).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.line.cmp(&b.2.line)));
     hits.truncate(limit);
     hits.into_iter().map(|(_, rel, s)| (rel, s)).collect()
@@ -1916,20 +2176,21 @@ async fn roadmap_diagnostics_timeout_unavailable_and_preexisting_errors() {
     let (out, _reader) = mpsc::unbounded_channel();
     let c = Arc::new(LspClient {
         server_id: id.clone(), program_name: "fixture".into(), out, pending: Default::default(), diagnostics: Default::default(),
-        diag_notify: Default::default(), next_id: Default::default(), versions: Default::default(), child: Mutex::new(None), gone: Default::default(),
+        diag_notify: Default::default(), next_id: Default::default(), save_include_text: AtomicBool::new(false), versions: Default::default(), child: Mutex::new(None), gone: Default::default(),
     });
     manager.clients.lock().await.insert(id, c.clone());
+    let mk_doc = |version: i32| SyncedDoc { version, stamp: None, content_hash: [0; 32], last_sent_at: Instant::now() };
     let error = |message: &str| Diagnostic { path: file.display().to_string(), line: 1, col: 1, severity: 1, message: message.to_string(), source: "fixture".into() };
-    c.versions.lock().unwrap().insert(uri.clone(), (1, None));
+    c.versions.lock().unwrap().insert(uri.clone(), mk_doc(1));
     publish(&c.diagnostics, key.clone(), Some(1), vec![error("old")]);
     manager.baseline.lock().unwrap().insert(key.clone(), Some(vec![error("old")]));
-    c.versions.lock().unwrap().insert(uri.clone(), (2, None));
+    c.versions.lock().unwrap().insert(uri.clone(), mk_doc(2));
     assert!(c.wait_diagnostics(&uri, Instant::now(), true, Duration::from_millis(20)).await.is_none());
     publish(&c.diagnostics, key.clone(), Some(2), vec![error("old"), error("introduced")]);
     let errors = manager.new_errors(std::slice::from_ref(&file)).await;
     assert_eq!(errors.len(), 1);
     assert!(errors[0].ends_with("introduced"));
-    c.versions.lock().unwrap().insert(uri.clone(), (3, None));
+    c.versions.lock().unwrap().insert(uri.clone(), mk_doc(3));
     publish(&c.diagnostics, key.clone(), Some(3), Vec::new());
     publish(&c.diagnostics, key.clone(), Some(2), vec![error("late")]);
     assert!(c.wait_diagnostics(&uri, Instant::now(), true, Duration::from_millis(20)).await.unwrap().is_empty());
@@ -1938,7 +2199,7 @@ async fn roadmap_diagnostics_timeout_unavailable_and_preexisting_errors() {
     // An old error that an edit pushed down the file is still the old error; with it, one new one.
     let at = |line: u32, message: &str| Diagnostic { line, ..error(message) };
     manager.baseline.lock().unwrap().insert(key.clone(), Some(vec![at(4, "cannot find name `x`"), at(9, "cannot find name `x`")]));
-    c.versions.lock().unwrap().insert(uri.clone(), (4, None));
+    c.versions.lock().unwrap().insert(uri.clone(), mk_doc(4));
     publish(&c.diagnostics, key.clone(), Some(4), vec![at(7, "cannot find name `x`"), at(12, "cannot find name `x`"), at(2, "cannot find name `x`"), at(3, "mismatched types")]);
     let errors = manager.new_errors(std::slice::from_ref(&file)).await;
     assert_eq!(errors.len(), 2, "two of the three were there before, wherever they now stand: {errors:?}");
@@ -2023,4 +2284,28 @@ async fn fallback_definition_finds_cross_file_and_large_files_and_broken_server_
         "unavailable server must never be reported as [READY]: {report}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wave4_sql_sfc_typed_arrows_c_vars_and_comments_handled_cleanly() {
+    let sql = "/* CREATE TABLE ignored_in_comment (id int); */\nCREATE OR REPLACE TABLE public.users (id int);\nCREATE FUNCTION calc_total() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\n";
+    let sql_syms = extract_symbols_from_text("sql", sql);
+    assert!(sql_syms.iter().any(|s| s.kind == "table" && s.name == "users"), "{sql_syms:?}");
+    assert!(sql_syms.iter().any(|s| s.kind == "function" && s.name == "calc_total"), "{sql_syms:?}");
+    assert!(!sql_syms.iter().any(|s| s.name == "ignored_in_comment"), "{sql_syms:?}");
+
+    let ts = "/* export function commentedOut() {} */\nexport const useAuth: AuthHook = <T>(id: T) => id;\n";
+    let ts_syms = extract_symbols_from_text("ts", ts);
+    assert!(ts_syms.iter().any(|s| s.kind == "fn" && s.name == "useAuth"), "{ts_syms:?}");
+    assert!(!ts_syms.iter().any(|s| s.name == "commentedOut"), "{ts_syms:?}");
+
+    let vue = "<template><div>function fakeInHtml() {}</div></template>\n<script setup lang=\"ts\">\nexport function loadUsers() {}\n</script>\n";
+    let vue_syms = extract_symbols_from_text("vue", vue);
+    assert!(vue_syms.iter().any(|s| s.name == "loadUsers"), "{vue_syms:?}");
+    assert!(!vue_syms.iter().any(|s| s.name == "fakeInHtml"), "{vue_syms:?}");
+
+    let c_code = "struct Node {\n  int val;\n};\nstruct Node *head = NULL;\nenum Mode cur;\n";
+    let c_syms = extract_symbols_from_text("c", c_code);
+    assert_eq!(c_syms.iter().filter(|s| s.name == "Node").count(), 1, "{c_syms:?}");
+    assert!(!c_syms.iter().any(|s| s.name == "Mode"), "{c_syms:?}");
 }

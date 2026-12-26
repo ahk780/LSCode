@@ -70,11 +70,12 @@ impl VoiceOverlay {
             .ok()?;
 
         let hwnd = window.hwnd() as *mut c_void;
+        set_overlay_cloak(hwnd, true);
         install_frameless_subclass(hwnd);
         configure_overlay_hwnd(hwnd, captions, cfg.overlay_x, cfg.overlay_y);
 
         let ipc_proxy = proxy.clone();
-        let mut builder = WebViewBuilder::new_with_web_context(context)
+        let builder = WebViewBuilder::new_with_web_context(context)
             .with_transparent(true)
             .with_background_color((0, 0, 0, 0))
             .with_asynchronous_custom_protocol("lscode".into(), move |_id, request: Request<Vec<u8>>, responder| {
@@ -114,17 +115,15 @@ impl VoiceOverlay {
                     }
                 }
             });
-        if let Some(args) = super::testing_args() {
-            builder = builder.with_additional_browser_args(args);
-        }
         let webview = builder.build(&window).ok()?;
 
         grant_own_microphone_permission(&webview);
         // Re-assert zero-border/zero-shadow styles & pure alpha after WebView2 attaches its child HWND,
-        // and explicitly keep both the native HWND and WebView2 controller hidden until show() is called.
+        // and explicitly keep both the native HWND and WebView2 controller hidden & cloaked until show().
         strip_chrome_and_enable_alpha(hwnd);
         let _ = webview.set_visible(false);
         hide_window_now(hwnd);
+        set_overlay_cloak(hwnd, true);
 
         Some(Self {
             window,
@@ -197,6 +196,7 @@ impl VoiceOverlay {
         position_overlay(hwnd, self.captions, cfg.overlay_x, cfg.overlay_y, true);
         let _ = self.webview.set_visible(true);
         self.visible = true;
+        set_overlay_cloak(hwnd, false);
         show_no_activate(hwnd);
     }
 
@@ -205,8 +205,9 @@ impl VoiceOverlay {
         self.visible = false;
         let _ = self.webview.set_visible(false);
         let hwnd = self.window.hwnd() as *mut c_void;
-        // Always invoke Win32 SW_HIDE + SWP_HIDEWINDOW directly — never rely on tao's cached
+        // Always cloak + invoke Win32 SW_HIDE + SWP_HIDEWINDOW directly — never rely on tao's cached
         // WindowFlags::VISIBLE diff (which skips hiding when shown via SW_SHOWNOACTIVATE!).
+        set_overlay_cloak(hwnd, true);
         hide_window_now(hwnd);
     }
 
@@ -459,6 +460,7 @@ const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 
 // Windows 11 DWM attributes to eliminate every trace of card corners, border ring, and drop shadow.
+const DWMWA_CLOAK: u32 = 13;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_DONOTROUND: u32 = 1;
 const DWMWA_BORDER_COLOR: u32 = 34;
@@ -467,6 +469,18 @@ const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 const DWMSBT_NONE: u32 = 1;
 const DWM_BB_ENABLE: u32 = 0x0000_0001;
 const DWM_BB_BLURREGION: u32 = 0x0000_0002;
+
+fn set_overlay_cloak(hwnd: *mut c_void, cloak: bool) {
+    let val: u32 = u32::from(cloak);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&val as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
 
 fn strip_chrome_and_enable_alpha(hwnd: *mut c_void) {
     unsafe {

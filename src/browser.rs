@@ -1760,7 +1760,7 @@ impl Browser {
         // Tabs that were closed are forgotten.
         self.tabs.retain(|t| pages.iter().any(|(target, _, _)| *target == t.target));
         if self.current.is_some_and(|c| self.tab(c).is_none()) {
-            self.current = self.tabs.iter().filter(|t| t.mine).map(|t| t.id).last();
+            self.current = self.tabs.iter().filter(|t| t.mine).map(|t| t.id).next_back();
         }
         let mut out = vec![format!("Tabs in {}:", self.product)];
         for (target, title, url) in &pages {
@@ -2249,7 +2249,7 @@ impl Browser {
                 self.gone_for_good(std::slice::from_ref(&tab.target)).await;
                 self.tabs.retain(|t| t.id != number);
                 if self.current == Some(number) {
-                    self.current = self.tabs.iter().filter(|t| t.mine).map(|t| t.id).last();
+                    self.current = self.tabs.iter().filter(|t| t.mine).map(|t| t.id).next_back();
                 }
                 Ok(Outcome { ok: true, text: format!("Closed tab {number}.{}", match self.current { Some(c) => format!(" Now in tab {c}."), None => " No tab of yours is open now.".to_string() }), shown: self.current.is_none(), ..Outcome::default() })
             }

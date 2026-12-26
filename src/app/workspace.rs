@@ -183,10 +183,9 @@ pub fn git_info(cwd: &Path) -> Value {
         entries.push((path, status.to_string(), staged, unstaged));
     }
 
-    // Collect +/- counts separately for staged vs unstaged so the Git workbench can render accurate badges per group.
-    let mut staged_stats: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut unstaged_stats: HashMap<String, (u64, u64)> = HashMap::new();
-    let parse_numstat = |args: &[&str], map: &mut HashMap<String, (u64, u64)>| {
+    // Collect +/- counts in parallel when both staged and unstaged changes exist (halving git spawn latency on Windows).
+    let parse_numstat = |args: &[&str]| -> HashMap<String, (u64, u64)> {
+        let mut map: HashMap<String, (u64, u64)> = HashMap::new();
         if let Some(o) = git_cmd(cwd, args) {
             if o.status.success() {
                 for line in String::from_utf8_lossy(&o.stdout).lines() {
@@ -201,13 +200,20 @@ pub fn git_info(cwd: &Path) -> Value {
                 }
             }
         }
+        map
     };
-    if has_unstaged {
-        parse_numstat(&["diff", "--numstat"], &mut unstaged_stats);
-    }
-    if has_staged {
-        parse_numstat(&["diff", "--cached", "--numstat"], &mut staged_stats);
-    }
+    let (unstaged_stats, staged_stats) = if has_unstaged && has_staged {
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| parse_numstat(&["diff", "--numstat"]));
+            let h2 = s.spawn(|| parse_numstat(&["diff", "--cached", "--numstat"]));
+            (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
+        })
+    } else {
+        (
+            if has_unstaged { parse_numstat(&["diff", "--numstat"]) } else { HashMap::new() },
+            if has_staged { parse_numstat(&["diff", "--cached", "--numstat"]) } else { HashMap::new() },
+        )
+    };
 
     let root = std::fs::canonicalize(cwd).ok();
     let mut scanned_untracked_bytes = 0u64;
@@ -731,7 +737,7 @@ pub fn file_read_at(cwd: &Path, rel: &str, target_line: Option<usize>) -> Value 
         Ok(b) => b,
         Err(e) => return json!({ "path": display, "error": e.to_string() }),
     };
-    if head.iter().any(|&b| b == 0) {
+    if head.contains(&0) {
         return json!({ "path": display, "binary": true, "size": size });
     }
 

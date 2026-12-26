@@ -12,6 +12,7 @@
 
 mod local_media;
 mod manage;
+mod notifications;
 mod voice_overlay;
 mod workspace;
 
@@ -31,7 +32,7 @@ use tokio::sync::mpsc;
 use wry::http::{Request, Response};
 use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
-use crate::agent::{self, Command, EngineConfig, EngineHandle, Event, TurnEnd};
+use crate::agent::{self, Command, EngineConfig, EngineHandle, Event};
 use crate::api::{Api, VERSION};
 use crate::settings::{PermissionMode, Settings};
 use crate::sound::Cue;
@@ -210,6 +211,12 @@ impl Page {
     }
     fn send_json(&self, json_text: String) {
         let _ = self.0.send_event(Ui::Msg(json_text));
+    }
+    fn notify(&self, cue: Cue, settings: &Settings) {
+        if !settings.sounds_off {
+            crate::sound::play(cue);
+        }
+        let _ = self.0.send_event(Ui::Nudge);
     }
     fn toast(&self, text: impl Into<String>) {
         self.send(json!({ "t": "toast", "text": text.into(), "ms": 5200 }));
@@ -605,6 +612,27 @@ fn testing_args() -> Option<String> {
     Some(format!("--remote-debugging-port={port} --remote-allow-origins=*"))
 }
 
+/// Chromium/WebView2 arguments for the main opaque desktop window.
+///
+/// `--disable-direct-composition` keeps full GPU hardware compositing (ANGLE D3D11) while
+/// preventing Windows DWM from promoting a maximized WebView2 window to DirectFlip / Independent
+/// Flip / MPO overlays. On G-Sync, FreeSync, and high-refresh VRR monitors, Independent Flip on an
+/// unknown non-browser executable causes the panel to drop to low VRR refresh rates (~20–48 Hz) on
+/// static UI frames—making the mouse cursor feel sluggish and causing visible VRR/MPO blinking on
+/// open, hover, and scroll. The transparent floating Voice overlay uses its own separate WebContext
+/// with DirectComposition enabled so per-pixel window transparency stays intact.
+fn main_browser_args() -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let keep_dcomp = cfg!(debug_assertions) && std::env::var_os("LSCODE_DIRECT_COMPOSITION").is_some();
+    if !keep_dcomp {
+        parts.push("--disable-direct-composition".to_string());
+    }
+    if let Some(t) = testing_args() {
+        parts.push(t);
+    }
+    if parts.is_empty() { None } else { Some(parts.join(" ")) }
+}
+
 /// Opens the window and stays in it until it is closed. Must be called on the program's first thread.
 pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
@@ -652,8 +680,19 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     // made for testing: the one people use cannot be driven from outside, so that a press on one
     // of its buttons is always a person's (see below).
     let testing = cfg!(debug_assertions) && std::env::var_os("LSCODE_APP_DEBUG_PORT").is_some();
+    let initial_theme_name = match look {
+        Some(l) if l.system => "system",
+        Some(l) if l.dark => "dark",
+        _ => "light",
+    };
+    let initial_theme_script = format!(
+        "window.__LS_INITIAL_THEME={:?};window.__LS_INITIAL_DARK={};",
+        initial_theme_name,
+        if dark_now { "true" } else { "false" }
+    );
     let rt = tokio::runtime::Handle::current();
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+        .with_initialization_script(&initial_theme_script)
         .with_asynchronous_custom_protocol("lscode".into(), move |_id, request: Request<Vec<u8>>, responder| {
             let req_path = request.uri().path();
             if req_path == "/picture" {
@@ -718,26 +757,27 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
             }
         })
         .with_devtools(cfg!(debug_assertions));
-    // For looking at the pages from outside while testing. Only the build made for testing does
-    // this. In the one people use, what the page asks for (Start on the Crew page) has to be the
-    // user's own hand, so the page takes no orders from another program: no port is opened, and
-    // the setting by which the page's engine would open one for anybody is taken away.
-    if cfg!(debug_assertions) {
-        if let Some(args) = testing_args() {
-            builder = builder.with_additional_browser_args(args);
-        }
-    } else {
+    // For looking at the pages from outside while testing. Only the build made for testing opens
+    // a debugging port. In the one people use, what the page asks for (Start on the Crew page) has
+    // to be the user's own hand, so external `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` is stripped
+    // before passing our own compositor-stability args (`--disable-direct-composition`).
+    if !cfg!(debug_assertions) {
         // SAFETY: on Windows a variable is taken away by a call to the system, which other
         // threads may make at the same moment; the danger this is marked for is on other systems.
         unsafe { std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") };
     }
+    if let Some(args) = main_browser_args() {
+        builder = builder.with_additional_browser_args(args);
+    }
     let webview = builder.build(&window).map_err(|e| anyhow!("The window's page could not be shown ({e}). LS Code's window needs Microsoft Edge WebView2, which comes with Windows 10 and 11; installing it from Microsoft fixes this. The terminal works without it: run lscode."))?;
 
-    // Secondary frameless transparent always-on-top WebView2 overlay for the 3D LS-Line Robot. It stays
-    // hidden until it is called for ("Hey LS" / hotkey / button / alert). Making it takes this thread some
-    // 200 ms and starts a second page beside the first: made here, it held the main window up (by 55 ms on
-    // a computer with four cores, less on a large one). So it is made when the page has been up for a
-    // moment, or at once if it is called for sooner. What it is told before then is kept for it.
+    // Secondary frameless transparent always-on-top WebView2 overlay for the 3D LS-Line Robot.
+    // Uses its own dedicated WebContext (`window-voice`) with default DirectComposition so per-pixel
+    // alpha transparency works cleanly while the main opaque window avoids DirectFlip/VRR hijacking.
+    // Only pre-warmed after `VOICE_AFTER` when hands-free wake word is enabled; otherwise created
+    // strictly on-demand when the user summons Voice so idle launches spawn zero extra WebView2 processes.
+    let voice_data_dir = crate::settings::ensure_home()?.join("window-voice");
+    let mut voice_context: Option<WebContext> = None;
     let mut voice_overlay: Option<voice_overlay::VoiceOverlay> = None;
     let mut voice_told: Vec<(String, String)> = Vec::new();
     let mut voice_due: Option<Instant> = None;
@@ -807,9 +847,15 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
         if voice_overlay.is_none() {
             let due = voice_due.take_if(|at| Instant::now() >= *at).is_some();
             let called = matches!(event, WinEvent::UserEvent(Ui::VoiceNeeded | Ui::VoiceShow));
-            // Someone who has the voice assistant switched off is not given a window for it.
-            if called || (due && crate::voice::VoiceConfig::load().enabled) {
-                voice_overlay = voice_overlay::VoiceOverlay::create(target, &mut context, voice_proxy.clone());
+            // Only pre-warm the transparent overlay in the background when offline wake word is active;
+            // otherwise create it lazily on first explicit call/preview so startup spawns no second renderer.
+            let prewarm = due && {
+                let vc = crate::voice::VoiceConfig::load();
+                vc.enabled && vc.wake_word_enabled
+            };
+            if called || prewarm {
+                let vc = voice_context.get_or_insert_with(|| WebContext::new(Some(voice_data_dir.clone())));
+                voice_overlay = voice_overlay::VoiceOverlay::create(target, vc, voice_proxy.clone());
                 if let Some(ov) = voice_overlay.as_mut() {
                     for (_, msg) in voice_told.drain(..) {
                         ov.post(msg);
@@ -940,12 +986,12 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 }
             }
             WinEvent::UserEvent(Ui::Theme { dark, system }) => {
-                window.set_theme(if system { None } else { Some(if dark { tao::window::Theme::Dark } else { tao::window::Theme::Light }) });
-                let bg = backdrop(dark);
-                placement::set_backdrop_brush(window.hwnd() as *mut std::ffi::c_void, bg, &mut bg_brush);
-                let _ = webview.set_background_color(bg);
                 let now = Look { dark, system };
                 if look != Some(now) {
+                    window.set_theme(if system { None } else { Some(if dark { tao::window::Theme::Dark } else { tao::window::Theme::Light }) });
+                    let bg = backdrop(dark);
+                    placement::set_backdrop_brush(window.hwnd() as *mut std::ffi::c_void, bg, &mut bg_brush);
+                    let _ = webview.set_background_color(bg);
                     save_look(now);
                     look = Some(now);
                 }
@@ -1273,6 +1319,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
         let mut restarted: Option<i64> = None;
         // The launcher that started a newly installed copy waits to hear that it came up (see `install`).
         let mut told_installer = false;
+        let mut background = notifications::Background::default();
         'session: loop {
             let wanted = attach.take();
             let mut live = match open_session(&startup, &settings, &cwd, wanted.clone()).await {
@@ -1355,20 +1402,24 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             // The session's settings as the user last changed them here; see Settings::remember_changes.
             let mut seen = settings.clone();
             let mut rev = 0u64;
-            let (mut busy, mut began) = (false, Instant::now());
+            let mut foreground = notifications::Foreground::default();
+            let mut watching = true;
+            let mut check = Box::pin(notifications::check());
             let mut timers = false;
             let mut jobs = false;
             let mut repeating = false;
-            // The sound that called for the user, when it last played and how often.
-            let mut waiting: Option<(Cue, Instant, u32)> = None;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             // Deduplicate periodic poll payloads so unchanged sessions/crews/git skip WebView2 IPC + JS redraws.
             let last_sessions: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
             let last_crews: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
             let last_git_info: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
-            let sessions_seq = Arc::new(AtomicU64::new(0));
+            // Dropping this receiver on a switch also discards the old chat's in-flight polls.
+            let (sessions_tx, mut sessions_rx) = mpsc::unbounded_channel::<(u64, Vec<crate::daemon::SessionInfo>, String)>();
+            let mut sessions_seq = 0;
             let git_seq = Arc::new(AtomicU64::new(0));
             let search_sessions_seq = Arc::new(AtomicU64::new(0));
+            let search_bm25_seq = Arc::new(AtomicU64::new(0));
+            let lsp_snapshot_seq = Arc::new(AtomicU64::new(0));
             let mut last_title = String::new();
             let (folder_tx, mut folder_rx) = mpsc::unbounded_channel::<PathBuf>();
             // Optional in-app LessStrict sign-in state (cancellable without leaving the workspace).
@@ -1376,13 +1427,12 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             let (signin_tx, mut signin_rx) = mpsc::unbounded_channel::<Result<(), String>>();
             // Team config updates (active workspace switch / shared provider updates) pushed back into the loop.
             let (team_tx, mut team_rx) = mpsc::unbounded_channel::<(crate::api::RemoteConfig, bool)>();
-            let cue = |settings: &Settings, replaying: bool, c: Cue| {
-                if !settings.sounds_off && !replaying {
-                    crate::sound::play(c);
-                }
-            };
 
             loop {
+                let busy = foreground.in_use(live.replaying);
+                if settings.sounds_off {
+                    foreground.stop_reminders();
+                }
                 tokio::select! {
                     Some(sig) = wake_rx.recv() => {
                         let vcfg = crate::voice::VoiceConfig::load();
@@ -1569,53 +1619,9 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 }
                             }
                         }
+                        let cue = foreground.batch(&mut batch, &mut live.replaying);
                         for e in &batch {
                             match e {
-                                Event::Replayed { pending } => {
-                                    live.replaying = false;
-                                    // What was asked and answered before this window looked must not call for the user again.
-                                    if pending.is_none() {
-                                        waiting = None;
-                                    }
-                                }
-                                Event::PermissionOver { .. } => waiting = None,
-                                Event::TurnStarted => {
-                                    busy = true;
-                                    began = Instant::now();
-                                }
-                                Event::Question { .. } => {
-                                    cue(&settings, live.replaying, Cue::Question);
-                                    waiting = Some((Cue::Question, Instant::now(), 1));
-                                    if !live.replaying {
-                                        let _ = page.0.send_event(Ui::Nudge);
-                                    }
-                                }
-                                Event::PermissionNeeded { .. } | Event::GoalReview { .. } => {
-                                    cue(&settings, live.replaying, Cue::Attention);
-                                    waiting = Some((Cue::Attention, Instant::now(), 1));
-                                    if !live.replaying {
-                                        let _ = page.0.send_event(Ui::Nudge);
-                                    }
-                                }
-                                Event::Attention(_) => {
-                                    cue(&settings, live.replaying, Cue::Attention);
-                                    if !live.replaying {
-                                        let _ = page.0.send_event(Ui::Nudge);
-                                    }
-                                }
-                                Event::TurnFinished(end) => {
-                                    waiting = None;
-                                    match end {
-                                        TurnEnd::Done if busy && began.elapsed() >= Duration::from_secs(5) => cue(&settings, live.replaying, Cue::Done),
-                                        TurnEnd::Failed => cue(&settings, live.replaying, Cue::Failed),
-                                        TurnEnd::BudgetReached => cue(&settings, live.replaying, Cue::Attention),
-                                        _ => {}
-                                    }
-                                    if busy && !live.replaying {
-                                        let _ = page.0.send_event(Ui::Nudge);
-                                    }
-                                    busy = false;
-                                }
                                 // The session's list of models changed (a provider of the user's own was added or removed).
                                 // Or the account was asked about again: its plan may now include, or no longer include, providers of its own.
                                 Event::Refreshed { models, own, local, .. } => {
@@ -1669,21 +1675,39 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 page.send(json!({ "t": "scope", "id": id, "key": key }));
                             }
                         }
-                        // The daemon transports live collaboration as ordinary progress. Older
-                        // attached clients can keep following the same session without a new wire enum.
+                        if !live.replaying {
+                            if let Some(id) = &live.session {
+                                background.observe(id, &foreground);
+                            }
+                            if let Some(cue) = cue {
+                                page.notify(cue, &settings);
+                            }
+                        }
                         let list: Vec<_> = batch.iter().map(|event| desktop_event(event, live.collaboration, live.collaboration_rounds, live.collaboration_team)).collect();
                         page.send(json!({ "t": "events", "session": live.session, "list": list }));
                     }
                     _ = tick.tick() => {
-                        // A question or a request that is still open calls again: after 20 seconds, then 40, 60... six times in all.
-                        if let Some((c, last, times)) = waiting {
-                            if times >= 6 {
-                                waiting = None;
-                            } else if last.elapsed() >= Duration::from_secs(20 * times as u64) {
-                                cue(&settings, false, c);
-                                let _ = page.0.send_event(Ui::Nudge);
-                                waiting = Some((c, Instant::now(), times + 1));
-                            }
+                        if let Some(cue) = foreground.reminder(Instant::now()) {
+                            page.notify(cue, &settings);
+                        }
+                    }
+                    sessions = &mut check, if watching && !live.replaying && live.session.is_some() => {
+                        if let Some(cue) = background.poll(live.session.as_deref(), &sessions) {
+                            page.notify(cue, &settings);
+                        }
+                        watching = sessions.is_empty() || background.watch(live.session.as_deref(), &sessions);
+                        check.set(notifications::check());
+                    }
+                    Some((seq, sessions, serialized)) = sessions_rx.recv() => {
+                        if seq != sessions_seq {
+                            continue;
+                        }
+                        watching |= background.watch(live.session.as_deref(), &sessions);
+                        let mut prev = last_sessions.lock().unwrap();
+                        if prev.as_deref() != Some(&serialized) {
+                            *prev = Some(serialized.clone());
+                            drop(prev);
+                            page.send_json(serialized);
                         }
                     }
                     msg = from_page.recv() => {
@@ -1735,13 +1759,16 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     page.toast("Long-running collaboration needs the updated service. Let active tasks finish and reopen LS Code Window.");
                                 }
                                 Ok(c) if desktop_cmd_allowed(&c) => live.handle.send(c),
-                                Ok(c @ (Command::Permission { .. } | Command::Answer { .. })) => {
-                                    waiting = None;
+                                Ok(c @ (Command::Permission { id, .. } | Command::Answer { id, .. })) => {
+                                    foreground.answered(id);
                                     live.handle.send(c);
                                 }
                                 _ => {}
                             },
-                            "stop" => live.handle.cancel(),
+                            "stop" => {
+                                foreground.stop_reminders();
+                                live.handle.cancel();
+                            }
                             // The window says the page's process ended and it has started the page again.
                             // The fresh page announces itself next ("ready") and is told then.
                             "display_restarted" => restarted = Some(msg["code"].as_i64().unwrap_or(0)),
@@ -2029,10 +2056,9 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                             "sessions" => {
                                 let live_session = live.session.clone();
                                 let cwd_s = cwd.display().to_string();
-                                let page_c = page.clone();
-                                let cache = last_sessions.clone();
-                                let seq_slot = sessions_seq.clone();
-                                let my_seq = seq_slot.fetch_add(1, Ordering::Relaxed) + 1;
+                                let tx = sessions_tx.clone();
+                                sessions_seq += 1;
+                                let my_seq = sessions_seq;
                                 tokio::spawn(async move {
                                     let disk = tokio::task::spawn_blocking(|| {
                                         let list: Vec<Value> = crate::history::conversations().into_iter().take(160).map(|s| json!({ "id": s.id, "cwd": s.cwd, "title": s.title, "updated": s.updated, "tasks": s.tasks, "parent_session": s.parent_session, "pinned": s.pinned })).collect();
@@ -2040,20 +2066,12 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         (list, projects)
                                     });
                                     let (disk_res, daemon_list) = tokio::join!(disk, crate::daemon::list());
-                                    if seq_slot.load(Ordering::Relaxed) != my_seq {
-                                        return;
-                                    }
                                     let (list, projects) = disk_res.unwrap_or_else(|_| (Vec::new(), Projects::default()));
+                                    let all_daemon = daemon_list.unwrap_or_default();
                                     // Sessions still at work in the background service, other than the one on screen.
-                                    let running: Vec<Value> = daemon_list.unwrap_or_default().into_iter().filter(|s| Some(&s.id) != live_session.as_ref() && (s.busy || s.waiting || s.repeating)).map(|s| json!({ "id": s.id, "saved": s.saved, "cwd": s.cwd, "title": s.title, "busy": s.busy || s.repeating, "waiting": s.waiting, "repeating": s.repeating })).collect();
+                                    let running: Vec<Value> = all_daemon.iter().filter(|s| Some(&s.id) != live_session.as_ref() && (s.busy || s.waiting || s.repeating)).map(|s| json!({ "id": s.id, "saved": s.saved, "cwd": s.cwd, "title": s.title, "busy": s.busy || s.repeating, "waiting": s.waiting, "repeating": s.repeating })).collect();
                                     let serialized = json!({ "t": "sessions", "list": list, "running": running, "pinned": projects.pinned, "hidden": projects.hidden, "cwd": cwd_s }).to_string();
-                                    let mut prev = cache.lock().unwrap();
-                                    if prev.as_deref() == Some(serialized.as_str()) {
-                                        return;
-                                    }
-                                    *prev = Some(serialized.clone());
-                                    drop(prev);
-                                    page_c.send_json(serialized);
+                                    let _ = tx.send((my_seq, all_daemon, serialized));
                                 });
                             }
                             "attach" => {
@@ -2640,8 +2658,14 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let file = msg["file"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                                 let cwd_filter = project_only.then_some(cwd.clone());
                                 let page_c = page.clone();
+                                let cancel_slot = search_bm25_seq.clone();
+                                let my_seq = cancel_slot.fetch_add(1, Ordering::Relaxed) + 1;
                                 tokio::spawn(async move {
+                                    let cancel_bg = cancel_slot.clone();
                                     let hits = tokio::task::spawn_blocking(move || {
+                                        if cancel_bg.load(Ordering::Relaxed) != my_seq {
+                                            return Vec::new();
+                                        }
                                         let mut parsed = crate::history::parse_session_query(&q, cwd_filter.as_deref(), 20, days);
                                         if parsed.role_filter.is_none() { parsed.role_filter = role; }
                                         if parsed.file_filter.is_none() { parsed.file_filter = file; }
@@ -2649,7 +2673,9 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     })
                                     .await
                                     .unwrap_or_default();
-                                    page_c.send(json!({ "t": "search_bm25", "seq": seq, "hits": hits }));
+                                    if cancel_slot.load(Ordering::Relaxed) == my_seq {
+                                        page_c.send(json!({ "t": "search_bm25", "seq": seq, "hits": hits }));
+                                    }
                                 });
                             }
                             "session_excerpt" => {
@@ -2671,15 +2697,29 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 let query = msg["q"].as_str().unwrap_or("").to_string();
                                 let cwd_c = cwd.clone();
                                 let page_c = page.clone();
+                                let cancel_slot = lsp_snapshot_seq.clone();
+                                let my_seq = cancel_slot.fetch_add(1, Ordering::Relaxed) + 1;
                                 tokio::spawn(async move {
+                                    let cancel_bg = cancel_slot.clone();
                                     let data = tokio::task::spawn_blocking(move || {
+                                        if cancel_bg.load(Ordering::Relaxed) != my_seq {
+                                            return None;
+                                        }
                                         let servers = crate::lsp::LspManager::detected_servers_json();
+                                        if cancel_bg.load(Ordering::Relaxed) != my_seq {
+                                            return None;
+                                        }
                                         let symbols = crate::lsp::search_workspace_symbols_structured(&cwd_c, &query, 60);
-                                        json!({ "servers": servers, "symbols": symbols, "query": query })
+                                        Some(json!({ "servers": servers, "symbols": symbols, "query": query }))
                                     })
                                     .await
-                                    .unwrap_or_else(|_| json!({ "servers": [], "symbols": [], "query": "" }));
-                                    page_c.send(json!({ "t": "lsp_snapshot", "data": data }));
+                                    .ok()
+                                    .flatten();
+                                    if let Some(data) = data {
+                                        if cancel_slot.load(Ordering::Relaxed) == my_seq {
+                                            page_c.send(json!({ "t": "lsp_snapshot", "data": data }));
+                                        }
+                                    }
                                 });
                             }
                             "file_outline" => {
@@ -5190,5 +5230,50 @@ mod tests {
                 "Settings page `{key}` from look.js PAGE_ORDER is missing from studio.js SET_GROUPS!"
             );
         }
+    }
+
+    #[test]
+    fn desktop_window_prevents_vrr_hijack_startup_flash_and_240hz_paint_storms() {
+        // Main opaque window opts out of DirectComposition Independent Flip / MPO to stop VRR/G-Sync flicker & slow cursor.
+        let args = main_browser_args().unwrap_or_default();
+        assert!(args.contains("--disable-direct-composition"), "main window browser args: {args}");
+        // Byte-0 theme sync avoids dark-mode white startup flash when localStorage is empty.
+        assert!(FIRST.contains("__LS_INITIAL_THEME"), "first.js must fall back to __LS_INITIAL_THEME");
+        assert!(THEME.contains("__LS_INITIAL_THEME"), "theme.js must respect __LS_INITIAL_THEME");
+        // Cold boot reset must not trigger opacity 0 -> 1 fade flash right after window reveal.
+        assert!(SCRIPT.contains("if (S.boot) beginLoad(null, true);"), "app.js must skip beginLoad on cold boot reset");
+        assert!(STUDIO.contains("window.onStudioBoot = runStudioBoot;"), "studio.js must sync immediately on boot");
+        // Rotating spinners must use zero-mask border rings (no 240Hz Skia conic-gradient + radial-mask render passes).
+        let live_sign = SIDE_STYLE
+            .split("#sessions .session.row.live .sign {")
+            .nth(1)
+            .and_then(|r| r.split('}').next())
+            .expect("side.css .live .sign");
+        assert!(!live_sign.contains("conic-gradient") && !live_sign.contains("mask:"), "live .sign must not use masked conic-gradient");
+        let gp_spin = STUDIO_STYLE
+            .split(".gp-ring.spin {")
+            .nth(1)
+            .and_then(|r| r.split('}').next())
+            .expect("studio.css .gp-ring.spin");
+        assert!(!gp_spin.contains("conic-gradient"), ".gp-ring.spin must not use masked conic-gradient");
+        // Hovering AI messages must not toggle content-visibility containment.
+        assert!(!STUDIO_STYLE.contains("#feed > .msg-ai:hover, #feed > .msg-ai:focus-within { content-visibility: visible; }"));
+        // Crew SVG animations must never animate stroke-dashoffset on the main thread at 240Hz.
+        assert!(!CREW_STYLE.contains("stroke-dashoffset: -"), "crew.css must not animate stroke-dashoffset");
+        assert!(!CREW_STYLE.contains("stroke-dashoffset: 12"), "crew.css must not animate stroke-dashoffset");
+        assert!(!CREW_STYLE.contains("stroke-dashoffset: 22"), "crew.css must not animate stroke-dashoffset");
+        // Working Crew robots keep their tested animation names and use stepped frame-rate pacing.
+        assert!(CREW_STYLE.contains(".s-working .fig .r-all { animation: r-bob 0.8s steps("));
+        assert!(CREW_STYLE.contains(".s-working .fig .r-arm.l { animation: r-swing 0.4s steps("));
+        // Primary working spinners/indicators use stepped cadence so 240Hz displays skip unchanged frames.
+        assert!(STYLE.contains("animation: spin 0.8s steps(24, end) infinite"));
+        assert!(SIDE_STYLE.contains("animation: spin 0.8s steps(24, end) infinite"));
+        assert!(SIDE_STYLE.contains("animation: side-run 1.6s steps(48, end) infinite"));
+        // Queued mid-turn user messages survive tab switches via Replayed.queued & MessageQueued, and Show less never overlaps .when.
+        assert!(SCRIPT.contains("case \"MessageQueued\":"));
+        assert!(SCRIPT.contains("Array.isArray(v.queued)"));
+        assert!(SCRIPT.contains("v.busy_since_ms") && SCRIPT.contains("startedBySession"));
+        assert!(STUDIO_STYLE.contains(".msg-user.long {\n  padding-bottom: 36px !important;\n}"));
+        assert!(STUDIO_STYLE.contains(".msg-user.queued {\n  border-style: dashed !important;"));
     }
 }

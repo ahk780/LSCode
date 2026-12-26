@@ -65,15 +65,54 @@ pub struct InstructionSource {
     pub truncated: bool,
 }
 
-/// Path-scoped rule file (`.cursor/rules/*.mdc` with `globs:` or `.github/instructions/*.instructions.md`
-/// with `applyTo:`) deferred until the model touches a matching file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Path-scoped rule file (`.cursor/rules/*.mdc`, `.claude/rules/*.md`, or
+/// `.github/instructions/*.instructions.md`) deferred until the model touches a matching file.
+#[derive(Debug, Clone)]
 pub struct ScopedRule {
     pub label: String,
     pub path: PathBuf,
     pub base_dir: PathBuf,
     pub globs: Vec<String>,
     pub body: String,
+    matchers: Vec<globset::GlobMatcher>,
+}
+
+impl PartialEq for ScopedRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label
+            && self.path == other.path
+            && self.base_dir == other.base_dir
+            && self.globs == other.globs
+            && self.body == other.body
+    }
+}
+impl Eq for ScopedRule {}
+
+impl ScopedRule {
+    fn new(label: String, path: PathBuf, base_dir: PathBuf, globs: Vec<String>, body: String) -> Self {
+        let mut matchers = Vec::new();
+        for g in &globs {
+            let pat = g.trim().trim_start_matches("./");
+            if pat.is_empty() {
+                continue;
+            }
+            let candidates = if pat.contains('/') { vec![pat.to_string()] } else { vec![pat.to_string(), format!("**/{pat}")] };
+            for c in candidates {
+                if let Ok(built) = GlobBuilder::new(&c)
+                    .literal_separator(false)
+                    .case_insensitive(cfg!(windows))
+                    .build()
+                {
+                    matchers.push(built.compile_matcher());
+                }
+            }
+        }
+        Self { label, path, base_dir, globs, body, matchers }
+    }
+
+    fn matches(&self, rel_str: &str) -> bool {
+        self.matchers.iter().any(|m| m.is_match(rel_str))
+    }
 }
 
 /// Complete instruction discovery result frozen at session start (or `/refresh`).
@@ -185,8 +224,50 @@ fn find_matching_files_in_dir(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
     found
 }
 
-/// Parses optional YAML frontmatter (`--- ... ---`) from `.cursor/rules/*.mdc` or `.github/instructions/*.instructions.md`.
-/// Returns `(always_apply, globs, stripped_body)`.
+/// Splits a comma-separated glob list while keeping `{a,b}` brace groups and quoted entries intact.
+fn split_glob_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut brace_depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    for ch in raw.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '{' => {
+                brace_depth += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if brace_depth == 0 => {
+                let g = cur.trim().trim_matches('"').trim_matches('\'').trim();
+                if !g.is_empty() {
+                    out.push(g.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let g = cur.trim().trim_matches('"').trim_matches('\'').trim();
+    if !g.is_empty() {
+        out.push(g.to_string());
+    }
+    out
+}
+
+/// Parses optional YAML frontmatter (`--- ... ---`) from `.cursor/rules/*.mdc`, `.claude/rules/*.md`,
+/// or `.github/instructions/*.instructions.md`. Returns `(always_apply, globs, stripped_body)`.
 fn parse_rule_frontmatter(raw: &str) -> (bool, Vec<String>, String) {
     let normalized = raw.replace("\r\n", "\n");
     let trimmed = normalized.trim_start_matches('\u{feff}').trim_start();
@@ -224,17 +305,12 @@ fn parse_rule_frontmatter(raw: &str) -> (bool, Vec<String>, String) {
             "alwaysapply" => {
                 always_apply = val.eq_ignore_ascii_case("true");
             }
-            "globs" | "applyto" => {
+            "globs" | "applyto" | "paths" => {
                 let inner = val.trim_start_matches('[').trim_end_matches(']').trim();
                 if inner.is_empty() {
                     in_globs_list = true;
                 } else {
-                    for part in inner.split(',') {
-                        let g = part.trim().trim_matches('"').trim_matches('\'').trim();
-                        if !g.is_empty() {
-                            globs.push(g.to_string());
-                        }
-                    }
+                    globs.extend(split_glob_list(inner));
                 }
             }
             _ => {}
@@ -305,9 +381,9 @@ pub fn discover_instructions_with_homes(cwd: &Path, lscode_home: &Path, user_hom
         }
         let take = budget.min(cap);
         let (cut, truncated) = cut_text(text, take);
-        let chars = cut.len();
+        let chars = cut.chars().count();
         budget = budget.saturating_sub(chars);
-        let tokens = (chars as u64).div_ceil(4);
+        let tokens = (cut.len() as u64).div_ceil(4);
         bundle.sources.push(InstructionSource {
             label: label.clone(),
             scope,
@@ -361,8 +437,12 @@ pub fn discover_instructions_with_homes(cwd: &Path, lscode_home: &Path, user_hom
             }
         }
 
-        // Structured `.cursor/rules/*.mdc` and `.github/instructions/*.instructions.md`.
-        for (subdir, ext) in [(".cursor/rules", ".mdc"), (".github/instructions", ".instructions.md")] {
+        // Structured `.cursor/rules/*.mdc`, `.claude/rules/*.md`, and `.github/instructions/*.instructions.md`.
+        for (subdir, ext) in [
+            (".cursor/rules", ".mdc"),
+            (".claude/rules", ".md"),
+            (".github/instructions", ".instructions.md"),
+        ] {
             let rules_dir = dir.join(subdir);
             let Ok(rd) = std::fs::read_dir(&rules_dir) else { continue };
             let mut rule_files: Vec<PathBuf> = rd
@@ -381,13 +461,13 @@ pub fn discover_instructions_with_homes(cwd: &Path, lscode_home: &Path, user_hom
                 if unconditional {
                     try_add(&rf, label, scope, 6_000, Some(body));
                 } else {
-                    bundle.scoped_rules.push(ScopedRule {
+                    bundle.scoped_rules.push(ScopedRule::new(
                         label,
-                        path: canonical_key(&rf),
-                        base_dir: dir.clone(),
+                        canonical_key(&rf),
+                        dir.clone(),
                         globs,
                         body,
-                    });
+                    ));
                 }
             }
         }
@@ -416,6 +496,11 @@ pub fn project_instructions(cwd: &Path) -> Option<(String, String)> {
 /// Walks subdirectories strictly below `cwd` (never repeating `cwd` or already-loaded files) AND
 /// evaluates any deferred path-scoped `.cursor/rules/*.mdc` / `.github/instructions/*.instructions.md`.
 /// Appending results to the tool output keeps the system prompt 100% cache-stable across turns.
+pub fn canonical_root(cwd: &Path) -> PathBuf {
+    canonical_key(cwd)
+}
+
+#[cfg(test)]
 pub fn nested_instructions_for(
     cwd: &Path,
     target_file: &Path,
@@ -423,6 +508,19 @@ pub fn nested_instructions_for(
     scoped_rules: &[ScopedRule],
 ) -> Option<(Vec<InstructionSource>, String)> {
     let cwd_canon = canonical_key(cwd);
+    let mut checked_dirs = HashSet::new();
+    nested_instructions_for_cached(&cwd_canon, target_file, loaded_paths, &mut checked_dirs, scoped_rules)
+}
+
+/// Cached variant of [`nested_instructions_for`] reusing a canonicalized `cwd_canon` and a
+/// `checked_dirs` set so repeated file reads in the same folder skip redundant `fs::read_dir` syscalls.
+pub fn nested_instructions_for_cached(
+    cwd_canon: &Path,
+    target_file: &Path,
+    loaded_paths: &mut HashSet<PathBuf>,
+    checked_dirs: &mut HashSet<PathBuf>,
+    scoped_rules: &[ScopedRule],
+) -> Option<(Vec<InstructionSource>, String)> {
     let target_canon = if target_file.exists() {
         canonical_key(target_file)
     } else if let Some(parent) = target_file.parent() {
@@ -435,35 +533,41 @@ pub fn nested_instructions_for(
     let mut budget = MAX_JIT_CALL_CHARS;
 
     // 1. Nested subdirectory instruction files between `cwd` (exclusive) and `target_file.parent()` (inclusive).
-    if target_canon.starts_with(&cwd_canon) {
+    if target_canon.starts_with(cwd_canon) {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut cur = target_canon.parent();
         while let Some(d) = cur {
-            if d == cwd_canon || !d.starts_with(&cwd_canon) {
+            if d == cwd_canon || !d.starts_with(cwd_canon) {
                 break;
             }
             dirs.push(d.to_path_buf());
             cur = d.parent();
         }
         dirs.reverse(); // shallowest -> deepest
-        let nested_names: [&str; 7] = [
-            "LSCODE.md",
-            "LSCODE.local.md",
-            "AGENTS.md",
-            "AGENTS.override.md",
-            "CLAUDE.md",
-            "CLAUDE.local.md",
-            "GEMINI.md",
-        ];
         for d in dirs {
             if budget < 200 {
                 break;
             }
-            let mut candidates = find_matching_files_in_dir(&d, &nested_names);
-            for sub in [".lscode/AGENTS.md", ".claude/CLAUDE.md"] {
+            if !checked_dirs.insert(d.clone()) {
+                continue;
+            }
+            let mut candidates = find_matching_files_in_dir(&d, &DIR_INSTRUCTION_FILES);
+            for sub in DIR_SUBPATHS {
                 let p = d.join(sub);
                 if p.is_file() {
                     candidates.push(p);
+                }
+            }
+            for (subdir, ext) in [(".cursor/rules", ".mdc"), (".claude/rules", ".md")] {
+                let rules_dir = d.join(subdir);
+                if let Ok(rd) = std::fs::read_dir(&rules_dir) {
+                    let mut rfs: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(ext)))
+                        .collect();
+                    rfs.sort();
+                    candidates.extend(rfs.into_iter().take(12));
                 }
             }
             for file in candidates {
@@ -476,21 +580,35 @@ pub fn nested_instructions_for(
                 }
                 let Ok(raw) = std::fs::read_to_string(&file) else { continue };
                 let normalized = raw.replace("\r\n", "\n");
-                let text = normalized.trim();
+                let text = if file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mdc"))
+                    || file.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("rules"))
+                {
+                    let (uncond, globs, body) = parse_rule_frontmatter(&normalized);
+                    if !uncond {
+                        let tmp_rule = ScopedRule::new(String::new(), canon.clone(), d.clone(), globs, String::new());
+                        let rel_in_d = target_canon.strip_prefix(&d).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                        if !tmp_rule.matches(&rel_in_d) {
+                            continue;
+                        }
+                    }
+                    body
+                } else {
+                    normalized.trim().to_string()
+                };
                 if text.is_empty() {
                     continue;
                 }
                 loaded_paths.insert(canon.clone());
-                let (cut, truncated) = cut_text(text, budget.min(MAX_JIT_FILE_CHARS));
-                let chars = cut.len();
+                let (cut, truncated) = cut_text(&text, budget.min(MAX_JIT_FILE_CHARS));
+                let chars = cut.chars().count();
                 budget = budget.saturating_sub(chars);
-                let label = rel_display(&cwd_canon, &file);
+                let label = rel_display(cwd_canon, &file);
                 sources.push(InstructionSource {
                     label: label.clone(),
                     scope: "nested",
                     path: canon,
                     chars,
-                    tokens: (chars as u64).div_ceil(4),
+                    tokens: (cut.len() as u64).div_ceil(4),
                     truncated,
                 });
                 blocks.push(format!("## From {label}\n{cut}"));
@@ -498,7 +616,7 @@ pub fn nested_instructions_for(
         }
     }
 
-    // 2. Glob-scoped rules (`.cursor/rules/*.mdc` / `.github/instructions/*.instructions.md`).
+    // 2. Precompiled glob-scoped rules (`.cursor/rules/*.mdc`, `.claude/rules/*.md`, `.github/instructions/*.instructions.md`).
     for rule in scoped_rules {
         if budget < 200 {
             break;
@@ -508,34 +626,17 @@ pub fn nested_instructions_for(
         }
         let Ok(rel) = target_canon.strip_prefix(&rule.base_dir) else { continue };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let matched = rule.globs.iter().any(|g| {
-            let pat = g.trim().trim_start_matches("./");
-            if pat.is_empty() {
-                return false;
-            }
-            // Match either full relative path (`src/**/*.ts`) or bare filename glob (`*.rs`).
-            let candidates = if pat.contains('/') { vec![pat.to_string()] } else { vec![pat.to_string(), format!("**/{pat}")] };
-            candidates.iter().any(|c| {
-                GlobBuilder::new(c)
-                    .literal_separator(false)
-                    .case_insensitive(cfg!(windows))
-                    .build()
-                    .ok()
-                    .map(|g| g.compile_matcher().is_match(&rel_str))
-                    .unwrap_or(false)
-            })
-        });
-        if matched {
+        if rule.matches(&rel_str) {
             loaded_paths.insert(rule.path.clone());
             let (cut, truncated) = cut_text(&rule.body, budget.min(MAX_JIT_FILE_CHARS));
-            let chars = cut.len();
+            let chars = cut.chars().count();
             budget = budget.saturating_sub(chars);
             sources.push(InstructionSource {
                 label: rule.label.clone(),
                 scope: "scoped",
                 path: rule.path.clone(),
                 chars,
-                tokens: (chars as u64).div_ceil(4),
+                tokens: (cut.len() as u64).div_ceil(4),
                 truncated,
             });
             blocks.push(format!("## From {} (matched {})\n{cut}", rule.label, rel_str));
@@ -545,7 +646,7 @@ pub fn nested_instructions_for(
     if blocks.is_empty() {
         return None;
     }
-    let rel_target = rel_display(&cwd_canon, &target_canon);
+    let rel_target = rel_display(cwd_canon, &target_canon);
     let text = format!(
         "\n\n[Project instructions auto-loaded for {rel_target} — follow these for files in this scope]\n{}",
         blocks.join("\n\n")
@@ -684,10 +785,11 @@ pub fn system_prompt(cwd: &Path, mode: PermissionMode) -> String {
     system_prompt_with(cwd, mode, &today, git, instr.as_ref())
 }
 
-/// Builds the system prompt from session-frozen environment facts so prefix caching stays intact
-/// across turns (even past midnight or if project files change mid-session) and avoids per-turn disk I/O.
-/// Static instructions come first and session-specific environment facts follow, maximizing shared cache prefixes.
-pub fn system_prompt_with(cwd: &Path, mode: PermissionMode, today: &str, git: bool, project_instr: Option<&(String, String)>) -> String {
+/// Splits the system prompt into `(stable_prefix, dynamic_env_tail)` so session-wide stable
+/// sections (skills, agents, memory, MCP guidance) can be placed BEFORE `# Environment` (`cwd`,
+/// `Today`) and `# Plan mode` — maximizing KV cache reuse across `delegate` worktrees, midnight
+/// rollovers, and `Plan → AutoEdit` transitions.
+pub fn system_prompt_parts(cwd: &Path, mode: PermissionMode, today: &str, git: bool, project_instr: Option<&(String, String)>) -> (String, String) {
     let os = match std::env::consts::OS {
         "windows" => "Windows",
         "macos" => "macOS",
@@ -696,7 +798,7 @@ pub fn system_prompt_with(cwd: &Path, mode: PermissionMode, today: &str, git: bo
     };
     let git_str = if git { "yes" } else { "no" };
 
-    let mut p = format!(
+    let mut head = format!(
         "You are LS Code, a coding agent that works in the user's terminal, on their own machine, through tools.\n\
 \n\
 # Coding Task Protocol (follow in order on every code task)\n\
@@ -714,37 +816,53 @@ pub fn system_prompt_with(cwd: &Path, mode: PermissionMode, today: &str, git: bo
 - Use session_search to recall past decisions/conversations, skill_manage to save or maintain reusable workflows, and browser when testing or interacting with real web pages (web_fetch only reads public page text).\n\
 - A normal shell command must end by itself and never wait for input. For long-running servers or watchers, set background to true and manage via shell_output and shell_stop. Write {shell} syntax (starts in the project folder).\n\
 - A command that destroys or is hard to undo is fine when explicitly requested: state what it does and how to undo it in one line, then run it. Never print, copy, or send secrets.\n\
-- Ask one short question with ask_user only if ambiguity changes what you would build; otherwise pick the sensible option and note it.\n\
+- Ask one short question with ask_user only if ambiguity changes what you would build; otherwise pick the sensible option and note it. NEVER write a bulleted question/option list in plain chat text — always use ask_user so LS Code shows the interactive chooser popup and waits for the user's click.\n\
 \n\
 # Reporting\n\
 - The report goes at the end. While you work, steps scroll past and the user is usually not watching, so anything you tell them in the middle is missed. In the middle, write at most one short line about what you are doing. Keep everything the user has to know for your last message, when all the work is done: what was done, what you found, what failed, what you decided for them, what they have to do themselves, and the answers to anything they asked along the way.\n\
 - Never end with only \"done\" when things came up during the work that the user should know. If you said something important earlier in the task, say it again in the final message.\n\
-- A question is the exception: when you need the user's answer to go on, ask at that moment with the ask_user tool. Do not hide a question in a progress line, and do not save it for the end.\n\
+- A question is the exception: when you need the user's answer to go on, ask at that moment with the ask_user tool (with 2-5 short options, recommended first). Do not hide a question in a progress line, do not write plain bullet options in chat text, and do not save it for the end.\n\
 - Keep messages short and plain. Say what you did and what the user should know; do not narrate every step.\n\
 - Your messages are shown as Markdown: headings, lists, tables, bold and code are drawn properly. Use a table when comparing several things on the same few points, and keep each cell to a phrase or a number; a cell that needs a sentence or more belongs in a list or a paragraph under the table.\n\
 - Refer to code as path:line.\n\
-- Only say something works if you ran it and saw it work. If you could not check, say so. If something failed, say that and show the error.\n\
-\n\
-# Environment\n\
+- Only say something works if you ran it and saw it work. If you could not check, say so. If something failed, say that and show the error.\n",
+        shell = shell_name(),
+    );
+
+    if let Some((name, text)) = project_instr {
+        head.push_str(&format!("\n# Project instructions (from {name})\nThe user wrote these for this project. Follow them.\n\n{text}\n"));
+    }
+
+    let mut env = format!(
+        "\n# Environment\n\
 - Operating system: {os}\n\
 - Shell used by the shell tool: {shell}\n\
-- Project folder (all relative paths start here): {cwd}\n\
 - Git repository: {git_str}\n\
+- Project folder (all relative paths start here): {cwd}\n\
 - Today: {today}\n",
         shell = shell_name(),
         cwd = cwd.display(),
     );
 
-    if let Some((name, text)) = project_instr {
-        p.push_str(&format!("\n# Project instructions (from {name})\nThe user wrote these for this project. Follow them.\n\n{text}\n"));
-    }
-
     if mode == PermissionMode::Plan {
-        p.push_str(
+        env.push_str(
             "\n# Plan mode\nYou are in plan mode. You may read and search, but you cannot change files or run commands. Investigate, then give the user a concrete plan: the files to change and what changes in each. Stop there and wait for them to switch modes.\n",
         );
+    } else if mode == PermissionMode::Full {
+        env.push_str(
+            "\n# Full access mode\nThe user has enabled Full access: execute routine edits, commands, installations, and resource creation (including voices/assets needed to finish their request) directly without asking routine permission, even if a generic skill suggests asking first. Only call `ask_user` (with 2-5 short clickable options — never plain chat bullets) if a truly blocking ambiguity, missing credential, or high-impact irreversible decision cannot be decided from the request.\n",
+        );
     }
-    p
+    (head, env)
+}
+
+/// Builds the system prompt from session-frozen environment facts so prefix caching stays intact
+/// across turns (even past midnight or if project files change mid-session) and avoids per-turn disk I/O.
+/// Static instructions and project rules come first, and session-specific environment facts follow.
+pub fn system_prompt_with(cwd: &Path, mode: PermissionMode, today: &str, git: bool, project_instr: Option<&(String, String)>) -> String {
+    let (mut head, env) = system_prompt_parts(cwd, mode, today, git, project_instr);
+    head.push_str(&env);
+    head
 }
 
 /// Appended to the user-facing system prompt whenever `short_replies` is enabled.
@@ -965,5 +1083,38 @@ mod tests {
         assert!(report.contains("AGENTS.md") && report.contains("services/billing/AGENTS.md") && report.contains("sql.instructions.md"), "{report}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn brace_globs_paths_frontmatter_and_claude_rules_work() {
+        let (uncond, globs, body) = parse_rule_frontmatter(
+            "---\npaths: src/**/*.{ts,tsx}, lib/*.js\n---\nUse strict types.\n",
+        );
+        assert!(!uncond);
+        assert_eq!(globs, vec!["src/**/*.{ts,tsx}", "lib/*.js"]);
+        assert_eq!(body, "Use strict types.");
+
+        let root = std::env::temp_dir().join(format!("lscode-claude-rules-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        std::fs::create_dir_all(root.join(".claude/rules")).unwrap();
+        std::fs::create_dir_all(root.join("src/ui")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            root.join(".claude/rules/react.md"),
+            "---\npaths: src/**/*.{ts,tsx}\n---\nAlways memoize heavy tables.\n",
+        )
+        .unwrap();
+        let tsx = root.join("src/ui/Table.tsx");
+        std::fs::write(&tsx, "export const Table = () => null;\n").unwrap();
+
+        let bundle = discover_instructions_with_homes(&root, &home, None);
+        assert_eq!(bundle.scoped_rules.len(), 1);
+        let mut loaded = bundle.loaded_paths.clone();
+        let mut dirs = HashSet::new();
+        let cwd_c = canonical_root(&root);
+        let hit = nested_instructions_for_cached(&cwd_c, &tsx, &mut loaded, &mut dirs, &bundle.scoped_rules);
+        assert!(hit.as_ref().is_some_and(|(_, txt)| txt.contains("Always memoize heavy tables.")));
+        assert!(nested_instructions_for_cached(&cwd_c, &tsx, &mut loaded, &mut dirs, &bundle.scoped_rules).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

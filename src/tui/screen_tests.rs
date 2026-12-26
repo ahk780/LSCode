@@ -547,6 +547,7 @@ fn screen_the_ai_asks_a_question_with_choices() {
     key(&mut app, KeyCode::Enter);
     assert!(matches!(recv(&mut rx), Ok(Command::Answer { id: 4, text }) if text == "SQLite"));
     assert!(app.overlay.is_none() && app.question.is_none());
+    assert!(app.waiting.is_none());
 
     // "Something else" lets the user type the answer.
     app.on_engine(Event::Question { id: 5, question: "What should the page title be?".into(), options: vec!["Home".into(), "Welcome".into()] });
@@ -558,6 +559,7 @@ fn screen_the_ai_asks_a_question_with_choices() {
     key(&mut app, KeyCode::Enter);
     assert!(matches!(recv(&mut rx), Ok(Command::Answer { id: 5, text }) if text == "Our shop"));
     assert!(app.question.is_none());
+    assert!(app.waiting.is_none());
     // A question left open when the task ends is put away.
     app.on_engine(Event::Question { id: 6, question: "Go on?".into(), options: vec!["Yes".into(), "No".into()] });
     app.on_engine(Event::TurnFinished(TurnEnd::Cancelled));
@@ -1746,6 +1748,48 @@ fn what_is_changed_in_a_session_is_where_new_sessions_start_and_open_ones_keep_t
 
     Settings::default().save().unwrap();
     McpConfig::default().save().unwrap();
+}
+
+#[test]
+fn attaching_restores_the_turn_clock_without_restarting_prompt_sounds() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let (mut app, _rx) = app();
+    app.replaying = true;
+    app.on_engine(Event::TurnStarted);
+    app.on_engine(Event::GoalReview { id: 1, criteria: vec!["Tests pass".into()] });
+    assert!(app.waiting.is_none());
+    app.on_engine(Event::PermissionOver { id: 1 });
+    app.on_engine(Event::Question { id: 2, question: "Which branch?".into(), options: vec![] });
+    assert!(app.waiting.is_none());
+    let since = (SystemTime::now() - Duration::from_secs(15)).duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    app.on_engine(Event::Replayed { pending: Some(2), queued: vec![], busy_since_ms: Some(since) });
+    assert!(app.busy && app.turn_started.elapsed() >= Duration::from_secs(14));
+    assert!(app.question.is_some() && app.waiting.is_none());
+    app.on_engine(Event::PermissionOver { id: 2 });
+    app.on_engine(Event::Question { id: 3, question: "Which folder?".into(), options: vec![] });
+    assert!(app.waiting.is_some(), "a new live prompt still calls for the user");
+    app.on_engine(Event::PermissionOver { id: 2 });
+    assert!(app.waiting.is_some(), "an older answer cannot silence a new prompt");
+    app.on_engine(Event::PermissionOver { id: 3 });
+    assert!(app.waiting.is_none());
+}
+
+#[test]
+fn muted_or_answered_approvals_leave_no_reminders() {
+    let (mut app, _rx) = app();
+    let request = |id| Event::PermissionNeeded { id, summary: "Run tests".into(), detail: None, access: Access::Shell, call: None, guarded: false };
+    app.settings.sounds_off = true;
+    app.on_engine(request(1));
+    app.settings.sounds_off = false;
+    assert!(app.waiting.is_none());
+    app.on_engine(Event::PermissionOver { id: 1 });
+    app.on_engine(request(2));
+    assert!(app.waiting.is_some());
+    key(&mut app, KeyCode::Enter);
+    assert!(app.waiting.is_none());
+    app.on_engine(request(3));
+    app.on_engine(Event::PermissionOver { id: 3 });
+    assert!(app.waiting.is_none());
 }
 
 #[test]

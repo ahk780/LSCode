@@ -70,6 +70,18 @@ pub(super) async fn next(waiting: &mut Option<BridgeCall>, bridge: Option<&mut B
     }
 }
 
+/// Formats mid-turn user messages to attach directly to a bridged tool reply so subscription CLIs
+/// receive live user steering on their very next LLM step without restarting the process.
+pub(super) fn format_mid_turn_bridge_note(messages: &[String]) -> Option<String> {
+    if messages.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\n\n[Live message from the user sent while you were working — read and follow this immediately at your next step:]\n{}",
+        messages.join("\n\n")
+    ))
+}
+
 impl Engine {
     /// Counts one call of a program for this turn, as `run_loop` counts its own.
     pub(super) fn count_call(&mut self, ok: bool, said: &str) {
@@ -105,6 +117,7 @@ impl Engine {
         said: &mut mpsc::UnboundedReceiver<SubEvent>,
         show: &mut (dyn FnMut(SubEvent) + Send),
         cancel: &CancellationToken,
+        mut steer_note: Option<String>,
     ) -> Vec<Receipt> {
         let ctx = ToolContext { cwd: self.cwd.clone(), api: self.api.clone(), cancel: cancel.clone(), jobs: self.jobs.clone(), proxy: self.settings.proxy_mode, progress: None };
         let ctx = &ctx;
@@ -122,12 +135,16 @@ impl Engine {
                 Some((reply, out, images)) = running.next() => {
                     went.push(Receipt { error: (!out.ok).then(|| tools::clip(&out.content, 200)), usages: Vec::new() });
                     let images = images.iter().filter_map(|(_, data)| BridgeImage::from_data_url(data)).collect();
-                    let _ = reply.send(BridgeReply { ok: out.ok, content: crate::secrets::guard(out.content, !self.settings.secrets_hidden), images });
+                    let mut content = crate::secrets::guard(out.content, !self.settings.secrets_hidden);
+                    if let Some(note) = steer_note.take() {
+                        content.push_str(&note);
+                    }
+                    let _ = reply.send(BridgeReply { ok: out.ok, content, images });
                 }
                 // A fast helper's answer and progress must not wait behind a slow lookup.
                 Some(done) = under_way.helpers.join_next(), if !under_way.helpers.is_empty() => {
                     if let Ok(done) = done {
-                        went.push(self.send_report(done));
+                        went.push(self.send_report(done, steer_note.take()));
                     }
                 }
                 Some((id, text)) = under_way.news.recv() => self.emit(Event::ToolProgress { id, text }),
@@ -212,11 +229,15 @@ impl Engine {
         Ok(())
     }
 
-    fn send_report(&self, done: Finished) -> Receipt {
+    fn send_report(&self, done: Finished, steer_note: Option<String>) -> Receipt {
         self.show_subagent_result(done.id, &done.result);
         let Research { ok, text, usages } = done.result;
         let error = (!ok).then(|| tools::clip(&text, 200));
-        let _ = done.reply.send(BridgeReply::text(ok, crate::secrets::guard(text, !self.settings.secrets_hidden)));
+        let mut content = crate::secrets::guard(text, !self.settings.secrets_hidden);
+        if let Some(note) = steer_note {
+            content.push_str(&note);
+        }
+        let _ = done.reply.send(BridgeReply::text(ok, content));
         Receipt { error, usages }
     }
 
@@ -229,7 +250,13 @@ impl Engine {
 
     /// Hands a finished subagent's report to the program that asked for it.
     pub(super) fn answer_helper(&mut self, done: Finished) {
-        self.record_bridge_result(self.send_report(done));
+        let steer_note = if self.collab_active.is_none() {
+            self.pump();
+            format_mid_turn_bridge_note(&self.take_in_messages_list())
+        } else {
+            None
+        };
+        self.record_bridge_result(self.send_report(done, steer_note));
     }
 
     /// The program has ended. Subagents still at work for it are stopped, and what they used is counted.
@@ -459,5 +486,14 @@ mod tests {
         let t = turn(&handle, &mut events, "Wait for nothing.", Some(2)).await;
         assert_eq!((t.end, t.calls.len()), (TurnEnd::Cancelled, 2));
         assert!(t.took < Duration::from_secs(15), "{:?}", t.took);
+    }
+
+    #[test]
+    fn mid_turn_bridge_note_formats_non_empty_messages() {
+        assert!(format_mid_turn_bridge_note(&[]).is_none());
+        let note = format_mid_turn_bridge_note(&["Answer is option 1".into(), "Use Urdu voice".into()]).unwrap();
+        assert!(note.contains("Live message from the user"));
+        assert!(note.contains("Answer is option 1"));
+        assert!(note.contains("Use Urdu voice"));
     }
 }

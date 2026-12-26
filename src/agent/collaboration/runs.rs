@@ -199,6 +199,7 @@ Proposed answer:
         let baseline = round.meters.clone();
         active.review = Some(round);
         active.notes = notes.clone();
+        active.late_notes.clear();
         let before = self.totals.clone();
         let end = if cancel.is_cancelled() {
             TurnEnd::Cancelled
@@ -305,6 +306,7 @@ Proposed answer:
             budget,
             effort: lead_effort,
             notes: String::new(),
+            late_notes: String::new(),
             review: None,
         });
         let duration = match opts.minutes {

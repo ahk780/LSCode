@@ -189,6 +189,9 @@ pub(super) struct Active {
     effort: Option<String>,
     // Only the current lead request sees the evidence. Never turn reports into user instructions.
     notes: String,
+    // Mid-pass follow-ups (`consult_team`, `review_draft` feedback) appended as a trailing
+    // transient user message so earlier turns before tool calls are never retroactively mutated.
+    late_notes: String,
     review: Option<Round>,
 }
 
@@ -557,17 +560,27 @@ impl Engine {
             return std::borrow::Cow::Borrowed(&self.messages);
         };
         let mut messages = self.messages.clone();
-        if let Some(Msg::User { content } | Msg::Images { content, .. }) =
-            messages.iter_mut().rev().find(|m| matches!(m, Msg::User { .. } | Msg::Images { .. }))
-        {
-            if a.compacted
-                && !a.redirected
-                && let Some(ask) = &self.last_user_ask
-            {
-                content.push_str("\n\nCurrent team objective from the original user message:\n");
-                content.push_str(ask);
+        let msg_len = messages.len();
+        let last_user_idx = messages.iter().rposition(|m| matches!(m, Msg::User { .. } | Msg::Images { .. }));
+        if let Some(idx) = last_user_idx {
+            if let Msg::User { content } | Msg::Images { content, .. } = &mut messages[idx] {
+                if a.compacted
+                    && !a.redirected
+                    && let Some(ask) = &self.last_user_ask
+                {
+                    content.push_str("\n\nCurrent team objective from the original user message:\n");
+                    content.push_str(ask);
+                }
+                content.push_str(&a.notes);
+                if !a.late_notes.is_empty() && idx + 1 == msg_len {
+                    content.push_str(&a.late_notes);
+                }
             }
-            content.push_str(&a.notes);
+            if !a.late_notes.is_empty() && idx + 1 < msg_len {
+                // Deliver mid-pass team follow-ups at the tail instead of mutating an earlier
+                // Msg::User, keeping the lead's KV cache hot across consult_team / draft checks.
+                messages.push(Msg::User { content: a.late_notes.trim_start().to_string() });
+            }
         }
         std::borrow::Cow::Owned(messages)
     }
@@ -575,7 +588,7 @@ impl Engine {
     pub(super) fn append_feedback(&mut self, draft: &str, note: &str) {
         if let Some(active) = &mut self.collab_active {
             active
-                .notes
+                .late_notes
                 .push_str(&format!("\nProvisional draft:\n{}\n{note}", tools::clip_middle(draft, 4500)));
         }
     }
