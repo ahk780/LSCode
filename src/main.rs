@@ -335,7 +335,10 @@ enum Sub {
         name: Vec<String>,
     },
     /// Open LS Code in a window instead of the terminal: the same sessions and settings.
-    App,
+    App {
+        /// Optional project folder to open in the desktop window.
+        path: Option<std::path::PathBuf>,
+    },
     /// For editors (Zed, JetBrains and others that speak the Agent Client Protocol): they start this
     /// themselves and talk to it. `lscode acp login` signs in, for editors that offer to.
     Acp { action: Option<String> },
@@ -1529,13 +1532,28 @@ async fn run() -> Result<()> {
         Some(Sub::Attach { id }) => Box::pin(tui::run(Settings::for_new_session(), std::env::current_dir()?, Some(id), tui::Open::Fresh, None)).await,
         Some(Sub::Update { force, open }) => run_update(force, open).await,
         Some(Sub::Acp { action }) => run_acp(action).await,
-        Some(Sub::App) => {
+        Some(Sub::App { path }) => {
+            let start_dir = match path {
+                Some(p) if p.is_dir() => p,
+                Some(p) => p.parent().filter(|d| d.is_dir()).map(std::path::Path::to_path_buf).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))),
+                None => std::env::current_dir()?,
+            };
             #[cfg(feature = "desktop")]
             {
-                return app::run(Settings::for_new_session(), std::env::current_dir()?);
+                if let Err(e) = app::run(Settings::for_new_session(), start_dir) {
+                    let log_path = settings::home_dir().join("window.log");
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                        .and_then(|mut f| writeln!(f, "{} startup error: {e:#}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
+                    return Err(e);
+                }
+                return Ok(());
             }
             #[cfg(not(feature = "desktop"))]
             {
+                let _ = start_dir;
                 return launch_external_desktop_app();
             }
         }
@@ -4929,6 +4947,8 @@ mod print_tests {
         assert!(matches!(Cli::try_parse_from(["lscode", "local", "unload-on-switch", "on"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::UnloadOnSwitch { value: Some(ref v) }) }) if v == "on"));
         assert!(matches!(Cli::try_parse_from(["lscode", "local", "context", "local:ollama/qwen", "65536"]).unwrap().command, Some(Sub::Local { action: Some(LocalAction::Context { tokens: 65536, .. }) })));
         assert!(matches!(Cli::try_parse_from(["lscode", "subscriptions", "auto-connect", "off"]).unwrap().command, Some(Sub::Subscriptions { action: Some(SubAction::AutoConnect { mode: Some(ref m) }) }) if m == "off"));
+        assert!(matches!(Cli::try_parse_from(["lscode", "app"]).unwrap().command, Some(Sub::App { path: None })));
+        assert!(matches!(Cli::try_parse_from(["lscode", "app", "/tmp"]).unwrap().command, Some(Sub::App { path: Some(ref p) }) if p == std::path::Path::new("/tmp")));
     }
 
     #[test]

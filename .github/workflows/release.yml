@@ -22,8 +22,8 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, file: lscode-linux-x64, bin: lscode, musl: true, no_default: true }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, file: lscode-linux-arm64, bin: lscode, musl: true, no_default: true }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, file: lscode-linux-x64-desktop, bin: lscode, linux_desktop: true, deb_file: lscode-linux-x64.deb, deb_arch: amd64 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, file: lscode-linux-arm64-desktop, bin: lscode, linux_desktop: true, deb_file: lscode-linux-arm64.deb, deb_arch: arm64 }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, file: lscode-linux-x64-desktop, bin: lscode, linux_desktop: true, deb_file: lscode-linux-x64.deb, deb_arch: amd64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, file: lscode-linux-arm64-desktop, bin: lscode, linux_desktop: true, deb_file: lscode-linux-arm64.deb, deb_arch: arm64 }
           - { os: macos-latest, target: aarch64-apple-darwin, file: lscode-macos-arm64, bin: lscode, mac_app_zip: LSCode-macos-arm64.app.zip }
           - { os: macos-latest, target: x86_64-apple-darwin, file: lscode-macos-x64, bin: lscode, mac_app_zip: LSCode-macos-x64.app.zip }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, file: lscode-windows-x64.exe, bin: lscode.exe }
@@ -41,7 +41,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ matrix.no_default && 'cli' || 'desktop' }}
+          key: ${{ matrix.os }}-${{ matrix.target }}-${{ matrix.no_default && 'cli' || 'desktop' }}
       - if: matrix.no_default
         run: cargo build --release --locked --no-default-features --target ${{ matrix.target }}
       - if: ${{ !matrix.no_default }}

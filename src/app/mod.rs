@@ -37,7 +37,7 @@ use wry::WebViewBuilderExtWindows;
 #[cfg(not(windows))]
 use wry::{PermissionKind, PermissionResponse};
 #[cfg(target_os = "linux")]
-use tao::platform::unix::{EventLoopBuilderExtUnix, WindowExtUnix};
+use tao::platform::unix::WindowExtUnix;
 #[cfg(target_os = "linux")]
 use wry::WebViewBuilderExtUnix;
 #[cfg(target_os = "macos")]
@@ -776,10 +776,28 @@ fn main_browser_args() -> Option<String> {
 
 /// Opens the window and stays in it until it is closed. Must be called on the program's first thread.
 pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
-    let mut el_builder = EventLoopBuilder::<Ui>::with_user_event();
     #[cfg(target_os = "linux")]
-    el_builder.with_app_id("lscode");
-    let event_loop = el_builder.build();
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Err(anyhow!("No desktop display found (neither DISPLAY nor WAYLAND_DISPLAY is set). Run `lscode` for the terminal interface, or launch `lscode app` from a desktop session."));
+    }
+    // On Linux, avoid passing a non-dotted app_id (GLib rejects any id without '.', making
+    // `gtk_application_new` return NULL so the window can never show). Leaving `app_id` unset
+    // creates a valid non-unique `GtkApplication` whose `WM_CLASS` / Wayland `app_id` matches
+    // `lscode.desktop` (`StartupWMClass=lscode`) and lets users open multiple windows cleanly.
+    // Also default `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Linux when unset so Nvidia, VM, and
+    // older Wayland/X11 drivers (e.g. Zorin OS 17/18, Ubuntu 22.04/24.04) never crash or render
+    // a blank WebKitGTK surface.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: called on the main thread before GTK/WebKitGTK spawns any helper threads.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+    let cwd = if cfg!(unix) && cwd == Path::new("/") {
+        dirs::home_dir().unwrap_or(cwd)
+    } else {
+        cwd
+    };
+    let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     #[cfg(target_os = "macos")]
     let _macos_menu = macos_menu::install();
     let page = Page(event_loop.create_proxy());
@@ -5538,5 +5556,7 @@ mod tests {
         assert!(is_own_page("lscode://localhost/index.html"));
         assert!(is_own_page("http://lscode.localhost/index.html"));
         assert!(!is_own_page("https://example.com/"));
+        // Regression guard: GTK3 rejects dotless app_id (makes gtk_application_new return NULL).
+        assert!(!include_str!("mod.rs").contains("with_app_id(\"lscode\")"));
     }
 }
