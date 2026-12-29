@@ -630,6 +630,8 @@ struct SubCacheDisk {
     #[serde(default)]
     cached_at: u64,
     #[serde(default)]
+    version: String,
+    #[serde(default)]
     items: Vec<DetectedSub>,
 }
 
@@ -721,7 +723,8 @@ pub fn reload_cached_from_disk_if_newer() -> Option<Vec<DetectedSub>> {
     Some(items)
 }
 
-/// True when the on-disk subscription detection cache exists and is newer than `max_age_secs`.
+/// True when the on-disk subscription detection cache exists, matches this LS Code version,
+/// and is newer than `max_age_secs`.
 pub fn cache_is_fresh(max_age_secs: u64) -> bool {
     let Ok(raw) = std::fs::read_to_string(cache_disk_path()) else {
         return false;
@@ -729,10 +732,13 @@ pub fn cache_is_fresh(max_age_secs: u64) -> bool {
     let Ok(disk) = serde_json::from_str::<SubCacheDisk>(&raw) else {
         return false;
     };
-    !disk.items.is_empty() && now_epoch_secs().saturating_sub(disk.cached_at) < max_age_secs
+    !disk.items.is_empty()
+        && disk.version == crate::api::VERSION
+        && now_epoch_secs().saturating_sub(disk.cached_at) < max_age_secs
 }
 
 static WARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WARM_DONE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 fn probe_stamp_path() -> PathBuf {
     crate::settings::home_dir().join("subscriptions-cache.probe")
@@ -769,6 +775,21 @@ pub fn claim_background_warm(max_age_secs: u64) -> bool {
 pub fn release_background_warm() {
     let _ = std::fs::remove_file(probe_stamp_path());
     WARM_IN_FLIGHT.store(false, Ordering::Release);
+    WARM_DONE.notify_waiters();
+}
+
+/// Waits up to `max_wait` for an in-flight startup background subscription scan to finish.
+/// Returns immediately when no startup scan is running.
+#[allow(dead_code)]
+pub async fn wait_background_warm(max_wait: Duration) {
+    if !WARM_IN_FLIGHT.load(Ordering::Acquire) {
+        return;
+    }
+    let notified = WARM_DONE.notified();
+    if !WARM_IN_FLIGHT.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = tokio::time::timeout(max_wait, notified).await;
 }
 
 fn save_cached_to_disk(items: &[DetectedSub]) {
@@ -776,7 +797,11 @@ fn save_cached_to_disk(items: &[DetectedSub]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let disk = SubCacheDisk { cached_at: now_epoch_secs(), items: items.to_vec() };
+    let disk = SubCacheDisk {
+        cached_at: now_epoch_secs(),
+        version: crate::api::VERSION.to_string(),
+        items: items.to_vec(),
+    };
     if let Ok(text) = serde_json::to_string(&disk) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).is_ok() {
@@ -1365,6 +1390,20 @@ pub fn set_auto_connect(on: bool) -> Result<String, String> {
     })
 }
 
+/// Expands a leading `~` or `~/` to the user's home directory.
+fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
 /// Sets or clears a custom binary path for a CLI subscription.
 pub fn set_custom_path(id: &str, raw_path: &str) -> Result<String, String> {
     let kind = SubKind::from_id(id).ok_or_else(|| format!("Unknown subscription \"{id}\"."))?;
@@ -1375,8 +1414,11 @@ pub fn set_custom_path(id: &str, raw_path: &str) -> Result<String, String> {
         save_config(&cfg)?;
         return Ok(format!("Cleared custom path for {} (using automatic detection).", kind.name()));
     }
-    let p = PathBuf::from(trimmed);
-    if !p.is_file() {
+    let p = expand_user_path(trimmed);
+    if !is_runnable_binary(&p) {
+        if p.is_file() {
+            return Err(format!("File is not executable: {}", p.display()));
+        }
         return Err(format!("File not found: {}", p.display()));
     }
     cfg.custom_paths.insert(kind.id().to_string(), p.display().to_string());
@@ -1588,9 +1630,9 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
     match kind {
         SubKind::Claude => {
             let (ver, auth, help) = tokio::join!(
-                run_quick(&bin, &["--version"], Duration::from_secs(4)),
-                run_quick(&bin, &["auth", "status"], Duration::from_secs(4)),
-                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["--version"], Duration::from_secs(6)),
+                run_quick(&bin, &["auth", "status"], Duration::from_secs(6)),
+                run_quick(&bin, &["--help"], Duration::from_secs(6)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
@@ -1604,6 +1646,33 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
                     sub.auth_method = info.auth_method;
                     sub.account_label = info.email;
                     sub.plan_label = info.plan_label;
+                } else {
+                    let low = raw.to_ascii_lowercase();
+                    if (low.contains("logged in") || low.contains("authenticated"))
+                        && !low.contains("not logged in")
+                        && !low.contains("logged in: false")
+                    {
+                        sub.signed_in = true;
+                        sub.auth_method = "Claude Account".to_string();
+                        sub.plan_label = "Claude Code".to_string();
+                    }
+                }
+            }
+            if !sub.signed_in {
+                // Existence/metadata-only fallback for Linux/macOS installs where `claude auth status`
+                // timed out or returned non-JSON (never reads or extracts OAuth tokens).
+                let cfg_dir = claude_config_dir();
+                let has_oauth_meta = |p: PathBuf| {
+                    std::fs::read_to_string(p).ok().is_some_and(|t| t.contains("\"oauthAccount\""))
+                };
+                let has_creds = cfg_dir
+                    .as_ref()
+                    .is_some_and(|d| d.join(".credentials.json").is_file() || has_oauth_meta(d.join(".claude.json")))
+                    || dirs::home_dir().is_some_and(|h| has_oauth_meta(h.join(".claude.json")));
+                if has_creds {
+                    sub.signed_in = true;
+                    sub.auth_method = "Claude Account".to_string();
+                    sub.plan_label = "Claude Code".to_string();
                 }
             }
             if !sub.signed_in && std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
@@ -1616,10 +1685,10 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
         SubKind::Antigravity => {
             let (ver, help, models_out, usage_out) = tokio::join!(
-                run_quick(&bin, &["--version"], Duration::from_secs(4)),
-                run_quick(&bin, &["--help"], Duration::from_secs(4)),
-                run_quick(&bin, &["models"], Duration::from_secs(6)),
-                run_quick(&bin, &["usage"], Duration::from_secs(6)),
+                run_quick(&bin, &["--version"], Duration::from_secs(6)),
+                run_quick(&bin, &["--help"], Duration::from_secs(6)),
+                run_quick(&bin, &["models"], Duration::from_secs(8)),
+                run_quick(&bin, &["usage"], Duration::from_secs(8)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
@@ -1649,10 +1718,16 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             }
             if !sub.signed_in {
                 let home = dirs::home_dir();
+                let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
                 let has_cfg = home.as_ref().is_some_and(|h| {
                     h.join(".gemini").join("antigravity-cli").join("settings.json").is_file()
                         || h.join(".gemini").join("antigravity").is_dir()
                         || h.join(".config").join("antigravity").is_dir()
+                        || h.join(".config").join("Antigravity").join("User").join("globalStorage").join("state.vscdb").is_file()
+                        || h.join("Library").join("Application Support").join("Antigravity").join("User").join("globalStorage").join("state.vscdb").is_file()
+                }) || xdg_cfg.as_ref().is_some_and(|c| {
+                    c.join("antigravity").is_dir()
+                        || c.join("Antigravity").join("User").join("globalStorage").join("state.vscdb").is_file()
                 });
                 if has_cfg {
                     sub.signed_in = true;
@@ -1664,9 +1739,9 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
         SubKind::Kimi => {
             let (ver, help, prov_json) = tokio::join!(
-                run_quick(&bin, &["--version"], Duration::from_secs(4)),
-                run_quick(&bin, &["--help"], Duration::from_secs(4)),
-                run_quick(&bin, &["provider", "list", "--json"], Duration::from_secs(5)),
+                run_quick(&bin, &["--version"], Duration::from_secs(6)),
+                run_quick(&bin, &["--help"], Duration::from_secs(6)),
+                run_quick(&bin, &["provider", "list", "--json"], Duration::from_secs(7)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
@@ -1698,7 +1773,13 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
                 }
             }
             if !sub.signed_in {
-                let has_cfg = dirs::home_dir().is_some_and(|h| h.join(".kimi-code").join("config.toml").is_file());
+                let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+                let has_cfg = dirs::home_dir().is_some_and(|h| {
+                    h.join(".kimi-code").join("config.toml").is_file()
+                        || h.join(".kimi").join("config.toml").is_file()
+                        || h.join(".kimi").join("credentials.json").is_file()
+                        || h.join(".config").join("kimi").join("config.toml").is_file()
+                }) || xdg_cfg.as_ref().is_some_and(|c| c.join("kimi").join("config.toml").is_file());
                 if has_cfg {
                     sub.signed_in = true;
                     sub.auth_method = "Kimi Config".to_string();
@@ -1709,10 +1790,10 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
         SubKind::Codex => {
             let (ver, help, exec_help, status_out) = tokio::join!(
-                run_quick(&bin, &["--version"], Duration::from_secs(4)),
-                run_quick(&bin, &["--help"], Duration::from_secs(4)),
-                run_quick(&bin, &["exec", "--help"], Duration::from_secs(4)),
-                run_quick(&bin, &["login", "status"], Duration::from_secs(4)),
+                run_quick(&bin, &["--version"], Duration::from_secs(6)),
+                run_quick(&bin, &["--help"], Duration::from_secs(6)),
+                run_quick(&bin, &["exec", "--help"], Duration::from_secs(6)),
+                run_quick(&bin, &["login", "status"], Duration::from_secs(6)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
@@ -1763,8 +1844,8 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
         SubKind::Gemini => {
             let (ver, help) = tokio::join!(
-                run_quick(&bin, &["--version"], Duration::from_secs(4)),
-                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["--version"], Duration::from_secs(6)),
+                run_quick(&bin, &["--help"], Duration::from_secs(6)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
@@ -1776,6 +1857,9 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             let has_oauth = home.as_ref().is_some_and(|h| {
                 h.join(".gemini").join("oauth_creds.json").is_file()
                     || h.join(".gemini").join("google_accounts.json").is_file()
+                    || std::fs::read_to_string(h.join(".gemini").join("settings.json"))
+                        .ok()
+                        .is_some_and(|t| t.contains("\"selectedAuthType\"") || t.contains("\"oauth-personal\""))
             });
             let has_env = std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
                 || std::env::var("GOOGLE_API_KEY").is_ok_and(|v| !v.trim().is_empty());
@@ -1793,8 +1877,8 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
         SubKind::Copilot => {
             let (ver, help) = tokio::join!(
-                run_quick(&bin, &["--version"], Duration::from_secs(4)),
-                run_quick(&bin, &["--help"], Duration::from_secs(4)),
+                run_quick(&bin, &["--version"], Duration::from_secs(6)),
+                run_quick(&bin, &["--help"], Duration::from_secs(6)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
@@ -1802,10 +1886,14 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             if let Some(h) = help {
                 sub.cli_caps = parse_cli_help(&h);
             }
-            // Existence-only check of ~/.copilot or GITHUB_TOKEN / GH_TOKEN (never reading secrets).
+            // Existence-only check of ~/.copilot, XDG github-copilot, gh hosts.yml, or GITHUB_TOKEN / GH_TOKEN (never reading secrets).
+            let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
             let has_cfg = dirs::home_dir().is_some_and(|h| {
                 h.join(".copilot").join("config.json").is_file()
                     || h.join(".config").join("github-copilot").is_dir()
+                    || h.join(".config").join("gh").join("hosts.yml").is_file()
+            }) || xdg_cfg.as_ref().is_some_and(|c| {
+                c.join("github-copilot").is_dir() || c.join("gh").join("hosts.yml").is_file()
             });
             let has_env = std::env::var("GH_TOKEN").is_ok_and(|v| !v.trim().is_empty())
                 || std::env::var("GITHUB_TOKEN").is_ok_and(|v| !v.trim().is_empty());
@@ -1819,9 +1907,9 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
         SubKind::OpenCode => {
             let (ver, run_help, models_out) = tokio::join!(
-                run_quick(&bin, &["--version"], Duration::from_secs(4)),
-                run_quick(&bin, &["run", "--help"], Duration::from_secs(4)),
-                run_quick(&bin, &["models"], Duration::from_secs(6)),
+                run_quick(&bin, &["--version"], Duration::from_secs(6)),
+                run_quick(&bin, &["run", "--help"], Duration::from_secs(6)),
+                run_quick(&bin, &["models"], Duration::from_secs(8)),
             );
             if let Some(v) = ver {
                 sub.version = parse_version_line(&v);
@@ -1837,6 +1925,19 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
                 let mut all = default_models_for(kind, &sub.cli_caps);
                 all.extend(parsed);
                 sub.models = all;
+            } else {
+                let xdg_data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+                let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+                let has_auth = dirs::home_dir().is_some_and(|h| {
+                    h.join(".local").join("share").join("opencode").join("auth.json").is_file()
+                        || h.join(".config").join("opencode").join("opencode.json").is_file()
+                }) || xdg_data.as_ref().is_some_and(|d| d.join("opencode").join("auth.json").is_file())
+                    || xdg_cfg.as_ref().is_some_and(|c| c.join("opencode").join("opencode.json").is_file());
+                if has_auth {
+                    sub.signed_in = true;
+                    sub.auth_method = "OpenCode Providers".to_string();
+                    sub.plan_label = "OpenCode".to_string();
+                }
             }
         }
 
@@ -2656,7 +2757,17 @@ fn parse_claude_catalog_json(raw: &str, caps: &CliCaps) -> Vec<ClaudeCatalogEntr
     main_entries
 }
 
-/// Reads the newest Claude Code `*-cc.json` catalog under `<home>/.claude/cache/model-catalog`.
+fn claude_config_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".claude"))
+}
+
+/// Reads the newest Claude Code `*-cc.json` catalog under `<claude_config_dir>/cache/model-catalog`.
 fn load_claude_catalog_models_in(home: &Path, caps: &CliCaps) -> Vec<ClaudeCatalogEntry> {
     let dir = home.join(".claude").join("cache").join("model-catalog");
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -2867,9 +2978,15 @@ fn build_claude_models_list(caps: &CliCaps, extra_aliases: &[String], catalog: V
 }
 
 fn discover_claude_models(caps: &CliCaps) -> Vec<DiscoveredModel> {
-    let catalog = dirs::home_dir()
-        .map(|h| load_claude_catalog_models_in(&h, caps))
+    let mut catalog = claude_config_dir()
+        .and_then(|d| d.parent().map(Path::to_path_buf))
+        .map(|base| load_claude_catalog_models_in(&base, caps))
         .unwrap_or_default();
+    if catalog.is_empty() {
+        catalog = dirs::home_dir()
+            .map(|h| load_claude_catalog_models_in(&h, caps))
+            .unwrap_or_default();
+    }
     build_claude_models_list(caps, &[], catalog)
 }
 
@@ -3146,16 +3263,643 @@ fn windows_codex_package_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Discovers `codex` binaries bundled inside installed VS Code / Cursor / Antigravity / Windsurf
-/// OpenAI ChatGPT/Codex extensions (`openai.chatgpt-*`).
+/// True when `p` points to an executable file (following symlinks on Unix so NVM / Homebrew /
+/// `~/.local/bin` symlinks work, while skipping stray non-executable docs/config files).
+fn is_runnable_binary(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .ok()
+            .is_some_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// Numeric semver sort key so `v22.14.0` ranks above `v22.9.0` and `v9.11.0`.
+#[cfg(any(not(windows), test))]
+fn semver_sort_key(name: &str) -> (u64, u64, u64, String) {
+    let trimmed = name.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u64>().unwrap_or(0));
+    let maj = parts.next().unwrap_or(0);
+    let min = parts.next().unwrap_or(0);
+    let pat = parts.next().unwrap_or(0);
+    (maj, min, pat, name.to_string())
+}
+
+/// Parses `prefix = ...` from `~/.npmrc` so globally installed npm CLIs in a custom prefix are found.
+#[cfg(any(not(windows), test))]
+fn parse_npmrc_prefix(text: &str, home: &Path) -> Option<PathBuf> {
+    let home_str = home.to_string_lossy();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if !k.trim().eq_ignore_ascii_case("prefix") {
+            continue;
+        }
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
+            continue;
+        }
+        let expanded = if val == "~" {
+            home_str.to_string()
+        } else if let Some(rest) = val.strip_prefix("~/") {
+            format!("{}/{rest}", home_str.trim_end_matches('/'))
+        } else {
+            val.replace("${HOME}", &home_str).replace("$HOME", &home_str)
+        };
+        if !expanded.contains('$') {
+            return Some(PathBuf::from(expanded));
+        }
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn expand_rc_path_token(raw: &str, home: &Path, vars: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let tok = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if tok.is_empty() || tok == "$PATH" || tok == "${PATH}" || tok == "." {
+        return None;
+    }
+    let home_str = home.to_string_lossy().trim_end_matches('/').to_string();
+    let mut s = if tok == "~" {
+        home_str.clone()
+    } else if let Some(rest) = tok.strip_prefix("~/") {
+        format!("{home_str}/{rest}")
+    } else {
+        tok.to_string()
+    };
+    s = s.replace("${HOME}", &home_str).replace("$HOME", &home_str);
+    // Expand known or previously assigned rc variables (e.g. $BUN_INSTALL, $PNPM_HOME, $NVM_DIR).
+    for (k, v) in vars {
+        if s.contains('$') {
+            s = s.replace(&format!("${{{k}}}"), v).replace(&format!("${k}"), v);
+        }
+    }
+    // Strip trailing slashes except root `/`.
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    // Skip unresolved variables (`$FOO`, `$(...)`, backticks) and relative segments.
+    if s.is_empty() || s.contains('$') || s.contains('`') || !s.starts_with('/') {
+        return None;
+    }
+    Some(PathBuf::from(s))
+}
+
+#[cfg(any(not(windows), test))]
+fn strip_shell_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, ch) in line.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => {
+                if i == 0 || line[..i].ends_with(char::is_whitespace) {
+                    return &line[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Statically extracts `PATH` directory entries from `~/.bashrc`, `~/.zshrc`, `~/.profile`,
+/// `~/.config/fish/config.fish`, etc. Works even on Ubuntu / Zorin OS where `~/.bashrc` exits
+/// early on non-interactive shells (`case $- in *i*) ;; *) return;; esac`).
+#[cfg(any(not(windows), test))]
+fn parse_shell_rc_path_dirs(text: &str, home: &Path) -> Vec<PathBuf> {
+    let home_str = home.to_string_lossy().trim_end_matches('/').to_string();
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    vars.insert("XDG_DATA_HOME".into(), format!("{home_str}/.local/share"));
+    vars.insert("XDG_CONFIG_HOME".into(), format!("{home_str}/.config"));
+    vars.insert("XDG_BIN_HOME".into(), format!("{home_str}/.local/bin"));
+    vars.insert("NVM_DIR".into(), format!("{home_str}/.nvm"));
+    vars.insert("BUN_INSTALL".into(), format!("{home_str}/.bun"));
+    vars.insert("VOLTA_HOME".into(), format!("{home_str}/.volta"));
+    vars.insert("CARGO_HOME".into(), format!("{home_str}/.cargo"));
+    vars.insert("GOPATH".into(), format!("{home_str}/go"));
+    vars.insert("PYENV_ROOT".into(), format!("{home_str}/.pyenv"));
+    vars.insert("PNPM_HOME".into(), format!("{home_str}/.local/share/pnpm"));
+    vars.insert("FNM_DIR".into(), format!("{home_str}/.local/share/fnm"));
+    vars.insert("ASDF_DATA_DIR".into(), format!("{home_str}/.asdf"));
+    vars.insert("MISE_DATA_DIR".into(), format!("{home_str}/.local/share/mise"));
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    for raw_line in text.lines() {
+        let stripped_line = strip_shell_comment(raw_line).trim();
+        if stripped_line.is_empty() {
+            continue;
+        }
+        // Handle single-line `case` arms (`*) export PATH="$PNPM_HOME:$PATH" ;;`),
+        // conditionals (`[ -d ... ] && export PATH=...`), and semicolon-separated statements.
+        let mut fragments: Vec<&str> = Vec::new();
+        for semi in stripped_line.split(";;") {
+            for and_part in semi.split("&&") {
+                let trimmed = and_part.trim();
+                let after_case = if let Some(idx) = trimmed.find("*)") {
+                    trimmed[idx + 2..].trim()
+                } else {
+                    trimmed
+                };
+                for piece in after_case.split(';') {
+                    let p = piece.trim();
+                    if !p.is_empty() {
+                        fragments.push(p);
+                    }
+                }
+            }
+        }
+        for line in fragments {
+            // Fish: `fish_add_path ...`
+            if let Some(rest) = line.strip_prefix("fish_add_path").filter(|r| r.starts_with(char::is_whitespace)) {
+                for tok in rest.split_whitespace() {
+                    if tok.starts_with('-') {
+                        continue;
+                    }
+                    if let Some(p) = expand_rc_path_token(tok, home, &vars) {
+                        push_dir(p);
+                    }
+                }
+                continue;
+            }
+            // Fish: `set -gx PATH ...` / `set -x PATH ...` / `set -U fish_user_paths ...` / `set -gx VAR val`
+            if let Some(rest) = line.strip_prefix("set").filter(|r| r.starts_with(char::is_whitespace)) {
+                let tokens: Vec<&str> = rest.split_whitespace().filter(|t| !t.starts_with('-')).collect();
+                if tokens.len() >= 2 {
+                    let var = tokens[0];
+                    if var == "PATH" || var == "fish_user_paths" {
+                        for tok in &tokens[1..] {
+                            if let Some(p) = expand_rc_path_token(tok, home, &vars) {
+                                push_dir(p);
+                            }
+                        }
+                    } else if tokens.len() == 2 {
+                        if let Some(p) = expand_rc_path_token(tokens[1], home, &vars) {
+                            vars.insert(var.to_string(), p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                continue;
+            }
+            // POSIX sh/bash/zsh: `[export ]VAR=VALUE`
+            let stmt = line
+                .strip_prefix("export")
+                .filter(|r| r.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .unwrap_or(line);
+            let Some((lhs, rhs)) = stmt.split_once('=') else { continue };
+            let key = lhs.trim();
+            if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let val = rhs.trim();
+            if key == "PATH" {
+                let inner = val.trim_matches('"').trim_matches('\'');
+                for seg in inner.split(':') {
+                    if let Some(p) = expand_rc_path_token(seg, home, &vars) {
+                        push_dir(p);
+                    }
+                }
+            } else if !val.contains("$(") && !val.contains('`') {
+                if let Some(p) = expand_rc_path_token(val, home, &vars) {
+                    vars.insert(key.to_string(), p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Resolves an NVM alias (e.g. `default` -> `lts/*` -> `22` -> `v22.14.0`) against installed node dirs.
+#[cfg(any(not(windows), test))]
+fn resolve_nvm_alias(nvm_dir: &Path, versions: &[String]) -> Option<String> {
+    let mut target = std::fs::read_to_string(nvm_dir.join("alias").join("default"))
+        .ok()?
+        .trim()
+        .to_string();
+    for _ in 0..4 {
+        if target.is_empty() {
+            return None;
+        }
+        if target == "node" || target == "stable" || target == "lts/*" {
+            return versions.first().cloned();
+        }
+        let alias_file = nvm_dir.join("alias").join(&target);
+        if alias_file.is_file() {
+            if let Ok(next) = std::fs::read_to_string(&alias_file) {
+                let next = next.trim().to_string();
+                if !next.is_empty() && next != target {
+                    target = next;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    let norm = target.trim_start_matches(['v', 'V']);
+    let v_pref = format!("v{norm}");
+    // Exact match first, then newest version matching major / major.minor prefix.
+    versions
+        .iter()
+        .find(|v| v.as_str() == target || v.as_str() == v_pref)
+        .or_else(|| {
+            let dot = format!("{v_pref}.");
+            versions.iter().find(|v| v.starts_with(&dot))
+        })
+        .cloned()
+}
+
+/// Collects Node version-manager `bin` directories from NVM and FNM, honoring aliases and sorting
+/// newest semver first.
+#[cfg(any(not(windows), test))]
+fn collect_nvm_and_fnm_bin_dirs(
+    home: &Path,
+    nvm_dir_override: Option<&Path>,
+    fnm_dir_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    // 1. NVM (`$NVM_DIR/versions/node/*/bin` and `~/.nvm/versions/node/*/bin`)
+    let mut nvm_roots = Vec::new();
+    if let Some(ov) = nvm_dir_override {
+        nvm_roots.push(ov.to_path_buf());
+    }
+    nvm_roots.push(home.join(".nvm"));
+    for nvm_root in nvm_roots {
+        let versions_dir = nvm_root.join("versions").join("node");
+        let Ok(rd) = std::fs::read_dir(&versions_dir) else { continue };
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().join("bin").is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort_by(|a, b| semver_sort_key(b).cmp(&semver_sort_key(a)));
+        if let Some(def) = resolve_nvm_alias(&nvm_root, &names) {
+            push_if_dir(versions_dir.join(&def).join("bin"));
+        }
+        for ver in names {
+            push_if_dir(versions_dir.join(ver).join("bin"));
+        }
+    }
+
+    // 2. FNM (`$FNM_DIR`, `~/.fnm`, `~/.local/share/fnm`, `~/Library/Application Support/fnm`)
+    let mut fnm_roots = Vec::new();
+    if let Some(ov) = fnm_dir_override {
+        fnm_roots.push(ov.to_path_buf());
+    }
+    fnm_roots.push(home.join(".fnm"));
+    fnm_roots.push(home.join(".local").join("share").join("fnm"));
+    fnm_roots.push(home.join("Library").join("Application Support").join("fnm"));
+    for fnm_root in fnm_roots {
+        push_if_dir(fnm_root.join("aliases").join("default").join("bin"));
+        let nv = fnm_root.join("node-versions");
+        let Ok(rd) = std::fs::read_dir(&nv) else { continue };
+        let mut names: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().join("installation").join("bin").is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort_by(|a, b| semver_sort_key(b).cmp(&semver_sort_key(a)));
+        for ver in names {
+            push_if_dir(nv.join(ver).join("installation").join("bin"));
+        }
+    }
+
+    out
+}
+
+/// Discovers native Claude Code binaries stored under `~/.local/share/claude/versions/*` (newest first).
+#[cfg(not(windows))]
+fn collect_claude_native_versions(home: &Path) -> Vec<PathBuf> {
+    let dir = home.join(".local").join("share").join("claude").join("versions");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(_, p)| is_runnable_binary(p))
+        .collect();
+    entries.sort_by(|a, b| semver_sort_key(&b.0).cmp(&semver_sort_key(&a.0)));
+    entries.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Extracts payload between two identical marker delimiters (ignoring any login MOTD/banner lines).
+#[cfg(any(not(windows), test))]
+fn extract_marker_payload<'a>(raw: &'a str, marker: &str) -> Option<&'a str> {
+    let start = raw.find(marker)? + marker.len();
+    let rest = &raw[start..];
+    let end = rest.find(marker)?;
+    Some(&rest[..end])
+}
+
+/// One-shot cached login-shell PATH probe (`$SHELL -lc`, 1.2s cap) for Linux/macOS GUI launches where
+/// `/etc/profile.d/*`, Homebrew, or Nix configure PATH outside the desktop launcher environment.
+#[cfg(not(windows))]
+fn login_shell_path_dirs() -> &'static [PathBuf] {
+    static LOGIN_PATHS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
+        #[cfg(test)]
+        if crate::settings::TEST_HOME.with(|h| h.borrow().is_some()) {
+            return Vec::new();
+        }
+        if std::env::var_os("LSCODE_NO_LOGIN_SHELL_PROBE").is_some() {
+            return Vec::new();
+        }
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let shell_name = Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sh");
+        const MARKER: &str = "__LSCODE_PATH__";
+        let script = if shell_name == "fish" {
+            format!("printf '{MARKER}%s{MARKER}' (string join : $PATH)")
+        } else {
+            format!("printf '{MARKER}%s{MARKER}' \"$PATH\"")
+        };
+        let mut child = match std::process::Command::new(&shell)
+            .args(["-lc", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Vec::new();
+        }
+        let bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let raw = String::from_utf8_lossy(&bytes);
+        let Some(payload) = extract_marker_payload(&raw, MARKER) else {
+            return Vec::new();
+        };
+        std::env::split_paths(payload)
+            .filter(|p| p.is_dir())
+            .collect()
+    });
+    &LOGIN_PATHS
+}
+
+/// Fast (<1ms) discovery of all user & system executable directories on Linux/macOS, even when
+/// LS Code was launched from a desktop menu (Zorin OS / GNOME / KDE / macOS Dock) with bare PATH.
+#[cfg(not(windows))]
+fn unix_extra_bin_dirs_for(home: Option<&Path>, include_login_shell: bool) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if p.is_dir() && seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+
+    // 1. Explicit tool-manager environment variables when set.
+    for (var, sub) in [
+        ("NVM_BIN", None),
+        ("PNPM_HOME", None),
+        ("XDG_BIN_HOME", None),
+        ("VOLTA_HOME", Some("bin")),
+        ("BUN_INSTALL", Some("bin")),
+        ("NPM_CONFIG_PREFIX", Some("bin")),
+        ("CARGO_HOME", Some("bin")),
+        ("GOPATH", Some("bin")),
+        ("N_PREFIX", Some("bin")),
+        ("ASDF_DATA_DIR", Some("shims")),
+        ("MISE_DATA_DIR", Some("shims")),
+        ("PYENV_ROOT", Some("shims")),
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            if !val.is_empty() {
+                let p = PathBuf::from(val);
+                push_dir(match sub {
+                    Some(s) => p.join(s),
+                    None => p,
+                });
+            }
+        }
+    }
+
+    if let Some(home) = home {
+        // 2. NVM & FNM versioned Node directories (honoring `alias/default` and numeric semver).
+        let nvm_ov = std::env::var_os("NVM_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let fnm_ov = std::env::var_os("FNM_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+        for d in collect_nvm_and_fnm_bin_dirs(home, nvm_ov.as_deref(), fnm_ov.as_deref()) {
+            push_dir(d);
+        }
+
+        // 3. Custom global npm prefix from `~/.npmrc`.
+        if let Ok(npmrc) = std::fs::read_to_string(home.join(".npmrc")) {
+            if let Some(prefix) = parse_npmrc_prefix(&npmrc, home) {
+                push_dir(prefix.join("bin"));
+            }
+        }
+
+        // 4. Static shell RC `PATH` entries (works past Ubuntu/Zorin's non-interactive `.bashrc` guard).
+        for rc in [
+            home.join(".bashrc"),
+            home.join(".zshrc"),
+            home.join(".profile"),
+            home.join(".bash_profile"),
+            home.join(".zprofile"),
+            home.join(".bash_login"),
+            home.join(".zshenv"),
+            home.join(".config").join("fish").join("config.fish"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(&rc) {
+                for d in parse_shell_rc_path_dirs(&text, home) {
+                    push_dir(d);
+                }
+            }
+        }
+
+        // 5. Well-known user tool / package-manager bin directories.
+        for rel in [
+            ".local/bin",
+            "bin",
+            ".bin",
+            ".npm-global/bin",
+            ".npm/bin",
+            ".npm-packages/bin",
+            ".node_modules/bin",
+            "node_modules/.bin",
+            ".local/share/npm/bin",
+            ".config/npm/bin",
+            ".local/share/pnpm",
+            "Library/pnpm",
+            ".yarn/bin",
+            ".config/yarn/global/node_modules/.bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".nodenv/shims",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".mise/shims",
+            ".proto/shims",
+            ".n/bin",
+            ".cargo/bin",
+            "go/bin",
+            ".pyenv/shims",
+            "miniconda3/bin",
+            "anaconda3/bin",
+            "miniforge3/bin",
+            "mambaforge/bin",
+            ".nix-profile/bin",
+            ".local/share/flatpak/exports/bin",
+        ] {
+            push_dir(home.join(rel));
+        }
+
+        // 6. Python `uv` and `pipx` per-tool virtualenvs (e.g. `kimi-cli`).
+        for tools_root in [
+            home.join(".local").join("share").join("uv").join("tools"),
+            home.join(".local").join("pipx").join("venvs"),
+        ] {
+            if let Ok(rd) = std::fs::read_dir(&tools_root) {
+                for entry in rd.flatten() {
+                    push_dir(entry.path().join("bin"));
+                }
+            }
+        }
+    }
+
+    // 7. System / Homebrew / Linuxbrew / Snap / Flatpak / Nix directories.
+    for sys_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/home/linuxbrew/.linuxbrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/bin",
+        "/bin",
+        "/snap/bin",
+        "/var/lib/flatpak/exports/bin",
+        "/nix/var/nix/profiles/default/bin",
+    ] {
+        push_dir(PathBuf::from(sys_dir));
+    }
+
+    // 8. One-shot cached login-shell PATH.
+    if include_login_shell {
+        for d in login_shell_path_dirs() {
+            push_dir(d.clone());
+        }
+    }
+
+    out
+}
+
+/// Builds an enriched `PATH` for Unix CLI child processes so `#!/usr/bin/env node` and
+/// `#!/usr/bin/env python3` resolve cleanly even when LS Code was started from a GUI menu.
+#[cfg(not(windows))]
+fn enriched_unix_path_with(
+    extra_first: &[&Path],
+    base_path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    include_login_shell: bool,
+) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+    for &p in extra_first {
+        if p.is_dir() {
+            push(p.to_path_buf());
+        }
+    }
+    if let Some(cur) = base_path {
+        for p in std::env::split_paths(cur) {
+            push(p);
+        }
+    }
+    for p in unix_extra_bin_dirs_for(home, include_login_shell) {
+        push(p);
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+#[cfg(not(windows))]
+fn enriched_unix_path(extra_first: &[&Path]) -> Option<std::ffi::OsString> {
+    let base = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    enriched_unix_path_with(extra_first, base.as_deref(), home.as_deref(), true)
+}
+
+/// Discovers `codex` binaries bundled inside installed VS Code / Cursor / Antigravity / Windsurf /
+/// VSCodium (including Linux Flatpak & Snap installs) OpenAI ChatGPT/Codex extensions (`openai.chatgpt-*`).
 fn codex_ide_extension_candidates(home: &Path) -> Vec<PathBuf> {
-    let ext_roots = [
+    #[allow(unused_mut)]
+    let mut ext_roots = vec![
         home.join(".vscode").join("extensions"),
         home.join(".vscode-insiders").join("extensions"),
+        home.join(".vscode-oss").join("extensions"),
+        home.join(".vscodium").join("extensions"),
         home.join(".cursor").join("extensions"),
         home.join(".antigravity").join("extensions"),
         home.join(".windsurf").join("extensions"),
     ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        ext_roots.push(home.join(".vscode-server").join("extensions"));
+        ext_roots.push(home.join(".var").join("app").join("com.visualstudio.code").join("data").join("vscode").join("extensions"));
+        ext_roots.push(home.join(".var").join("app").join("com.vscodium.codium").join("data").join("codium").join("extensions"));
+        ext_roots.push(home.join("snap").join("code").join("current").join(".vscode").join("extensions"));
+        ext_roots.push(home.join("snap").join("codium").join("current").join(".vscode-oss").join("extensions"));
+    }
     let mut dirs: Vec<PathBuf> = Vec::new();
     for root in ext_roots {
         let Ok(rd) = std::fs::read_dir(&root) else { continue };
@@ -3245,25 +3989,51 @@ pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        match kind {
-            SubKind::Antigravity => candidates.push(PathBuf::from("/Applications/Antigravity.app")),
-            SubKind::Claude => candidates.push(PathBuf::from("/Applications/Claude.app")),
-            SubKind::Kimi => candidates.push(PathBuf::from("/Applications/Kimi.app")),
-            SubKind::Codex => {
-                candidates.push(PathBuf::from("/Applications/Codex.app"));
-                if let Some(h) = dirs::home_dir() {
-                    candidates.push(h.join("Applications").join("Codex.app"));
-                }
+        let home = dirs::home_dir();
+        let mut push_app = |bundle: &str| {
+            candidates.push(PathBuf::from("/Applications").join(bundle));
+            if let Some(ref h) = home {
+                candidates.push(h.join("Applications").join(bundle));
             }
+        };
+        match kind {
+            SubKind::Antigravity => push_app("Antigravity.app"),
+            SubKind::Claude => push_app("Claude.app"),
+            SubKind::Kimi => push_app("Kimi.app"),
+            SubKind::Codex => push_app("Codex.app"),
             _ => {}
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let home = dirs::home_dir();
         match kind {
             SubKind::Antigravity => {
                 candidates.push(PathBuf::from("/usr/bin/antigravity"));
+                candidates.push(PathBuf::from("/usr/share/antigravity/antigravity"));
                 candidates.push(PathBuf::from("/opt/Antigravity/antigravity"));
+                candidates.push(PathBuf::from("/opt/antigravity/antigravity"));
+                candidates.push(PathBuf::from("/snap/bin/antigravity"));
+                candidates.push(PathBuf::from("/usr/share/applications/antigravity.desktop"));
+                if let Some(ref h) = home {
+                    candidates.push(h.join(".local").join("share").join("applications").join("antigravity.desktop"));
+                }
+            }
+            SubKind::Claude => {
+                candidates.push(PathBuf::from("/usr/bin/claude-desktop"));
+                candidates.push(PathBuf::from("/opt/Claude/claude-desktop"));
+                candidates.push(PathBuf::from("/usr/share/applications/claude-desktop.desktop"));
+                if let Some(ref h) = home {
+                    candidates.push(h.join(".local").join("share").join("applications").join("claude-desktop.desktop"));
+                }
+            }
+            SubKind::Kimi => {
+                candidates.push(PathBuf::from("/usr/bin/kimi-desktop"));
+                candidates.push(PathBuf::from("/opt/Kimi/kimi"));
+            }
+            SubKind::Codex => {
+                candidates.push(PathBuf::from("/usr/bin/codex-desktop"));
+                candidates.push(PathBuf::from("/opt/Codex/codex-desktop"));
             }
             _ => {}
         }
@@ -3293,8 +4063,8 @@ pub fn find_binary(kind: SubKind, custom_path: Option<&str>) -> Option<PathBuf> 
         return None;
     }
     if let Some(p) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
+        let pb = expand_user_path(p);
+        if is_runnable_binary(&pb) {
             return Some(pb);
         }
     }
@@ -3309,19 +4079,19 @@ pub fn find_binary(kind: SubKind, custom_path: Option<&str>) -> Option<PathBuf> 
             }
         }
         let candidates = common_install_candidates(kind);
-        if let Some(complete) = candidates.iter().find(|c| c.is_file() && codex_has_code_mode_host(c)) {
+        if let Some(complete) = candidates.iter().find(|c| is_runnable_binary(c) && codex_has_code_mode_host(c)) {
             return Some(complete.clone());
         }
         if let Some(found) = in_path {
             return Some(found);
         }
-        return candidates.into_iter().find(|c| c.is_file());
+        return candidates.into_iter().find(|c| is_runnable_binary(c));
     }
     if let Some(found) = in_path {
         return Some(found);
     }
     for candidate in common_install_candidates(kind) {
-        if candidate.is_file() {
+        if is_runnable_binary(&candidate) {
             return Some(candidate);
         }
     }
@@ -3329,20 +4099,33 @@ pub fn find_binary(kind: SubKind, custom_path: Option<&str>) -> Option<PathBuf> 
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
     let exts: &[&str] = &[".exe", ".cmd", ".bat", ""];
     #[cfg(not(windows))]
     let exts: &[&str] = &[""];
 
-    for dir in std::env::split_paths(&path_var) {
-        for ext in exts {
-            let p = dir.join(format!("{name}{ext}"));
-            if p.is_file() {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for ext in exts {
+                let p = dir.join(format!("{name}{ext}"));
+                if is_runnable_binary(&p) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let home = dirs::home_dir();
+        for dir in unix_extra_bin_dirs_for(home.as_deref(), true) {
+            let p = dir.join(name);
+            if is_runnable_binary(&p) {
                 return Some(p);
             }
         }
     }
+
     None
 }
 
@@ -3378,24 +4161,30 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                     }
                     out.push(lp.join("Programs").join("Codex").join("resources").join("codex.exe"));
                     out.push(lp.join("Programs").join("OpenAI Codex").join("resources").join("codex.exe"));
-                    out.push(lp.join("pnpm").join("codex.cmd"));
-                    out.push(lp.join("pnpm").join("codex.exe"));
                 }
                 _ => {}
             }
             out.push(lp.join("Programs").join(name).join(format!("{name}.exe")));
+            out.push(lp.join("pnpm").join(format!("{name}.cmd")));
+            out.push(lp.join("pnpm").join(format!("{name}.exe")));
+        }
+        if let Ok(nvm_symlink) = std::env::var("NVM_SYMLINK") {
+            let ns = PathBuf::from(nvm_symlink);
+            out.push(ns.join(format!("{name}.cmd")));
+            out.push(ns.join(format!("{name}.exe")));
         }
         if let Some(home) = dirs::home_dir() {
             match kind {
+                SubKind::Claude => {
+                    out.push(home.join(".claude").join("local").join("claude.exe"));
+                    out.push(home.join(".claude").join("local").join("claude.cmd"));
+                }
                 SubKind::Kimi => {
                     out.push(home.join(".kimi-code").join("bin").join("kimi.exe"));
                     out.push(home.join(".kimi-code").join("bin").join("kimi.cmd"));
                 }
                 SubKind::Codex => {
                     out.push(home.join(".codex").join("bin").join("codex.exe"));
-                    out.push(home.join(".cargo").join("bin").join("codex.exe"));
-                    out.push(home.join("scoop").join("shims").join("codex.exe"));
-                    out.push(home.join(".volta").join("bin").join("codex.exe"));
                     out.extend(codex_ide_extension_candidates(&home));
                 }
                 SubKind::Copilot => {
@@ -3409,6 +4198,9 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
             out.push(home.join(".local").join("bin").join(format!("{name}.exe")));
             out.push(home.join(".local").join("bin").join(format!("{name}.cmd")));
             out.push(home.join(".bun").join("bin").join(format!("{name}.exe")));
+            out.push(home.join(".volta").join("bin").join(format!("{name}.exe")));
+            out.push(home.join(".cargo").join("bin").join(format!("{name}.exe")));
+            out.push(home.join("scoop").join("shims").join(format!("{name}.exe")));
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
             let npm = PathBuf::from(appdata).join("npm");
@@ -3421,14 +4213,43 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        if let Some(home) = dirs::home_dir() {
+        let home = dirs::home_dir();
+        if let Some(ref home) = home {
             match kind {
-                SubKind::Kimi => out.push(home.join(".kimi-code").join("bin").join("kimi")),
-                SubKind::Antigravity => {
-                    out.push(home.join(".local").join("share").join("agy").join("bin").join("agy"));
-                    out.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/agy"));
+                SubKind::Claude => {
+                    out.push(home.join(".claude").join("local").join("claude"));
+                    out.push(home.join(".claude").join("local").join("bin").join("claude"));
+                    out.push(home.join(".claude").join("local").join("node_modules").join(".bin").join("claude"));
+                    out.extend(collect_claude_native_versions(home));
                 }
-                SubKind::OpenCode => out.push(home.join(".opencode").join("bin").join("opencode")),
+                SubKind::Kimi => {
+                    out.push(home.join(".kimi-code").join("bin").join("kimi"));
+                    out.push(home.join(".kimi").join("bin").join("kimi"));
+                    out.push(home.join(".local").join("share").join("uv").join("tools").join("kimi-cli").join("bin").join("kimi"));
+                    out.push(home.join(".local").join("pipx").join("venvs").join("kimi-cli").join("bin").join("kimi"));
+                }
+                SubKind::Antigravity => {
+                    out.push(home.join(".antigravity").join("bin").join("agy"));
+                    out.push(home.join(".local").join("share").join("agy").join("bin").join("agy"));
+                    out.push(home.join(".gemini").join("antigravity-cli").join("bin").join("agy"));
+                    out.push(home.join(".gemini").join("antigravity").join("bin").join("agy"));
+                    out.push(PathBuf::from("/usr/share/antigravity/bin/agy"));
+                    out.push(PathBuf::from("/usr/share/antigravity/resources/app/bin/agy"));
+                    out.push(PathBuf::from("/opt/Antigravity/bin/agy"));
+                    out.push(PathBuf::from("/opt/antigravity/bin/agy"));
+                    #[cfg(target_os = "macos")]
+                    {
+                        out.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"));
+                        out.push(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/agy"));
+                        out.push(home.join("Applications").join("Antigravity.app").join("Contents").join("Resources").join("app").join("bin").join("agy"));
+                        out.push(home.join("Applications").join("Antigravity.app").join("Contents").join("Resources").join("bin").join("agy"));
+                    }
+                }
+                SubKind::OpenCode => {
+                    out.push(home.join(".opencode").join("bin").join("opencode"));
+                    out.push(home.join(".local").join("share").join("opencode").join("bin").join("opencode"));
+                    out.push(home.join(".config").join("opencode").join("bin").join("opencode"));
+                }
                 SubKind::Codex => {
                     out.push(home.join(".codex").join("bin").join("codex"));
                     out.push(home.join(".cargo").join("bin").join("codex"));
@@ -3437,16 +4258,21 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                         out.push(PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"));
                         out.push(home.join("Applications").join("Codex.app").join("Contents").join("Resources").join("codex"));
                     }
-                    out.extend(codex_ide_extension_candidates(&home));
+                    out.extend(codex_ide_extension_candidates(home));
                 }
-                _ => {}
+                SubKind::Gemini => {
+                    out.push(home.join(".gemini").join("bin").join("gemini"));
+                }
+                SubKind::Copilot => {
+                    out.push(home.join(".copilot").join("bin").join("copilot"));
+                    out.push(home.join(".local").join("share").join("copilot").join("bin").join("copilot"));
+                }
+                SubKind::Zai => {}
             }
-            out.push(home.join(".local").join("bin").join(name));
-            out.push(home.join(".npm-global").join("bin").join(name));
-            out.push(home.join(".bun").join("bin").join(name));
         }
-        out.push(PathBuf::from("/opt/homebrew/bin").join(name));
-        out.push(PathBuf::from("/usr/local/bin").join(name));
+        for dir in unix_extra_bin_dirs_for(home.as_deref(), true) {
+            out.push(dir.join(name));
+        }
     }
     out
 }
@@ -3519,6 +4345,19 @@ fn build_cli_command(binary: &Path, args: &[String]) -> Command {
             c.args(args);
             c
         };
+        if let Some(parent) = binary.parent().filter(|p| p.is_dir()) {
+            let mut paths = vec![parent.to_path_buf()];
+            if let Some(cur) = std::env::var_os("PATH") {
+                for p in std::env::split_paths(&cur) {
+                    if p != parent {
+                        paths.push(p);
+                    }
+                }
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.env("DISABLE_AUTOUPDATER", "1").env("NO_UPDATE_NOTIFIER", "1");
         cmd.kill_on_drop(true);
@@ -3528,6 +4367,10 @@ fn build_cli_command(binary: &Path, args: &[String]) -> Command {
     {
         let mut cmd = Command::new(binary);
         cmd.args(args);
+        let extra: Vec<&Path> = binary.parent().into_iter().collect();
+        if let Some(enriched) = enriched_unix_path(&extra) {
+            cmd.env("PATH", enriched);
+        }
         cmd.env("DISABLE_AUTOUPDATER", "1").env("NO_UPDATE_NOTIFIER", "1");
         cmd.kill_on_drop(true);
         cmd
@@ -4003,7 +4846,11 @@ pub fn launch_login(id: &str) -> Result<String, String> {
     {
         let bin_str = bin.display().to_string().replace('"', "\\\"");
         let args_str = if login_args.is_empty() { String::new() } else { format!(" {}", login_args.join(" ")) };
-        let script = format!("tell application \"Terminal\" to do script \"\\\"{bin_str}\\\"{args_str}\"");
+        let path_prefix = bin
+            .parent()
+            .map(|p| format!("export PATH=\\\"{}:$PATH\\\"; ", p.display().to_string().replace('"', "\\\"")))
+            .unwrap_or_default();
+        let script = format!("tell application \"Terminal\" to do script \"{path_prefix}\\\"{bin_str}\\\"{args_str}\"");
         std::process::Command::new("osascript")
             .args(["-e", &script])
             .spawn()
@@ -4018,14 +4865,26 @@ pub fn launch_login(id: &str) -> Result<String, String> {
             cmd_str.push(' ');
             cmd_str.push_str(a);
         }
+        let extra: Vec<&Path> = bin.parent().into_iter().collect();
+        let enriched = enriched_unix_path(&extra);
         let terms: &[(&str, &[&str])] = &[
             ("x-terminal-emulator", &["-e", "sh", "-c"]),
             ("gnome-terminal", &["--", "sh", "-c"]),
+            ("kgx", &["--", "sh", "-c"]),
+            ("ptyxis", &["--", "sh", "-c"]),
+            ("xfce4-terminal", &["-x", "sh", "-c"]),
             ("konsole", &["-e", "sh", "-c"]),
+            ("tilix", &["-e", "sh", "-c"]),
+            ("alacritty", &["-e", "sh", "-c"]),
+            ("kitty", &["sh", "-c"]),
+            ("wezterm", &["start", "--", "sh", "-c"]),
             ("xterm", &["-e", "sh", "-c"]),
         ];
         for (term, prefix) in terms {
             let mut c = std::process::Command::new(term);
+            if let Some(ref p) = enriched {
+                c.env("PATH", p);
+            }
             c.args(*prefix).arg(format!("{cmd_str}; exec sh"));
             if c.spawn().is_ok() {
                 return Ok(format!("Opened {} sign-in in a terminal. Complete sign-in there, then click Scan now.", kind.name()));
@@ -4619,12 +5478,32 @@ where
                 .env(crate::sub_bridge::ENV_LSCODE_BIN, &br.lscode_bin);
             if let Some(bin_dir) = Path::new(&br.lscode_bin).parent() {
                 if bin_dir.is_dir() {
-                    let mut paths = vec![bin_dir.to_path_buf()];
-                    if let Some(cur) = std::env::var_os("PATH") {
-                        paths.extend(std::env::split_paths(&cur));
+                    #[cfg(not(windows))]
+                    {
+                        let mut extra: Vec<&Path> = vec![bin_dir];
+                        if let Some(parent) = binary.parent() {
+                            extra.push(parent);
+                        }
+                        if let Some(enriched) = enriched_unix_path(&extra) {
+                            cmd.env("PATH", enriched);
+                        }
                     }
-                    if let Ok(joined) = std::env::join_paths(paths) {
-                        cmd.env("PATH", joined);
+                    #[cfg(windows)]
+                    {
+                        let mut paths = vec![bin_dir.to_path_buf()];
+                        if let Some(parent) = binary.parent().filter(|p| p.is_dir() && *p != bin_dir) {
+                            paths.push(parent.to_path_buf());
+                        }
+                        if let Some(cur) = std::env::var_os("PATH") {
+                            for p in std::env::split_paths(&cur) {
+                                if !paths.iter().any(|existing| existing == &p) {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                        if let Ok(joined) = std::env::join_paths(paths) {
+                            cmd.env("PATH", joined);
+                        }
                     }
                 }
             }
@@ -6306,5 +7185,132 @@ mod tests {
         let mut aevs = Vec::new();
         agy.feed_line(r#"{"event":"step_update","step_update":{"conversation_id":"conv_99","step_type":"agent_response","text_delta":"hi"}}"#, |e| aevs.push(e));
         assert!(aevs.iter().any(|e| matches!(e, SubEvent::SessionId(s) if s == "conv_99")), "{aevs:?}");
+    }
+
+    #[test]
+    fn parses_unix_npmrc_and_shell_rc_paths_past_ubuntu_zorin_guard() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            parse_npmrc_prefix("# comment\nprefix = ~/.npm-global\n", home),
+            Some(PathBuf::from("/home/alice/.npm-global"))
+        );
+        assert_eq!(
+            parse_npmrc_prefix("registry=https://registry.npmjs.org/\nprefix=\"$HOME/.npm-packages\"\n", home),
+            Some(PathBuf::from("/home/alice/.npm-packages"))
+        );
+
+        // Realistic Ubuntu / Zorin OS ~/.bashrc with non-interactive early return + pnpm + bun + custom CLI dirs.
+        let bashrc = r#"
+case $- in
+    *i*) ;;
+      *) return;;
+esac
+export BUN_INSTALL="$HOME/.bun"
+export PATH="$BUN_INSTALL/bin:$PATH"
+# pnpm
+export PNPM_HOME="/home/alice/.local/share/pnpm"
+case ":$PATH:" in
+  *":$PNPM_HOME:"*) ;;
+  *) export PATH="$PNPM_HOME:$PATH" ;;
+esac
+[ -d "$HOME/custom-cli/bin" ] && export PATH="$HOME/custom-cli/bin:$PATH"
+fish_add_path -g ~/.local/bin /opt/tools/bin
+set -gx PATH /home/alice/fish-bin $PATH
+"#;
+        let dirs = parse_shell_rc_path_dirs(bashrc, home);
+        assert!(dirs.contains(&PathBuf::from("/home/alice/.bun/bin")), "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/home/alice/.local/share/pnpm")), "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/home/alice/custom-cli/bin")), "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/home/alice/.local/bin")), "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/opt/tools/bin")), "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/home/alice/fish-bin")), "{dirs:?}");
+
+        assert_eq!(
+            extract_marker_payload("Welcome to Zorin!\n__LSCODE_PATH__/usr/bin:/home/alice/.local/bin__LSCODE_PATH__\n", "__LSCODE_PATH__"),
+            Some("/usr/bin:/home/alice/.local/bin")
+        );
+    }
+
+    #[test]
+    fn collects_nvm_and_fnm_dirs_honoring_default_alias_and_numeric_semver() {
+        let tmp = std::env::temp_dir().join(format!("lscode-nvm-test-{}", uuid::Uuid::new_v4().simple()));
+        let v9 = tmp.join(".nvm/versions/node/v9.11.2/bin");
+        let v20 = tmp.join(".nvm/versions/node/v20.18.0/bin");
+        let v22_9 = tmp.join(".nvm/versions/node/v22.9.0/bin");
+        let v22_14 = tmp.join(".nvm/versions/node/v22.14.0/bin");
+        let fnm_22 = tmp.join(".local/share/fnm/node-versions/v22.12.0/installation/bin");
+        for d in [&v9, &v20, &v22_9, &v22_14, &fnm_22] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::create_dir_all(tmp.join(".nvm/alias")).unwrap();
+        // Default alias points to `20`, so v20.18.0 must rank FIRST, followed by v22.14.0 > v22.9.0 > v9.11.2.
+        std::fs::write(tmp.join(".nvm/alias/default"), "20\n").unwrap();
+
+        let dirs = collect_nvm_and_fnm_bin_dirs(&tmp, None, None);
+        assert_eq!(dirs[0], v20, "default nvm alias must come first: {dirs:?}");
+        assert_eq!(dirs[1], v22_14, "v22.14.0 must beat v22.9.0 numerically: {dirs:?}");
+        assert_eq!(dirs[2], v22_9, "{dirs:?}");
+        assert_eq!(dirs[3], v9, "v9.11.2 must rank last: {dirs:?}");
+        assert!(dirs.contains(&fnm_22), "fnm version bin must be discovered: {dirs:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_gui_bare_path_discovers_nvm_cli_and_runs_env_node_shebang() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("lscode-unix-sub-{}", uuid::Uuid::new_v4().simple()));
+        let nvm_bin = tmp.join(".nvm/versions/node/v22.14.0/bin");
+        let rc_bin = tmp.join("my-custom-tools/bin");
+        let claude_ver_dir = tmp.join(".local/share/claude/versions");
+        std::fs::create_dir_all(&nvm_bin).unwrap();
+        std::fs::create_dir_all(&rc_bin).unwrap();
+        std::fs::create_dir_all(&claude_ver_dir).unwrap();
+        std::fs::create_dir_all(tmp.join(".nvm/alias")).unwrap();
+        std::fs::write(tmp.join(".nvm/alias/default"), "22\n").unwrap();
+        std::fs::write(
+            tmp.join(".bashrc"),
+            "case $- in\n  *i*) ;;\n    *) return;;\nesac\nexport PATH=\"$HOME/my-custom-tools/bin:$PATH\"\n",
+        )
+        .unwrap();
+
+        // Fake `node` executable inside NVM bin, plus a `codex` CLI script that invokes `#!/usr/bin/env node`!
+        let fake_node = nvm_bin.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\necho \"codex-via-nvm-node-ok\"\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_codex = nvm_bin.join("codex");
+        std::fs::write(&fake_codex, "#!/usr/bin/env node\nconsole.log('hi');\n").unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Non-executable stray file must NOT be matched as a runnable binary.
+        let non_exec = rc_bin.join("claude");
+        std::fs::write(&non_exec, "not executable readme").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_runnable_binary(&non_exec));
+
+        // Executable Claude native version binary IS matched.
+        let claude_v2 = claude_ver_dir.join("2.1.50");
+        std::fs::write(&claude_v2, "#!/bin/sh\necho 2.1.50\n").unwrap();
+        std::fs::set_permissions(&claude_v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(collect_claude_native_versions(&tmp), vec![claude_v2]);
+
+        // Simulate Zorin OS / GNOME GUI menu launch with bare PATH=/usr/bin:/bin (no nvm, no custom dirs).
+        let bare = std::ffi::OsStr::new("/usr/bin:/bin");
+        let extra_dirs = unix_extra_bin_dirs_for(Some(&tmp), false);
+        assert!(extra_dirs.contains(&nvm_bin), "NVM bin dir must be found: {extra_dirs:?}");
+        assert!(extra_dirs.contains(&rc_bin), "bashrc PATH dir must be found past non-interactive guard: {extra_dirs:?}");
+
+        let enriched = enriched_unix_path_with(&[nvm_bin.as_path()], Some(bare), Some(&tmp), false).unwrap();
+        let out = std::process::Command::new(&fake_codex)
+            .env("PATH", &enriched)
+            .output()
+            .expect("codex script using #!/usr/bin/env node should execute under enriched GUI PATH");
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "codex-via-nvm-node-ok");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

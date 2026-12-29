@@ -1632,10 +1632,18 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
             if let Some(code) = restarted.take() {
                 page.send(json!({ "t": "recovered", "code": code }));
             }
-            // Background release & daemon status check (non-blocking): informs both Store and direct
-            // installs of newer releases, staged updates, and exact tasks holding an older daemon.
+            // Background release, daemon status & startup subscription refresh (non-blocking):
+            // informs Store/direct installs of newer releases AND pushes newly detected subscriptions
+            // into the model picker right after first boot or upgrade without needing a restart.
             {
                 let page_bg = page.clone();
+                let handle_bg = live.handle.clone();
+                let boot_sub_ids: Vec<String> = startup
+                    .models
+                    .iter()
+                    .filter(|m| crate::subscriptions::is_subscription_id(&m.id))
+                    .map(|m| m.id.clone())
+                    .collect();
                 let remote_latest = startup.remote.latest_version.clone();
                 let cur_sess = live.session.clone();
                 let should_prompt_old = live.kept.as_ref().is_some_and(|k| !k.by_itself) && !told_old_service;
@@ -1660,6 +1668,13 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                         "current_session": cur_sess,
                         "open_modal": should_prompt_old,
                     }));
+                    crate::subscriptions::wait_background_warm(Duration::from_secs(12)).await;
+                    let mut now_subs = Vec::new();
+                    crate::subscriptions::extend(&mut now_subs);
+                    let now_sub_ids: Vec<String> = now_subs.into_iter().map(|m| m.id).collect();
+                    if now_sub_ids != boot_sub_ids {
+                        handle_bg.send(Command::ReloadProviders);
+                    }
                 });
             }
             // Which saved conversation is on screen, for opening it again after the service moved.
@@ -3225,9 +3240,15 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                     }
                                     // Follow up immediately with a fresh CLI probe so newly installed or signed-in CLIs auto-connect live.
                                     if is_subs {
-                                        let before: Vec<(String, bool)> = crate::subscriptions::cached().into_iter().map(|s| (s.id, s.enabled)).collect();
+                                        let before: Vec<(String, bool, usize)> = crate::subscriptions::cached()
+                                            .into_iter()
+                                            .map(|s| (s.id, s.enabled, s.models.len()))
+                                            .collect();
                                         let after_list = crate::subscriptions::detect_all().await;
-                                        let after: Vec<(String, bool)> = after_list.into_iter().map(|s| (s.id, s.enabled)).collect();
+                                        let after: Vec<(String, bool, usize)> = after_list
+                                            .into_iter()
+                                            .map(|s| (s.id, s.enabled, s.models.len()))
+                                            .collect();
                                         page_c.send(json!({ "t": "data", "what": "subscriptions", "data": crate::subscriptions::view() }));
                                         if before != after {
                                             handle_c.send(Command::ReloadProviders);
@@ -3745,7 +3766,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                             } else if installed > 0 {
                                                 format!("Found {installed} installed CLI{} — click Sign in to connect.", if installed == 1 { "" } else { "s" })
                                             } else {
-                                                "No Claude Code, Gemini CLI, or Antigravity CLI detected yet.".to_string()
+                                                "No supported subscription CLIs detected yet.".to_string()
                                             };
                                             page.send(json!({ "t": "data", "what": "subscriptions", "ok": true, "data": crate::subscriptions::view() }));
                                             page.send(json!({ "t": "toast", "text": msg, "ms": 4500 }));
@@ -3819,7 +3840,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                         tokio::spawn(async move {
                                             if let Ok(Some(file)) = tokio::task::spawn_blocking(move || {
                                                 rfd::FileDialog::new()
-                                                    .set_title("Locate CLI executable (claude, gemini, or agy)")
+                                                    .set_title("Locate subscription CLI executable")
                                                     .set_directory(start)
                                                     .pick_file()
                                             })
