@@ -1057,10 +1057,14 @@
     }
   }
 
+  // Cross-platform host->overlay message bridge (macOS WKWebView & Linux WebKitGTK use evaluate_script).
+  window.__lsVoiceRecv = function (raw) {
+    const data = typeof raw === "string" ? (() => { try { return JSON.parse(raw); } catch { return null; } })() : raw;
+    onHostMessage(data);
+  };
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (ev) => {
-      const data = typeof ev.data === "string" ? (() => { try { return JSON.parse(ev.data); } catch { return null; } })() : ev.data;
-      onHostMessage(data);
+      window.__lsVoiceRecv(ev.data);
     });
   }
 

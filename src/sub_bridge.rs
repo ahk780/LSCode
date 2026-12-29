@@ -636,6 +636,7 @@ pub fn build_subscription_context(inp: &SubscriptionContextInput<'_>) -> String 
         out.push_str("2. Extract every explicit requirement and edge case before implementing.\n");
         out.push_str("3. Make minimal, idiomatic edits matching existing conventions.\n");
         out.push_str("4. Verify with real build and executable tests after editing — never claim done while checks fail.\n");
+        out.push_str("5. When wrapping copyable Markdown or text that contains triple-backtick code blocks inside a fenced block, always use a longer outer fence (such as four backticks ```` ````markdown ```` or tildes `~~~~markdown`) than any inner fence so the outer code block never breaks.\n");
         if inp.short_replies {
             out.push_str("\n## Reply Style\nShort replies mode is ON: complete the work thoroughly, then keep your final response as brief and scannable as possible (1-4 short lines or tight bullets).\n");
         }

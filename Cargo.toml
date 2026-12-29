@@ -1,6 +1,6 @@
 [package]
 name = "lscode"
-version = "0.60.0"
+version = "0.61.0"
 edition = "2024"
 description = "LS Code: an open-source AI coding agent for your desktop window and terminal, written in Rust"
 license = "Apache-2.0"
@@ -11,6 +11,10 @@ keywords = ["ai", "coding-agent", "llm", "tui", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
 publish = false
 default-run = "lscode"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tao", "dep:wry", "dep:rfd", "dep:muda", "dep:webview2-com", "dep:windows-core"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -45,6 +49,11 @@ tokio-postgres-rustls = "0.14.0"
 webpki-roots = "1"
 mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls-ring"] }
 jsonschema = { version = "0.55.1", default-features = false }
+# Cross-platform native Desktop Window (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux).
+# Headless Linux server/musl builds disable this via `--no-default-features` for zero GUI deps.
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"], optional = true }
+tao = { version = "0.37.3", optional = true }
+wry = { version = "0.57.3", optional = true }
 
 [dev-dependencies]
 # Exercise day-long collaboration schedules without delaying the test suite.
@@ -60,12 +69,13 @@ winresource = "0.1"
 
 [target."cfg(windows)".dependencies]
 clipboard-win = "5.4.3"
-rfd = { version = "0.18.0", default-features = false }
-tao = "0.37.3"
-wry = "0.57.3"
 # The same versions wry itself is built with: the window listens for the page's process ending.
-webview2-com = "0.39.1"
-windows-core = "0.62"
+webview2-com = { version = "0.39.1", optional = true }
+windows-core = { version = "0.62", optional = true }
+
+[target."cfg(target_os = \"macos\")".dependencies]
+# Native macOS application & Edit menu bar so Cmd+C/V/X/A/Z/Q work inside WKWebView.
+muda = { version = "0.22.2", default-features = false, optional = true }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"

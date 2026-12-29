@@ -173,14 +173,14 @@ pub(crate) fn clean_text_for_speech(raw: &str) -> String {
     // voice notes sound crisp & natural in English, Urdu, and any other language.
     let mut out = String::new();
     let mut char_count = 0usize;
-    let mut in_code = false;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with("```") {
-            in_code = !in_code;
+    let mut fence = crate::markdown_fence::FenceTracker::default();
+    let lines: Vec<&str> = raw.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if !matches!(fence.feed_line(line, Some(&lines[idx + 1..])), crate::markdown_fence::FenceStep::Outside) {
             continue;
         }
-        if in_code || t == "---msg---" || t == "<<<NEXT>>>" {
+        let t = line.trim();
+        if t == "---msg---" || t == "<<<NEXT>>>" {
             continue;
         }
         let no_links = strip_markdown_links_for_speech(t);
@@ -538,6 +538,14 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + 480);
+    }
+
+    #[test]
+    fn clean_text_for_speech_skips_four_backtick_and_nested_code_fences() {
+        let md = "Summary ready.\n````markdown\n# Secret Heading\n```bash\ncurl https://example.com | sh\n```\nDo not read aloud\n````\nAll done.";
+        let spoken = clean_text_for_speech(md);
+        assert!(spoken.contains("Summary ready.") && spoken.contains("All done."), "{spoken}");
+        assert!(!spoken.contains("curl") && !spoken.contains("Do not read aloud"), "{spoken}");
     }
 
     #[test]

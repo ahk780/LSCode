@@ -144,19 +144,44 @@ function layoutSettings() {
 function showSettingsPage(key) {
   if (typeof closeFloatingModelPicker === "function") closeFloatingModelPicker(false);
   S.settingsPage = key;
-  const part = document.querySelector(`#settings-body details.part[data-part="${key}"]`);
-  // A section that is fetched when opened is opened here, which is what fetches it.
-  if (part && !part.open) { part.open = true; part.dispatchEvent(new Event("toggle")); }
+  for (const d of document.querySelectorAll("#settings-body details.part")) {
+    const want = d.dataset.part === key;
+    if (want) {
+      if (S.open) S.open.add(key);
+      if (!d.open) {
+        d._knownOpen = true;
+        d.open = true;
+        if (typeof d._onOpen === "function") d._onOpen();
+      }
+    } else {
+      if (d.open) {
+        d._knownOpen = false;
+        d.open = false;
+      }
+      if (S.open) S.open.delete(d.dataset.part);
+    }
+  }
   layoutSettings();
   $("settings-body").scrollTop = 0;
 }
 const moreSettingsLook = window.moreSettings;
 window.moreSettings = function (body) {
   moreSettingsLook(body);
-  // A section opened by other means (a link, a test) becomes the one shown.
+  // A section opened directly by other means (a link, a test) becomes the active page without
+  // letting previously visited <details> sections hijack S.settingsPage on redraw.
   for (const d of body.querySelectorAll("details.part")) {
-    d.addEventListener("toggle", () => { if (d.open && S.settingsPage !== d.dataset.part) { S.settingsPage = d.dataset.part; layoutSettings(); } });
-    if (d.dataset.part === S.settingsPage && !d.open) { d.open = true; d.dispatchEvent(new Event("toggle")); }
+    d._onUserOpen = () => {
+      if (S.settingsPage !== d.dataset.part) {
+        S.settingsPage = d.dataset.part;
+        for (const other of body.querySelectorAll("details.part")) {
+          if (other !== d) {
+            if (other.open) { other._knownOpen = false; other.open = false; }
+            if (S.open) S.open.delete(other.dataset.part);
+          }
+        }
+        layoutSettings();
+      }
+    };
   }
   layoutSettings();
 };
@@ -188,9 +213,86 @@ function hlRegex(lang) {
   re.lastIndex = 0;
   return re;
 }
+const PLAIN_LANGS = new Set(["", "text", "txt", "plain", "plaintext", "raw", "csv", "tsv", "log", "output", "console"]);
+const MD_HL_LANGS = new Set(["markdown", "md", "mdx", "rmd", "mkd"]);
+function highlightMarkdownInline(raw) {
+  let out = "", i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "`") {
+      let run = 0;
+      while (i + run < raw.length && raw[i + run] === "`") run++;
+      let j = i + run, found = -1;
+      while (j < raw.length) {
+        if (raw[j] === "`") {
+          let cr = 0;
+          while (j + cr < raw.length && raw[j + cr] === "`") cr++;
+          if (cr === run) { found = j; break; }
+          j += cr;
+        } else j++;
+      }
+      if (found >= 0) {
+        out += `<span class="tok-s">${esc(raw.slice(i, found + run))}</span>`;
+        i = found + run;
+        continue;
+      }
+      out += esc(raw.slice(i, i + run));
+      i += run;
+      continue;
+    }
+    if (raw[i] === "*" && raw[i + 1] === "*") {
+      const end = raw.indexOf("**", i + 2);
+      if (end > i + 2) {
+        out += `<span class="tok-t">${esc(raw.slice(i, end + 2))}</span>`;
+        i = end + 2;
+        continue;
+      }
+    }
+    if (raw[i] === "[") {
+      const cb = raw.indexOf("]", i + 1);
+      if (cb > i + 1 && raw[cb + 1] === "(") {
+        const cp = raw.indexOf(")", cb + 2);
+        if (cp > cb + 2) {
+          out += `<span class="tok-f">${esc(raw.slice(i, cb + 1))}</span><span class="tok-s">${esc(raw.slice(cb + 1, cp + 1))}</span>`;
+          i = cp + 1;
+          continue;
+        }
+      }
+    }
+    out += esc(raw[i++]);
+  }
+  return out;
+}
+function highlightMarkdownSource(raw) {
+  const lines = raw.split("\n");
+  let innerCh = "", innerLen = 0;
+  return lines.map((line) => {
+    const trimmed = line.replace(/^ {0,3}/, "");
+    if (innerLen) {
+      const m = trimmed.match(/^(`{3,}|~{3,})[ \t]*$/);
+      if (m && m[1][0] === innerCh && m[1].length >= innerLen) {
+        innerCh = ""; innerLen = 0;
+        return `<span class="tok-c">${esc(line)}</span>`;
+      }
+      return `<span class="tok-s">${esc(line)}</span>`;
+    }
+    const open = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+      innerCh = open[1][0]; innerLen = open[1].length;
+      return `<span class="tok-c">${esc(line)}</span>`;
+    }
+    if (/^#{1,6}[ \t]+/.test(trimmed)) return `<span class="tok-k">${esc(line)}</span>`;
+    if (/^(?:(-[ \t]*){3,}|(\*[ \t]*){3,}|(_[ \t]*){3,})$/.test(trimmed)) return `<span class="tok-c">${esc(line)}</span>`;
+    if (/^>/.test(trimmed)) return `<span class="tok-c">${esc(line)}</span>`;
+    if (/^\|[\s:|-]+\|[ \t]*$/.test(trimmed)) return `<span class="tok-c">${esc(line)}</span>`;
+    const li = line.match(/^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)(.*)$/);
+    if (li) return `<span class="tok-k">${esc(li[1])}</span>${highlightMarkdownInline(li[2])}`;
+    return highlightMarkdownInline(line);
+  }).join("\n");
+}
 window.highlight = function (raw, lang) {
   lang = String(lang || "").toLowerCase();
-  if (!lang || lang === "text" || lang === "txt" || lang === "plain") return esc(raw);
+  if (PLAIN_LANGS.has(lang)) return esc(raw);
+  if (MD_HL_LANGS.has(lang)) return highlightMarkdownSource(raw);
   if (lang === "diff" || lang === "patch") {
     // Read line by line with hunk state (readDiff, app.js): inside a hunk a removed "-- note" is a removal, not a heading.
     return readDiff(raw).map(({ line: l, kind }) => (kind === "file" || kind === "hunk" ? `<span class="tok-k">${esc(l)}</span>` : kind === "add" ? `<span class="tok-add">${esc(l)}</span>` : kind === "del" ? `<span class="tok-del">${esc(l)}</span>` : esc(l))).join("\n");

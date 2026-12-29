@@ -58,7 +58,10 @@ window.moreSettings = function (body) {
   if (moreSettingsTheme) moreSettingsTheme(body);
   const r = el("div", "row");
   const d = el("div");
-  d.append(el("div", "n", "Appearance"), el("div", "d", "Light, dark, or the same as Windows."));
+  const plat = window.__LS_PLATFORM || "windows";
+  const osName = plat === "macos" ? "macOS" : plat === "linux" ? "system" : "Windows";
+  const matchLabel = plat === "macos" ? "Match macOS" : plat === "linux" ? "Match System" : "Match Windows";
+  d.append(el("div", "n", "Appearance"), el("div", "d", `Light, dark, or the same as ${osName}.`));
   const pick = el("div", "theme-pick");
   pick.setAttribute("role", "radiogroup");
   pick.setAttribute("aria-label", "Appearance");
@@ -75,7 +78,7 @@ window.moreSettings = function (body) {
       if (on && focus) other.focus();
     }
   };
-  for (const [value, label] of [["light", "Light"], ["dark", "Dark"], ["system", "Match Windows"]]) {
+  for (const [value, label] of [["light", "Light"], ["dark", "Dark"], ["system", matchLabel]]) {
     const b = el("button", "", label);
     b.type = "button";
     b.setAttribute("role", "radio");
@@ -100,29 +103,41 @@ window.moreSettings = function (body) {
 };
 
 // ---------- Voice typing ----------
-// Placed inside the unified "+" tools menu beside Attach files. It starts Windows' own voice
-// typing in the message box: what is said appears there as text, to read over and send like anything typed.
+// Placed inside the unified "+" tools menu beside Attach files. On Windows it starts Windows'
+// built-in voice typing (Win+H); on macOS it guides users to macOS Dictation (Fn×2); on Linux
+// users use LS Voice in the top bar directly.
 (() => {
+  const plat = window.__LS_PLATFORM || "windows";
+  if (plat === "linux") return;
+  const isMac = plat === "macos";
   const start = () => {
     // Never behind Settings, a dialog, the command list, the sign-in card or the file viewer: the words would go where nobody is looking.
     if (!$("modal").hidden || !$("settings").hidden || !palette.hidden || !$("signin").hidden || ($("media-lightbox") && !$("media-lightbox").hidden)) return;
     closeMenus();
     $("input").focus();
     post({ t: "dictate" });
-    // Said once: where to look, and what to do when Windows shows nothing.
+    // Said once: where to look, and what to do when the OS shows nothing.
     if (!stored("dictateTold", false)) {
       store("dictateTold", true);
-      toast("Windows voice typing opens near the top of the screen: speak, and your words appear in the message box. If nothing opens, switch it on in Windows Settings > Time & language > Speech, or press the Windows key and H yourself.", 14000);
+      if (isMac) {
+        toast("macOS Dictation: choose Edit → Start Dictation in the menu bar or press the Dictation (Fn) key twice — or click Voice in the top bar.", 12000);
+      } else {
+        toast("Windows voice typing opens near the top of the screen: speak, and your words appear in the message box. If nothing opens, switch it on in Windows Settings > Time & language > Speech, or press the Windows key and H yourself.", 14000);
+      }
     }
   };
   let mic;
+  const tag = isMac ? "Fn×2" : "Win+H";
+  const title = isMac
+    ? "Dictate: speak instead of typing (macOS Dictation via Edit → Start Dictation or Fn twice)"
+    : "Dictate: speak instead of typing (Windows voice typing, also Windows key + H)";
   if (typeof window.registerComposerTool === "function") {
     mic = window.registerComposerTool("input", {
       id: "dictate",
       label: "Voice typing",
-      desc: "Dictate · Win+H",
-      tag: "Win+H",
-      title: "Dictate: speak instead of typing (Windows voice typing, also Windows key + H)",
+      desc: `Dictate · ${tag}`,
+      tag,
+      title,
       iconSvg: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.8" y="1.8" width="4.4" height="7.4" rx="2.2"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2"/></svg>',
     });
   }
@@ -131,7 +146,7 @@ window.moreSettings = function (body) {
     mic.id = "dictate";
     mic.type = "button";
     mic.setAttribute("aria-label", "Dictate");
-    mic.title = "Dictate: speak instead of typing (Windows voice typing, also Windows key + H)";
+    mic.title = title;
     mic.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.8" y="1.8" width="4.4" height="7.4" rx="2.2"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2"/></svg>';
     const clip = $("attach");
     if (clip && clip.parentNode) clip.parentNode.insertBefore(mic, clip.nextSibling);

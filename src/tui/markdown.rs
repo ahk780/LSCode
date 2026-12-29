@@ -206,10 +206,10 @@ fn parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)
     Some((label, target.trim().to_string(), close_paren + 1))
 }
 
-/// `**bold**`, `` `code` ``, `*italic*`, and Markdown links inside one line of text.
+/// `**bold**`, `` `code` `` (including multi-backtick spans), `*italic*`, `_italic_`, `~~strike~~`, and Markdown links inside one line of text.
 fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     // Fast path for lines with no inline Markdown delimiters (~80% of lines).
-    if !text.contains(['`', '*', '[']) {
+    if !text.contains(['`', '*', '_', '~', '[']) {
         return if text.is_empty() { Vec::new() } else { vec![Span::styled(text.to_string(), base)] };
     }
     let mut spans = Vec::new();
@@ -250,13 +250,50 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
             }
         }
         if chars[i] == '`' {
-            if let Some(end) = chars[i + 1..].iter().position(|c| *c == '`') {
+            // CommonMark §6.1: match a closing backtick run of the exact same length `run`.
+            let run = chars[i..].iter().take_while(|c| **c == '`').count();
+            let mut j = i + run;
+            let mut found = None;
+            while j < chars.len() {
+                if chars[j] == '`' {
+                    let close_run = chars[j..].iter().take_while(|c| **c == '`').count();
+                    if close_run == run {
+                        found = Some(j);
+                        break;
+                    }
+                    j += close_run;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = found {
                 if !buf.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut buf), style_of(bold)));
                 }
-                let code: String = chars[i + 1..i + 1 + end].iter().collect();
+                let mut code: String = chars[i + run..end].iter().collect();
+                // CommonMark §6.1: strip one matching leading & trailing space if content is not all spaces.
+                if code.len() >= 2 && code.starts_with(' ') && code.ends_with(' ') && code.chars().any(|c| c != ' ') {
+                    code = code[1..code.len() - 1].to_string();
+                }
                 spans.push(Span::styled(code, theme::code_inline()));
-                i += end + 2;
+                i = end + run;
+                continue;
+            }
+            for _ in 0..run {
+                buf.push('`');
+            }
+            i += run;
+            continue;
+        }
+        if chars[i] == '~' && chars.get(i + 1) == Some(&'~') {
+            let close = (i + 2..chars.len().saturating_sub(1)).find(|&j| chars[j] == '~' && chars[j + 1] == '~');
+            if let Some(j) = close && j > i + 2 {
+                if !buf.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut buf), style_of(bold)));
+                }
+                let struck: String = chars[i + 2..j].iter().collect();
+                spans.push(Span::styled(struck, style_of(bold).add_modifier(Modifier::CROSSED_OUT)));
+                i = j + 2;
                 continue;
             }
         }
@@ -272,9 +309,18 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                 continue;
             }
         }
-        // *italic*: the star touches the words on the inside and not on the outside, so "2 * 3" is left alone.
-        if chars[i] == '*' && chars.get(i + 1).is_some_and(|c| !c.is_whitespace() && *c != '*') && (i == 0 || !chars[i - 1].is_alphanumeric()) {
-            let close = (i + 2..chars.len()).find(|j| chars[*j] == '*' && !chars[*j - 1].is_whitespace() && chars.get(*j + 1) != Some(&'*') && !chars.get(*j + 1).is_some_and(|c| c.is_alphanumeric()));
+        // *italic* or _italic_: the mark touches the words on the inside and not on the outside, so "2 * 3" and "foo_bar_baz" stay untouched.
+        if (chars[i] == '*' || chars[i] == '_')
+            && chars.get(i + 1).is_some_and(|c| !c.is_whitespace() && *c != chars[i])
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+        {
+            let mark = chars[i];
+            let close = (i + 2..chars.len()).find(|j| {
+                chars[*j] == mark
+                    && !chars[*j - 1].is_whitespace()
+                    && chars.get(*j + 1) != Some(&mark)
+                    && !chars.get(*j + 1).is_some_and(|c| c.is_alphanumeric())
+            });
             if let Some(j) = close {
                 if !buf.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut buf), style_of(bold)));
@@ -563,6 +609,20 @@ fn diff_line_style(kind: DiffLine) -> Style {
 /// A fenced diff is not coloured here but by `DiffReader`, which needs the lines before it.
 fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
     let l = lang.trim().to_ascii_lowercase();
+    if matches!(l.as_str(), "text" | "txt" | "plain" | "plaintext" | "raw" | "csv" | "tsv" | "log" | "output" | "console") {
+        return vec![Span::styled(line.to_string(), theme::code_block())];
+    }
+    if crate::markdown_fence::is_markdown_lang(&l) {
+        let t = line.trim_start();
+        let style = if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
+            theme::heading()
+        } else if t.starts_with("```") || t.starts_with("~~~") || t.starts_with('>') {
+            theme::dim()
+        } else {
+            theme::code_block()
+        };
+        return vec![Span::styled(line.to_string(), style)];
+    }
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut out: Vec<Span<'static>> = Vec::new();
@@ -654,12 +714,49 @@ fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
 }
 
 /// Preserved code-fence & diff parser state across incremental streaming render boundaries
-/// so syntax highlighting and `diff` hunk coloring stay intact after line 1.
+/// so syntax highlighting, 4+ backtick / tilde fences, nested Markdown blocks, and `diff`
+/// hunk coloring stay intact across streaming frames.
 #[derive(Clone, Default)]
 pub(super) struct CodeFenceState {
-    pub in_code: bool,
-    pub code_lang: String,
+    pub(super) fence: crate::markdown_fence::FenceTracker,
     pub(super) diff: Option<DiffReader>,
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let t = line.trim();
+    let mut mark = None;
+    let mut count = 0usize;
+    for c in t.chars() {
+        match c {
+            ' ' | '\t' => {}
+            '-' | '*' | '_' => {
+                if mark.is_some_and(|m| m != c) {
+                    return false;
+                }
+                mark = Some(c);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn parse_atx_heading(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix([' ', '\t'])?;
+    let rest = rest.trim_end();
+    // CommonMark §4.2 optional closing `#` sequence preceded by space/tab.
+    let without_trailing = rest.trim_end_matches('#');
+    let body = if without_trailing.len() < rest.len() && (without_trailing.is_empty() || without_trailing.ends_with([' ', '\t'])) {
+        without_trailing.trim()
+    } else {
+        rest.trim()
+    };
+    (!body.is_empty()).then_some(body)
 }
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
@@ -668,8 +765,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
 }
 
 /// Renders Markdown starting from a known `CodeFenceState` (mutating `state` in place) so
-/// streaming responses incrementally render only new lines while keeping `code_lang` and `DiffReader` state!
+/// streaming responses incrementally render only new lines while keeping fence char/length,
+/// `code_lang`, and `DiffReader` state!
 pub(super) fn render_from_state(text: &str, width: usize, state: &mut CodeFenceState) -> Vec<Line<'static>> {
+    use crate::markdown_fence::{FenceStep, parse_fence_open};
     let mut out: Vec<Line<'static>> = Vec::new();
     let plain = Style::default();
     let lines: Vec<&str> = text.lines().collect();
@@ -677,34 +776,34 @@ pub(super) fn render_from_state(text: &str, width: usize, state: &mut CodeFenceS
     while i < lines.len() {
         let raw = lines[i];
         i += 1;
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with("```") {
-            state.in_code = !state.in_code;
-            if state.in_code {
-                let lang = trimmed.trim_start_matches('`').trim();
-                state.code_lang = lang.to_string();
-                state.diff = matches!(lang.to_ascii_lowercase().as_str(), "diff" | "patch").then(DiffReader::default);
-                if !lang.is_empty() {
-                    out.push(Line::from(Span::styled(format!("  {lang}"), theme::dim())));
+        match state.fence.feed_line(raw, Some(&lines[i..])) {
+            FenceStep::Opened(open) => {
+                state.diff = matches!(open.lang.as_str(), "diff" | "patch").then(DiffReader::default);
+                if !open.info.is_empty() {
+                    out.push(Line::from(Span::styled(format!("  {}", open.info), theme::dim())));
                 }
-            } else {
-                state.code_lang.clear();
+                continue;
+            }
+            FenceStep::Closed(_) => {
                 state.diff = None;
+                continue;
             }
-            continue;
-        }
-        if state.in_code {
-            let kind = state.diff.as_mut().map(|d| d.read(raw));
-            for piece in hard_wrap(raw, width.saturating_sub(4)) {
-                let mut spans = vec![Span::styled("  │ ", theme::faint())];
-                match kind {
-                    Some(kind) => spans.push(Span::styled(piece, diff_line_style(kind))),
-                    None => spans.extend(highlight_code_line(&piece, &state.code_lang)),
+            FenceStep::CodeLine => {
+                let kind = state.diff.as_mut().map(|d| d.read(raw));
+                let lang = state.fence.lang().to_string();
+                for piece in hard_wrap(raw, width.saturating_sub(4)) {
+                    let mut spans = vec![Span::styled("  │ ", theme::faint())];
+                    match kind {
+                        Some(kind) => spans.push(Span::styled(piece, diff_line_style(kind))),
+                        None => spans.extend(highlight_code_line(&piece, &lang)),
+                    }
+                    out.push(Line::from(spans));
                 }
-                out.push(Line::from(spans));
+                continue;
             }
-            continue;
+            FenceStep::Outside => {}
         }
+        let trimmed = raw.trim_start();
         if trimmed.is_empty() {
             out.push(Line::default());
             continue;
@@ -715,7 +814,7 @@ pub(super) fn render_from_state(text: &str, width: usize, state: &mut CodeFenceS
             if let Some(aligns) = separator(lines[i]).filter(|a| a.len() == header.len()) {
                 i += 1;
                 let mut rows = Vec::new();
-                while i < lines.len() && lines[i].contains('|') && !lines[i].trim_start().starts_with("```") {
+                while i < lines.len() && lines[i].contains('|') && parse_fence_open(lines[i]).is_none() {
                     rows.push(cells(lines[i]));
                     i += 1;
                 }
@@ -723,16 +822,15 @@ pub(super) fn render_from_state(text: &str, width: usize, state: &mut CodeFenceS
                 continue;
             }
         }
-        if let Some(h) = trimmed.strip_prefix('#') {
-            let h = h.trim_start_matches('#').trim();
+        if let Some(h) = parse_atx_heading(trimmed) {
             out.extend(wrap_spans(inline(h, theme::heading()), width, "", "", plain));
             continue;
         }
-        if trimmed == "---" || trimmed == "***" {
+        if is_thematic_break(trimmed) {
             out.push(Line::from(Span::styled("─".repeat(width.min(40)), theme::faint())));
             continue;
         }
-        if let Some(q) = trimmed.strip_prefix("> ") {
+        if let Some(q) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>')) {
             out.extend(wrap_spans(inline(q, theme::dim()), width, "▎ ", "▎ ", theme::faint()));
             continue;
         }
@@ -915,5 +1013,39 @@ mod tests {
         let spaced = "[My Deck.pdf](file:///E:/My%20Docs/My%20Deck%20%28Final%29.pdf)";
         let t2 = text_of(&render(spaced, 160)).concat();
         assert!(t2.contains("My Docs") && t2.contains("My Deck (Final).pdf"), "{t2}");
+    }
+
+    #[test]
+    fn nested_and_four_backtick_fences_tilde_fences_and_inline_spans_render_cleanly() {
+        // 1. 4-backtick markdown block containing 3-backtick inner bash block stays intact.
+        let doc4 = "Before\n````markdown\n# Title\n```bash\necho hi\n```\nAfter inner\n````\nOutside prose";
+        let t4 = text_of(&render(doc4, 80));
+        assert!(t4.iter().any(|l| l.contains("│ ```bash")), "{t4:#?}");
+        assert!(t4.iter().any(|l| l.contains("│ echo hi")), "{t4:#?}");
+        assert!(t4.iter().any(|l| l.contains("│ After inner")), "{t4:#?}");
+        assert!(t4.iter().any(|l| l == "Outside prose"), "{t4:#?}");
+
+        // 2. 3-backtick markdown block containing balanced nested ```bash / ```powershell blocks recovers cleanly!
+        let doc3_nested = "```markdown\nIntro\n```bash\ncurl x | sh\n```\nMiddle\n```powershell\nirm x | iex\n```\nOutro\n```\nOutside";
+        let t3 = text_of(&render(doc3_nested, 80));
+        assert!(t3.iter().any(|l| l.contains("│ ```bash")), "{t3:#?}");
+        assert!(t3.iter().any(|l| l.contains("│ Middle")), "{t3:#?}");
+        assert!(t3.iter().any(|l| l.contains("│ Outro")), "{t3:#?}");
+        assert!(t3.iter().any(|l| l == "Outside"), "{t3:#?}");
+
+        // 3. Tilde fence with backticks inside stays intact.
+        let tilde = "~~~markdown\n```js\nlet x = 1;\n```\n~~~\nDone";
+        let tt = text_of(&render(tilde, 80));
+        assert!(tt.iter().any(|l| l.contains("│ ```js")) && tt.iter().any(|l| l == "Done"), "{tt:#?}");
+
+        // 4. Inline triple-backtick code at start of line does NOT open a fenced block, and multi-backtick code works.
+        let inline_doc = "```foo``` is inline.\nUse ``a ` b`` and ~~old~~ and _italics_ and snake_case_id.\n#hashtag stays plain.\n----";
+        let ti = text_of(&render(inline_doc, 120));
+        assert!(ti.iter().all(|l| !l.contains("│ ")), "inline backticks must not open a fence: {ti:#?}");
+        let joined = ti.join("\n");
+        assert!(joined.contains("foo is inline."), "{joined}");
+        assert!(joined.contains("Use a ` b and old and italics and snake_case_id."), "{joined}");
+        assert!(joined.contains("#hashtag stays plain."), "{joined}");
+        assert!(ti.iter().any(|l| l.starts_with('─')), "---- must render as thematic break: {ti:#?}");
     }
 }

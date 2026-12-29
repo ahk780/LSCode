@@ -80,6 +80,13 @@ fn osc52(text: &str) -> String {
     format!("\x1b]52;c;{}\x07", base64::engine::general_purpose::STANDARD.encode(text))
 }
 
+/// Copies text using the OS clipboard directly (without emitting terminal OSC 52 escapes).
+/// Used by the Desktop Window IPC fallback on WebKitGTK / WKWebView.
+#[cfg(feature = "desktop")]
+pub(crate) fn copy_native(text: &str) -> bool {
+    native(text)
+}
+
 pub fn copy(text: &str) {
     // Through SSH the local copy command would fill the server's clipboard, which nobody is looking at.
     let remote = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();

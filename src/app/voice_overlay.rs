@@ -1,23 +1,27 @@
-//! Native Windows truly transparent, zero-border, zero-shadow, zero-box, always-on-top,
-//! non-focus-stealing, freely draggable WebView2 overlay window hosting the floating 3D LS-Line Robot.
+//! Native truly transparent, frameless, always-on-top, freely draggable overlay window hosting
+//! the floating 3D LS-Line Robot across Windows (WebView2), macOS (WKWebView), and Linux (WebKitGTK).
 //!
-//! - Strips Windows 11 DWM card/rounded-corner/border/shadow (`with_undecorated_shadow(false)`,
+//! - On Windows: strips Windows 11 DWM card/rounded-corner/border/shadow (`with_undecorated_shadow(false)`,
 //!   pure `WS_POPUP`, `DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND`, `DWMWA_BORDER_COLOR = NONE`,
-//!   empty-region `DwmEnableBlurBehindWindow`) so ONLY the glowing 3D LS-Line robot is visible.
-//! - Uses direct Win32 `ShowWindow(SW_SHOWNOACTIVATE)` and `ShowWindow(SW_HIDE)` so hiding never
-//!   gets skipped by `tao`'s cached visibility flag diff.
+//!   empty-region `DwmEnableBlurBehindWindow`) and uses direct Win32 `ShowWindow(SW_SHOWNOACTIVATE)`
+//!   and `ShowWindow(SW_HIDE)`.
+//! - On macOS & Linux (X11 + Wayland): uses transparent borderless always-on-top `tao` + `wry`
+//!   (`build_gtk` on Linux, `with_has_shadow(false)` on macOS) with native `window.drag_window()`
+//!   and cross-platform `window.__lsVoiceRecv(...)` messaging.
 
-use std::ffi::c_void;
+#[cfg(windows)]
+mod platform {
+    use std::ffi::c_void;
 
-use serde_json::{Value, json};
-use tao::dpi::LogicalSize;
-use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
-use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
-use tao::window::{Window, WindowBuilder, WindowId};
-use wry::http::Request;
-use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+    use serde_json::{Value, json};
+    use tao::dpi::LogicalSize;
+    use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
+    use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+    use tao::window::{Window, WindowBuilder, WindowId};
+    use wry::http::Request;
+    use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
-use super::{Ui, asset, is_own_page};
+    use super::super::{Ui, asset, is_own_page};
 
 /// Snug pure-icon footprint (default, captions off) — keeps surrounding desktop clickable.
 const COMPACT_W: i32 = 192;
@@ -781,3 +785,237 @@ mod tests {
         assert_eq!(step, 4);
     }
 }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use serde_json::{Value, json};
+    use tao::dpi::{LogicalSize, PhysicalPosition};
+    use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
+    use tao::window::{Window, WindowBuilder, WindowId};
+    use wry::http::Request;
+    use wry::{PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder};
+
+    use super::super::{Ui, asset, is_own_page};
+
+    const COMPACT_W: f64 = 192.0;
+    const COMPACT_H: f64 = 148.0;
+    const CAPTION_W: f64 = 340.0;
+    const CAPTION_H: f64 = 210.0;
+
+    pub struct VoiceOverlay {
+        window: Window,
+        webview: WebView,
+        visible: bool,
+        ready: bool,
+        captions: bool,
+        pending: Vec<String>,
+    }
+
+    impl VoiceOverlay {
+        pub fn create(
+            event_loop: &EventLoopWindowTarget<Ui>,
+            context: &mut WebContext,
+            proxy: EventLoopProxy<Ui>,
+        ) -> Option<Self> {
+            let cfg = crate::voice::VoiceConfig::load();
+            let captions = cfg.show_captions;
+            let (init_w, init_h) = if captions { (CAPTION_W, CAPTION_H) } else { (COMPACT_W, COMPACT_H) };
+
+            let mut wb = WindowBuilder::new()
+                .with_title("")
+                .with_inner_size(LogicalSize::new(init_w, init_h))
+                .with_transparent(true)
+                .with_decorations(false)
+                .with_focused(false)
+                .with_resizable(false)
+                .with_always_on_top(true)
+                .with_visible(false);
+
+            #[cfg(target_os = "macos")]
+            {
+                use tao::platform::macos::WindowBuilderExtMacOS;
+                wb = wb.with_has_shadow(false);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use tao::platform::unix::WindowBuilderExtUnix;
+                wb = wb.with_skip_taskbar(true);
+            }
+
+            let window = wb.build(event_loop).ok()?;
+            position_window(&window, captions, cfg.overlay_x, cfg.overlay_y);
+
+            let ipc_proxy = proxy.clone();
+            let builder = WebViewBuilder::new_with_web_context(context)
+                .with_transparent(true)
+                .with_background_color((0, 0, 0, 0))
+                .with_autoplay(true)
+                .with_permission_handler(|kind| match kind {
+                    PermissionKind::Microphone | PermissionKind::Autoplay => PermissionResponse::Allow,
+                    _ => PermissionResponse::Default,
+                })
+                .with_asynchronous_custom_protocol("lscode".into(), move |_id, request: Request<Vec<u8>>, responder| {
+                    responder.respond(asset(request.uri().path()));
+                })
+                .with_focused(false)
+                .with_url("lscode://localhost/voice-overlay.html")
+                .with_navigation_handler(|url: String| is_own_page(&url))
+                .with_ipc_handler(move |req: Request<String>| {
+                    if !is_own_page(&req.uri().to_string()) {
+                        return;
+                    }
+                    if let Ok(msg) = serde_json::from_str::<Value>(req.body()) {
+                        match msg["t"].as_str() {
+                            Some("voice_overlay_ready") => {
+                                let _ = ipc_proxy.send_event(Ui::VoiceOverlayReady);
+                            }
+                            Some("voice_overlay_hidden") => {
+                                let _ = ipc_proxy.send_event(Ui::VoiceHide);
+                            }
+                            Some("voice_focus_main") => {
+                                let _ = ipc_proxy.send_event(Ui::VoiceFocusMain);
+                            }
+                            Some("voice_drag_start") => {
+                                let _ = ipc_proxy.send_event(Ui::VoiceDragStart);
+                            }
+                            Some("voice_drag_move") => {
+                                let _ = ipc_proxy.send_event(Ui::VoiceDragMove);
+                            }
+                            Some("voice_drag_end") => {
+                                let _ = ipc_proxy.send_event(Ui::VoiceDragEnd);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+            #[cfg(target_os = "linux")]
+            let webview = {
+                use tao::platform::unix::WindowExtUnix;
+                use wry::WebViewBuilderExtUnix;
+                let vbox = window.default_vbox()?;
+                builder.build_gtk(vbox).ok()?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let webview = builder.build(&window).ok()?;
+
+            let _ = webview.set_visible(false);
+            window.set_visible(false);
+
+            Some(Self {
+                window,
+                webview,
+                visible: false,
+                ready: false,
+                captions,
+                pending: Vec::new(),
+            })
+        }
+
+        pub fn window_id(&self) -> WindowId {
+            self.window.id()
+        }
+
+        pub fn mark_ready(&mut self) {
+            self.ready = true;
+            let queued = std::mem::take(&mut self.pending);
+            for msg in queued {
+                self.send_raw(&msg);
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn is_visible(&self) -> bool {
+            self.visible
+        }
+
+        pub fn set_captions(&mut self, enabled: bool) {
+            if self.captions == enabled {
+                return;
+            }
+            self.captions = enabled;
+            let (w, h) = if enabled { (CAPTION_W, CAPTION_H) } else { (COMPACT_W, COMPACT_H) };
+            self.window.set_inner_size(LogicalSize::new(w, h));
+            let cfg = crate::voice::VoiceConfig::load();
+            position_window(&self.window, enabled, cfg.overlay_x, cfg.overlay_y);
+        }
+
+        pub fn show(&mut self) {
+            let cfg = crate::voice::VoiceConfig::load();
+            self.captions = cfg.show_captions;
+            let (w, h) = if self.captions { (CAPTION_W, CAPTION_H) } else { (COMPACT_W, COMPACT_H) };
+            self.window.set_inner_size(LogicalSize::new(w, h));
+            position_window(&self.window, self.captions, cfg.overlay_x, cfg.overlay_y);
+            let _ = self.webview.set_visible(true);
+            self.window.set_visible(true);
+            self.visible = true;
+        }
+
+        pub fn hide(&mut self) {
+            self.visible = false;
+            let _ = self.webview.set_visible(false);
+            self.window.set_visible(false);
+        }
+
+        pub fn begin_drag(&mut self) {
+            let _ = self.window.drag_window();
+        }
+
+        pub fn move_drag(&mut self) {
+            // Native OS window drag (`window.drag_window()`) tracks pointer movement directly on Wayland, X11, and macOS.
+        }
+
+        pub fn end_drag(&mut self) {
+            if let Ok(pos) = self.window.outer_position() {
+                let _ = crate::voice::VoiceConfig::apply_patch(&json!({
+                    "overlay_x": pos.x,
+                    "overlay_y": pos.y,
+                }));
+            }
+        }
+
+        pub fn forget_position() {
+            let _ = crate::voice::VoiceConfig::apply_patch(&json!({
+                "overlay_x": Value::Null,
+                "overlay_y": Value::Null,
+            }));
+        }
+
+        pub fn reset_position(&mut self) {
+            Self::forget_position();
+            position_window(&self.window, self.captions, None, None);
+        }
+
+        pub fn post(&mut self, json_text: String) {
+            if self.ready {
+                self.send_raw(&json_text);
+            } else if self.pending.len() < 16 {
+                self.pending.push(json_text);
+            }
+        }
+
+        fn send_raw(&self, json_text: &str) {
+            let safe = json_text.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+            let _ = self.webview.evaluate_script(&format!("window.__lsVoiceRecv&&window.__lsVoiceRecv({safe});"));
+        }
+    }
+
+    fn position_window(window: &Window, captions: bool, saved_x: Option<i32>, saved_y: Option<i32>) {
+        if let (Some(x), Some(y)) = (saved_x, saved_y) {
+            window.set_outer_position(PhysicalPosition::new(x, y));
+            return;
+        }
+        if let Some(mon) = window.primary_monitor().or_else(|| window.current_monitor()) {
+            let scale = mon.scale_factor().max(1.0);
+            let mon_pos = mon.position();
+            let mon_size = mon.size();
+            let w_px = ((if captions { CAPTION_W } else { COMPACT_W }) * scale) as i32;
+            let cx = mon_pos.x + (mon_size.width as i32 - w_px) / 2;
+            let cy = mon_pos.y + (12.0 * scale) as i32;
+            window.set_outer_position(PhysicalPosition::new(cx, cy));
+        }
+    }
+}
+
+pub use platform::VoiceOverlay;

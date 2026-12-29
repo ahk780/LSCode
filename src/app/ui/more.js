@@ -1283,22 +1283,37 @@ window.moreSettings = function (body) {
     d.appendChild(el("summary", "", title));
     const inner = el("div", "part-body");
     d.appendChild(inner);
-    d.open = S.open.has(key);
+    const loadPart = () => {
+      S.open.add(key);
+      if (source) {
+        if (S.data[source] !== undefined) drawPart(key, inner);
+        post({ t: "q", what: source });
+      } else {
+        drawPart(key, inner);
+      }
+    };
+    const initOpen = typeof S.settingsPage === "string" ? key === S.settingsPage : S.open.has(key);
+    d._knownOpen = initOpen;
+    d._onOpen = loadPart;
+    d.open = initOpen;
     d.addEventListener("toggle", () => {
+      // Setting details.open = true queues an asynchronous native toggle event in HTML; ignore
+      // stale/duplicate events whose open state was already handled synchronously.
+      if (d.open === d._knownOpen) return;
+      d._knownOpen = d.open;
       if (d.open) {
-        S.open.add(key);
-        if (source) {
-          if (S.data[source] !== undefined) drawPart(key, inner);
-          post({ t: "q", what: source });
-        } else {
-          drawPart(key, inner);
-        }
+        loadPart();
+        if (typeof d._onUserOpen === "function") d._onUserOpen();
       } else {
         S.open.delete(key);
       }
     });
     body.insertBefore(d, body.lastElementChild);
-    if (d.open) { if (source && S.data[source] === undefined) post({ t: "q", what: source }); drawPart(key, inner); }
+    if (initOpen) {
+      S.open.add(key);
+      if (source && S.data[source] === undefined) post({ t: "q", what: source });
+      drawPart(key, inner);
+    }
   }
 };
 window.onData = function (m) {

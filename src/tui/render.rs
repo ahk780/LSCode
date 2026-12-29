@@ -437,26 +437,47 @@ fn update_assistant_incremental(text: &str, width: u16, stream: &mut Option<supe
     }
     let c = stream.as_mut().unwrap();
     let tail = &trimmed[c.stable_bytes..];
-    let mut in_code = c.stable_fence.in_code;
+    let mut tracker = c.stable_fence.fence.clone();
     let mut commit_off = 0usize;
     let mut pos = 0usize;
+    let mut saw_nested_md = false;
     while pos < tail.len() {
         let Some(rel_nl) = tail[pos..].find('\n') else { break };
         let line_end = pos + rel_nl;
         let next_pos = line_end + 1;
         let line = tail[pos..line_end].trim_end_matches('\r');
-        let line_trim = line.trim_start();
-        if line_trim.starts_with("```") {
-            in_code = !in_code;
-            if next_pos < tail.len() {
-                commit_off = next_pos;
+        // Never prematurely commit across an open markdown-source fence that may still receive
+        // balanced nested ```lang ... ``` pairs in upcoming streaming chunks.
+        let was_md = tracker.is_markdown_open();
+        let step = tracker.feed_line(line, None);
+        if was_md && matches!(step, crate::markdown_fence::FenceStep::CodeLine) && tracker.is_markdown_open() {
+            if let Some(open) = tracker.open_fence() && crate::markdown_fence::is_nested_md_code_open(line, open.ch, open.len) {
+                saw_nested_md = true;
             }
-        } else if in_code {
-            if next_pos < tail.len() {
-                commit_off = next_pos;
+        }
+        if !saw_nested_md {
+            match step {
+                crate::markdown_fence::FenceStep::Opened(_) => {
+                    if !tracker.is_markdown_open() && next_pos < tail.len() {
+                        commit_off = next_pos;
+                    }
+                }
+                crate::markdown_fence::FenceStep::Closed(_) => {
+                    if next_pos < tail.len() {
+                        commit_off = next_pos;
+                    }
+                }
+                crate::markdown_fence::FenceStep::CodeLine => {
+                    if !tracker.is_markdown_open() && next_pos < tail.len() {
+                        commit_off = next_pos;
+                    }
+                }
+                crate::markdown_fence::FenceStep::Outside => {
+                    if line.trim_start().is_empty() && next_pos < tail.len() {
+                        commit_off = next_pos;
+                    }
+                }
             }
-        } else if line_trim.is_empty() && next_pos < tail.len() {
-            commit_off = next_pos;
         }
         pos = next_pos;
     }

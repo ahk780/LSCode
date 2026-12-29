@@ -112,40 +112,47 @@ pub const HELP: &str = "Send any text, photo, voice note, or file and it becomes
 pub fn chunks(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut active_fence: Option<String> = None;
+    let mut fence = crate::markdown_fence::FenceTracker::default();
 
-    let flush = |out: &mut Vec<String>, cur: &mut String, active_fence: &Option<String>| {
+    let flush = |out: &mut Vec<String>, cur: &mut String, active: Option<&crate::markdown_fence::FenceOpen>| {
         if cur.trim().is_empty() {
             cur.clear();
             return;
         }
-        if active_fence.is_some() {
+        if let Some(open) = active {
             if !cur.ends_with('\n') {
                 cur.push('\n');
             }
-            cur.push_str("```");
+            cur.push_str(&open.closing_line());
         }
         out.push(std::mem::take(cur));
-        if let Some(open) = active_fence {
-            cur.push_str(open);
+        if let Some(open) = active {
+            cur.push_str(&open.header_line());
             cur.push('\n');
         }
     };
 
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let is_fence_line = trimmed.starts_with("```");
-        // Reserve 4 chars for closing "\n```" if currently inside a code fence.
-        let reserve = if active_fence.is_some() && !is_fence_line { 4 } else { 0 };
+    let raw_lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let stripped_lines: Vec<&str> = raw_lines.iter().map(|l| l.trim_end_matches(['\r', '\n'])).collect();
+
+    for (idx, line) in raw_lines.iter().enumerate() {
+        let mut preview = fence.clone();
+        let step = preview.feed_line(stripped_lines[idx], Some(&stripped_lines[idx + 1..]));
+        let active_before = fence.open_fence().cloned();
+        let is_closing = matches!(step, crate::markdown_fence::FenceStep::Closed(_));
+        let reserve = match &active_before {
+            Some(open) if !is_closing => open.len + 1,
+            _ => 0,
+        };
         let limit = max.saturating_sub(reserve).max(16);
 
         if cur.chars().count() + line.chars().count() > limit && !cur.trim().is_empty() {
             // Avoid flushing a chunk that ONLY contains a reopened fence header with no body yet.
-            let only_reopened = active_fence
+            let only_reopened = active_before
                 .as_ref()
-                .is_some_and(|open| cur.trim() == open.as_str());
+                .is_some_and(|open| cur.trim() == open.header_line());
             if !only_reopened {
-                flush(&mut out, &mut cur, &active_fence);
+                flush(&mut out, &mut cur, active_before.as_ref());
             }
         }
 
@@ -154,7 +161,7 @@ pub fn chunks(text: &str, max: usize) -> Vec<String> {
             for piece in chars.chunks(limit) {
                 let s: String = piece.iter().collect();
                 if !cur.is_empty() && cur.chars().count() + s.chars().count() > limit {
-                    flush(&mut out, &mut cur, &active_fence);
+                    flush(&mut out, &mut cur, active_before.as_ref());
                 }
                 cur.push_str(&s);
             }
@@ -162,14 +169,7 @@ pub fn chunks(text: &str, max: usize) -> Vec<String> {
             cur.push_str(line);
         }
 
-        if is_fence_line {
-            if active_fence.is_some() {
-                active_fence = None;
-            } else {
-                let header = trimmed.trim_end_matches(['\r', '\n']).to_string();
-                active_fence = Some(header);
-            }
-        }
+        fence = preview;
     }
     if !cur.trim().is_empty() {
         out.push(cur);
@@ -2078,6 +2078,18 @@ mod tests {
         assert!(parts[0].contains("```rust") && parts[0].trim_end().ends_with("```"));
         assert!(parts[1].starts_with("```rust\n"));
         assert!(parts.last().unwrap().contains("After code."));
+
+        // 4-backtick fence containing 3-backtick inner code must close/reopen with 4 backticks!
+        let mut big4 = String::from("Intro\n````markdown\n```bash\necho 1\n```\n");
+        for i in 0..8 {
+            big4.push_str(&format!("Paragraph line {i} with enough words to force chunking.\n"));
+        }
+        big4.push_str("````\nTail prose.");
+        let parts4 = chunks(&big4, 140);
+        assert!(parts4.len() >= 2, "{parts4:#?}");
+        assert!(parts4[0].trim_end().ends_with("````"), "must close with matching 4-backtick fence:\n{}", parts4[0]);
+        assert!(parts4[1].starts_with("````markdown\n"), "must reopen with exact outer fence:\n{}", parts4[1]);
+        assert!(parts4.last().unwrap().contains("Tail prose."));
     }
 
     #[test]

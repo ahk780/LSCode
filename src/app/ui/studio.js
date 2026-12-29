@@ -2091,6 +2091,11 @@
     head.append(el("span", "code-lang", lang), el("span", "code-lines", `${lineCount} line${lineCount === 1 ? "" : "s"}`), el("span", "code-sp"));
 
     const wrapBtn = el("button", "", "Wrap");
+    const defaultWrap = /^(?:markdown|md|mdx|rmd|mkd|text|txt|plain|plaintext|raw)$/.test(lang.toLowerCase());
+    if (defaultWrap) {
+      pre.classList.add("wrapped");
+      wrapBtn.classList.add("on");
+    }
     wrapBtn.addEventListener("click", () => {
       const on = pre.classList.toggle("wrapped");
       wrapBtn.classList.toggle("on", on);
@@ -2243,9 +2248,14 @@
       const acts = el("div", "turn-acts");
       const cp = el("button", "", "Copy");
       cp.addEventListener("click", () => {
-        const clone = a.cloneNode(true);
-        clone.querySelectorAll(".turn-acts, .code-head, .code-expand, .copy, .fc-tray").forEach((x) => x.remove());
-        navigator.clipboard.writeText(clone.innerText.trim()).then(() => {
+        const rawMd = typeof a.dataset?.raw === "string" && a.dataset.raw.trim() ? a.dataset.raw.trim() : null;
+        let text = rawMd;
+        if (!text) {
+          const clone = a.cloneNode(true);
+          clone.querySelectorAll(".turn-acts, .code-head, .code-expand, .copy, .fc-tray, .code-ln").forEach((x) => x.remove());
+          text = clone.innerText.trim();
+        }
+        navigator.clipboard.writeText(text).then(() => {
           cp.textContent = "Copied"; cp.classList.add("copied");
           setTimeout(() => { cp.textContent = "Copy"; cp.classList.remove("copied"); }, 1200);
         });
@@ -2996,9 +3006,13 @@
       const last = replies[replies.length - 1];
       if (!last) return;
       e.preventDefault();
-      const clone = last.cloneNode(true);
-      clone.querySelectorAll(".turn-acts, .code-head, .code-expand, .copy, .fc-tray, .msg-bar").forEach((x) => x.remove());
-      const txt = clone.innerText.trim();
+      const rawMd = typeof last.dataset?.raw === "string" && last.dataset.raw.trim() ? last.dataset.raw.trim() : null;
+      let txt = rawMd;
+      if (!txt) {
+        const clone = last.cloneNode(true);
+        clone.querySelectorAll(".turn-acts, .code-head, .code-expand, .copy, .fc-tray, .msg-bar, .code-ln").forEach((x) => x.remove());
+        txt = clone.innerText.trim();
+      }
       if (txt) navigator.clipboard.writeText(txt).then(() => toast("Copied latest AI response."));
     } else if (mod && !e.shiftKey && !e.altKey && e.key === "/") {
       e.preventDefault();
@@ -3170,7 +3184,9 @@
   };
 
   // Update composer hint with the new power-user shortcuts
-  if ($("hint")) $("hint").textContent = "Enter send · @ models & files · / commands · Ctrl+K · Ctrl+Shift+D";
+  if ($("hint")) $("hint").textContent = window.__LS_PLATFORM === "macos"
+    ? "Enter send · @ models & files · / commands · ⌘K · ⌘⇧D"
+    : "Enter send · @ models & files · / commands · Ctrl+K · Ctrl+Shift+D";
 
   // Initial sync immediately on boot (no 300ms post-reveal layout pop-in); keep fallback poll only if boot fired earlier.
   let studioBooted = false;

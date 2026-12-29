@@ -201,12 +201,29 @@ mod os {
             .collect()
     }
 
+    fn same_executable(pid: u32, mine: super::same::Sum) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if pid == std::process::id() {
+            return true;
+        }
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        // The Linux kernel forbids modifying a running executable (ETXTBSY), so two live
+        // processes whose `/proc/*/exe` point to the exact same (dev, ino) are running the
+        // exact same immutable binary bytes without needing to re-hash hundreds of megabytes.
+        if let (Ok(own_meta), Ok(peer_meta)) = (std::fs::metadata("/proc/self/exe"), std::fs::metadata(&exe)) {
+            if own_meta.dev() == peer_meta.dev() && own_meta.ino() == peer_meta.ino() && own_meta.len() == peer_meta.len() {
+                return true;
+            }
+        }
+        super::same::sum(&exe) == Some(mine)
+    }
+
     pub fn is_lscode(from: u16, to: u16, _since: std::time::SystemTime) -> bool {
         let Some(mine) = super::same::mine() else { return false };
         // Whoever has the connection open at this moment: there is no stale number to go by.
         let pids = holders(from, to);
         // The link is to the program itself, whatever has been done to its name since it started.
-        !pids.is_empty() && pids.iter().all(|pid| super::same::sum(&PathBuf::from(format!("/proc/{pid}/exe"))) == Some(mine))
+        !pids.is_empty() && pids.iter().all(|pid| same_executable(*pid, mine))
     }
 }
 

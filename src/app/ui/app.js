@@ -35,7 +35,11 @@ function keepFocus(box, draw) {
 }
 
 // ---------- Markdown, drawn safely: everything is escaped first, then marked up ----------
-const fmtInline = (t) => t.replace(/~~([^~\n]+)~~/g, "<del>$1</del>").replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>").replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+const fmtInline = (t) => t
+  .replace(/~~((?:(?!~~|\n).)+)~~/g, "<del>$1</del>")
+  .replace(/\*\*((?:(?!\*\*|\n).)+)\*\*/g, "<strong>$1</strong>")
+  .replace(/(^|[^*\w])\*([^*\s]|[^*\s][^*\n]*?[^*\s])\*(?!\w)/g, "$1<em>$2</em>")
+  .replace(/(^|[^_\w])_([^_\s]|[^_\s][^_\n]*?[^_\s])_(?!\w)/g, "$1<em>$2</em>");
 const LOCAL_KNOWN_EXT = /^(?:pdf|mp4|m4v|webm|mov|ogv|mkv|mp3|wav|ogg|oga|m4a|flac|aac|opus|weba|png|jpe?g|webp|gif|bmp|avif|ico|svg|html?|pptx?|key|odp|docx?|rtf|odt|xlsx?|ods|csv|tsv|zip|tar|gz|tgz|7z|rar|bz2|xz|msix|exe|msi|dmg|apk|md|markdown|txt|jsonc?|jsonl|ya?ml|toml|xml|ini|conf|log|rs|tsx?|jsx?|mjs|cjs|py|go|java|kt|cpp|hpp|[ch]|cs|rb|php|swift|s?css|sql|sh|bash|ps1|bat|gql|graphql)$/i;
 function unescHtml(s) {
   return String(s).replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
@@ -111,10 +115,42 @@ function renderLocalFileLink(labelEsc, targetEsc) {
   const lineAttr = parsed.line ? ` data-file-line="${parsed.line}"` : "";
   return `<button type="button" class="file-link fl-${kind}" data-file-path="${esc(parsed.clean)}"${lineAttr} data-file-label="${esc(unescHtml(labelEsc || "") || baseName)}" data-file-kind="${kind}" title="${esc(parsed.line ? `${hint}:${parsed.line}` : hint)}"><span class="fl-tag">${esc(badgeTxt)}</span><span class="fl-name">${shown}</span></button>`;
 }
+function extractInlineCode(s, codes) {
+  if (!s.includes("`")) return s;
+  let out = "", i = 0;
+  while (i < s.length) {
+    if (s[i] !== "`") { out += s[i++]; continue; }
+    let run = 0;
+    while (i + run < s.length && s[i + run] === "`") run++;
+    let j = i + run, found = -1;
+    while (j < s.length && s[j] !== "\n") {
+      if (s[j] === "`") {
+        let cr = 0;
+        while (j + cr < s.length && s[j + cr] === "`") cr++;
+        if (cr === run) { found = j; break; }
+        j += cr;
+      } else j++;
+    }
+    if (found >= 0) {
+      let inner = s.slice(i + run, found);
+      // CommonMark §6.1: strip one matching leading & trailing space if content is not all spaces.
+      if (inner.length >= 2 && inner[0] === " " && inner[inner.length - 1] === " " && /[^ ]/.test(inner)) {
+        inner = inner.slice(1, -1);
+      }
+      codes.push(inner);
+      out += `\u0000${codes.length - 1}\u0000`;
+      i = found + run;
+    } else {
+      out += s.slice(i, i + run);
+      i += run;
+    }
+  }
+  return out;
+}
 function inline(s) {
   s = esc(s);
   const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  s = extractInlineCode(s, codes);
   const links = [];
   // Markdown images pointing at local files -> clickable file link (hydrated into rich preview card below).
   s = s.replace(/!\[([^\]\n]*)\]\((&lt;(?:(?!&gt;)[^\n])+&gt;|(?:[^\s()\n]|\([^\s()\n]*\))+)\)/g, (m, alt, target) => {
@@ -122,8 +158,8 @@ function inline(s) {
     links.push(renderLocalFileLink(alt, target));
     return `\u0001${links.length - 1}\u0001`;
   });
-  // Web links: [label](https://...)
-  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+  // Web links: [label](https://...) including balanced parentheses in URLs.
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()\n]|\([^\s()\n]*\))+)\)/g, (_, label, url) => {
     links.push(`<a href="${url}">${fmtInline(label)}</a>`);
     return `\u0001${links.length - 1}\u0001`;
   });
@@ -150,13 +186,94 @@ function inline(s) {
   s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => links[+i]);
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[+i]}</code>`);
 }
-// The ordinary renderer and the streaming tail use the same syntax and escaping.
+// The ordinary renderer and the streaming tail use the same CommonMark §4.5 fence & GFM table helpers.
 const TABLE_LINE = /^\s*\|.*\|\s*$/;
+const TABLE_SEP_LINE = /^\s*\|[\s:|-]+\|\s*$/;
 const LIST_LINE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
-function tableRowHtml(line, heading = false) {
+const HR_LINE = /^ {0,3}(?:(-[ \t]*){3,}|(\*[ \t]*){3,}|(_[ \t]*){3,})$/;
+const MD_FENCE_LANGS = new Set(["markdown", "md", "mdx", "rmd", "mkd"]);
+// CommonMark §4.5: 0..3 leading spaces, 3+ backticks or 3+ tildes; backtick info strings cannot contain backticks.
+function parseFenceOpen(line) {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*(.*)$/);
+  if (!m) return null;
+  const ch = m[1][0], len = m[1].length;
+  const info = m[2].replace(/[ \t]+$/, "");
+  if (ch === "`" && info.includes("`")) return null;
+  const lang = (info.split(/\s+/)[0] || "").toLowerCase();
+  return { ch, len, lang, info };
+}
+function isFenceCloseLine(line, ch, minLen) {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+  return !!(m && m[1][0] === ch && m[1].length >= minLen);
+}
+function isPartialFenceClose(line, ch) {
+  const m = line.match(/^ {0,3}(`+|~+)[ \t]*$/);
+  return !!(m && m[1][0] === ch);
+}
+function isNestedMdCodeOpen(line, outerCh, outerLen) {
+  const f = parseFenceOpen(line);
+  return !!(f && f.ch === outerCh && f.len === outerLen && f.lang.length > 0);
+}
+function countRemainingClosers(lines, fromIdx, ch, minLen) {
+  let n = 0;
+  for (let j = fromIdx; j < lines.length; j++) {
+    const raw = typeof lines[j] === "string" ? lines[j] : lines[j].text;
+    if (isFenceCloseLine(raw, ch, minLen)) n++;
+  }
+  return n;
+}
+// Splits a GFM table row into cells without splitting on `\|` or pipes inside inline code spans.
+function splitTableCells(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "", i = 0, codeRun = 0;
+  while (i < s.length) {
+    if (s[i] === "\\" && s[i + 1] === "|" && !codeRun) {
+      cur += "|";
+      i += 2;
+      continue;
+    }
+    if (s[i] === "`") {
+      let run = 0;
+      while (i + run < s.length && s[i + run] === "`") run++;
+      if (!codeRun) codeRun = run;
+      else if (codeRun === run) codeRun = 0;
+      cur += s.slice(i, i + run);
+      i += run;
+      continue;
+    }
+    if (s[i] === "|" && !codeRun) {
+      cells.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += s[i++];
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+function parseTableAligns(sepLine) {
+  if (!TABLE_SEP_LINE.test(sepLine)) return null;
+  const cells = splitTableCells(sepLine);
+  if (!cells.length || !cells.every((c) => /^:?-{1,}:?$/.test(c))) return null;
+  return cells.map((c) => {
+    const l = c.startsWith(":"), r = c.endsWith(":");
+    if (l && r) return "center";
+    if (r) return "right";
+    return null;
+  });
+}
+function tableRowHtml(line, heading = false, aligns = null) {
   const tag = heading ? "th" : "td";
-  const cells = line.trim().replace(/^\||\|$/g, "").split("|");
-  return `<tr>${cells.map((c) => `<${tag}>${inline(c.trim())}</${tag}>`).join("")}</tr>`;
+  const cells = splitTableCells(line);
+  return `<tr>${cells.map((c, idx) => {
+    const al = aligns && aligns[idx];
+    const attr = al ? ` style="text-align:${al}"` : "";
+    return `<${tag}${attr}>${inline(c)}</${tag}>`;
+  }).join("")}</tr>`;
 }
 function listItemHtml(t) {
   const chk = t.match(/^\[([ xX])\]\s+(.*)$/);
@@ -171,33 +288,49 @@ function md(text) {
   const flush = () => { if (para.length) { out.push(`<p>${para.map(inline).join("<br>")}</p>`); para.length = 0; } };
   while (i < lines.length) {
     const l = lines[i];
-    const fence = l.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)(.*)$/);
+    const fence = parseFenceOpen(l);
     if (fence) {
       flush();
-      const ch = fence[1][0], minLen = fence[1].length;
+      const ch = fence.ch, minLen = fence.len, lang = fence.lang;
+      const isMd = MD_FENCE_LANGS.has(lang);
       const body = [];
+      let innerDepth = 0;
       i++;
       while (i < lines.length) {
-        const t = lines[i].trim();
-        if (t.length >= minLen && t[0] === ch && [...t].every((c) => c === ch)) break;
+        const curLine = lines[i];
+        if (isMd && isNestedMdCodeOpen(curLine, ch, minLen)) {
+          if (countRemainingClosers(lines, i + 1, ch, minLen) >= innerDepth + 2) {
+            innerDepth++;
+          }
+          body.push(lines[i++]);
+          continue;
+        }
+        if (isFenceCloseLine(curLine, ch, minLen)) {
+          if (innerDepth > 0) {
+            innerDepth--;
+            body.push(lines[i++]);
+            continue;
+          }
+          break;
+        }
         body.push(lines[i++]);
       }
       i++;
-      const lang = fence[2].toLowerCase();
       out.push(`<pre${lang ? ` data-lang="${esc(lang)}"` : ""}><button class="copy">Copy</button><code>${window.highlight ? window.highlight(body.join("\n"), lang) : esc(body.join("\n"))}</code></pre>`);
       continue;
     }
-    if (TABLE_LINE.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+    const aligns = TABLE_LINE.test(l) && i + 1 < lines.length ? parseTableAligns(lines[i + 1]) : null;
+    if (aligns) {
       flush();
       i += 2;
       const rows = [];
-      while (i < lines.length && TABLE_LINE.test(lines[i])) rows.push(tableRowHtml(lines[i++]));
-      out.push(`<table><thead>${tableRowHtml(l, true)}</thead><tbody>${rows.join("")}</tbody></table>`);
+      while (i < lines.length && TABLE_LINE.test(lines[i])) rows.push(tableRowHtml(lines[i++], false, aligns));
+      out.push(`<table><thead>${tableRowHtml(l, true, aligns)}</thead><tbody>${rows.join("")}</tbody></table>`);
       continue;
     }
-    const h = l.match(/^(#{1,4})\s+(.+)$/);
-    if (h) { flush(); const n = Math.min(h[1].length, 3); out.push(`<h${n}>${inline(h[2])}</h${n}>`); i++; continue; }
-    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flush(); out.push("<hr>"); i++; continue; }
+    const h = l.match(/^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/);
+    if (h) { flush(); const n = Math.min(h[1].length, 4); out.push(`<h${n}>${inline(h[2])}</h${n}>`); i++; continue; }
+    if (HR_LINE.test(l)) { flush(); out.push("<hr>"); i++; continue; }
     const li = l.match(LIST_LINE);
     if (li) {
       flush();
@@ -237,12 +370,23 @@ function md(text) {
 // Splits streaming Markdown into finalized top-level blocks + one active trailing block so
 // completed paragraphs and code blocks render once (preserving selection and code scroll).
 // Tracks character offsets so each frame only parses newly arrived text from the last stable boundary.
-function splitBlocksFrom(text, startPos) {
+function splitBlocksFrom(text, startPos, final = false) {
   const slice = startPos ? text.slice(startPos) : text;
   const hasCr = slice.includes("\r");
   const norm = hasCr ? slice.replace(/\r\n?/g, "\n") : slice;
+  const lineMeta = [];
+  let scan = 0;
+  const len = norm.length;
+  while (scan <= len) {
+    const nl = norm.indexOf("\n", scan);
+    const hasNl = nl >= 0;
+    const end = hasNl ? nl : len;
+    lineMeta.push({ text: norm.slice(scan, end), start: scan, hasNl });
+    scan = hasNl ? nl + 1 : len + 1;
+  }
   const blocks = [], starts = [];
-  let cur = [], curStart = 0, fenceCh = "", fenceLen = 0, pos = 0;
+  let cur = [], curStart = 0, fenceCh = "", fenceLen = 0, fenceLang = "", innerDepth = 0;
+  let sawNestedCandidate = false, pinStart = -1;
   const push = () => {
     if (cur.length) {
       blocks.push(cur.join("\n"));
@@ -250,58 +394,63 @@ function splitBlocksFrom(text, startPos) {
       cur = [];
     }
   };
-  const len = norm.length;
-  while (pos <= len) {
-    const nl = norm.indexOf("\n", pos);
-    const hasNl = nl >= 0;
-    const end = hasNl ? nl : len;
-    const l = norm.slice(pos, end);
-    const nextPos = hasNl ? nl + 1 : len + 1;
+  for (let idx = 0; idx < lineMeta.length; idx++) {
+    const { text: l, start: pos, hasNl } = lineMeta[idx];
     if (fenceLen) {
       cur.push(l);
-      const t = l.trim();
-      if (hasNl && t.length >= fenceLen && t[0] === fenceCh && [...t].every((c) => c === fenceCh)) {
-        fenceCh = ""; fenceLen = 0;
+      const isMd = MD_FENCE_LANGS.has(fenceLang);
+      if (isMd && isNestedMdCodeOpen(l, fenceCh, fenceLen)) {
+        sawNestedCandidate = true;
+        if (countRemainingClosers(lineMeta, idx + 1, fenceCh, fenceLen) >= innerDepth + 2) {
+          innerDepth++;
+        }
+        continue;
+      }
+      if (hasNl && isFenceCloseLine(l, fenceCh, fenceLen)) {
+        if (innerDepth > 0) {
+          innerDepth--;
+          continue;
+        }
+        // While streaming (!final), any markdown fence that contained an inner ```lang block
+        // may receive more inner blocks and its true outer closer in later chunks, so keep
+        // stablePos pinned at its start until final (TurnFinished).
+        if (!final && sawNestedCandidate && pinStart < 0) {
+          pinStart = curStart;
+        }
+        fenceCh = ""; fenceLen = 0; fenceLang = ""; innerDepth = 0;
+        sawNestedCandidate = false;
         push();
       }
-      pos = nextPos;
       continue;
     }
-    const f = l.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)(.*)$/);
+    const f = parseFenceOpen(l);
     if (f) {
       push();
-      fenceCh = f[1][0]; fenceLen = f[1].length;
+      fenceCh = f.ch; fenceLen = f.len; fenceLang = f.lang; innerDepth = 0;
+      sawNestedCandidate = false;
       curStart = pos;
       cur.push(l);
-      pos = nextPos;
       continue;
     }
     if (!l.trim()) {
       push();
-      pos = nextPos;
       continue;
     }
     if (!cur.length) curStart = pos;
     cur.push(l);
-    pos = nextPos;
   }
   push();
+  if (!final && pinStart >= 0) {
+    let keep = 0;
+    while (keep < starts.length && starts[keep] < pinStart) keep++;
+    blocks.length = keep;
+    starts.length = keep;
+    blocks.push(norm.slice(pinStart));
+    starts.push(pinStart);
+  }
   // Always advance stablePos to the exact start of the trailing active block (blocks[last]).
   const nextStablePos = !hasCr && blocks.length ? startPos + starts[blocks.length - 1] : startPos;
-  return { blocks, nextStablePos, openFence: fenceLen > 0 };
-}
-const OPEN_FENCE_RE = /^[^\S\n]*(`{3,}|~{3,})[^\S\n]*([^\s`~]*)\n/;
-function isFenceCloseLine(line, ch, minLen) {
-  const t = line.trim();
-  if (t.length < minLen || t[0] !== ch) return false;
-  for (let i = 1; i < t.length; i++) if (t[i] !== ch) return false;
-  return true;
-}
-function isPartialFenceClose(line, ch) {
-  const t = line.trim();
-  if (!t.length) return false;
-  for (let i = 0; i < t.length; i++) if (t[i] !== ch) return false;
-  return true;
+  return { blocks, nextStablePos, openFence: fenceLen > 0 && pinStart < 0 };
 }
 // A single plain paragraph can grow without parsing again until a character that can
 // change its markup arrives. Never append untrusted text as HTML.
@@ -323,11 +472,12 @@ function incrementalTail(st, block) {
   const pos = st.text.lastIndexOf("\n") + 1;
   if (pos <= st.stablePos || (table && pos <= st.stablePos + block.indexOf("\n") + 1)) return null;
   const host = table ? root.tBodies[0] : root;
+  const aligns = table ? parseTableAligns(block.split("\n")[1] || "") : null;
   const indent = table ? null : block.match(/^\s*/)[0].length;
   const pending = pos < st.text.length ? host.lastElementChild : null;
   // Never remove a parent item because its last line is a child or a continuation.
   if (!table && pending && st.text.slice(pos).match(LIST_LINE)?.[1].length !== indent) return null;
-  return { host, table, indent, pending, pos };
+  return { host, table, aligns, indent, pending, pos };
 }
 
 function extendTail(st) {
@@ -347,7 +497,7 @@ function extendTail(st) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const item = !tail.table && line.match(LIST_LINE);
-    if (tail.table && TABLE_LINE.test(line)) html += tableRowHtml(line);
+    if (tail.table && TABLE_LINE.test(line)) html += tableRowHtml(line, false, tail.aligns);
     else if (item && item[1].length === tail.indent) html += listItemHtml(item[3]);
     else if (partial && i === lines.length - 1 && (tail.table ? /^\s*\|/.test(line) : /^\d+[.)]?$|^[-+*]$/.test(line))) {
       // A partial row that doesn't parse yet is prose following the table/list.
@@ -364,6 +514,7 @@ function extendTail(st) {
 
 function renderStream(st, final) {
   st.stablePos ??= 0;
+  if (st.node) st.node.dataset.raw = st.text;
   if (!final && st.incremental && extendTail(st)) return;
   st.incremental = null;
   // Fast O(1) path while inside an unclosed fenced code block: only scan newly arrived characters
@@ -377,7 +528,9 @@ function renderStream(st, final) {
       const nl = text.indexOf("\n", pos);
       if (nl < 0) break;
       const line = text.slice(pos, nl);
-      if (isFenceCloseLine(line, oc.fenceCh, oc.fenceLen)) {
+      if (oc.isMd && isNestedMdCodeOpen(line, oc.fenceCh, oc.fenceLen)) {
+        oc.hasNested = true;
+      } else if (isFenceCloseLine(line, oc.fenceCh, oc.fenceLen)) {
         closed = true;
         break;
       }
@@ -399,7 +552,7 @@ function renderStream(st, final) {
     st.openCode = null;
   }
 
-  const { blocks, nextStablePos, openFence } = splitBlocksFrom(st.text, st.stablePos);
+  const { blocks, nextStablePos, openFence } = splitBlocksFrom(st.text, st.stablePos, final);
   if (!blocks.length) return;
   st.stablePos = nextStablePos;
   const stableCount = blocks.length - 1;
@@ -423,17 +576,17 @@ function renderStream(st, final) {
     st.node.appendChild(st.tail);
   }
   const last = blocks[blocks.length - 1];
-  const fm = !final && openFence && OPEN_FENCE_RE.exec(last);
+  const firstNl = !final && openFence ? last.indexOf("\n") : -1;
+  const fm = firstNl >= 0 ? parseFenceOpen(last.slice(0, firstNl)) : null;
   if (fm) {
-    const fence = fm[1];
-    const lang = fm[2].toLowerCase();
-    const headerEnd = st.stablePos + last.indexOf("\n") + 1;
+    const lang = fm.lang;
+    const headerEnd = st.stablePos + firstNl + 1;
     const body = st.text.slice(headerEnd);
     const lastNl = body.lastIndexOf("\n");
     const committedLen = lastNl >= 0 ? lastNl + 1 : 0;
     const committed = body.slice(0, committedLen);
     const rem = body.slice(committedLen);
-    const showRem = isPartialFenceClose(rem, fence[0]) ? "" : rem;
+    const showRem = isPartialFenceClose(rem, fm.ch) ? "" : rem;
     st.tail.textContent = "";
     const pre = el("pre");
     if (lang) pre.dataset.lang = lang;
@@ -444,7 +597,17 @@ function renderStream(st, final) {
     code.append(tn, pendingTn);
     pre.append(copy, code);
     st.tail.appendChild(pre);
-    st.openCode = { lang, fenceCh: fence[0], fenceLen: fence.length, committedPos: headerEnd + committedLen, scanPos: headerEnd + committedLen, tn, pendingTn };
+    st.openCode = {
+      lang,
+      isMd: MD_FENCE_LANGS.has(lang),
+      hasNested: false,
+      fenceCh: fm.ch,
+      fenceLen: fm.len,
+      committedPos: headerEnd + committedLen,
+      scanPos: headerEnd + committedLen,
+      tn,
+      pendingTn,
+    };
     st.tailText = "";
     return;
   }
@@ -2241,7 +2404,7 @@ function drawSettingsNow() {
     g0.append(ol, open);
   }
   row(g0, "Pointer", "Shows where the AI clicks and scrolls, in a tab you are looking at.", sw(!s.browser_pointer_off, (on) => set({ browser_pointer_off: !on })));
-  row(g0, "Separate windows", "Each AI works in a browser window of its own, to watch several side by side.", sw(!!s.browser_windows, (on) => set({ browser_windows: on })));
+  row(g0, "Separate windows", "Each AI works in a browser window of its own, to watch several side by side.", sw(!!s.browser_windows, (on) => set({ browser_windows: on }, true)));
   g0.appendChild(el("div", "d muted", `The AI works in ${s.browser_windows ? "a window" : "background tabs"} it opens itself. It never takes over your mouse or keyboard, and touches a tab of yours only when you said so.`));
 
   const g1 = group("Sounds");

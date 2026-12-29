@@ -2,7 +2,7 @@ mod proc;
 mod acp;
 mod agent;
 mod api;
-#[cfg(windows)]
+#[cfg(feature = "desktop")]
 mod app;
 mod browser;
 mod browser_js;
@@ -31,6 +31,7 @@ mod images;
 mod local;
 mod lock;
 mod lsp;
+mod markdown_fence;
 mod marketplace;
 mod mcp;
 mod catalog;
@@ -1529,10 +1530,14 @@ async fn run() -> Result<()> {
         Some(Sub::Update { force, open }) => run_update(force, open).await,
         Some(Sub::Acp { action }) => run_acp(action).await,
         Some(Sub::App) => {
-            #[cfg(windows)]
-            return app::run(Settings::for_new_session(), std::env::current_dir()?);
-            #[cfg(not(windows))]
-            bail!("LS Code's window is on Windows for now. Here, run lscode in a terminal: it is the same LS Code.");
+            #[cfg(feature = "desktop")]
+            {
+                return app::run(Settings::for_new_session(), std::env::current_dir()?);
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                return launch_external_desktop_app();
+            }
         }
         Some(Sub::Sound { name, save }) => run_sound(name, save).await,
         Some(Sub::Whoami) => run_whoami().await,
@@ -1623,6 +1628,47 @@ async fn run() -> Result<()> {
             Ok(())
         }
         None => run_session_entry(cli).await,
+    }
+}
+
+/// Fallback for headless CLI-only builds (`--no-default-features`, e.g. static Linux `musl`
+/// server binaries): if a companion desktop-enabled `lscode-desktop` binary is installed alongside
+/// this executable or on `PATH`, forward `lscode app` to it; otherwise print clear install guidance.
+#[cfg(not(feature = "desktop"))]
+fn launch_external_desktop_app() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let candidate = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("lscode-desktop")))
+        .filter(|p| p.is_file());
+    let bin = candidate
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("lscode-desktop"));
+    match std::process::Command::new(&bin)
+        .arg("app")
+        .current_dir(&cwd)
+        .status()
+    {
+        Ok(status) => {
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let arch = match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                _ => "x64",
+            };
+            bail!(
+                "This headless CLI build of LS Code does not include the desktop window.\n\
+                 To use the native Desktop UI on Linux (Ubuntu, Zorin OS, Debian, Fedora, Arch), install the desktop package:\n\
+                   • Ubuntu / Zorin OS / Debian: download `lscode-linux-{arch}.deb` from https://github.com/ahk780/LSCode/releases/latest and run `sudo apt install ./lscode-linux-{arch}.deb`\n\
+                   • Other Linux desktops: download `lscode-linux-{arch}-desktop` from https://github.com/ahk780/LSCode/releases/latest\n\
+                 Or run `lscode` right here in your terminal — it shares the exact same engine, sessions, and settings."
+            );
+        }
+        Err(e) => bail!("Could not launch lscode-desktop: {e}"),
     }
 }
 

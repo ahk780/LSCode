@@ -788,7 +788,14 @@ mod tests {
 
         let missing = dir.join("missing.pdf");
 
-        let pdf_uri = format!("file:///{}", pdf.display().to_string().replace('\\', "/").replace(' ', "%20"));
+        let pdf_uri = format!(
+            "file:///{}",
+            pdf.display()
+                .to_string()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .replace(' ', "%20")
+        );
         let res = stat_files(
             &dir,
             &[

@@ -328,6 +328,115 @@ class WindowSpeed(unittest.TestCase):
         self.assertEqual(left, [True, False])
         expect(self.find(f"#sessions .row[data-id='{gone[0]['id']}']")).to_have_count(0)
 
+    def test_nested_and_commonmark_markdown_fences_and_tables(self):
+        # 1. Balanced nested ```bash / ```powershell inside ```markdown heals into ONE unbroken block
+        #    even when streamed chunk-by-chunk, and trailing prose stays outside!
+        nested_md = (
+            "### Post\n\n"
+            "```markdown\n"
+            "Intro with [LS Code](https://lessstrict.com/lscode) and `qwen3.5:35b`.\n\n"
+            "```bash\n"
+            "curl -fsSL https://lessstrict.com/install | sh\n"
+            "```\n\n"
+            "```powershell\n"
+            "irm https://lessstrict.com/install | iex\n"
+            "```\n\n"
+            "End of post.\n"
+            "```\n\n"
+            "### Next Steps\n\n"
+            "- Done"
+        )
+        seen = self.page.evaluate(r"""txt => {
+            const whole = document.createElement('div');
+            for (const sz of [7, 29, txt.length]) {
+                const st = { node: document.createElement('div'), text: '' };
+                for (let off = 0; off < txt.length; off += sz) {
+                    st.text += txt.slice(off, off + sz);
+                    renderStream(st, false);
+                }
+                renderStream(st, true);
+                const pres = [...st.node.querySelectorAll('pre')];
+                if (pres.length !== 1) return { err: 'pre count', sz, count: pres.length };
+                const code = pres[0].querySelector('code');
+                if (!code.textContent.includes('```bash') || !code.textContent.includes('```powershell') || !code.textContent.endsWith('End of post.')) {
+                    return { err: 'body', sz, body: code.textContent };
+                }
+                if (code.innerHTML.includes('<span class="tok-c">//lessstrict.com')) {
+                    return { err: 'url highlighted as C comment', html: code.innerHTML };
+                }
+                const hs = [...st.node.querySelectorAll('h3')].map(h => h.textContent);
+                if (hs.join('|') !== 'Post|Next Steps') return { err: 'headings', sz, hs };
+                whole.innerHTML = md(txt);
+                const fin = Array.from(st.node.children, b => b.innerHTML).join('');
+                if (fin !== whole.innerHTML) return { err: 'parity', sz };
+            }
+            // 2. CommonMark edge cases: 4-backtick, tilde, unclosed-inner 1-closer, inline ```foo```,
+            //    4-space indented fence, ---- HR, ##### heading, multi-backtick inline, escaped/code pipe table.
+            const cases = [
+                ["````markdown\n```bash\necho 1\n```\n````\nAfter", 1, "After"],
+                ["~~~markdown\n```js\n1\n```\n~~~\nAfter", 1, "After"],
+                ["```markdown\nStart:\n```bash\n```\nProse after", 1, "Prose after"],
+                ["```markdown\n    ```\n    indented\n    ```\nEnd\n```\nAfter", 1, "After"],
+            ];
+            for (const [doc, expPres, expTail] of cases) {
+                const d = document.createElement('div');
+                d.innerHTML = md(doc);
+                if (d.querySelectorAll('pre').length !== expPres || !d.querySelector('p')?.textContent.includes(expTail)) {
+                    return { err: 'case', doc, html: d.innerHTML };
+                }
+            }
+            const inlineHtml = md("```foo``` is inline.\n\n----\n\n##### H5\n\nUse ``a ` b`` and **2 * 3** and 2 * 3 * 4.\n\n| Cmd | Note |\n|:---|---:|\n| `a | b` | x \\| y |");
+            if (inlineHtml.includes('<pre') || !inlineHtml.includes('<hr>') || !inlineHtml.includes('<h4>H5</h4>') ||
+                !inlineHtml.includes('<code>a ` b</code>') || !inlineHtml.includes('<strong>2 * 3</strong>') ||
+                !inlineHtml.includes('<td><code>a | b</code></td><td style="text-align:right">x | y</td>')) {
+                return { err: 'inline/table', inlineHtml };
+            }
+            return { ok: true };
+        }""", nested_md)
+        self.assertEqual(seen, {"ok": True}, seen)
+
+    def test_settings_changing_browser_option_never_jumps_to_previous_details_tab(self):
+        # Visiting Subscriptions/MCP/Local earlier must never cause selecting an option in
+        # Browser (or any other Settings page) to jump back to Subscriptions via async <details> toggle.
+        self.page.click("#open-settings")
+        for tab in ("subscriptions", "local", "mcp", "Browser"):
+            self.page.click(f'#settings-nav button[data-page="{tab}"]')
+            self.page.wait_for_timeout(30)
+        self.assertEqual(self.page.evaluate("S.settingsPage"), "Browser")
+        before_q = self.page.evaluate("outgoing.filter(m => m.t === 'q' && m.what === 'subscriptions').length")
+
+        # Click "A browser window of LS Code's own" radio button, then toggle Separate windows & Pointer.
+        self.page.click("#settings-body section.group.shown .choice button:nth-child(2)")
+        self.page.wait_for_timeout(60)
+        self.assertEqual(self.page.evaluate("S.settingsPage"), "Browser")
+        self.assertEqual(self.page.evaluate("document.getElementById('settings-title').textContent"), "Browser")
+
+        self.page.click("#settings-body section.group.shown .choice button:nth-child(1)")
+        self.page.wait_for_timeout(60)
+        self.assertEqual(self.page.evaluate("S.settingsPage"), "Browser")
+
+        switches = self.page.locator('#settings-body section.group.shown button[role="switch"]')
+        for idx in range(switches.count()):
+            switches.nth(idx).click()
+            self.page.wait_for_timeout(40)
+            self.assertEqual(self.page.evaluate("S.settingsPage"), "Browser")
+
+        # Incoming async browser data redraw also stays on Browser and never re-queries Subscriptions.
+        self.recv({"t": "data", "what": "browser", "data": {"extensions": ["uBlock"]}})
+        self.page.wait_for_timeout(60)
+        self.assertEqual(self.page.evaluate("S.settingsPage"), "Browser")
+        after_q = self.page.evaluate("outgoing.filter(m => m.t === 'q' && m.what === 'subscriptions').length")
+        self.assertEqual(after_q, before_q, "changing Browser options must not re-query Subscriptions")
+
+        # Direct programmatic opening of a <details.part> (as used by dev/app-more.mjs) still switches cleanly.
+        self.page.evaluate("""() => {
+            const d = document.querySelector('.part[data-part="memory"]');
+            d.open = true;
+            d.dispatchEvent(new Event('toggle'));
+        }""")
+        self.page.wait_for_timeout(40)
+        self.assertEqual(self.page.evaluate("S.settingsPage"), "memory")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

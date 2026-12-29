@@ -501,11 +501,16 @@
     fAuth.append(el("label", "", "Voice provider source"), sAuth);
     aCard.appendChild(fAuth);
 
+    const keyringName = window.__LS_PLATFORM === "macos"
+      ? "macOS Keychain"
+      : window.__LS_PLATFORM === "linux"
+        ? "system keyring"
+        : "Windows Credential Manager";
     const kField = el("div", "vc-field");
     kField.appendChild(
       el("label", "", data && data.has_byok_key
-        ? `Personal Gemini API Key (saved: ${data.byok_key_preview} in Windows Credential Manager)`
-        : "Personal Gemini API Key (optional — stored in Windows Credential Manager)")
+        ? `Personal Gemini API Key (saved: ${data.byok_key_preview} in ${keyringName})`
+        : `Personal Gemini API Key (optional — stored in ${keyringName})`)
     );
     const kRow = el("div", "vc-key-row");
     const kInp = document.createElement("input");

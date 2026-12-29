@@ -2379,7 +2379,10 @@ fn parse_structured_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
-    if lines.first().is_some_and(|l| l.trim_start().starts_with("```")) && lines.last().is_some_and(|l| l.trim() == "```") && lines.len() >= 2 {
+    if lines.len() >= 2
+        && let Some(open) = crate::markdown_fence::parse_fence_open(lines[0])
+        && crate::markdown_fence::is_fence_close(lines[lines.len() - 1], open.ch, open.len)
+    {
         lines.remove(0);
         lines.pop();
     }

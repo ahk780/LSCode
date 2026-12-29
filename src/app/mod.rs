@@ -2,9 +2,10 @@
 //!
 //! It is the same LS Code: the same engine, the same background service, the same saved sessions
 //! and settings. A session started here can be opened in the terminal with `lscode attach`, and
-//! the other way round. Only the face is different: a window drawn with the web view that comes
-//! with Windows (WebView2), showing pages that are built into this program. Nothing is loaded
-//! from the network, and the pages can only talk to this program.
+//! the other way round. Only the face is different: a native desktop window drawn with the OS web
+//! view (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux X11 & Wayland), showing pages
+//! that are built into this program. Nothing is loaded from the network, and the pages can only
+//! talk to this program.
 //!
 //! Two halves. `run` owns the window and must stay on the program's first thread. `bridge` runs
 //! beside it and carries messages between the pages and the session: what the session reports
@@ -30,7 +31,17 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, UserAttentionType, WindowBuilder};
 use tokio::sync::mpsc;
 use wry::http::{Request, Response};
-use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{WebContext, WebView, WebViewBuilder};
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
+#[cfg(not(windows))]
+use wry::{PermissionKind, PermissionResponse};
+#[cfg(target_os = "linux")]
+use tao::platform::unix::{EventLoopBuilderExtUnix, WindowExtUnix};
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
+#[cfg(target_os = "macos")]
+use wry::WebViewBuilderExtDarwin;
 
 use crate::agent::{self, Command, EngineConfig, EngineHandle, Event};
 use crate::api::{Api, VERSION};
@@ -97,7 +108,8 @@ enum Ui {
     VoiceResetPos,
     VoiceSetCaptions(bool),
     /// The process that draws the page ended (the browser engine runs each page in a process of
-    /// its own). `code` is what it ended with, as Windows numbers it.
+    /// its own). `code` is what it ended with.
+    #[allow(dead_code)]
     PageFailed { code: i32 },
 }
 
@@ -128,9 +140,102 @@ fn note_page_failure(code: i32, restarted: bool) {
     let _ = std::fs::write(&path, lines[from..].join("\n") + "\n");
 }
 
+/// Delivers a JSON message from the Rust host to the main desktop page.
+/// On Windows uses WebView2's zero-parse `PostWebMessageAsJson`; on macOS (WKWebView) and Linux
+/// (WebKitGTK) invokes `window.ls.recv(...)` directly with JS-safe line-separator escaping.
+fn post_json_to_main(webview: &WebView, json_text: &str) {
+    #[cfg(windows)]
+    {
+        use wry::WebViewExtWindows;
+        let h = windows_core::HSTRING::from(json_text);
+        let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+    }
+    #[cfg(not(windows))]
+    {
+        let safe = json_text.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+        let _ = webview.evaluate_script(&format!("window.ls&&window.ls.recv({safe});"));
+    }
+}
+
+fn current_platform() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn keyring_label() -> &'static str {
+    if cfg!(windows) {
+        "Windows Credential Manager"
+    } else if cfg!(target_os = "macos") {
+        "macOS Keychain"
+    } else {
+        "system keyring"
+    }
+}
+
+/// Installs the standard macOS application, Edit, and Window menu bar so native Cocoa shortcuts
+/// (Cmd+C/V/X/A/Z, Cmd+Q, Cmd+M, Cmd+W, Start Dictation) work properly inside WKWebView.
+#[cfg(target_os = "macos")]
+mod macos_menu {
+    use muda::{Menu, PredefinedMenuItem, Submenu};
+
+    pub fn install() -> Option<Menu> {
+        let app_menu = Submenu::with_items(
+            "LS Code",
+            true,
+            &[
+                &PredefinedMenuItem::about(Some("About LS Code"), None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(Some("Hide LS Code")),
+                &PredefinedMenuItem::hide_others(None),
+                &PredefinedMenuItem::show_all(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::quit(Some("Quit LS Code")),
+            ],
+        )
+        .ok()?;
+        let edit_menu = Submenu::with_items(
+            "Edit",
+            true,
+            &[
+                &PredefinedMenuItem::undo(None),
+                &PredefinedMenuItem::redo(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::cut(None),
+                &PredefinedMenuItem::copy(None),
+                &PredefinedMenuItem::paste(None),
+                &PredefinedMenuItem::select_all(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::start_dictation(None),
+            ],
+        )
+        .ok()?;
+        let window_menu = Submenu::with_items(
+            "Window",
+            true,
+            &[
+                &PredefinedMenuItem::minimize(None),
+                &PredefinedMenuItem::maximize(None),
+                &PredefinedMenuItem::fullscreen(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::close_window(None),
+            ],
+        )
+        .ok()?;
+        let menu = Menu::with_items(&[&app_menu, &edit_menu, &window_menu]).ok()?;
+        menu.init_for_nsapp();
+        Some(menu)
+    }
+}
+
 /// Voice typing. Windows has it built in (Win+H): it listens and types what is said into whatever
 /// has the cursor, in the language Windows is set to, without sending the sound anywhere LS Code
 /// chose. Pressing those keys for the user is all LS Code does.
+#[cfg(windows)]
 mod dictate {
     #[repr(C)]
     struct Key {
@@ -246,10 +351,14 @@ impl Page {
 
 /// The window's own picture: precision geometric L-frame + signal amber cursor on a carbon tile.
 fn icon() -> Option<Icon> {
-    // The icon built into the program (see build.rs), so the window, the taskbar and the shortcut all show the same one.
-    use tao::platform::windows::IconExtWindows;
-    if let Ok(own) = Icon::from_resource(1, None) {
-        return Some(own);
+    // On Windows, prefer the icon resource built into the executable (see build.rs), so the window,
+    // taskbar, and shortcut all show the exact same asset.
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::IconExtWindows;
+        if let Ok(own) = Icon::from_resource(1, None) {
+            return Some(own);
+        }
     }
     const N: i32 = 64;
     let mut px = Vec::with_capacity((N * N * 4) as usize);
@@ -408,6 +517,7 @@ impl Place {
     }
 }
 
+#[cfg(windows)]
 mod placement {
     use super::Place;
     use std::ffi::c_void;
@@ -553,6 +663,36 @@ mod placement {
     }
 }
 
+#[cfg(not(windows))]
+mod placement {
+    use super::Place;
+    use tao::dpi::{PhysicalPosition, PhysicalSize};
+    use tao::window::Window;
+
+    pub fn read(window: &Window) -> Option<Place> {
+        let pos = window.outer_position().ok()?;
+        let size = window.inner_size();
+        let place = Place {
+            l: pos.x,
+            t: pos.y,
+            r: pos.x + size.width as i32,
+            b: pos.y + size.height as i32,
+            max: window.is_maximized(),
+        };
+        place.sound().then_some(place)
+    }
+
+    pub fn apply(window: &Window, place: Place) {
+        let w = (place.r - place.l).max(560) as u32;
+        let h = (place.b - place.t).max(480) as u32;
+        window.set_inner_size(PhysicalSize::new(w, h));
+        window.set_outer_position(PhysicalPosition::new(place.l, place.t));
+        if place.max {
+            window.set_maximized(true);
+        }
+    }
+}
+
 fn place_file() -> PathBuf {
     crate::settings::home_dir().join("window.json")
 }
@@ -621,6 +761,7 @@ fn testing_args() -> Option<String> {
 /// static UI frames—making the mouse cursor feel sluggish and causing visible VRR/MPO blinking on
 /// open, hover, and scroll. The transparent floating Voice overlay uses its own separate WebContext
 /// with DirectComposition enabled so per-pixel window transparency stays intact.
+#[allow(dead_code)]
 fn main_browser_args() -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let keep_dcomp = cfg!(debug_assertions) && std::env::var_os("LSCODE_DIRECT_COMPOSITION").is_some();
@@ -635,43 +776,66 @@ fn main_browser_args() -> Option<String> {
 
 /// Opens the window and stays in it until it is closed. Must be called on the program's first thread.
 pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
-    let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
+    let mut el_builder = EventLoopBuilder::<Ui>::with_user_event();
+    #[cfg(target_os = "linux")]
+    el_builder.with_app_id("lscode");
+    let event_loop = el_builder.build();
+    #[cfg(target_os = "macos")]
+    let _macos_menu = macos_menu::install();
     let page = Page(event_loop.create_proxy());
     let (to_bridge, from_page) = mpsc::unbounded_channel::<Value>();
     let (closing, closed) = std::sync::mpsc::channel::<()>();
 
-    // The look of last time. LS Code is light until the user chooses dark, or the same as Windows
-    // (then the window takes Windows' own).
+    // The look of last time. LS Code is light until the user chooses dark, or the same as the OS
+    // (then the window follows the OS preference).
     let mut look = saved_look();
     let fixed = match look {
         Some(l) if l.system => None,
         Some(l) if l.dark => Some(tao::window::Theme::Dark),
         _ => Some(tao::window::Theme::Light),
     };
-    let window = WindowBuilder::new().with_title("LS Code").with_min_inner_size(LogicalSize::new(560.0, 480.0)).with_window_icon(icon()).with_theme(fixed);
-    // The same icon on the taskbar and in the window's corner.
-    use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+    #[allow(unused_mut)]
+    let mut wb = WindowBuilder::new()
+        .with_title("LS Code")
+        .with_min_inner_size(LogicalSize::new(560.0, 480.0))
+        .with_window_icon(icon())
+        .with_theme(fixed)
+        .with_inner_size(LogicalSize::new(1180.0, 800.0))
+        .with_visible(false);
+    #[cfg(windows)]
+    {
+        // The same icon on the taskbar and in the window's corner.
+        use tao::platform::windows::WindowBuilderExtWindows;
+        wb = wb.with_taskbar_icon(icon());
+    }
     let before = saved_place();
-    // Always create the native window hidden first: showing it before WebView2 has initialized and
-    // painted its first frame flashes a blank pure-white Win32 window for ~500-1800ms.
-    let window = window.with_taskbar_icon(icon()).with_inner_size(LogicalSize::new(1180.0, 800.0)).with_visible(false).build(&event_loop).map_err(|e| anyhow!("The window could not be opened: {e}"))?;
-    let hwnd = window.hwnd() as *mut std::ffi::c_void;
+    let window = wb.build(&event_loop).map_err(|e| anyhow!("The window could not be opened: {e}"))?;
     let dark_now = match look {
         Some(l) if l.system => window.theme() == tao::window::Theme::Dark,
         Some(l) => l.dark,
         None => false,
     };
-    let mut bg_brush: Option<*mut std::ffi::c_void> = None;
-    placement::set_backdrop_brush(hwnd, backdrop(dark_now), &mut bg_brush);
+    #[cfg(windows)]
+    let (hwnd, mut bg_brush) = {
+        use tao::platform::windows::WindowExtWindows;
+        let hwnd = window.hwnd() as *mut std::ffi::c_void;
+        let mut bg_brush: Option<*mut std::ffi::c_void> = None;
+        placement::set_backdrop_brush(hwnd, backdrop(dark_now), &mut bg_brush);
+        if let Some(p) = before {
+            placement::pre_size_hidden(hwnd, p);
+        }
+        (hwnd, bg_brush)
+    };
+    #[cfg(not(windows))]
     if let Some(p) = before {
-        placement::pre_size_hidden(hwnd, p);
+        placement::apply(&window, p);
     }
     // What was last written, and when the window last moved or changed size without it being written yet.
     let mut written: Option<Place> = before;
     let mut changed: Option<Instant> = None;
 
-    // WebView2 keeps its own files (cache, settings). Beside the program is not writable for a
-    // copy installed from the Store, so they go under LS Code's own folder.
+    // The browser engine keeps its own cache/storage beside LS Code's home folder so Store /
+    // system-installed copies always have a writable data directory.
     let data = crate::settings::ensure_home()?.join("window");
     let mut context = WebContext::new(Some(data));
     let ipc = to_bridge.clone();
@@ -686,13 +850,16 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
         _ => "light",
     };
     let initial_theme_script = format!(
-        "window.__LS_INITIAL_THEME={:?};window.__LS_INITIAL_DARK={};",
+        "window.__LS_INITIAL_THEME={:?};window.__LS_INITIAL_DARK={};window.__LS_PLATFORM={:?};",
         initial_theme_name,
-        if dark_now { "true" } else { "false" }
+        if dark_now { "true" } else { "false" },
+        current_platform(),
     );
     let rt = tokio::runtime::Handle::current();
     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_initialization_script(&initial_theme_script)
+        .with_clipboard(true)
+        .with_autoplay(true)
         .with_asynchronous_custom_protocol("lscode".into(), move |_id, request: Request<Vec<u8>>, responder| {
             let req_path = request.uri().path();
             if req_path == "/picture" {
@@ -707,8 +874,6 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 responder.respond(asset(req_path));
             }
         })
-        // The browser's own keys (reload, find, print, zoom) are off: this is an app, and a reload would only empty it.
-        .with_browser_accelerator_keys(cfg!(debug_assertions))
         .with_url("lscode://localhost/index.html")
         .with_background_color(backdrop(dark_now))
         .with_ipc_handler(move |request: Request<String>| {
@@ -718,7 +883,7 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
             }
             if let Ok(msg) = serde_json::from_str::<Value>(request.body()) {
                 match msg["t"].as_str() {
-                    // These two are the window's own business, and must not wait for the bridge
+                    // These are the window's own business, and must not wait for the bridge
                     // (which may be signing in, or busy with something else).
                     Some("theme") => {
                         let _ = ui.send_event(Ui::Theme { dark: msg["dark"].as_bool().unwrap_or(true), system: msg["system"].as_bool().unwrap_or(false) });
@@ -728,6 +893,11 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                     }
                     Some("reveal") => {
                         let _ = ui.send_event(Ui::Reveal);
+                    }
+                    Some("copy") => {
+                        if let Some(text) = msg["text"].as_str() {
+                            let _ = crate::tui::clipboard::copy_native(text);
+                        }
                     }
                     // What the window itself tells the bridge is never taken from a page.
                     Some("closing") | Some("display_restarted") => {}
@@ -757,25 +927,68 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
             }
         })
         .with_devtools(cfg!(debug_assertions));
-    // For looking at the pages from outside while testing. Only the build made for testing opens
-    // a debugging port. In the one people use, what the page asks for (Start on the Crew page) has
-    // to be the user's own hand, so external `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` is stripped
-    // before passing our own compositor-stability args (`--disable-direct-composition`).
-    if !cfg!(debug_assertions) {
-        // SAFETY: on Windows a variable is taken away by a call to the system, which other
-        // threads may make at the same moment; the danger this is marked for is on other systems.
-        unsafe { std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") };
-    }
-    if let Some(args) = main_browser_args() {
-        builder = builder.with_additional_browser_args(args);
-    }
-    let webview = builder.build(&window).map_err(|e| anyhow!("The window's page could not be shown ({e}). LS Code's window needs Microsoft Edge WebView2, which comes with Windows 10 and 11; installing it from Microsoft fixes this. The terminal works without it: run lscode."))?;
 
-    // Secondary frameless transparent always-on-top WebView2 overlay for the 3D LS-Line Robot.
-    // Uses its own dedicated WebContext (`window-voice`) with default DirectComposition so per-pixel
-    // alpha transparency works cleanly while the main opaque window avoids DirectFlip/VRR hijacking.
-    // Only pre-warmed after `VOICE_AFTER` when hands-free wake word is enabled; otherwise created
-    // strictly on-demand when the user summons Voice so idle launches spawn zero extra WebView2 processes.
+    #[cfg(windows)]
+    {
+        // The browser's own keys (reload, find, print, zoom) are off: this is an app, and a reload would only empty it.
+        builder = builder.with_browser_accelerator_keys(cfg!(debug_assertions));
+        // For looking at the pages from outside while testing. Only the build made for testing opens
+        // a debugging port. In the one people use, what the page asks for (Start on the Crew page) has
+        // to be the user's own hand, so external `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` is stripped
+        // before passing our own compositor-stability args (`--disable-direct-composition`).
+        if !cfg!(debug_assertions) {
+            // SAFETY: on Windows a variable is taken away by a call to the system, which other
+            // threads may make at the same moment; the danger this is marked for is on other systems.
+            unsafe { std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") };
+        }
+        if let Some(args) = main_browser_args() {
+            builder = builder.with_additional_browser_args(args);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        builder = builder.with_permission_handler(|kind| match kind {
+            PermissionKind::Microphone | PermissionKind::ClipboardRead | PermissionKind::Autoplay => {
+                PermissionResponse::Allow
+            }
+            _ => PermissionResponse::Default,
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let failed = event_loop.create_proxy();
+        builder = builder.with_on_web_content_process_terminate_handler(move || {
+            let _ = failed.send_event(Ui::PageFailed { code: -1 });
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    let webview = {
+        let vbox = window
+            .default_vbox()
+            .ok_or_else(|| anyhow!("The Linux desktop window container could not be initialized. Ensure GTK3 is available, or run `lscode` in a terminal."))?;
+        builder.build_gtk(vbox).map_err(|e| {
+            anyhow!(
+                "The window's page could not be shown ({e}). LS Code's Linux desktop window needs WebKitGTK 4.1 and GTK 3 (e.g. `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0`). The terminal works without it: run lscode."
+            )
+        })?
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let webview = builder.build(&window).map_err(|e| {
+        if cfg!(windows) {
+            anyhow!("The window's page could not be shown ({e}). LS Code's window needs Microsoft Edge WebView2, which comes with Windows 10 and 11; installing it from Microsoft fixes this. The terminal works without it: run lscode.")
+        } else {
+            anyhow!("The window's page could not be shown ({e}). The terminal works without it: run lscode.")
+        }
+    })?;
+
+    // Secondary frameless transparent always-on-top overlay for the 3D LS-Line Robot.
+    // Uses its own dedicated WebContext (`window-voice`) so per-pixel alpha transparency stays
+    // cleanly isolated. Created on-demand when the user summons Voice (or pre-warmed only when
+    // hands-free wake word is enabled).
     let voice_data_dir = crate::settings::ensure_home()?.join("window-voice");
     let mut voice_context: Option<WebContext> = None;
     let mut voice_overlay: Option<voice_overlay::VoiceOverlay> = None;
@@ -784,22 +997,33 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     let mut voice_planned = false;
     let voice_proxy = event_loop.create_proxy();
 
-    // Cloak the window in DWM before showing it so WebView2's GPU compositor runs unthrottled and
-    // paints the first real frame completely out of sight, then uncloak cleanly in one frame.
-    placement::set_cloak(hwnd, true);
-    if let Some(p) = before {
-        if !placement::apply(hwnd, p) {
+    #[cfg(windows)]
+    let (mut revealed, reveal_deadline) = {
+        // Cloak the window in DWM before showing it so WebView2's GPU compositor runs unthrottled and
+        // paints the first real frame completely out of sight, then uncloak cleanly in one frame.
+        placement::set_cloak(hwnd, true);
+        if let Some(p) = before {
+            if !placement::apply(hwnd, p) {
+                window.set_visible(true);
+            }
+        } else {
             window.set_visible(true);
         }
-    } else {
+        (false, Instant::now() + Duration::from_millis(900))
+    };
+    #[cfg(not(windows))]
+    let (mut revealed, reveal_deadline) = {
+        // WebKitGTK (X11/Wayland) and macOS WKWebView paint `with_background_color` natively with
+        // no Win32 white flash, and Wayland pauses rAF on hidden surfaces, so show immediately.
         window.set_visible(true);
-    }
-    let mut revealed = false;
-    let reveal_deadline = Instant::now() + Duration::from_millis(900);
+        window.set_focus();
+        (true, Instant::now())
+    };
 
     // The engine tells the window when one of its processes ends. When it is the page's own, the
     // engine shows an error page of its own and everything on screen is gone; the window is told
     // here and starts the page again (see `Ui::PageFailed` below).
+    #[cfg(windows)]
     {
         use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED, ICoreWebView2ProcessFailedEventArgs2};
         use windows_core::Interface;
@@ -833,11 +1057,17 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
     });
 
     event_loop.run(move |event, target, flow| {
+        #[cfg(target_os = "macos")]
+        let _keep_menu = &_macos_menu;
         if !revealed && Instant::now() >= reveal_deadline {
             revealed = true;
-            let hwnd = window.hwnd() as *mut std::ffi::c_void;
-            placement::set_cloak(hwnd, false);
-            placement::bring_to_front(hwnd);
+            #[cfg(windows)]
+            {
+                placement::set_cloak(hwnd, false);
+                placement::bring_to_front(hwnd);
+            }
+            #[cfg(not(windows))]
+            window.set_visible(true);
             window.set_focus();
         }
         if revealed && !voice_planned {
@@ -867,7 +1097,11 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
         // LS Code is ended some other way than by closing its window.
         if revealed && changed.is_some_and(|at| at.elapsed() >= Duration::from_millis(400)) {
             changed = None;
-            if let Some(p) = placement::read(window.hwnd() as *mut std::ffi::c_void).filter(|p| Some(*p) != written) {
+            #[cfg(windows)]
+            let cur_place = placement::read(hwnd);
+            #[cfg(not(windows))]
+            let cur_place = placement::read(&window);
+            if let Some(p) = cur_place.filter(|p| Some(*p) != written) {
                 save_place(p);
                 written = Some(p);
             }
@@ -885,16 +1119,18 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
             WinEvent::UserEvent(Ui::Reveal) => {
                 if !revealed {
                     revealed = true;
-                    let hwnd = window.hwnd() as *mut std::ffi::c_void;
-                    placement::set_cloak(hwnd, false);
-                    placement::bring_to_front(hwnd);
+                    #[cfg(windows)]
+                    {
+                        placement::set_cloak(hwnd, false);
+                        placement::bring_to_front(hwnd);
+                    }
+                    #[cfg(not(windows))]
+                    window.set_visible(true);
                     window.set_focus();
                 }
             }
             WinEvent::UserEvent(Ui::Msg(json_text)) => {
-                use wry::WebViewExtWindows;
-                let h = windows_core::HSTRING::from(&json_text);
-                let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+                post_json_to_main(&webview, &json_text);
             }
             WinEvent::UserEvent(Ui::VoiceOverlayReady) => {
                 if let Some(ov) = voice_overlay.as_mut() {
@@ -911,9 +1147,7 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                     ov.hide();
                 }
                 let _ = to_bridge.send(json!({ "t": "voice_overlay_closed" }));
-                use wry::WebViewExtWindows;
-                let h = windows_core::HSTRING::from(r#"{"t":"voice_state","active":false}"#);
-                let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+                post_json_to_main(&webview, r#"{"t":"voice_state","active":false}"#);
             }
             WinEvent::UserEvent(Ui::VoiceMsg(json_text)) => match voice_overlay.as_mut() {
                 Some(ov) => ov.post(json_text),
@@ -946,9 +1180,9 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 }
             }
             WinEvent::UserEvent(Ui::VoiceFocusMain) => {
-                let hwnd = window.hwnd() as *mut std::ffi::c_void;
                 window.set_visible(true);
                 window.set_minimized(false);
+                #[cfg(windows)]
                 placement::bring_to_front(hwnd);
                 window.set_focus();
             }
@@ -974,15 +1208,23 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 }
             }
             WinEvent::UserEvent(Ui::Dictate) => {
-                use wry::WebViewExtWindows;
-                // The keys go to whichever window is in front. When that is no longer this one (the
-                // user has moved on), they are not pressed at all.
-                if !dictate::in_front(window.hwnd() as *mut std::ffi::c_void) {
-                    let h = windows_core::HSTRING::from(r#"{"t":"toast","text":"Click in LS Code's window first, then choose Dictate again."}"#);
-                    let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
-                } else if !dictate::start() {
-                    let h = windows_core::HSTRING::from(r#"{"t":"toast","text":"Windows did not start voice typing. Press the Windows key and H together to start it yourself."}"#);
-                    let _ = unsafe { webview.webview().PostWebMessageAsJson(&h) };
+                #[cfg(windows)]
+                {
+                    // The keys go to whichever window is in front. When that is no longer this one (the
+                    // user has moved on), they are not pressed at all.
+                    if !dictate::in_front(hwnd) {
+                        post_json_to_main(&webview, r#"{"t":"toast","text":"Click in LS Code's window first, then choose Dictate again."}"#);
+                    } else if !dictate::start() {
+                        post_json_to_main(&webview, r#"{"t":"toast","text":"Windows did not start voice typing. Press the Windows key and H together to start it yourself."}"#);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    post_json_to_main(&webview, r#"{"t":"toast","text":"Use Edit → Start Dictation or press the Dictation (Fn) key twice — or click Voice in the top bar."}"#);
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    post_json_to_main(&webview, r#"{"t":"toast","text":"Click Voice in the top bar for live voice interaction on Linux."}"#);
                 }
             }
             WinEvent::UserEvent(Ui::Theme { dark, system }) => {
@@ -990,7 +1232,8 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 if look != Some(now) {
                     window.set_theme(if system { None } else { Some(if dark { tao::window::Theme::Dark } else { tao::window::Theme::Light }) });
                     let bg = backdrop(dark);
-                    placement::set_backdrop_brush(window.hwnd() as *mut std::ffi::c_void, bg, &mut bg_brush);
+                    #[cfg(windows)]
+                    placement::set_backdrop_brush(hwnd, bg, &mut bg_brush);
                     let _ = webview.set_background_color(bg);
                     save_look(now);
                     look = Some(now);
@@ -1010,7 +1253,11 @@ pub fn run(settings: Settings, cwd: PathBuf) -> Result<()> {
                 // The session is told the window is going, and given a moment to let go properly:
                 // a task that is running carries on in the background service.
                 if revealed {
-                    if let Some(p) = placement::read(window.hwnd() as *mut std::ffi::c_void) {
+                    #[cfg(windows)]
+                    let cur_place = placement::read(hwnd);
+                    #[cfg(not(windows))]
+                    let cur_place = placement::read(&window);
+                    if let Some(p) = cur_place {
                         save_place(p);
                     }
                 }
@@ -1350,6 +1597,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                 "can_share_team_providers": tp["can_share_team_providers"], "teams_url": tp["teams_url"],
                 "models": desktop_models(&startup.models), "settings": settings.session_part(), "cwd": cwd.display().to_string(),
                 "proxy": crate::settings::proxy_address().is_some(), "replaying": live.replaying, "store": crate::store::packaged(),
+                "platform": current_platform(), "keyring_label": keyring_label(),
                 "latest_version": boot_latest, "install_source": boot_source,
             }));
             if !told_installer {
@@ -2309,7 +2557,7 @@ async fn bridge(mut settings: Settings, mut cwd: PathBuf, mut from_page: mpsc::U
                                 if let Some(k) = msg["key"].as_str() {
                                     match crate::voice::save_gemini_key(k) {
                                         Ok(()) => {
-                                            page.toast("Gemini Voice API key saved securely in Windows Credential Manager.");
+                                            page.toast(format!("Gemini Voice API key saved securely in {}.", keyring_label()));
                                             let page_c = page.clone();
                                             tokio::spawn(async move {
                                                 let payload = crate::voice::ui_status_payload().await;
@@ -5275,5 +5523,20 @@ mod tests {
         assert!(SCRIPT.contains("v.busy_since_ms") && SCRIPT.contains("startedBySession"));
         assert!(STUDIO_STYLE.contains(".msg-user.long {\n  padding-bottom: 36px !important;\n}"));
         assert!(STUDIO_STYLE.contains(".msg-user.queued {\n  border-style: dashed !important;"));
+    }
+
+    #[test]
+    fn cross_platform_desktop_hooks_and_platform_labels_are_wired() {
+        let plat = current_platform();
+        assert!(matches!(plat, "windows" | "macos" | "linux"), "unexpected platform: {plat}");
+        assert!(!keyring_label().is_empty());
+        // Cross-platform JS bridges (WKWebView & WebKitGTK use evaluate_script -> window.ls.recv & window.__lsVoiceRecv).
+        assert!(FIRST.contains("t: \"copy\""), "first.js must expose native OS clipboard IPC fallback");
+        assert!(VOICE_OVERLAY_JS.contains("window.__lsVoiceRecv = function"), "voice-overlay.js must expose cross-platform host message bridge");
+        assert!(THEME.contains("Match macOS") && THEME.contains("Match System") && THEME.contains("Match Windows"));
+        assert!(VOICE.contains("macOS Keychain") && VOICE.contains("system keyring"));
+        assert!(is_own_page("lscode://localhost/index.html"));
+        assert!(is_own_page("http://lscode.localhost/index.html"));
+        assert!(!is_own_page("https://example.com/"));
     }
 }

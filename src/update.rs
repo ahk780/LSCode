@@ -327,7 +327,14 @@ pub fn asset_name() -> Result<String> {
         "aarch64" => "arm64",
         other => bail!("There are no LS Code builds for {other} processors."),
     };
-    Ok(format!("lscode-{os}-{arch}{}", if os == "windows" { ".exe" } else { "" }))
+    let suffix = if os == "windows" {
+        ".exe"
+    } else if os == "linux" && cfg!(feature = "desktop") {
+        "-desktop"
+    } else {
+        ""
+    };
+    Ok(format!("lscode-{os}-{arch}{suffix}"))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -691,6 +698,22 @@ mod tests {
         assert_eq!(listed_hash(&sums, "lscode-linux-x64"), Some("b".repeat(64)));
         assert_eq!(listed_hash(&sums, "lscode-macos-arm64"), None);
         assert_eq!(listed_hash(&sums, "lscode-linux-arm64"), None);
+    }
+
+    #[test]
+    fn asset_name_distinguishes_linux_desktop_from_headless_cli() {
+        let name = asset_name().expect("supported platform");
+        if cfg!(windows) {
+            assert!(name.starts_with("lscode-windows-") && name.ends_with(".exe"), "got {name}");
+        } else if cfg!(target_os = "macos") {
+            assert!(name.starts_with("lscode-macos-") && !name.ends_with("-desktop"), "got {name}");
+        } else if cfg!(target_os = "linux") {
+            if cfg!(feature = "desktop") {
+                assert!(name.starts_with("lscode-linux-") && name.ends_with("-desktop"), "got {name}");
+            } else {
+                assert!(name.starts_with("lscode-linux-") && !name.ends_with("-desktop"), "got {name}");
+            }
+        }
     }
 
     #[test]

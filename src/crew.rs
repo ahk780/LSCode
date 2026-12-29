@@ -2196,14 +2196,26 @@ fn run_board_value(seat: &Seat, value: Value, applied: &mut Vec<(String, ToolOut
     }
 }
 
-/// The JSON inside a Markdown code fence when the block is fenced (three backticks, bare or with a
-/// `json`, `JSON` or `jsonc` tag), with or without the closing fence. Anything else is returned as it is.
+/// The JSON inside a Markdown code fence when the block is fenced (3+ backticks or 3+ tildes,
+/// bare or with a `json`, `JSON` or `jsonc` tag), with or without the closing fence. Anything else
+/// is returned as it is.
 fn strip_board_fence(block: &str) -> &str {
-    let Some(body) = block.strip_prefix("```") else {
+    let first_ch = block.as_bytes().first().copied();
+    let Some(ch) = first_ch.filter(|&b| b == b'`' || b == b'~') else {
         return block;
     };
+    let open_len = block.bytes().take_while(|&b| b == ch).count();
+    if open_len < 3 {
+        return block;
+    }
+    let body = &block[open_len..];
     let body = body.trim_end();
-    let body = body.strip_suffix("```").unwrap_or(body);
+    let close_len = body.bytes().rev().take_while(|&b| b == ch).count();
+    let body = if close_len >= open_len {
+        &body[..body.len() - close_len]
+    } else {
+        body
+    };
     let tag_len = body.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(body.len());
     let tag = &body[..tag_len];
     if tag.eq_ignore_ascii_case("json") || tag.eq_ignore_ascii_case("jsonc") { body[tag_len..].trim() } else { body.trim() }

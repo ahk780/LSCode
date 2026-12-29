@@ -145,8 +145,8 @@ h1, h2, h3, p { margin: 0; }
 .msg-ai > :first-child, .msg-ai > .md-blk:first-child > :first-child { margin-top: 0; }
 .msg-ai > :last-child, .msg-ai > .md-blk:last-child > :last-child { margin-bottom: 0; }
 .msg-ai p, .msg-ai ul, .msg-ai ol, .msg-ai pre, .msg-ai table, .msg-ai blockquote { margin: 0 0 10px; }
-.msg-ai h1, .msg-ai h2, .msg-ai h3 { margin: 16px 0 6px; letter-spacing: -0.015em; line-height: 1.25; }
-.msg-ai h1 { font-size: 20px; } .msg-ai h2 { font-size: 17px; } .msg-ai h3 { font-size: 15px; }
+.msg-ai h1, .msg-ai h2, .msg-ai h3, .msg-ai h4 { margin: 16px 0 6px; letter-spacing: -0.015em; line-height: 1.25; }
+.msg-ai h1 { font-size: 20px; } .msg-ai h2 { font-size: 17px; } .msg-ai h3 { font-size: 15px; } .msg-ai h4 { font-size: 14px; color: var(--ink-2); }
 .msg-ai ul, .msg-ai ol { padding-left: 22px; }
 .msg-ai li { margin: 2px 0; }
 .msg-ai a { color: var(--accent); text-underline-offset: 2px; }

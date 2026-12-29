@@ -152,7 +152,8 @@ pub async fn expand_with_agents(
                     Some((a, b)) => format!("{rel}:{a}-{b}"),
                     None => rel,
                 };
-                sections.push(format!("### @{tag}\n```\n{content}\n```"));
+                let fence = crate::markdown_fence::fence_for(&content);
+                sections.push(format!("### @{tag}\n{fence}\n{content}\n{fence}"));
                 labels.push(format!("@{tag}"));
             }
         }
@@ -170,13 +171,10 @@ pub async fn expand_with_agents(
 /// and inline backticks (`` `@git` ``). Also supports quoted paths with spaces like `@"src/my file.rs"`.
 pub fn extract_mention_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut in_fence = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+    let mut fence = crate::markdown_fence::FenceTracker::default();
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if !matches!(fence.feed_line(line, Some(&lines[idx + 1..])), crate::markdown_fence::FenceStep::Outside) {
             continue;
         }
         let bytes = line.as_bytes();
@@ -338,7 +336,7 @@ mod tests {
 
     #[test]
     fn extracts_mentions_without_matching_emails_or_fences() {
-        let text = "Check @src/main.rs:10-20, @\"src/my file.rs\", and `@errors` plus @git, contact dev@example.com.\n```\n@ignored.rs\n```\nAlso @symbol:Engine!";
+        let text = "Check @src/main.rs:10-20, @\"src/my file.rs\", and `@errors` plus @git, contact dev@example.com.\n```\n@ignored.rs\n```\n````markdown\n```bash\n@also_ignored.sh\n```\n@still_inside.md\n````\n~~~yaml\n@tilde_ignored.yml\n~~~\nAlso @symbol:Engine!";
         let got = extract_mention_tokens(text);
         assert_eq!(got, vec!["src/main.rs:10-20", "src/my file.rs", "git", "symbol:Engine"]);
     }
@@ -348,13 +346,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lscode-mentions-test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("a.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(dir.join("sub").join("doc.md"), "# Doc\n```bash\necho hi\n```\n").unwrap();
         let lsp = LspManager::new();
-        let res = expand(&dir, "Please inspect @sub/a.rs:2-3 and @sub/", &lsp, true).await;
-        assert_eq!(res.labels, vec!["@sub/a.rs:2-3", "@sub/"]);
+        let res = expand(&dir, "Please inspect @sub/a.rs:2-3 and @sub/ and @sub/doc.md", &lsp, true).await;
+        assert_eq!(res.labels, vec!["@sub/a.rs:2-3", "@sub/", "@sub/doc.md"]);
         assert!(res.prompt.contains("   2 | line2"));
         assert!(res.prompt.contains("   3 | line3"));
         assert!(!res.prompt.contains("line1"));
         assert!(res.prompt.contains("sub/a.rs"));
+        assert!(res.prompt.contains("````\n# Doc\n```bash\necho hi\n```"), "markdown file with triple backticks must use 4+ backtick outer fence: {}", res.prompt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

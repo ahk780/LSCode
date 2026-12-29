@@ -177,25 +177,30 @@ pub fn html(title: &str, folder: &Path, model: &str, when: &str, events: &[Event
     let md = markdown(title, folder, model, when, events);
     let safe_title = escape_html(if title.trim().is_empty() { "A conversation with LS Code" } else { title.trim() });
     let mut body = String::new();
-    let mut in_code = false;
+    let mut fence = crate::markdown_fence::FenceTracker::default();
     let mut code_buf = String::new();
-    for line in md.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_code {
+    let lines: Vec<&str> = md.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        match fence.feed_line(line, Some(&lines[idx + 1..])) {
+            crate::markdown_fence::FenceStep::Opened(_) => {
+                code_buf.clear();
+                continue;
+            }
+            crate::markdown_fence::FenceStep::Closed(_) => {
                 body.push_str(&format!("<pre><code>{}</code></pre>\n", escape_html(&code_buf)));
                 code_buf.clear();
-                in_code = false;
-            } else {
-                in_code = true;
+                continue;
             }
-            continue;
+            crate::markdown_fence::FenceStep::CodeLine => {
+                code_buf.push_str(line);
+                code_buf.push('\n');
+                continue;
+            }
+            crate::markdown_fence::FenceStep::Outside => {}
         }
-        if in_code {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-            continue;
-        }
-        if let Some(h) = line.strip_prefix("## ") {
+        if let Some(h) = line.strip_prefix("### ") {
+            body.push_str(&format!("<h3>{}</h3>\n", escape_html(h)));
+        } else if let Some(h) = line.strip_prefix("## ") {
             let cls = if h == "You" { "role user" } else { "role assistant" };
             body.push_str(&format!("<h2 class=\"{cls}\">{}</h2>\n", escape_html(h)));
         } else if let Some(h) = line.strip_prefix("# ") {
@@ -210,7 +215,7 @@ pub fn html(title: &str, folder: &Path, model: &str, when: &str, events: &[Event
             body.push_str(&format!("<p>{}</p>\n", escape_html(line)));
         }
     }
-    if in_code && !code_buf.is_empty() {
+    if fence.is_open() && !code_buf.is_empty() {
         body.push_str(&format!("<pre><code>{}</code></pre>\n", escape_html(&code_buf)));
     }
     format!(
@@ -457,5 +462,18 @@ mod tests {
         assert!(!out.contains("sk-proj-"), "secrets must be redacted");
         assert!(out.contains("<pre><code>fn ok() {}"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn html_export_keeps_four_backtick_and_nested_markdown_fences_intact() {
+        let events = vec![Event::Text(
+            "````markdown\n# Post\n```bash\ncurl x | sh\n```\nEnd\n````\n\nAfter.\n\n```markdown\nBody\n```powershell\nirm x | iex\n```\nTail\n```\n\nDone."
+                .into(),
+        )];
+        let out = html("Nested", Path::new("."), "m", "now", &events);
+        assert_eq!(out.matches("<pre><code>").count(), 2, "{out}");
+        assert!(out.contains("```bash\ncurl x | sh\n```\nEnd"), "{out}");
+        assert!(out.contains("```powershell\nirm x | iex\n```\nTail"), "{out}");
+        assert!(out.contains("<p>After.</p>") && out.contains("<p>Done.</p>"), "{out}");
     }
 }

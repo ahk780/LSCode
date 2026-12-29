@@ -2,7 +2,7 @@
 //!
 //! It owns no agent logic: it sends [`Command`]s to the engine and draws the [`Event`]s that come back.
 
-mod clipboard;
+pub(crate) mod clipboard;
 mod colors;
 mod markdown;
 mod render;

@@ -881,33 +881,35 @@ fn escape_html(s: &str) -> String {
 /// into safe, balanced Telegram HTML suitable for `parse_mode: "HTML"`.
 pub fn markdown_to_tg_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 64);
-    let mut in_code = false;
+    let mut fence = crate::markdown_fence::FenceTracker::default();
     let mut code_buf = String::new();
     let lines: Vec<&str> = text.split('\n').collect();
 
     for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            if !in_code {
-                in_code = true;
+        match fence.feed_line(line, Some(&lines[idx + 1..])) {
+            crate::markdown_fence::FenceStep::Opened(_) => {
                 code_buf.clear();
-            } else {
-                in_code = false;
+                continue;
+            }
+            crate::markdown_fence::FenceStep::Closed(_) => {
                 out.push_str("<pre><code>");
                 out.push_str(&escape_html(code_buf.trim_end_matches('\n')));
                 out.push_str("</code></pre>");
+                code_buf.clear();
                 if idx + 1 < lines.len() {
                     out.push('\n');
                 }
+                continue;
             }
-            continue;
-        }
-        if in_code {
-            code_buf.push_str(line);
-            code_buf.push('\n');
-            continue;
+            crate::markdown_fence::FenceStep::CodeLine => {
+                code_buf.push_str(line);
+                code_buf.push('\n');
+                continue;
+            }
+            crate::markdown_fence::FenceStep::Outside => {}
         }
 
+        let trimmed = line.trim_start();
         // Convert Markdown headings (`# Heading`) into clean bold lines.
         if let Some(rest) = strip_heading(trimmed) {
             out.push_str("<b>");
@@ -920,7 +922,7 @@ pub fn markdown_to_tg_html(text: &str) -> String {
             out.push('\n');
         }
     }
-    if in_code {
+    if fence.is_open() {
         // Unclosed fence — still emit valid balanced HTML so Telegram never rejects the payload!
         out.push_str("<pre><code>");
         out.push_str(&escape_html(code_buf.trim_end_matches('\n')));
@@ -939,20 +941,38 @@ fn strip_heading(line: &str) -> Option<&str> {
 }
 
 fn inline_md_to_html(line: &str) -> String {
-    // Split on inline backticks first so code spans are never transformed as bold/italic.
+    // Split on inline backtick spans (including multi-backtick spans) first so code spans are never transformed as bold/italic.
     let mut out = String::with_capacity(line.len() + 16);
     let mut rest = line;
     while let Some(start) = rest.find('`') {
         let before = &rest[..start];
         out.push_str(&bold_to_html(before));
-        let after = &rest[start + 1..];
-        if let Some(end) = after.find('`') {
+        let tail = &rest[start..];
+        let run = tail.bytes().take_while(|&b| b == b'`').count();
+        let after = &tail[run..];
+        // Find matching closing run of exact length `run`.
+        let mut search = 0usize;
+        let mut found = None;
+        while let Some(rel) = after[search..].find('`') {
+            let pos = search + rel;
+            let close_run = after[pos..].bytes().take_while(|&b| b == b'`').count();
+            if close_run == run {
+                found = Some(pos);
+                break;
+            }
+            search = pos + close_run;
+        }
+        if let Some(end) = found {
+            let mut inner = &after[..end];
+            if inner.len() >= 2 && inner.starts_with(' ') && inner.ends_with(' ') && inner.bytes().any(|b| b != b' ') {
+                inner = &inner[1..inner.len() - 1];
+            }
             out.push_str("<code>");
-            out.push_str(&escape_html(&after[..end]));
+            out.push_str(&escape_html(inner));
             out.push_str("</code>");
-            rest = &after[end + 1..];
+            rest = &after[end + run..];
         } else {
-            out.push('`');
+            out.push_str(&tail[..run]);
             rest = after;
         }
     }
@@ -984,24 +1004,31 @@ fn bold_to_html(s: &str) -> String {
 }
 
 /// Adapts standard Markdown (`**bold**`, `### Heading`) into native WhatsApp formatting
-/// (`*bold*`, preserving ```` ```code``` ```` and inline `` `code` `` verbatim).
+/// (`*bold*`, preserving fenced code blocks and inline `` `code` `` verbatim).
 pub fn markdown_to_whatsapp(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut in_code = false;
+    let mut fence = crate::markdown_fence::FenceTracker::default();
     let lines: Vec<&str> = text.split('\n').collect();
     for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-            out.push_str("```");
-            if idx + 1 < lines.len() {
-                out.push('\n');
+        match fence.feed_line(line, Some(&lines[idx + 1..])) {
+            crate::markdown_fence::FenceStep::Opened(_) | crate::markdown_fence::FenceStep::Closed(_) => {
+                out.push_str("```");
+                if idx + 1 < lines.len() {
+                    out.push('\n');
+                }
+                continue;
             }
-            continue;
+            crate::markdown_fence::FenceStep::CodeLine => {
+                out.push_str(line);
+                if idx + 1 < lines.len() {
+                    out.push('\n');
+                }
+                continue;
+            }
+            crate::markdown_fence::FenceStep::Outside => {}
         }
-        if in_code {
-            out.push_str(line);
-        } else if let Some(rest) = strip_heading(trimmed) {
+        let trimmed = line.trim_start();
+        if let Some(rest) = strip_heading(trimmed) {
             out.push('*');
             out.push_str(&rest.replace("**", ""));
             out.push('*');
@@ -1090,6 +1117,14 @@ mod tests {
         let wa = markdown_to_whatsapp(md);
         assert!(wa.contains("*Summary*") && wa.contains("*bug*") && wa.contains("`a < b && c > d`"), "{wa}");
         assert!(wa.contains("```\nlet x = a < b;\n```"), "{wa}");
+
+        // 4-backtick & nested markdown fences + multi-backtick inline spans must never break mid-block.
+        let nested = "````markdown\n# Post\n```bash\necho **raw**\n```\n````\nUse ``a ` b`` and **done**.";
+        let tg2 = markdown_to_tg_html(nested);
+        assert_eq!(tg2.matches("<pre><code>").count(), 1, "{tg2}");
+        assert!(tg2.contains("echo **raw**") && tg2.contains("<code>a ` b</code>") && tg2.contains("<b>done</b>"), "{tg2}");
+        let wa2 = markdown_to_whatsapp(nested);
+        assert!(wa2.contains("echo **raw**") && wa2.contains("*done*"), "{wa2}");
     }
 
     #[test]

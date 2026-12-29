@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=LS Code
+GenericName=AI Coding Agent
+Comment=Open-source AI coding agent for your desktop and terminal
+Exec=/usr/bin/lscode app %F
+Icon=lscode
+Terminal=false
+Categories=Development;IDE;Utility;
+Keywords=ai;coding;agent;llm;code;mcp;developer;
+StartupNotify=true
+StartupWMClass=lscode
