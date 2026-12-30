@@ -395,6 +395,25 @@ class WindowSpeed(unittest.TestCase):
         }""", nested_md)
         self.assertEqual(seen, {"ok": True}, seen)
 
+    def test_subscription_scan_waits_for_manual_response(self):
+        self.page.click("#open-settings")
+        self.page.click('#settings-nav button[data-page="subscriptions"]')
+        initial = {"t": "data", "what": "subscriptions", "data": {"auto_connect": True, "connected": 0, "items": []}}
+        self.recv(initial)
+        button = self.page.locator('.sub-hero-acts button.primary')
+        button.click()
+        expect(button).to_be_disabled()
+        self.recv(initial)
+        expect(button).to_be_disabled()
+        self.assertEqual(self.page.evaluate("outgoing.filter(m => m.t === 'do' && m.what === 'sub_scan').length"), 1)
+        codex = {"id": "codex", "name": "ChatGPT Codex", "status": "connected", "enabled": True, "installed": True,
+                 "signed_in": True, "models": [{"id": "sub:codex/default", "name": "Codex Default"}], "default_model_id": "sub:codex/default"}
+        self.recv({**initial, "scan_complete": True, "data": {"auto_connect": True, "connected": 1, "items": [codex]}})
+        expect(button).to_be_enabled()
+        expect(self.page.locator('.sub-hero-title')).to_have_text("1 subscription connected")
+        self.page.get_by_role("button", name="Use in chat").click()
+        self.assertEqual(self.page.evaluate("outgoing.filter(m => m.t === 'do' && m.what === 'sub_use').pop().model"), "sub:codex/default")
+
     def test_settings_changing_browser_option_never_jumps_to_previous_details_tab(self):
         # Visiting Subscriptions/MCP/Local earlier must never cause selecting an option in
         # Browser (or any other Settings page) to jump back to Subscriptions via async <details> toggle.

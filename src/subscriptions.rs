@@ -21,7 +21,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -37,6 +36,8 @@ use crate::providers::Wire;
 use crate::settings::PermissionMode;
 use crate::tools::{self, Access};
 
+mod auth;
+mod codex;
 mod process;
 use process::collect_turn_output;
 #[cfg(test)]
@@ -661,8 +662,8 @@ fn read_disk_cache_items(path: &Path) -> Option<Vec<DetectedSub>> {
         if let Some(kind) = SubKind::from_id(&s.id) {
             #[cfg(not(test))]
             if kind == SubKind::Claude && s.installed && s.models.iter().filter(|m| !m.custom).count() <= 4 {
-                if let Some(home) = dirs::home_dir() {
-                    let catalog = load_claude_catalog_models_in(&home, &s.cli_caps);
+                if let Some(config_dir) = claude_config_dir() {
+                    let catalog = load_claude_catalog_models_in(&config_dir, &s.cli_caps);
                     if !catalog.is_empty() {
                         s.models = build_claude_models_list(&s.cli_caps, &[], catalog);
                     }
@@ -723,73 +724,99 @@ pub fn reload_cached_from_disk_if_newer() -> Option<Vec<DetectedSub>> {
     Some(items)
 }
 
-/// True when the on-disk subscription detection cache exists, matches this LS Code version,
-/// and is newer than `max_age_secs`.
-pub fn cache_is_fresh(max_age_secs: u64) -> bool {
-    let Ok(raw) = std::fs::read_to_string(cache_disk_path()) else {
+fn cache_is_fresh(disk: &SubCacheDisk, cfg: &SubConfig, now: u64, max_age_secs: u64) -> bool {
+    if disk.version != crate::api::VERSION || disk.items.is_empty() {
         return false;
-    };
-    let Ok(disk) = serde_json::from_str::<SubCacheDisk>(&raw) else {
-        return false;
-    };
-    !disk.items.is_empty()
-        && disk.version == crate::api::VERSION
-        && now_epoch_secs().saturating_sub(disk.cached_at) < max_age_secs
+    }
+    // Retry empty scans on the next launch after a short debounce. A first launch can easily
+    // precede installing or signing into a CLI, especially on a new computer.
+    let ttl = if disk.items.iter().any(|s| s.installed && s.signed_in) { max_age_secs } else { max_age_secs.min(60) };
+    now.checked_sub(disk.cached_at).is_some_and(|age| age < ttl)
+        && disk.items.iter().all(|s| {
+            let custom = cfg.custom_paths.get(&s.id).map(String::as_str).unwrap_or_default();
+            custom == s.custom_path && (!s.installed || s.transport != "cli" || is_runnable_binary(Path::new(&s.binary_path)))
+        })
 }
 
-static WARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static WARM_DONE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+// A process-local guard also works with a read-only home or a filesystem without advisory locks.
+// Holding both guards in the task releases them on cancellation, including a short-lived CLI exit.
+static WARM_IN_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn probe_stamp_path() -> PathBuf {
+fn probe_lock_path() -> PathBuf {
     crate::settings::home_dir().join("subscriptions-cache.probe")
 }
 
-/// Claims permission to run a background subscription warm-up.
-/// Prevents both in-process duplicate refreshes and cross-process bursts when `lscode app` and
-/// `lscode daemon` boot within a second of each other.
-pub fn claim_background_warm(max_age_secs: u64) -> bool {
-    if cache_is_fresh(max_age_secs) {
-        return false;
-    }
-    if WARM_IN_FLIGHT.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        return false;
-    }
-    let stamp = probe_stamp_path();
-    let other_active = std::fs::metadata(&stamp)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(60));
-    if other_active {
-        WARM_IN_FLIGHT.store(false, Ordering::Release);
-        return false;
-    }
-    if let Some(dir) = stamp.parent() {
+pub fn warm_in_background(max_age_secs: u64) {
+    let _ = load_cached_from_disk();
+    let Ok(guard) = WARM_IN_FLIGHT.try_lock() else { return };
+    let path = probe_lock_path();
+    if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&stamp, now_epoch_secs().to_string());
-    true
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok();
+    if let Some(file) = &lock {
+        if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            return;
+        }
+    }
+    // Check freshness under the lock in case the other process has just published its scan.
+    if let Ok(raw) = std::fs::read_to_string(cache_disk_path()) {
+        if let Ok(disk) = serde_json::from_str::<SubCacheDisk>(&raw) {
+            if cache_is_fresh(&disk, &load_config(), now_epoch_secs(), max_age_secs) {
+                return;
+            }
+        }
+    }
+    tokio::spawn(async move {
+        let _guards = (guard, lock);
+        let _ = detect_all().await;
+    });
 }
 
-/// Releases a background warm-up claim once `detect_all()` finishes.
-pub fn release_background_warm() {
-    let _ = std::fs::remove_file(probe_stamp_path());
-    WARM_IN_FLIGHT.store(false, Ordering::Release);
-    WARM_DONE.notify_waiters();
+/// Wait for a scan owned by another process. A stale file alone never delays startup.
+async fn wait_for_probe_file(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut waited = false;
+    while matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)) {
+        waited = true;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    waited
 }
 
-/// Waits up to `max_wait` for an in-flight startup background subscription scan to finish.
-/// Returns immediately when no startup scan is running.
-#[allow(dead_code)]
-pub async fn wait_background_warm(max_wait: Duration) {
-    if !WARM_IN_FLIGHT.load(Ordering::Acquire) {
+/// Both the desktop and the terminal can have a daemon doing the startup scan on their behalf.
+pub async fn wait_background_warm() -> bool {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        if WARM_IN_FLIGHT.try_lock().is_err() {
+            drop(WARM_IN_FLIGHT.lock().await);
+            return true;
+        }
+        wait_for_probe_file(&probe_lock_path()).await
+    }).await.unwrap_or(false)
+}
+
+/// Reuse an in-progress boot scan for automatic refreshes. An explicit rescan (especially after
+/// setting a path) must use the latest configuration and finish after the older probe.
+pub async fn refresh(force: bool) -> Vec<DetectedSub> {
+    if wait_background_warm().await && !force {
+        return cached();
+    }
+    detect_all().await
+}
+
+/// An explicit headless subscription can miss the cache on a first run. Only probe the requested
+/// backend and keep the result in this process, so a partial scan cannot replace the shared cache.
+pub async fn detect_for_headless(kind: SubKind) {
+    let cfg = load_config();
+    if cfg.disabled.iter().any(|s| s == kind.id()) {
         return;
     }
-    let notified = WARM_DONE.notified();
-    if !WARM_IN_FLIGHT.load(Ordering::Acquire) {
-        return;
+    let Ok(sub) = tokio::spawn(probe_one(kind, cfg)).await else { return };
+    let _ = cached();
+    if let Ok(mut list) = DETECTED.write() {
+        list.retain(|s| s.id != kind.id());
+        list.push(sub);
     }
-    let _ = tokio::time::timeout(max_wait, notified).await;
 }
 
 fn save_cached_to_disk(items: &[DetectedSub]) {
@@ -803,11 +830,13 @@ fn save_cached_to_disk(items: &[DetectedSub]) {
         items: items.to_vec(),
     };
     if let Ok(text) = serde_json::to_string(&disk) {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
         if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).is_ok() {
             if let (Some(mt), Ok(mut st)) = (disk_cache_mtime(&path), CACHE_DISK_STAMP.write()) {
                 *st = Some((path, mt));
             }
+        } else {
+            let _ = std::fs::remove_file(tmp);
         }
     }
 }
@@ -1505,6 +1534,15 @@ fn apply_config_state(sub: &mut DetectedSub, kind: SubKind, cfg: &SubConfig) {
         return;
     }
 
+    // A stored key alone doesn't establish a usable Coding Plan. Unlike a CLI, there
+    // is no default route to fall back to when the endpoint returns no models.
+    if kind == SubKind::Zai && !explicitly_disabled && (!sub.signed_in || sub.models.is_empty()) {
+        sub.enabled = false;
+        sub.auto_connected = false;
+        sub.status = "needs_login".into();
+        sub.note = "Could not verify a Z.AI Coding Plan model. Test the connection or update the key.".into();
+        return;
+    }
     let auto_ready = sub.signed_in && cfg.auto_connect && !explicitly_disabled;
     let manual_ready = explicitly_forced && !explicitly_disabled;
     sub.enabled = auto_ready || manual_ready;
@@ -1594,18 +1632,18 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
         let check_keychain = cfg.force_enabled.iter().any(|x| x == "zai");
         if let Some((key, base, src)) = load_zai_key_with_source(check_keychain) {
             sub.installed = true;
-            sub.signed_in = true;
             sub.binary_path = base.clone();
             sub.auth_method = src.to_string();
             sub.plan_label = if base.contains("bigmodel.cn") { "Coding Plan (CN)".to_string() } else { "Coding Plan".to_string() };
             if let Ok(models) = fetch_zai_models(&base, &key).await {
-                if !models.is_empty() {
-                    sub.default_model_id = models[0].id.clone();
-                    sub.models = models;
-                }
+                sub.signed_in = true;
+                sub.models = models;
             }
         }
         append_custom_models(&mut sub.models, kind, &cfg, &sub.cli_caps);
+        if let Some(model) = sub.models.first() {
+            sub.default_model_id = model.id.clone();
+        }
         apply_config_state(&mut sub, kind, &cfg);
         refresh_sub_cap_flags(&mut sub);
         return sub;
@@ -1629,7 +1667,7 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
 
     match kind {
         SubKind::Claude => {
-            let (ver, auth, help) = tokio::join!(
+            let (ver, status, help) = tokio::join!(
                 run_quick(&bin, &["--version"], Duration::from_secs(6)),
                 run_quick(&bin, &["auth", "status"], Duration::from_secs(6)),
                 run_quick(&bin, &["--help"], Duration::from_secs(6)),
@@ -1640,46 +1678,11 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             if let Some(h) = help {
                 sub.cli_caps = parse_cli_help(&h);
             }
-            if let Some(raw) = auth {
-                if let Some(info) = parse_claude_auth_status(&raw) {
-                    sub.signed_in = info.logged_in;
-                    sub.auth_method = info.auth_method;
-                    sub.account_label = info.email;
-                    sub.plan_label = info.plan_label;
-                } else {
-                    let low = raw.to_ascii_lowercase();
-                    if (low.contains("logged in") || low.contains("authenticated"))
-                        && !low.contains("not logged in")
-                        && !low.contains("logged in: false")
-                    {
-                        sub.signed_in = true;
-                        sub.auth_method = "Claude Account".to_string();
-                        sub.plan_label = "Claude Code".to_string();
-                    }
-                }
-            }
-            if !sub.signed_in {
-                // Existence/metadata-only fallback for Linux/macOS installs where `claude auth status`
-                // timed out or returned non-JSON (never reads or extracts OAuth tokens).
-                let cfg_dir = claude_config_dir();
-                let has_oauth_meta = |p: PathBuf| {
-                    std::fs::read_to_string(p).ok().is_some_and(|t| t.contains("\"oauthAccount\""))
-                };
-                let has_creds = cfg_dir
-                    .as_ref()
-                    .is_some_and(|d| d.join(".credentials.json").is_file() || has_oauth_meta(d.join(".claude.json")))
-                    || dirs::home_dir().is_some_and(|h| has_oauth_meta(h.join(".claude.json")));
-                if has_creds {
-                    sub.signed_in = true;
-                    sub.auth_method = "Claude Account".to_string();
-                    sub.plan_label = "Claude Code".to_string();
-                }
-            }
-            if !sub.signed_in && std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
-                sub.signed_in = true;
-                sub.auth_method = "ANTHROPIC_API_KEY".to_string();
-                sub.plan_label = "API Key".to_string();
-            }
+            let info = auth::claude(status.as_deref());
+            sub.signed_in = info.logged_in;
+            sub.auth_method = info.auth_method;
+            sub.account_label = info.email;
+            sub.plan_label = info.plan_label;
             sub.models = discover_claude_models(&sub.cli_caps);
         }
 
@@ -1807,39 +1810,15 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             if !combined_help.is_empty() {
                 sub.cli_caps = parse_cli_help(&combined_help);
             }
-            if let Some(st) = status_out {
-                let low = st.to_ascii_lowercase();
-                if low.contains("logged in") && !low.contains("not logged in") {
-                    sub.signed_in = true;
-                    sub.auth_method = if low.contains("chatgpt") { "ChatGPT Account".to_string() } else { "OpenAI".to_string() };
-                    sub.plan_label = if low.contains("chatgpt") { "ChatGPT".to_string() } else { "Codex".to_string() };
-                }
+            let has_auth = codex_home_dir().is_some_and(|h| auth::file_present(&h.join("auth.json")));
+            if let Some((method, plan)) = codex::login_labels(status_out.as_deref(), has_auth) {
+                sub.signed_in = true;
+                sub.auth_method = method.into();
+                sub.plan_label = plan.into();
             }
-            if !sub.signed_in {
-                // Existence-only check of official Codex auth file (never reads tokens) or env var.
-                let has_auth = codex_home_dir().is_some_and(|h| h.join("auth.json").is_file())
-                    || std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty());
-                if has_auth {
-                    sub.signed_in = true;
-                    sub.auth_method = "Codex Auth".to_string();
-                    sub.plan_label = "ChatGPT".to_string();
-                }
-            }
-            // Dynamically surface live Codex models from non-secret `$CODEX_HOME/models_cache.json`
-            // and the configured default model from `$CODEX_HOME/config.toml` (never reads auth tokens).
-            let cfg_model = read_codex_configured_model();
-            let mut models = read_codex_cached_models(cfg_model.as_deref());
-            if models.is_empty() {
-                models = default_models_for(kind, &sub.cli_caps);
-            }
-            if let Some(cm) = cfg_model {
-                if !models.iter().any(|m| m.cli_model.eq_ignore_ascii_case(&cm)) {
-                    let mut m = fallback_discovered_model(kind, &cm, &sub.cli_caps);
-                    m.description = "Configured model from ~/.codex/config.toml.".to_string();
-                    models.insert(0, m);
-                }
-            }
-            sub.models = models;
+            let configured = read_codex_configured_model();
+            let models = read_codex_cached_models(configured.as_deref());
+            sub.models = codex::models(&sub.cli_caps, models, configured.as_deref());
         }
 
         SubKind::Gemini => {
@@ -1853,24 +1832,10 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             if let Some(h) = help {
                 sub.cli_caps = parse_cli_help(&h);
             }
-            let home = dirs::home_dir();
-            let has_oauth = home.as_ref().is_some_and(|h| {
-                h.join(".gemini").join("oauth_creds.json").is_file()
-                    || h.join(".gemini").join("google_accounts.json").is_file()
-                    || std::fs::read_to_string(h.join(".gemini").join("settings.json"))
-                        .ok()
-                        .is_some_and(|t| t.contains("\"selectedAuthType\"") || t.contains("\"oauth-personal\""))
-            });
-            let has_env = std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
-                || std::env::var("GOOGLE_API_KEY").is_ok_and(|v| !v.trim().is_empty());
-            if has_oauth {
+            if let Some((method, plan)) = auth::gemini() {
                 sub.signed_in = true;
-                sub.auth_method = "Google Account".to_string();
-                sub.plan_label = "Google AI".to_string();
-            } else if has_env {
-                sub.signed_in = true;
-                sub.auth_method = "API key env".to_string();
-                sub.plan_label = "Gemini API".to_string();
+                sub.auth_method = method.to_string();
+                sub.plan_label = plan.to_string();
             }
             sub.models = default_models_for(kind, &sub.cli_caps);
         }
@@ -1886,20 +1851,9 @@ async fn probe_one(kind: SubKind, cfg: SubConfig) -> DetectedSub {
             if let Some(h) = help {
                 sub.cli_caps = parse_cli_help(&h);
             }
-            // Existence-only check of ~/.copilot, XDG github-copilot, gh hosts.yml, or GITHUB_TOKEN / GH_TOKEN (never reading secrets).
-            let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-            let has_cfg = dirs::home_dir().is_some_and(|h| {
-                h.join(".copilot").join("config.json").is_file()
-                    || h.join(".config").join("github-copilot").is_dir()
-                    || h.join(".config").join("gh").join("hosts.yml").is_file()
-            }) || xdg_cfg.as_ref().is_some_and(|c| {
-                c.join("github-copilot").is_dir() || c.join("gh").join("hosts.yml").is_file()
-            });
-            let has_env = std::env::var("GH_TOKEN").is_ok_and(|v| !v.trim().is_empty())
-                || std::env::var("GITHUB_TOKEN").is_ok_and(|v| !v.trim().is_empty());
-            if has_cfg || has_env {
+            if let Some(method) = auth::copilot() {
                 sub.signed_in = true;
-                sub.auth_method = if has_cfg { "GitHub Account".to_string() } else { "GitHub Token".to_string() };
+                sub.auth_method = method.to_string();
                 sub.plan_label = "Copilot".to_string();
             }
             sub.models = default_models_for(kind, &sub.cli_caps);
@@ -2768,8 +2722,8 @@ fn claude_config_dir() -> Option<PathBuf> {
 }
 
 /// Reads the newest Claude Code `*-cc.json` catalog under `<claude_config_dir>/cache/model-catalog`.
-fn load_claude_catalog_models_in(home: &Path, caps: &CliCaps) -> Vec<ClaudeCatalogEntry> {
-    let dir = home.join(".claude").join("cache").join("model-catalog");
+fn load_claude_catalog_models_in(config_dir: &Path, caps: &CliCaps) -> Vec<ClaudeCatalogEntry> {
+    let dir = config_dir.join("cache").join("model-catalog");
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -2978,24 +2932,33 @@ fn build_claude_models_list(caps: &CliCaps, extra_aliases: &[String], catalog: V
 }
 
 fn discover_claude_models(caps: &CliCaps) -> Vec<DiscoveredModel> {
-    let mut catalog = claude_config_dir()
-        .and_then(|d| d.parent().map(Path::to_path_buf))
-        .map(|base| load_claude_catalog_models_in(&base, caps))
+    let catalog = claude_config_dir()
+        .map(|dir| load_claude_catalog_models_in(&dir, caps))
         .unwrap_or_default();
-    if catalog.is_empty() {
-        catalog = dirs::home_dir()
-            .map(|h| load_claude_catalog_models_in(&h, caps))
-            .unwrap_or_default();
-    }
     build_claude_models_list(caps, &[], catalog)
 }
 
 fn parse_claude_auth_status(raw: &str) -> Option<ClaudeAuthInfo> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    let v: Value = serde_json::from_str(&trimmed[start..=end]).ok()?;
-    let logged_in = v.get("loggedIn").and_then(Value::as_bool).unwrap_or(false);
+    let Some(start) = raw.find('{') else {
+        // Older CLIs can return human-readable status. Match negatives first.
+        let low = raw.to_ascii_lowercase();
+        if ["not logged in", "not authenticated", "unauthenticated", "logged in: false", "logged out"]
+            .iter().any(|msg| low.contains(msg))
+        {
+            return Some(ClaudeAuthInfo::default());
+        }
+        return low.lines().any(|line| {
+            let text = line.trim();
+            text.starts_with("logged in") || text.starts_with("authenticated")
+        }).then(|| ClaudeAuthInfo {
+            logged_in: true,
+            auth_method: "Claude Account".into(),
+            plan_label: "Claude Code".into(),
+            ..Default::default()
+        });
+    };
+    let v: Value = serde_json::Deserializer::from_str(&raw[start..]).into_iter().next()?.ok()?;
+    let logged_in = v.get("loggedIn")?.as_bool()?;
     let auth_method = v.get("authMethod").and_then(Value::as_str).unwrap_or("").to_string();
     let email = v.get("email").and_then(Value::as_str).unwrap_or("").to_string();
     let plan_tier = v.get("planTier").and_then(Value::as_str).unwrap_or("");
@@ -3095,7 +3058,7 @@ fn prettify_model_name(raw: &str) -> String {
 
 // ---- Binary & Desktop App Discovery ----
 
-/// Discovers installed Microsoft Store / MSIX package root directories for `OpenAI.Codex` on Windows
+/// Discovers installed Microsoft Store / MSIX package root directories for Codex and ChatGPT on Windows
 /// using native Win32 APIs (`GetPackagesByPackageFamily` + `HKCU` AppModel repository fallback),
 /// with zero subprocess spawns and zero hardcoded version numbers.
 #[cfg(windows)]
@@ -3206,7 +3169,7 @@ fn windows_codex_package_roots() -> Vec<PathBuf> {
         }
     }
 
-    // 2. Fallback: scan HKCU AppModel Repository for any `OpenAI.Codex_*` package (resilient to publisher ID changes).
+    // 2. Fallback: scan HKCU AppModel Repository for both ChatGPT and Codex packages.
     let repo_sub = to_wide(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages");
     let mut repo_h: isize = 0;
     if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, repo_sub.as_ptr(), 0, KEY_READ, &mut repo_h) } == ERROR_SUCCESS {
@@ -3233,7 +3196,8 @@ fn windows_codex_package_roots() -> Vec<PathBuf> {
             }
             idx += 1;
             let sub_name = OsString::from_wide(&name_buf[..name_len as usize]).to_string_lossy().into_owned();
-            if !sub_name.to_ascii_lowercase().starts_with("openai.codex_") {
+            let name = sub_name.to_ascii_lowercase();
+            if !["openai.codex_", "openai.chatgpt_", "openai.chatgpt-desktop_"].iter().any(|p| name.starts_with(p)) {
                 continue;
             }
             let sub_w = to_wide(&sub_name);
@@ -3540,7 +3504,7 @@ fn collect_nvm_and_fnm_bin_dirs(
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push_if_dir = |p: PathBuf| {
-        if p.is_dir() && seen.insert(p.clone()) {
+        if p.is_absolute() && p.is_dir() && seen.insert(p.clone()) {
             out.push(p);
         }
     };
@@ -3699,7 +3663,7 @@ fn unix_extra_bin_dirs_for(home: Option<&Path>, include_login_shell: bool) -> Ve
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push_dir = |p: PathBuf| {
-        if p.is_dir() && seen.insert(p.clone()) {
+        if p.is_absolute() && p.is_dir() && seen.insert(p.clone()) {
             out.push(p);
         }
     };
@@ -3803,6 +3767,7 @@ fn unix_extra_bin_dirs_for(home: Option<&Path>, include_login_shell: bool) -> Ve
         // 6. Python `uv` and `pipx` per-tool virtualenvs (e.g. `kimi-cli`).
         for tools_root in [
             home.join(".local").join("share").join("uv").join("tools"),
+            home.join(".local").join("share").join("pipx").join("venvs"),
             home.join(".local").join("pipx").join("venvs"),
         ] {
             if let Ok(rd) = std::fs::read_dir(&tools_root) {
@@ -3955,16 +3920,13 @@ fn codex_ide_extension_candidates(home: &Path) -> Vec<PathBuf> {
 /// Detects whether a subscription's official desktop UI app is installed on this computer.
 pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if kind == SubKind::Codex {
+        if let Some(app) = codex::desktop_app() {
+            return Some(app);
+        }
+    }
     #[cfg(windows)]
     {
-        if kind == SubKind::Codex {
-            for root in windows_codex_package_roots() {
-                candidates.push(root.join("app").join("ChatGPT.exe"));
-                candidates.push(root.join("ChatGPT.exe"));
-                candidates.push(root.join("app").join("Codex.exe"));
-                candidates.push(root.join("Codex.exe"));
-            }
-        }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let lp = PathBuf::from(local);
             match kind {
@@ -3978,10 +3940,6 @@ pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
                 }
                 SubKind::Claude => {
                     candidates.push(lp.join("AnthropicClaude").join("claude.exe"));
-                }
-                SubKind::Codex => {
-                    candidates.push(lp.join("Programs").join("Codex").join("Codex.exe"));
-                    candidates.push(lp.join("Programs").join("OpenAI Codex").join("Codex.exe"));
                 }
                 _ => {}
             }
@@ -4000,7 +3958,6 @@ pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
             SubKind::Antigravity => push_app("Antigravity.app"),
             SubKind::Claude => push_app("Claude.app"),
             SubKind::Kimi => push_app("Kimi.app"),
-            SubKind::Codex => push_app("Codex.app"),
             _ => {}
         }
     }
@@ -4033,7 +3990,8 @@ pub fn find_desktop_app(kind: SubKind) -> Option<PathBuf> {
             }
             SubKind::Codex => {
                 candidates.push(PathBuf::from("/usr/bin/codex-desktop"));
-                candidates.push(PathBuf::from("/opt/Codex/codex-desktop"));
+                candidates.push(PathBuf::from("/usr/bin/chatgpt"));
+                candidates.push(PathBuf::from("/usr/share/applications/chatgpt.desktop"));
             }
             _ => {}
         }
@@ -4105,7 +4063,8 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     let exts: &[&str] = &[""];
 
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+        // A relative or empty PATH entry could implicitly execute a file from the open project.
+        for dir in std::env::split_paths(&path_var).filter(|p| p.is_absolute()) {
             for ext in exts {
                 let p = dir.join(format!("{name}{ext}"));
                 if is_runnable_binary(&p) {
@@ -4132,6 +4091,9 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let name = kind.cli_name();
+    if kind == SubKind::Codex {
+        out.extend(codex::cli_candidates());
+    }
     #[cfg(windows)]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -4146,25 +4108,16 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                     out.push(lp.join("Programs").join("Google Antigravity").join("bin").join("agy.exe"));
                     out.push(lp.join("Programs").join("Google Antigravity").join("bin").join("agy.cmd"));
                 }
-                SubKind::Claude => {
-                    out.push(lp.join("AnthropicClaude").join("claude.exe"));
-                }
                 SubKind::Kimi => {
                     out.push(lp.join("kimi-code").join("bin").join("kimi.exe"));
                 }
-                SubKind::Codex => {
-                    // Official Microsoft Store OpenAI Codex Desktop app bundles the full `codex.exe` CLI!
-                    for root in windows_codex_package_roots() {
-                        out.push(root.join("app").join("resources").join("codex.exe"));
-                        out.push(root.join("resources").join("codex.exe"));
-                        out.push(root.join("codex.exe"));
-                    }
-                    out.push(lp.join("Programs").join("Codex").join("resources").join("codex.exe"));
-                    out.push(lp.join("Programs").join("OpenAI Codex").join("resources").join("codex.exe"));
-                }
                 _ => {}
             }
-            out.push(lp.join("Programs").join(name).join(format!("{name}.exe")));
+            // Windows filenames are case-insensitive. Programs/Codex/Codex.exe, Claude.exe
+            // and Kimi.exe launch desktop windows, not subscription CLIs.
+            if !matches!(kind, SubKind::Codex | SubKind::Claude | SubKind::Kimi) {
+                out.push(lp.join("Programs").join(name).join(format!("{name}.exe")));
+            }
             out.push(lp.join("pnpm").join(format!("{name}.cmd")));
             out.push(lp.join("pnpm").join(format!("{name}.exe")));
         }
@@ -4184,7 +4137,6 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                     out.push(home.join(".kimi-code").join("bin").join("kimi.cmd"));
                 }
                 SubKind::Codex => {
-                    out.push(home.join(".codex").join("bin").join("codex.exe"));
                     out.extend(codex_ide_extension_candidates(&home));
                 }
                 SubKind::Copilot => {
@@ -4229,6 +4181,7 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                     out.push(home.join(".local").join("pipx").join("venvs").join("kimi-cli").join("bin").join("kimi"));
                 }
                 SubKind::Antigravity => {
+                    out.push(home.join(".agy").join("bin").join("agy"));
                     out.push(home.join(".antigravity").join("bin").join("agy"));
                     out.push(home.join(".local").join("share").join("agy").join("bin").join("agy"));
                     out.push(home.join(".gemini").join("antigravity-cli").join("bin").join("agy"));
@@ -4251,13 +4204,6 @@ fn common_install_candidates(kind: SubKind) -> Vec<PathBuf> {
                     out.push(home.join(".config").join("opencode").join("bin").join("opencode"));
                 }
                 SubKind::Codex => {
-                    out.push(home.join(".codex").join("bin").join("codex"));
-                    out.push(home.join(".cargo").join("bin").join("codex"));
-                    #[cfg(target_os = "macos")]
-                    {
-                        out.push(PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"));
-                        out.push(home.join("Applications").join("Codex.app").join("Contents").join("Resources").join("codex"));
-                    }
                     out.extend(codex_ide_extension_candidates(home));
                 }
                 SubKind::Gemini => {
@@ -4771,15 +4717,7 @@ async fn run_quick(binary: &Path, args: &[&str], limit: Duration) -> Option<Stri
             let bin = binary.to_path_buf();
             let owned_iso = owned.clone();
             if let Ok(Ok((out_bytes, err_bytes))) = tokio::task::spawn_blocking(move || isolated_probe::run(&bin, &owned_iso, limit)).await {
-                let stdout = String::from_utf8_lossy(&out_bytes).trim().to_string();
-                let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
-                return if !stdout.is_empty() {
-                    Some(stdout)
-                } else if !stderr.is_empty() {
-                    Some(stderr)
-                } else {
-                    None
-                };
+                return probe_output(args, &out_bytes, &err_bytes);
             }
         }
     }
@@ -4787,15 +4725,19 @@ async fn run_quick(binary: &Path, args: &[&str], limit: Duration) -> Option<Stri
     let mut cmd = build_cli_command(binary, &owned);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !stdout.is_empty() {
-        Some(stdout)
-    } else if !stderr.is_empty() {
-        Some(stderr)
-    } else {
-        None
+    probe_output(args, &out.stdout, &out.stderr)
+}
+
+fn probe_output(args: &[&str], stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    let (stdout, stderr) = (stdout.trim(), stderr.trim());
+    // Codex writes login status to stderr. Wrapper banners on stdout must not hide it.
+    if args == ["login", "status"] && !stdout.is_empty() && !stderr.is_empty() {
+        return Some(format!("{stdout}\n{stderr}"));
     }
+    let output = if stdout.is_empty() { stderr } else { stdout };
+    (!output.is_empty()).then(|| output.to_string())
 }
 
 /// Launches the official CLI's own interactive login flow in a visible terminal window.
@@ -5796,22 +5738,24 @@ pub async fn test_connection(id: &str) -> SubTestResult {
         };
     };
 
-    let cached_sub = cached().into_iter().find(|s| s.id == kind.id());
-    let cli_caps = cached_sub.as_ref().map(|s| s.cli_caps.clone()).unwrap_or_default();
+    // A first-run test outside a Git checkout needs the CLI's actual exec flags, even
+    // before a background scan has populated the cache.
+    let detected = match cached().into_iter().find(|s| s.id == kind.id() && s.installed && Path::new(&s.binary_path) == binary) {
+        Some(sub) => sub,
+        None => probe_one(kind, cfg).await,
+    };
+    let cli_caps = &detected.cli_caps;
 
     // Pick a fast model for the live ping without hardcoding stale version numbers.
     let test_model = match kind {
-        SubKind::Claude => fallback_discovered_model(kind, "haiku", &cli_caps),
-        SubKind::Gemini => fallback_discovered_model(kind, "flash", &cli_caps),
-        _ => cached_sub
-            .as_ref()
-            .and_then(|s| s.models.first().cloned())
-            .unwrap_or_else(|| fallback_discovered_model(kind, "default", &cli_caps)),
+        SubKind::Claude => fallback_discovered_model(kind, "haiku", cli_caps),
+        SubKind::Gemini => fallback_discovered_model(kind, "flash", cli_caps),
+        _ => detected.models.first().cloned().unwrap_or_else(|| fallback_discovered_model(kind, "default", cli_caps)),
     };
     let test_model_label = test_model.name.clone();
     let test_effort = if test_model.efforts.iter().any(|e| e == "low") { Some("low") } else { None };
     let prompt_text = "Reply with OK only.";
-    let (args, send_stdin) = build_turn_invocation(kind, &test_model, &cli_caps, prompt_text, PermissionMode::Plan, test_effort, None, true);
+    let (args, send_stdin) = build_turn_invocation(kind, &test_model, cli_caps, prompt_text, PermissionMode::Plan, test_effort, None, true);
 
     #[cfg(windows)]
     if kind == SubKind::Antigravity {
@@ -6627,6 +6571,61 @@ fn extract_tool_result_text(v: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_plan_key_needs_a_verified_model_before_connecting() {
+        let mut cfg = SubConfig::default();
+        cfg.force_enabled.push("zai".into());
+        let mut sub = placeholder_sub(SubKind::Zai, &cfg);
+        sub.installed = true;
+        apply_config_state(&mut sub, SubKind::Zai, &cfg);
+        assert!(!sub.enabled);
+        sub.signed_in = true;
+        apply_config_state(&mut sub, SubKind::Zai, &cfg);
+        assert!(!sub.enabled);
+        sub.models.push(fallback_discovered_model(SubKind::Zai, "glm-test", &sub.cli_caps));
+        apply_config_state(&mut sub, SubKind::Zai, &cfg);
+        assert!(sub.enabled);
+    }
+
+    #[test]
+    fn empty_scans_expire_early_and_changed_installations_immediately() {
+        let mut cfg = SubConfig::default();
+        let mut disk = SubCacheDisk {
+            cached_at: 100,
+            version: crate::api::VERSION.into(),
+            items: vec![placeholder_sub(SubKind::Codex, &cfg)],
+        };
+        assert!(cache_is_fresh(&disk, &cfg, 159, 3600));
+        assert!(!cache_is_fresh(&disk, &cfg, 160, 3600));
+        disk.version = "old".into();
+        assert!(!cache_is_fresh(&disk, &cfg, 101, 3600));
+        disk.version = crate::api::VERSION.into();
+        disk.items[0].installed = true;
+        disk.items[0].signed_in = true;
+        disk.items[0].binary_path = std::env::current_exe().unwrap().display().to_string();
+        assert!(cache_is_fresh(&disk, &cfg, 200, 3600));
+        assert!(!cache_is_fresh(&disk, &cfg, 3700, 3600));
+        cfg.custom_paths.insert("codex".into(), "another path".into());
+        assert!(!cache_is_fresh(&disk, &cfg, 101, 3600));
+        cfg.custom_paths.clear();
+        disk.items[0].binary_path.clear();
+        assert!(!cache_is_fresh(&disk, &cfg, 101, 3600));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_daemon_scan_but_ignores_a_stale_probe_file() {
+        let path = std::env::temp_dir().join(format!("lscode-probe-{}", uuid::Uuid::new_v4()));
+        let owner = std::fs::File::create(&path).unwrap();
+        owner.try_lock().unwrap();
+        let (waited, ()) = tokio::join!(wait_for_probe_file(&path), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(owner);
+        });
+        assert!(waited);
+        assert!(!wait_for_probe_file(&path).await);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn parses_claude_auth_status_json() {

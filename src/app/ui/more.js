@@ -1318,7 +1318,10 @@ window.moreSettings = function (body) {
 };
 window.onData = function (m) {
   S.data[m.what] = m.data;
-  if (m.what === "subscriptions") SUB_UI.scanning = false;
+  if (m.what === "subscriptions" && m.scan_complete) {
+    clearTimeout(SUB_UI.scanTimer);
+    SUB_UI.scanTimer = null;
+  }
   if (m.what === "runbooks" && S.dialog === "runbooks") runbookDialog(m.data || []);
   if (m.what === "skill_detail" && S.dialog === "skill_detail") renderSkillDetailModal(m.data);
   if (m.what === "mcp_import_scan" && S.dialog === "mcp_import") renderMcpImportModal(m.data || []);
@@ -3046,7 +3049,7 @@ window.onLocalTestResult = function (res) {
 const SUB_UI = {
   testing: new Set(),
   results: new Map(),
-  scanning: false,
+  scanTimer: null,
   filter: "all",
 };
 
@@ -3082,19 +3085,17 @@ function drawSubscriptionsSection(box, d) {
   const autoSw = toggle(autoOn, (v) => act("sub_auto_connect", { on: v }));
   autoSw.setAttribute("aria-label", "Auto-connect installed and signed-in subscriptions");
   autoWrap.append(autoSw);
-  const scanBtn = button(SUB_UI.scanning ? "Scanning…" : "Scan now", () => {
-    SUB_UI.scanning = true;
+  const scanBtn = button(SUB_UI.scanTimer ? "Scanning…" : "Scan now", () => {
+    // Cached settings and startup probes can arrive before the requested rescan finishes.
+    SUB_UI.scanTimer = setTimeout(() => {
+      SUB_UI.scanTimer = null;
+      const cur = document.querySelector('.part[data-part="subscriptions"] .part-body');
+      if (cur && S.data.subscriptions) drawSubscriptionsSection(cur, S.data.subscriptions);
+    }, 45000);
     drawSubscriptionsSection(box, d);
     act("sub_scan");
-    setTimeout(() => {
-      if (SUB_UI.scanning) {
-        SUB_UI.scanning = false;
-        const cur = document.querySelector('.part[data-part="subscriptions"] .part-body');
-        if (cur && S.data.subscriptions) drawSubscriptionsSection(cur, S.data.subscriptions);
-      }
-    }, 5000);
   }, "primary");
-  scanBtn.disabled = SUB_UI.scanning;
+  scanBtn.disabled = !!SUB_UI.scanTimer;
   heroActs.append(autoWrap, scanBtn);
   heroTop.append(heroText, heroActs);
   hero.append(heroTop);
@@ -3160,7 +3161,7 @@ function drawSubscriptionsSection(box, d) {
       pillText = s.plan_label ? `Connected · ${s.plan_label}` : "Connected";
     } else if (s.status === "needs_login") {
       pillCls = "sub-pill warn";
-      pillText = "Sign in needed";
+      pillText = isApiPlan ? "Check connection" : "Sign in needed";
     } else if (s.status === "desktop_only") {
       pillCls = "sub-pill warn";
       pillText = "Desktop app detected";
@@ -3288,7 +3289,7 @@ function drawSubscriptionsSection(box, d) {
             act("sub_use", { id: s.id, model: s.default_model_id });
             $("settings").hidden = true;
           }, "primary"));
-        } else {
+        } else if (s.status !== "needs_login") {
           acts.append(button("Connect", () => act("sub_toggle", { id: s.id, on: true }), "primary"));
         }
         const isTesting = SUB_UI.testing.has(s.id);

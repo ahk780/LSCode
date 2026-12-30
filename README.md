@@ -198,13 +198,17 @@ Already paying for an AI coding plan? Use it inside LS Code's Desktop Studio, TU
 | **Claude Code** (Anthropic Pro / Max) | `claude` CLI | Streaming, thinking, reasoning efforts, native `--resume` |
 | **Google Antigravity** (Google AI) | `agy` CLI & Desktop UI | Dynamic `agy models`, live `agy usage` quota, efforts, vision & video |
 | **Kimi Code** (Moonshot AI) | `kimi` CLI | Dynamic `kimi provider list`, **video + vision**, 1M context, efforts |
-| **ChatGPT / OpenAI Codex** | `codex` CLI | Reasoning efforts, live JSONL streaming, session resume |
+| **ChatGPT / OpenAI Codex** | Standalone `codex` CLI or the CLI bundled with ChatGPT or Codex Desktop | Reasoning efforts, live JSONL streaming, session resume |
 | **Google AI / Gemini CLI** | `gemini` CLI | Multimodal **video, audio & vision**, native session resume |
 | **Z.AI GLM Coding Plan** | Direct API (Global & China) | Dynamic `/models`, API key stored strictly in your OS keychain |
 | **GitHub Copilot** | `copilot` CLI | Live streaming & tool execution via your Copilot plan |
 | **OpenCode** | `opencode` CLI | Dynamic `opencode models` across all configured OpenCode providers |
 
-**Strict credential boundary:** LS Code delegates turns to each official installed CLI and never reads, copies, or uploads OAuth tokens from any third-party tool.
+LS Code looks for the official CLI and checks its sign-in status or local account metadata. A browser login alone cannot connect a provider. For ChatGPT, LS Code also checks the bundled CLI on Linux, macOS, and Windows. If your desktop app ships without it, install the standalone Codex CLI and run `codex login`.
+
+After installing or signing in, choose **Settings → Subscriptions → Scan now** or run `lscode subscriptions status`. For a custom installation, run `lscode subscriptions path codex "/absolute/path/to/codex"` with the CLI executable. Run `lscode subscriptions test codex` to send a short live test through your account.
+
+LS Code delegates turns to each official installed CLI and never reads, copies, or uploads OAuth tokens from any third-party tool.
 
 ```bash
 lscode subscriptions status         # Auto-detect installed subscriptions, models, and live quota

@@ -3736,7 +3736,7 @@ impl App {
                 let notes = self.notes.clone();
                 let handle = self.handle.clone();
                 tokio::spawn(async move {
-                    let list = crate::subscriptions::detect_all().await;
+                    let list = crate::subscriptions::refresh(true).await;
                     let mut lines = vec!["AI Subscriptions:".to_string()];
                     for s in &list {
                         let tag = match s.status.as_str() {
@@ -3795,7 +3795,10 @@ impl App {
             "path" if rest.contains(' ') => {
                 let (id, path) = rest.split_once(' ').unwrap();
                 match crate::subscriptions::set_custom_path(id.trim(), path.trim()) {
-                    Ok(t) => self.push(Kind::Notice(t)),
+                    Ok(t) => {
+                        self.push(Kind::Notice(t));
+                        self.run_subscriptions("scan");
+                    }
                     Err(e) => self.push(Kind::Error(e)),
                 }
             }
@@ -6566,6 +6569,7 @@ pub async fn run(settings: Settings, cwd: PathBuf, attach: Option<Option<String>
         start_note = Some("Running in local mode (no LessStrict account required). Open /settings for Subscriptions, Local models, or Your own models, or run `lscode login`.".to_string());
     }
 
+    crate::sync_subscriptions_after_startup(&handle, &models);
     let handle_is_remote = handle.is_remote();
     let (notes_tx, mut notes_rx) = tokio::sync::mpsc::unbounded_channel::<Kind>();
     let (paste_tx, mut paste_rx) = tokio::sync::mpsc::unbounded_channel();

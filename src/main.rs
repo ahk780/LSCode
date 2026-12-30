@@ -1296,23 +1296,33 @@ fn write_startup_cache(token: &str, remote: &RemoteConfig, cloud_models: &[Model
     }
 }
 
-fn warm_subscriptions_in_background() {
-    let _ = subscriptions::load_cached_from_disk();
-    // Re-probe quietly in the background at most once per hour (manual Scan now & /refresh always
-    // probe immediately), with an in-process + cross-process guard so app & daemon never double-run.
-    if subscriptions::claim_background_warm(3600) {
-        tokio::spawn(async {
-            let _ = subscriptions::detect_all().await;
-            subscriptions::release_background_warm();
-        });
+/// Include IDs and model metadata. Accounts can expose the same number of different models.
+fn subscription_snapshot(models: &[ModelInfo]) -> Vec<serde_json::Value> {
+    models.iter().filter(|m| subscriptions::is_subscription_id(&m.id)).map(|m| serde_json::json!(m)).collect()
+}
+
+fn reload_subscriptions_if_changed(handle: &agent::EngineHandle, before: &[serde_json::Value]) {
+    let mut models = Vec::new();
+    subscriptions::extend(&mut models);
+    if subscription_snapshot(&models) != before {
+        handle.send(Command::ReloadProviders);
     }
+}
+
+fn sync_subscriptions_after_startup(handle: &agent::EngineHandle, models: &[ModelInfo]) {
+    let before = subscription_snapshot(models);
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        subscriptions::wait_background_warm().await;
+        reload_subscriptions_if_changed(&handle, &before);
+    });
 }
 
 /// Fast startup variant used by interactive sessions (CLI daemon): serves fresh disk-cached
 /// LessStrict config/models in <5ms while refreshing live in the background, and never blocks
 /// startup on spawning external CLI subscription probes.
 pub async fn connect_fast() -> Result<Startup> {
-    warm_subscriptions_in_background();
+    subscriptions::warm_in_background(3600);
     let Some(token) = auth::load_token() else {
         let api = Api::new(None)?;
         let remote = RemoteConfig::guest();
@@ -1372,7 +1382,7 @@ fn connect_offline(load_sub_cache: bool) -> Result<Startup> {
 /// never spawns unrelated external subscription CLIs.
 pub async fn connect_with_options(warm_subscriptions: bool) -> Result<Startup> {
     if warm_subscriptions {
-        warm_subscriptions_in_background();
+        subscriptions::warm_in_background(3600);
     } else {
         let _ = subscriptions::load_cached_from_disk();
     }
@@ -2307,7 +2317,8 @@ fn run_subscriptions(action: Option<SubAction>) -> BoxFut {
                 }
                 SubAction::Path { id, path } => {
                     let msg = subscriptions::set_custom_path(&id, &path).map_err(|e| anyhow!("{e}"))?;
-                    println!("{msg}");
+                    let _ = subscriptions::refresh(true).await;
+                    println!("{msg}\nOpen sessions pick this up after /refresh.");
                 }
                 SubAction::AddModel { id, model } => {
                     let msg = subscriptions::add_custom_model(&id, &model).map_err(|e| anyhow!("{e}"))?;
@@ -4072,10 +4083,8 @@ fn run_session_entry(cli: Cli) -> BoxFut {
                 } else {
                     connect_with_options(false).await?
                 };
-                if want_model.is_some_and(subscriptions::is_subscription_id)
-                    && !want_model.is_some_and(|m| s.models.iter().any(|x| x.id == m))
-                {
-                    let _ = subscriptions::detect_all().await;
+                if let Some(kind) = want_model.filter(|m| !s.models.iter().any(|x| x.id == *m)).and_then(subscriptions::kind_of_model) {
+                    subscriptions::detect_for_headless(kind).await;
                     subscriptions::extend(&mut s.models);
                 }
                 // A model of the user's own that was asked for by name and cannot be used: the run
@@ -4782,6 +4791,17 @@ async fn run_voice(action: Option<String>, value: Option<String>, as_json: bool)
 #[cfg(test)]
 mod print_tests {
     use super::*;
+
+    #[test]
+    fn picker_detects_replaced_subscription_models_and_capability_changes() {
+        let model = |id: &str, vision: bool| -> ModelInfo {
+            serde_json::from_value(serde_json::json!({ "id": id, "capabilities": { "vision": vision } })).unwrap()
+        };
+        let first = subscription_snapshot(&[model("sub:codex/first", false)]);
+        assert_ne!(first, subscription_snapshot(&[model("sub:codex/second", false)]));
+        assert_ne!(first, subscription_snapshot(&[model("sub:codex/first", true)]));
+        assert_eq!(first, subscription_snapshot(&[model("cloud", true), model("sub:codex/first", false)]));
+    }
 
     #[test]
     fn a_piped_task_is_read_whatever_wrote_it() {
